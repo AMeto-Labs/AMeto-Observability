@@ -90,8 +90,12 @@ public abstract unsafe class IndexWalk
     /// One number: <paramref name="plain"/> its digits as a text predicate reads them,
     /// <paramref name="serialised"/> the type-tagged form an equality asks for
     /// (<see cref="IndexValueForms"/>). Both are the walk's scratch, valid for the call.
+    /// <paramref name="floor"/> and <paramref name="ceiling"/> are the doubles the number lies
+    /// between — the number twice where a double holds it
+    /// (<see cref="IndexValueForms.DoubleBounds(long, out double, out double)"/>), NaN for a NaN:
+    /// what an ordering (<c>P &gt; 5</c>) is answered from.
     /// </summary>
-    protected abstract void FileNumber(uint offset, ReadOnlySpan<byte> flatKey, ReadOnlySpan<byte> plain, ReadOnlySpan<byte> serialised);
+    protected abstract void FileNumber(uint offset, ReadOnlySpan<byte> flatKey, ReadOnlySpan<byte> plain, ReadOnlySpan<byte> serialised, double floor, double ceiling);
 
     /// <summary>
     /// A key of the event's own map of properties — every one that is a string, before its value
@@ -421,7 +425,8 @@ public abstract unsafe class IndexWalk
                     {
                         // ulong > long.Max: SerialiseValue default → plain ToString(), no prefix.
                         u.TryFormat(_val, out int uw, default, System.Globalization.CultureInfo.InvariantCulture);
-                        FileNumber(offset, flatKey, _val.AsSpan(0, uw), _val.AsSpan(0, uw));
+                        IndexValueForms.DoubleBounds((Int128)u, out double uFloor, out double uCeiling);
+                        FileNumber(offset, flatKey, _val.AsSpan(0, uw), _val.AsSpan(0, uw), uFloor, uCeiling);
                         break;
                     }
                     AddLong((long)u, offset, flatKey); break;
@@ -435,7 +440,7 @@ public abstract unsafe class IndexWalk
                 // serialised = "\0d" + R-format; plain = same digits (default ToString == R in modern .NET).
                 _val[0] = 0; _val[1] = (byte)'d';
                 d.TryFormat(_val.AsSpan(2), out int w, "R", System.Globalization.CultureInfo.InvariantCulture);
-                FileNumber(offset, flatKey, _val.AsSpan(2, w), _val.AsSpan(0, 2 + w));
+                FileNumber(offset, flatKey, _val.AsSpan(2, w), _val.AsSpan(0, 2 + w), d, d);
                 break;
             }
             case MessagePackType.Boolean:
@@ -479,7 +484,8 @@ public abstract unsafe class IndexWalk
     {
         _val[0] = 0; _val[1] = (byte)'l';
         l.TryFormat(_val.AsSpan(2), out int w, default, System.Globalization.CultureInfo.InvariantCulture);
-        FileNumber(offset, flatKey, _val.AsSpan(2, w), _val.AsSpan(0, 2 + w));
+        IndexValueForms.DoubleBounds(l, out double floor, out double ceiling);
+        FileNumber(offset, flatKey, _val.AsSpan(2, w), _val.AsSpan(0, 2 + w), floor, ceiling);
     }
 
     private static ReadOnlySpan<byte> ReadStr(ref MessagePackReader reader)

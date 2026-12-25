@@ -797,7 +797,9 @@ public sealed class PageIndexTests
     [InlineData(PageIndexFormat.BucketsCut, true)]
     [InlineData(PageIndexFormat.NamesCut, true)]
     [InlineData((byte)(PageIndexFormat.BucketsCut | PageIndexFormat.NamesCut), true)]
-    [InlineData((byte)4, false)]
+    [InlineData(PageIndexFormat.TextsCut, true)]
+    [InlineData((byte)(PageIndexFormat.BucketsCut | PageIndexFormat.NamesCut | PageIndexFormat.TextsCut), true)]
+    [InlineData((byte)8, false)]
     [InlineData((byte)(0x80 | PageIndexFormat.NamesCut), false)]
     public void A_section_with_a_flag_this_build_does_not_know_is_not_used(byte flags, bool used)
     {
@@ -807,6 +809,7 @@ public sealed class PageIndexTests
         if (!used) return;
         Assert.Equal((flags & PageIndexFormat.BucketsCut) == 0, index.ListsEveryBucket);
         Assert.Equal((flags & PageIndexFormat.NamesCut) == 0, index.ListsEveryName);
+        Assert.Equal((flags & PageIndexFormat.TextsCut) == 0, index.ListsEveryText);
     }
 
     /// <summary>

@@ -95,6 +95,22 @@ public sealed class PageIndexAbsentPropertyTests : IAsyncLifetime
         { "(Missing = 'x' or Elapsed = 12) and @l = 'Warning'", ["unrelated"] },
         { "(Missing = 'x' and Tenant = 'acme') or Elapsed = 12", ["unrelated"] },
         { "Missing = 'x' or Elapsed > 1",       ["unrelated"] },
+        // An ordering against a number: a group without the property holds no row for it, and
+        // one whose numbers lie on the other side holds none either.
+        { "Elapsed > 5",                        ["unrelated"] },
+        { "Elapsed > 12",                       [] },
+        { "Elapsed >= 12",                      ["unrelated"] },
+        { "Elapsed < 12",                       [] },
+        { "Elapsed <= 12.5",                    ["unrelated"] },
+        { "Missing > 5",                        [] },
+        { "Missing <= 5 or Elapsed > 11",       ["unrelated"] },
+        { "Elapsed > 5 and Tenant = 'acme'",    [] },
+        { "Elapsed > 5 or Tenant = 'acme'",     ["plain", "unrelated", "list"] },
+        // A text is compared with the number as text: 'acme' is after '5'.
+        { "Tenant > 5",                         ["plain", "other", "list"] },
+        { "Tenant < 5",                         [] },
+        { "Owner.Tenant > 5",                   ["below"] },
+        { "geo.city > 5",                       ["flat", "nested"] },
         { "Missing = 'x' or Tenant = null",     ["nil", "flat", "bare", "unrelated", "nested", "below"] },
         { "not (Missing = 'x')",                ["plain", "other", "nil", "flat", "bare", "unrelated", "list", "nested", "hollow", "below"] },
         { "Missing != 'x' and Row = 'bare'",    ["bare"] },
@@ -161,7 +177,22 @@ public sealed class PageIndexAbsentPropertyTests : IAsyncLifetime
     [InlineData("(Missing = 'x' or Tenant = 'acme') and Elapsed = 12", 0, 5)]   // no group has a Tenant AND an Elapsed
     [InlineData("(Missing = 'x' or Elapsed = 12) and @l = 'Warning'", 1, 4)]
     [InlineData("(Missing = 'x' and Tenant = 'acme') or Elapsed = 12", 1, 4)]
-    [InlineData("Missing = 'x' or Elapsed > 1", 5, 0)]            // a branch with nothing to ask: nothing is required
+    [InlineData("Missing = 'x' or Elapsed > 1", 1, 4)]            // the one file that has an Elapsed
+    [InlineData("Missing = 'x' or Elapsed != 1", 5, 0)]           // a branch with nothing to ask: nothing is required
+    [InlineData("Missing > 5", 0, 5)]                           // an ordering against a number: no group has the property
+    [InlineData("Missing.Deeper <= 5", 0, 5)]
+    [InlineData("Elapsed > 5", 1, 4)]
+    [InlineData("Elapsed > 12", 0, 5)]                          // the one file that has it holds nothing above 12
+    [InlineData("Elapsed >= 12", 1, 4)]
+    [InlineData("Elapsed < 12", 0, 5)]
+    [InlineData("Elapsed <= 12", 1, 4)]
+    [InlineData("Elapsed > 11.5 and Elapsed < 12.5", 1, 4)]
+    [InlineData("Elapsed > 5 and Tenant = 'acme'", 0, 5)]
+    [InlineData("Elapsed > 5 or Tenant = 'acme'", 4, 1)]
+    [InlineData("Elapsed > 100 or Missing > 5", 0, 5)]
+    [InlineData("Tenant > 5", 3, 2)]                            // a text is compared as text: the files that hold one, and the empty map's
+    [InlineData("Owner.Tenant > 5", 1, 4)]
+    [InlineData("Elapsed > '5'", 5, 0)]                         // against a text nothing is asked
     [InlineData("not (Missing = 'x')", 5, 0)]
     [InlineData("Tenant = null", 5, 0)]                         // a missing property is null: not an equality to ask for
     public async Task AGroupWithoutTheProperty_IsNotRead(string filter, int opened, int ruledOut)

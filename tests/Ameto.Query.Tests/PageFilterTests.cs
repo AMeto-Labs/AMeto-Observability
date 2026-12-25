@@ -735,14 +735,26 @@ public sealed class PageFilterTests(PageFilterTests.Store store) : IClassFixture
         Assert.True(built <= atMost, $"{built} of {Rows} rows were built");
     }
 
-    /// <summary>A name no row has is absent from every row, and an ordering holds for none: nothing is built.</summary>
+    /// <summary>
+    /// A name no row has is absent from every row, and an ordering holds for none: nothing is
+    /// built. Against a text the columns turn every row away; against a number no page is opened
+    /// at all — no group has the name, and its index says so.
+    /// </summary>
     [Fact]
     public async Task AComparisonOfANameNoRowHasBuildsNothing()
     {
         long made = SegmentReader.RowsMaterialised, ruledOut = SegmentReader.RowsRuledOut;
-        Assert.Empty(await RunAsync("Missing > 5", forward: false));
+        Assert.Empty(await RunAsync("Missing > 'a'", forward: false));
         Assert.Equal(0, SegmentReader.RowsMaterialised - made);
         Assert.Equal(Rows, SegmentReader.RowsRuledOut - ruledOut);
+
+        made     = SegmentReader.RowsMaterialised;
+        ruledOut = SegmentReader.RowsRuledOut;
+        long opened = SegmentReader.PagesOpened;
+        Assert.Empty(await RunAsync("Missing > 5", forward: false));
+        Assert.Equal(0, SegmentReader.RowsMaterialised - made);
+        Assert.Equal(0, SegmentReader.RowsRuledOut - ruledOut);
+        Assert.Equal(0, SegmentReader.PagesOpened - opened);
     }
 
     /// <summary>

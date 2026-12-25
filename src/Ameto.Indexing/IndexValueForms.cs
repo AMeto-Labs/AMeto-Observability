@@ -316,6 +316,84 @@ public static class IndexValueForms
     private static int CompareIntegerWithReal(Int128 integer, double real)
         => Math.Abs(real) >= TwoTo127 ? (real > 0 ? -1 : 1) : ((double)integer).CompareTo(real);
 
+    // ── The doubles a number lies between ──────────────────────────────────────
+
+    /// <summary>Up to here, and down to its negative, a double holds every integer.</summary>
+    private const long ExactInDouble = 1L << 53;
+
+    /// <summary>
+    /// The doubles an integer lies between: the greatest not above it and the least not below it —
+    /// the integer itself twice wherever a double holds it. What a page's range of numbers is
+    /// kept in (<c>PageIndexFormat</c>) and what a literal is put to it as: each rounded AWAY from
+    /// the number, so that a range never loses a number it holds, and a literal never one it
+    /// compares with.
+    /// </summary>
+    public static void DoubleBounds(Int128 integer, out double floor, out double ceiling)
+    {
+        double nearest = (double)integer;
+        if (integer >= -ExactInDouble && integer <= ExactInDouble)
+        {
+            floor = ceiling = nearest;
+            return;
+        }
+        if (Math.Abs(nearest) >= TwoTo127)   // nothing to convert back into: a step each way holds it
+        {
+            floor   = Math.BitDecrement(nearest);
+            ceiling = Math.BitIncrement(nearest);
+            return;
+        }
+
+        // Past 2^53 a double is an integer, so converting it back is exact, and tells which side
+        // of the integer the conversion fell on.
+        var back = (Int128)nearest;
+        floor   = back > integer ? Math.BitDecrement(nearest) : nearest;
+        ceiling = back < integer ? Math.BitIncrement(nearest) : nearest;
+    }
+
+    /// <summary><see cref="DoubleBounds(Int128, out double, out double)"/> of a long: nothing wider than a long for the ones a double holds.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void DoubleBounds(long integer, out double floor, out double ceiling)
+    {
+        if (integer is >= -ExactInDouble and <= ExactInDouble) floor = ceiling = integer;
+        else DoubleBounds((Int128)integer, out floor, out ceiling);
+    }
+
+    /// <summary>
+    /// The doubles a filter's numeric literal lies between; false for what a range cannot be
+    /// asked about — a NaN, and whatever is not a number by its own type: text that reads as a
+    /// number is compared otherwise (<see cref="CompareNumber"/>).
+    /// </summary>
+    public static bool TryDoubleBounds(object? literal, out double floor, out double ceiling)
+    {
+        switch (literal)
+        {
+            case double d when !double.IsNaN(d):
+                floor = ceiling = d;
+                return true;
+
+            case float f when !float.IsNaN(f):
+                floor = ceiling = f;
+                return true;
+
+            case decimal m:
+                // Against a double it is read as the double nearest it, against an integer
+                // exactly: a step each way holds both readings.
+                double nearest = (double)m;
+                floor   = Math.BitDecrement(nearest);
+                ceiling = Math.BitIncrement(nearest);
+                return true;
+
+            case long or ulong or int or uint or short or ushort or byte or sbyte:
+                TryReadInteger(literal, out Int128 integer);
+                DoubleBounds(integer, out floor, out ceiling);
+                return true;
+
+            default:
+                floor = ceiling = double.NaN;
+                return false;
+        }
+    }
+
     // ── Read side: every encoding one literal may legitimately match ──────────
 
     /// <summary>

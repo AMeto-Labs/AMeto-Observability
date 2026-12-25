@@ -81,6 +81,9 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
     internal int MaxPageEntries { get => _maxEntries; init => _maxEntries = Math.Max(1, value); }
     private readonly int _maxEntries = PageEntries;
 
+    /// <summary>The ranges a page lists at most (<see cref="PageIndexFormat.MaxPageRanges"/>), or what a test sets in its place.</summary>
+    internal int MaxPageRanges { get; init; } = PageIndexFormat.MaxPageRanges;
+
     /// <summary>
     /// Pages this builder ended with more entries than a filter is sized for (<see cref="PageEntries"/>):
     /// in any of the three. Counted for the process too (<see cref="IndexCounters.OverfullPages"/>).
@@ -91,17 +94,22 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
     private Entries _terms, _trigrams, _grams;
     private Set64 _buckets;                    // of the whole group: the buckets values were filed in, as many as a list holds
     private Set64 _names;                      // of the whole group: the keys of the events' own maps, likewise
-    private bool  _bucketsCut, _namesCut;      // a list met an entry it had no room for: PageIndexFormat.MaxListed
+    private Set64 _texts;                      // of the whole group: those of the buckets a STRING was filed in, likewise
+    private bool  _bucketsCut, _namesCut, _textsCut;   // a list met an entry it had no room for: PageIndexFormat.MaxListed
+    private RangeTable _ranges;                // of the page being filled: what the numbers under each bucket lie between
     private ulong _topBucket;                  // the key the walk is under, hashed,
     private int   _topLength = -1;             // and its length: see TopLevelKey
     private int   _rows;
     private int   _once;                       // what this page has been given already: see the Once* bits
     private const int OnceException = 1, OnceTrue = 2, OnceFalse = 4;
 
-    // The pages already ended: their filters end to end, and three sizes a page.
+    // The pages already ended: their filters end to end, their ranges end to end, and four sizes
+    // a page — the fourth the bytes of its ranges, with PageIndexFormat.RangesCut where they were cut.
     private byte[] _filters = ArrayPool<byte>.Shared.Rent(64 * 1024);
     private int    _filtersLength;
-    private int[]  _sizes = new int[3 * 64];
+    private byte[] _rangeBlocks = ArrayPool<byte>.Shared.Rent(1024);
+    private int    _rangeBlocksLength;
+    private int[]  _sizes = new int[4 * 64];
     private int    _pages;
 
     // Scratch, grown on demand — and no further than a window of text needs (TextWindow): a text
@@ -179,7 +187,9 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
         _buckets.Add(PageIndexFormat.Bucket("@sp"u8));
         _buckets.Add(PageIndexFormat.Bucket("@service"u8));
 
-        _names = new Set64(64);
+        _names  = new Set64(64);
+        _texts  = new Set64(64);
+        _ranges = new RangeTable(64);
     }
 
     /// <summary>Pages ended so far.</summary>
@@ -214,15 +224,17 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
             _counters?.NoteOverfullPage();
         }
 
-        var page = NextPage(terms, trigrams, grams);
+        var page = NextPage(terms, trigrams, grams, _ranges.Count * PageIndexFormat.RangeEntry, _ranges.Cut, out var ranges);
         page.Clear();
         _terms.WriteTo(page[..terms], _termProbes);
         _trigrams.WriteTo(page.Slice(terms, trigrams), _trigramProbes);
         _grams.WriteTo(page.Slice(terms + trigrams, grams), _gramProbes);
+        _ranges.WriteTo(ranges);
 
         _terms.Clear();
         _trigrams.Clear();
         _grams.Clear();
+        _ranges.Clear();
         _rows = 0;
         _once = 0;
         if (_memoUsed)      { _memoLength.AsSpan().Clear(); _memoUsed = false; }
@@ -230,35 +242,49 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
     }
 
     /// <summary>
-    /// The filters of the pages already ended, end to end: the one thing here that grows with the
-    /// group's pages (its two lists are bounded, <see cref="PageIndexFormat.MaxListed"/>). A page
-    /// of ordinary rows adds a twentieth of its rows' size, a page of text in which nothing
-    /// repeats nearly its size (<see cref="PageEntries"/> entries a filter, 480 KB together).
+    /// The filters and the ranges of the pages already ended, end to end: the one thing here that
+    /// grows with the group's pages (its lists are bounded, <see cref="PageIndexFormat.MaxListed"/>).
+    /// A page of ordinary rows adds a twentieth of its rows' size, a page of text in which nothing
+    /// repeats nearly its size (<see cref="PageEntries"/> entries a filter, 480 KB together); its
+    /// ranges are 24 bytes for each property it holds a number under.
     /// </summary>
-    public long HeldBytes => _filtersLength;
+    public long HeldBytes => (long)_filtersLength + _rangeBlocksLength;
 
-    /// <summary>Room for the three filters of the group's next page, which it becomes: their sizes are filed here.</summary>
-    private Span<byte> NextPage(int terms, int trigrams, int grams)
+    /// <summary>
+    /// Room for the three filters of the group's next page, which it becomes, and in
+    /// <paramref name="rangeBlock"/> for its ranges: their sizes are filed here.
+    /// </summary>
+    private Span<byte> NextPage(int terms, int trigrams, int grams, int ranges, bool rangesCut, out Span<byte> rangeBlock)
     {
         int length = checked(terms + trigrams + grams);
         int need   = checked(_filtersLength + length);
-        if (need > _filters.Length)
-        {
-            byte[] grown = ArrayPool<byte>.Shared.Rent(Math.Max(need, _filters.Length * 2));
-            _filters.AsSpan(0, _filtersLength).CopyTo(grown);
-            ArrayPool<byte>.Shared.Return(_filters);
-            _filters = grown;
-        }
+        if (need > _filters.Length) Grow(ref _filters, _filtersLength, need);
 
         var page = _filters.AsSpan(_filtersLength, length);
         _filtersLength = need;
 
-        if ((_pages + 1) * 3 > _sizes.Length) Array.Resize(ref _sizes, _sizes.Length * 2);
-        _sizes[_pages * 3]     = terms;
-        _sizes[_pages * 3 + 1] = trigrams;
-        _sizes[_pages * 3 + 2] = grams;
+        int needRanges = checked(_rangeBlocksLength + ranges);
+        if (needRanges > _rangeBlocks.Length) Grow(ref _rangeBlocks, _rangeBlocksLength, needRanges);
+
+        rangeBlock = _rangeBlocks.AsSpan(_rangeBlocksLength, ranges);
+        _rangeBlocksLength = needRanges;
+
+        if ((_pages + 1) * 4 > _sizes.Length) Array.Resize(ref _sizes, _sizes.Length * 2);
+        _sizes[_pages * 4]     = terms;
+        _sizes[_pages * 4 + 1] = trigrams;
+        _sizes[_pages * 4 + 2] = grams;
+        _sizes[_pages * 4 + 3] = unchecked((int)((uint)ranges | (rangesCut ? PageIndexFormat.RangesCut : 0)));
         _pages++;
         return page;
+    }
+
+    /// <summary>A pooled buffer of at least <paramref name="need"/> bytes with the first <paramref name="held"/> of the old one, which goes back to the pool.</summary>
+    private static void Grow(ref byte[] buffer, int held, int need)
+    {
+        byte[] grown = ArrayPool<byte>.Shared.Rent(Math.Max(need, buffer.Length * 2));
+        buffer.AsSpan(0, held).CopyTo(grown);
+        ArrayPool<byte>.Shared.Return(buffer);
+        buffer = grown;
     }
 
     private bool MadeAsMine(in PageIndexSection section) =>
@@ -278,8 +304,8 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
 
     /// <summary>
     /// Takes page <paramref name="page"/> of a section <see cref="Accepts"/> said yes to as this
-    /// group's next page: its three filters as they are, which is what this builder would make
-    /// of the page's rows again.
+    /// group's next page: its three filters and its ranges as they are, which is what this
+    /// builder would make of the page's rows again.
     ///
     /// <para>WITH THE PAGE COME THE LISTS OF THE GROUP IT WAS IN, as far as this group's have room: the buckets that group
     /// knew and the properties its rows had, some of them for the sake of pages that did not come
@@ -288,7 +314,8 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
     /// so makes a question of it one the pages are asked — and every answer they give is one they
     /// would give in the group that had all those rows, the page's old neighbours with the rows
     /// here: an index that is right for that group rules out none of its pages wrongly, and the
-    /// pages here are some of them, with the same filters.</para>
+    /// pages here are some of them, with the same filters. A bucket listed as holding a text
+    /// only keeps a range from being asked.</para>
     /// </summary>
     public void AddPage(ReadOnlySpan<byte> section, int pages, int page)
     {
@@ -300,18 +327,24 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
             throw new InvalidDataException("An index section does not describe the page taken from its group.");
 
         var filters = from.FiltersOf(page, out int terms, out int trigrams, out int grams);
-        filters.CopyTo(NextPage(terms, trigrams, grams));
+        var ranges  = from.RangesOf(page, out bool rangesCut);
+        filters.CopyTo(NextPage(terms, trigrams, grams, ranges.Length, rangesCut, out var block));
+        ranges.CopyTo(block);
 
         // A list that was cut short where the page comes from is cut short here: the page's rows
         // may have what it left out.
         _bucketsCut |= !from.ListsEveryBucket;
         _namesCut   |= !from.ListsEveryName;
+        _textsCut   |= !from.ListsEveryText;
         var buckets = from.BucketList;
         for (int i = 0; i < buckets.Length; i += PageIndexFormat.BucketEntry)
             Known(BinaryPrimitives.ReadUInt64LittleEndian(buckets[i..]));
         var names = from.NameList;
         for (int i = 0; i < names.Length; i += PageIndexFormat.NameEntry)
             Named(BinaryPrimitives.ReadUInt64LittleEndian(names[i..]));
+        var texts = from.TextList;
+        for (int i = 0; i < texts.Length; i += PageIndexFormat.TextEntry)
+            Texted(BinaryPrimitives.ReadUInt64LittleEndian(texts[i..]));
     }
 
     /// <summary>
@@ -325,7 +358,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
         ObjectDisposedException.ThrowIf(_disposed, this);
         EndPage();
         _written = true;
-        if (_bucketsCut || _namesCut) _counters?.NoteCutLists();
+        if (_bucketsCut || _namesCut || _textsCut) _counters?.NoteCutLists();
 
         trigramOffset  = 0;
         bloomOffset    = 0;
@@ -333,16 +366,19 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
 
         int directory = _pages * PageIndexFormat.DirectoryEntry;
         int known     = _buckets.Count;
-        int buckets   = checked(4 + known * PageIndexFormat.BucketEntry);
         int named     = _names.Count;
+        int texted    = _texts.Count;
+        int buckets   = checked(4 + known * PageIndexFormat.BucketEntry);
         int names     = checked(4 + named * PageIndexFormat.NameEntry);
-        int length    = checked(PageIndexFormat.HeaderSize + directory + buckets + names + _filtersLength + 4);
+        int texts     = checked(4 + texted * PageIndexFormat.TextEntry);
+        int lead      = checked(4 + PageIndexFormat.HeaderSize + directory + buckets + names + texts);
+        int length    = checked(lead - 4 + _filtersLength + _rangeBlocksLength + 4);
 
-        byte[]  head   = ArrayPool<byte>.Shared.Rent(4 + PageIndexFormat.HeaderSize + directory + buckets + names);
-        ulong[] sorted = ArrayPool<ulong>.Shared.Rent(Math.Max(known, named));
+        byte[]  head   = ArrayPool<byte>.Shared.Rent(lead);
+        ulong[] sorted = ArrayPool<ulong>.Shared.Rent(Math.Max(1, Math.Max(known, Math.Max(named, texted))));
         try
         {
-            var span = head.AsSpan(0, 4 + PageIndexFormat.HeaderSize + directory + buckets + names);
+            var span = head.AsSpan(0, lead);
             BinaryPrimitives.WriteUInt32LittleEndian(span, (uint)length);
 
             var h = span.Slice(4, PageIndexFormat.HeaderSize);
@@ -354,34 +390,38 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
             h[8] = (byte)_options.GramLength;
             h[9] = (byte)_options.GramWindow;
             h[10] = PageIndexFormat.DepthByte(MaxFlattenDepth);
-            h[11] = (byte)((_bucketsCut ? PageIndexFormat.BucketsCut : 0) | (_namesCut ? PageIndexFormat.NamesCut : 0));
+            h[11] = (byte)((_bucketsCut ? PageIndexFormat.BucketsCut : 0)
+                         | (_namesCut ? PageIndexFormat.NamesCut : 0)
+                         | (_textsCut ? PageIndexFormat.TextsCut : 0));
             BinaryPrimitives.WriteUInt32LittleEndian(h[12..], (uint)_pages);
             BinaryPrimitives.WriteUInt64LittleEndian(h[16..], CaseFold.Fingerprint);
 
             var d = span[(4 + PageIndexFormat.HeaderSize)..];
-            for (int i = 0; i < _pages * 3; i++)
-                BinaryPrimitives.WriteUInt32LittleEndian(d[(i * 4)..], (uint)_sizes[i]);
+            for (int i = 0; i < _pages * 4; i++)
+                BinaryPrimitives.WriteUInt32LittleEndian(d[(i * 4)..], unchecked((uint)_sizes[i]));
 
-            // Ascending, for the reader's search.
+            // Each list ascending, for the reader's search.
+            var b = d[directory..];
             _buckets.CopyTo(sorted);
             Array.Sort(sorted, 0, known);
-            var b = d[directory..];
-            BinaryPrimitives.WriteUInt32LittleEndian(b, (uint)known);
-            for (int i = 0; i < known; i++)
-                BinaryPrimitives.WriteUInt64LittleEndian(b[(4 + i * PageIndexFormat.BucketEntry)..], sorted[i]);
+            WriteList(b, sorted.AsSpan(0, known));
 
+            var p = b[buckets..];
             _names.CopyTo(sorted);
             Array.Sort(sorted, 0, named);
-            var p = b[buckets..];
-            BinaryPrimitives.WriteUInt32LittleEndian(p, (uint)named);
-            for (int i = 0; i < named; i++)
-                BinaryPrimitives.WriteUInt64LittleEndian(p[(4 + i * PageIndexFormat.NameEntry)..], sorted[i]);
+            WriteList(p, sorted.AsSpan(0, named));
+
+            _texts.CopyTo(sorted);
+            Array.Sort(sorted, 0, texted);
+            WriteList(p[names..], sorted.AsSpan(0, texted));
 
             uint crc = Crc32c.Append(0, span[4..]);
             crc = Crc32c.Append(crc, _filters.AsSpan(0, _filtersLength));
+            crc = Crc32c.Append(crc, _rangeBlocks.AsSpan(0, _rangeBlocksLength));
 
             destination.Write(span);
             destination.Write(_filters, 0, _filtersLength);
+            destination.Write(_rangeBlocks, 0, _rangeBlocksLength);
             Span<byte> tail = stackalloc byte[4];
             BinaryPrimitives.WriteUInt32LittleEndian(tail, crc);
             destination.Write(tail);
@@ -394,6 +434,14 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
 
         if (_malformedExceptions > 0 && _log is { } log && log.IsEnabled(Microsoft.Extensions.Logging.LogLevel.Warning))
             LogMalformedExceptions(log, _malformedExceptions, _firstMalformedOrdinal, _firstMalformedBytes, null);
+    }
+
+    /// <summary>A list as a section holds one: its count, then its entries, ascending.</summary>
+    private static void WriteList(Span<byte> destination, ReadOnlySpan<ulong> ascending)
+    {
+        BinaryPrimitives.WriteUInt32LittleEndian(destination, (uint)ascending.Length);
+        for (int i = 0; i < ascending.Length; i++)
+            BinaryPrimitives.WriteUInt64LittleEndian(destination[(4 + i * 8)..], ascending[i]);
     }
 
     private static readonly Action<Microsoft.Extensions.Logging.ILogger, long, uint, int, Exception?> LogMalformedExceptions =
@@ -464,6 +512,40 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
         if (!_buckets.TryAdd(bucket, PageIndexFormat.MaxListed)) _bucketsCut = true;
     }
 
+    /// <summary>
+    /// A STRING filed under a bucket: a term of the page, a bucket the group knows, and one it
+    /// holds a text in. A text is compared with a number as text, so of such a bucket no page's
+    /// range is asked (<see cref="PageIndexFormat"/>).
+    ///
+    /// <para>The bucket goes to the list of buckets when it first comes to the list of texts, so
+    /// a string costs the one probe any value does: a bucket the texts hold has been through
+    /// <see cref="Known"/> — or came with a page whose own list of buckets was cut short
+    /// (<see cref="AddPage"/>), and then this one is cut short as well.</para>
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void KeyedText(ulong bucket, ulong value)
+    {
+        Term(PageIndexFormat.Term(bucket, value));
+
+        int held = _texts.Count;
+        if (!_texts.TryAdd(bucket, PageIndexFormat.MaxListed))
+        {
+            _textsCut = true;
+            Known(bucket);
+        }
+        else if (_texts.Count != held)
+        {
+            Known(bucket);
+        }
+    }
+
+    /// <summary>A bucket the group holds a text in, while its list has room: as <see cref="Known"/>.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void Texted(ulong bucket)
+    {
+        if (!_texts.TryAdd(bucket, PageIndexFormat.MaxListed)) _textsCut = true;
+    }
+
     /// <summary>A property the group has, while its list has room: as <see cref="Known"/>.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void Named(ulong name)
@@ -525,12 +607,12 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
     {
         if (value.Length > _window)
         {
-            Keyed(BucketOf(flatKey), LargeText(value, hash: true, cut: true));
+            KeyedText(BucketOf(flatKey), LargeText(value, hash: true, cut: true));
             return;
         }
         var   folded = Fold(value, out int units);
         ulong hash   = PageIndexFormat.Value(folded);
-        Keyed(BucketOf(flatKey), hash);
+        KeyedText(BucketOf(flatKey), hash);
         Text(folded, hash, units);
     }
 
@@ -539,11 +621,15 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
 
     /// <summary>
     /// A number is asked for by its typed spelling (<c>P = 5</c>) and searched in by its digits
-    /// (<c>contains(P, '50')</c>): a text predicate stringifies whatever the property holds.
+    /// (<c>contains(P, '50')</c>): a text predicate stringifies whatever the property holds. An
+    /// ordering (<c>P &gt; 5</c>) is answered from the range of the page's numbers under the
+    /// bucket, which this one widens; a NaN orders with nothing and widens none.
     /// </summary>
-    protected override void FileNumber(uint offset, ReadOnlySpan<byte> flatKey, ReadOnlySpan<byte> plain, ReadOnlySpan<byte> serialised)
+    protected override void FileNumber(uint offset, ReadOnlySpan<byte> flatKey, ReadOnlySpan<byte> plain, ReadOnlySpan<byte> serialised, double floor, double ceiling)
     {
-        Keyed(BucketOf(flatKey), Folded(serialised));
+        ulong bucket = BucketOf(flatKey);
+        Keyed(bucket, Folded(serialised));
+        if (!double.IsNaN(floor)) _ranges.Note(bucket, floor, ceiling, MaxPageRanges);
 
         var digits = Fold(plain, out int units);
         Text(digits, PageIndexFormat.Value(digits), units);
@@ -800,11 +886,139 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
         _terms.Release();
         _buckets.Release();
         _names.Release();
+        _texts.Release();
         _trigrams.Release();
         _grams.Release();
         ArrayPool<byte>.Shared.Return(_filters);
-        _filters = [];
+        ArrayPool<byte>.Shared.Return(_rangeBlocks);
+        _filters     = [];
+        _rangeBlocks = [];
         _templates.AsSpan().Clear();
+    }
+
+    /// <summary>
+    /// The numbers of the page being filled, by the bucket they were filed in: two doubles all of
+    /// a bucket's numbers lie between. It holds as many buckets as a page lists
+    /// (<see cref="PageIndexFormat.MaxPageRanges"/>); a number under one more is left out, and
+    /// the page says its list was cut. (Internal for its tests.)
+    /// </summary>
+    internal struct RangeTable
+    {
+        private int[]    _slots;      // 0: free; otherwise the place of an entry, plus one
+        private ulong[]  _buckets;
+        private double[] _floors, _ceilings;
+        private int[]    _order;      // scratch of WriteTo
+        private ulong[]  _sorted;
+        private int      _count;
+
+        /// <param name="capacity">The buckets it has room for before it grows: a power of two.</param>
+        public RangeTable(int capacity)
+        {
+            _slots    = new int[capacity * 2];
+            _buckets  = new ulong[capacity];
+            _floors   = new double[capacity];
+            _ceilings = new double[capacity];
+            _order    = [];
+            _sorted   = [];
+            _count    = 0;
+            Cut       = false;
+        }
+
+        /// <summary>Whether a number came under a bucket the table had no room for.</summary>
+        public bool Cut { get; private set; }
+
+        public readonly int Count => _count;
+
+        /// <summary>A number under <paramref name="bucket"/> that lies between the two doubles, neither of them a NaN.</summary>
+        public void Note(ulong bucket, double floor, double ceiling, int limit)
+        {
+            int[] slots = _slots;
+            int   mask  = slots.Length - 1;
+            int   i     = (int)(bucket >> 32) & mask;
+            while (true)
+            {
+                int at = slots[i] - 1;
+                if (at < 0) break;
+                if (_buckets[at] == bucket)
+                {
+                    if (floor   < _floors[at])   _floors[at]   = floor;
+                    if (ceiling > _ceilings[at]) _ceilings[at] = ceiling;
+                    return;
+                }
+                i = (i + 1) & mask;
+            }
+
+            if (_count >= limit)
+            {
+                Cut = true;
+                return;
+            }
+            if (_count == _buckets.Length)
+            {
+                Grow();
+                slots = _slots;
+                mask  = slots.Length - 1;
+                i     = (int)(bucket >> 32) & mask;
+                while (slots[i] != 0) i = (i + 1) & mask;
+            }
+
+            _buckets[_count]  = bucket;
+            _floors[_count]   = floor;
+            _ceilings[_count] = ceiling;
+            slots[i]          = ++_count;
+        }
+
+        private void Grow()
+        {
+            int capacity = _buckets.Length * 2;
+            Array.Resize(ref _buckets, capacity);
+            Array.Resize(ref _floors, capacity);
+            Array.Resize(ref _ceilings, capacity);
+
+            var slots = new int[capacity * 2];
+            int mask  = slots.Length - 1;
+            for (int at = 0; at < _count; at++)
+            {
+                int i = (int)(_buckets[at] >> 32) & mask;
+                while (slots[i] != 0) i = (i + 1) & mask;
+                slots[i] = at + 1;
+            }
+            _slots = slots;
+        }
+
+        /// <summary>Writes the entries, ascending by bucket, into <paramref name="destination"/>: <see cref="PageIndexFormat.RangeEntry"/> bytes each.</summary>
+        public void WriteTo(Span<byte> destination)
+        {
+            int n = _count;
+            if (n == 0) return;
+            if (_order.Length < n)
+            {
+                _order  = new int[_buckets.Length];
+                _sorted = new ulong[_buckets.Length];
+            }
+            for (int i = 0; i < n; i++)
+            {
+                _order[i]  = i;
+                _sorted[i] = _buckets[i];
+            }
+            Array.Sort(_sorted, _order, 0, n);
+
+            for (int i = 0; i < n; i++)
+            {
+                var entry = destination.Slice(i * PageIndexFormat.RangeEntry, PageIndexFormat.RangeEntry);
+                int at    = _order[i];
+                BinaryPrimitives.WriteUInt64LittleEndian(entry, _sorted[i]);
+                BinaryPrimitives.WriteDoubleLittleEndian(entry[8..], _floors[at]);
+                BinaryPrimitives.WriteDoubleLittleEndian(entry[16..], _ceilings[at]);
+            }
+        }
+
+        public void Clear()
+        {
+            if (_count != 0) _slots.AsSpan().Clear();
+            _count = 0;
+            Cut    = false;
+        }
     }
 
     /// <summary>

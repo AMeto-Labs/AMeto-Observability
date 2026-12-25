@@ -748,6 +748,18 @@ public sealed class CompiledFilter : IPreparedFilter
             case CompareNode { Op: CompareOp.Eq, RightProperty: null } cmp when cmp.Value is not null:
                 return EqualDemand(cmp.Property, [cmp.Value], indexDepth);
 
+            // An ordering against a number is answered from the range of the numbers a page holds
+            // under the property (PageIndexFormat). Of a client's property only: a field of the
+            // header is no number, and is compared as its text. A STRING the property holds is
+            // compared as text too, and that is the index's to know — it asks no range where a
+            // group filed one. Nor is one asked for a literal that is text, even text that reads
+            // as a number: the comparison with it is another one (IndexValueForms.CompareNumber).
+            case CompareNode { Op: CompareOp.Lt or CompareOp.Le or CompareOp.Gt or CompareOp.Ge, RightProperty: null } cmp
+                when cmp.Value is not null && FilterEvaluator.IsNumeric(cmp.Value)
+                  && !BuiltinFields.TryResolve(cmp.Property, out _)
+                  && TryIndexKey(cmp.Property, indexDepth, out string rangeKey):
+                return new IndexDemand.Range(rangeKey, cmp.Value, cmp.Op);
+
             // The demand the CompareNode it replaced would have given, in the index's spelling.
             case TraceIdCompareNode { Op: CompareOp.Eq } tid:
                 return TryIndexKey(tid.Property, indexDepth, out string tidKey)

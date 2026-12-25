@@ -17,8 +17,8 @@ namespace Ameto.Query.Tests;
 ///
 /// <para>The trees are written out as text: <c>P=[v|w]</c> for an equality on one of the values
 /// (<c>=[…]</c> with no name is the message template, a <c>!</c> after it the mark of an
-/// exception's presence), <c>P~run</c> for a run of text (<c>~run</c> for free text),
-/// <c>All(…)</c>, <c>Any(…)</c>, and <c>-</c> for no demand.</para>
+/// exception's presence), <c>P&gt;5</c> for an ordering against a number, <c>P~run</c> for a run
+/// of text (<c>~run</c> for free text), <c>All(…)</c>, <c>Any(…)</c>, and <c>-</c> for no demand.</para>
 /// </summary>
 public sealed class IndexDemandTests
 {
@@ -38,6 +38,12 @@ public sealed class IndexDemandTests
             // A text's property is the filter's own spelling of the path; written here with its dots and its [%].
             case IndexDemand.Text text:
                 return $"{text.Property.Replace($"{PropertyPath.Separator}{PropertyPath.IndexMarker}%", "[%]").Replace(PropertyPath.Separator, '.')}~{text.Run}";
+
+            case IndexDemand.Range range:
+            {
+                string op = range.Op switch { CompareOp.Gt => ">", CompareOp.Ge => ">=", CompareOp.Lt => "<", CompareOp.Le => "<=", _ => "?" };
+                return $"{range.Key.Replace(PropertyPath.Separator, '.')}{op}{Convert.ToString(range.Literal, CultureInfo.InvariantCulture)}";
+            }
 
             case IndexDemand.All all:
                 return $"All({string.Join(", ", all.Parts.Select(Written))})";
@@ -69,9 +75,10 @@ public sealed class IndexDemandTests
         Assert.Equal(demand, DemandOf(filter));
 
     [Theory]
-    [InlineData("A = 1 or B > 2")]
-    [InlineData("B > 2 or A = 1")]
-    [InlineData("A = 1 or B = 2 or C > 3")]
+    [InlineData("A = 1 or B > 'b'")]
+    [InlineData("B > 'b' or A = 1")]
+    [InlineData("A = 1 or B = 2 or C > 'c'")]
+    [InlineData("A = 1 or B > C")]
     [InlineData("A = 1 or not (B = 2)")]
     [InlineData("A = 1 or B != 2")]
     [InlineData("A = 1 or B = null")]
@@ -83,7 +90,7 @@ public sealed class IndexDemandTests
     [InlineData("A = 1 or @x.message = 'boom'")]
     [InlineData("A = 1 or @x.exists = false")]
     [InlineData("A = 1 or @id = 5")]
-    [InlineData("A = 1 or (B = 2 and C > 3) or D > 4")]
+    [InlineData("A = 1 or (B = 2 and C > 'c') or D > 'd'")]
     public void An_or_with_a_branch_an_index_holds_nothing_for_requires_nothing(string filter)
     {
         var compiled = CompiledFilter.Compile(filter);
@@ -96,15 +103,15 @@ public sealed class IndexDemandTests
     [Theory]
     // A branch that is an "and" requires all it can, and one part with a demand is enough of it.
     [InlineData("(A = 1 and B = 2) or C = 3", "Any(All(A=[1], B=[2]), C=[3])")]
-    [InlineData("(A = 1 and B > 2) or C = 3", "Any(A=[1], C=[3])")]
-    [InlineData("(A > 1 and B > 2) or C = 3", "-")]
+    [InlineData("(A = 1 and B > 'b') or C = 3", "Any(A=[1], C=[3])")]
+    [InlineData("(A > 'a' and B > 'b') or C = 3", "-")]
     // An "or" among the parts of an "and" is one part more, or none.
     [InlineData("A = 1 and (B = 2 or C = 3)", "All(A=[1], Any(B=[2], C=[3]))")]
-    [InlineData("A = 1 and (B = 2 or C > 3)", "A=[1]")]
-    [InlineData("A > 1 and (B = 2 or C = 3)", "Any(B=[2], C=[3])")]
-    [InlineData("A > 1 and (B = 2 or C > 3)", "-")]
+    [InlineData("A = 1 and (B = 2 or C > 'c')", "A=[1]")]
+    [InlineData("A > 'a' and (B = 2 or C = 3)", "Any(B=[2], C=[3])")]
+    [InlineData("A > 'a' and (B = 2 or C > 'c')", "-")]
     [InlineData("(A = 1 or B = 2) and (C = 3 or D = 4)", "All(Any(A=[1], B=[2]), Any(C=[3], D=[4]))")]
-    [InlineData("(A = 1 or B = 2) and (C = 3 or D > 4)", "Any(A=[1], B=[2])")]
+    [InlineData("(A = 1 or B = 2) and (C = 3 or D > 'd')", "Any(A=[1], B=[2])")]
     [InlineData("((A = 1 and B = 2) or C = 3) and D = 4", "All(Any(All(A=[1], B=[2]), C=[3]), D=[4])")]
     // A not has no demand, whatever is under it.
     [InlineData("not (A = 1)", "-")]
@@ -166,6 +173,66 @@ public sealed class IndexDemandTests
         Assert.Equal([("A", (object?)1L), ("B", (object?)3L)], one.GetInvertedHints());
         Assert.True(one.TryGetIndexHint(out key, out value));
         Assert.Equal(("A", (object?)1L), (key, value));
+    }
+
+    // ── An ordering against a number ───────────────────────────────────────────
+
+    [Theory]
+    [InlineData("A > 5", "A>5")]
+    [InlineData("A >= 5", "A>=5")]
+    [InlineData("A < 5", "A<5")]
+    [InlineData("A <= 5", "A<=5")]
+    [InlineData("A > 2.5", "A>2.5")]
+    [InlineData("A < -3", "A<-3")]
+    [InlineData("A.B > 5", "A.B>5")]
+    [InlineData("Items[%].Price >= 100", "Items.Price>=100")]
+    [InlineData("Tags[0] < 5", "Tags<5")]
+    [InlineData("A > 5 and A < 10", "All(A>5, A<10)")]
+    [InlineData("A > 5 and B = 1", "All(A>5, B=[1])")]
+    [InlineData("A > 5 or B = 1", "Any(A>5, B=[1])")]
+    [InlineData("A > 5 or B < 1", "Any(A>5, B<1)")]
+    [InlineData("A > 5 or (B < 1 and contains(C, 'needle'))", "Any(A>5, All(B<1, C~needle))")]
+    [InlineData("not (A = 1) and B > 2", "B>2")]
+    public void An_ordering_against_a_number_requires_a_number_on_its_side(string filter, string demand) =>
+        Assert.Equal(demand, DemandOf(filter));
+
+    [Theory]
+    [InlineData("A > '5'")]                   // text, though it reads as a number: compared as text
+    [InlineData("A > 'x'")]
+    [InlineData("A > B")]                     // two properties
+    [InlineData("A != 5")]
+    [InlineData("not (A > 5)")]
+    [InlineData("A > 5 or not (B > 1)")]
+    [InlineData("@id > 5")]                   // a field of the header is no number
+    [InlineData("@service > 5")]
+    [InlineData("@x.message > 5")]
+    [InlineData("@l > 3")]
+    [InlineData("A.0 > 5")]                   // a key that may be a position in a list
+    public void An_ordering_an_index_holds_no_range_for_requires_nothing(string filter) =>
+        Assert.Equal("-", DemandOf(filter));
+
+    /// <summary>The lists read off the tree are equalities and texts, as they were: an ordering is in the tree alone.</summary>
+    [Fact]
+    public void An_ordering_is_no_equality_of_the_chain()
+    {
+        var both = CompiledFilter.Compile("A > 5 and B = 3 and contains(C, 'needle')");
+        Assert.Equal("All(A>5, B=[3], C~needle)", Written(both.IndexDemand));
+        Assert.Equal([("B", (object?)3L)], both.GetInvertedHints());
+        Assert.Equal([("C", "needle")], both.GetTrigramHints());
+        Assert.True(both.TryGetIndexHint(out string key, out object? value));
+        Assert.Equal(("B", (object?)3L), (key, value));
+
+        var alone = CompiledFilter.Compile("A > 5");
+        Assert.NotNull(alone.IndexDemand);
+        Assert.Empty(alone.GetInvertedHints());
+        Assert.Empty(alone.GetTrigramHints());
+        Assert.False(alone.TryGetIndexHint(out _, out _));
+
+        // An index that walked less deep than the path holds no range for it.
+        var deep = CompiledFilter.Compile("a.b.c > 5");
+        Assert.Equal("a.b.c>5", Written(deep.IndexDemand));
+        Assert.Equal("a.b.c>5", Written(deep.ForIndexDepth(2).IndexDemand));
+        Assert.Equal("-", Written(deep.ForIndexDepth(1).IndexDemand));
     }
 
     // ── The end of a value ─────────────────────────────────────────────────────
@@ -290,13 +357,15 @@ public sealed class IndexDemandTests
         ("something",    LogLevel.Debug,       "dave",  42),
     ];
 
-    private static byte[] PropertiesOf(string user, int? nameless)
+    private static byte[] PropertiesOf(string user, int? nameless, int took)
     {
         var body = new ArrayBufferWriter<byte>(32);
         var w    = new MessagePackWriter(body);
-        w.WriteMapHeader(nameless is null ? 1 : 2);
+        w.WriteMapHeader(nameless is null ? 2 : 3);
         w.Write("User");
         w.Write(user);
+        w.Write("Took");
+        w.Write(took);
         if (nameless is { } number)
         {
             w.Write("");
@@ -306,7 +375,10 @@ public sealed class IndexDemandTests
         return body.WrittenSpan.ToArray();
     }
 
-    /// <summary>One page a row: a template, a level and a user each, and in the last a number under a property of no name.</summary>
+    /// <summary>
+    /// One page a row: a template, a level and a user each, a <c>Took</c> of 10, 20, 30, 40 and 50,
+    /// and in the last a number under a property of no name.
+    /// </summary>
     private static byte[] SectionOfPages()
     {
         using var builder = new PageIndexBuilder();
@@ -314,7 +386,7 @@ public sealed class IndexDemandTests
         {
             var row = PageRows[p];
             var ev  = new SegmentEventRef(new EventId(0u, p).RawValue, 1_000 + p, row.Level, 0, 0, 0,
-                                          row.Template, null, PropertiesOf(row.User, row.Nameless), default);
+                                          row.Template, null, PropertiesOf(row.User, row.Nameless, ((int)p + 1) * 10), default);
             builder.Add(p, in ev);
             builder.EndPage();
         }
@@ -376,5 +448,36 @@ public sealed class IndexDemandTests
 
         // A filter with nothing to ask leaves the level set to be asked alone.
         Assert.Equal([1, 3], PagesLeft("User != 'x'", LogLevel.Error));
+    }
+
+    /// <summary>
+    /// An ordering against a number is put to the pages with the rest of the filter: a page is
+    /// asked for a number on the asked side of the literal, under the property's bucket.
+    /// </summary>
+    [Fact]
+    public void An_ordering_is_asked_with_the_filter()
+    {
+        Assert.Equal([3, 4], PagesLeft("Took > 30"));
+        Assert.Equal([2, 3, 4], PagesLeft("Took >= 30"));
+        Assert.Equal([0], PagesLeft("Took < 20"));
+        Assert.Equal([0, 1], PagesLeft("Took <= 20"));
+        Assert.Equal([2, 3, 4], PagesLeft("Took > 25.5"));
+        Assert.Empty(PagesLeft("Took > 50"));
+        Assert.Empty(PagesLeft("Took < 10"));
+
+        Assert.Equal([1, 2], PagesLeft("Took > 10 and User = 'bob'"));
+        Assert.Empty(PagesLeft("Took > 30 and User = 'bob'"));
+        Assert.Equal([0, 4], PagesLeft("Took > 40 or User = 'alice'"));
+        Assert.Equal([2], PagesLeft("Took > 20 and Took < 40"));
+        Assert.Equal([3], PagesLeft("Took > 30", LogLevel.Error));
+
+        // No row has the property: no page. And what is no ordering against a number asks nothing.
+        Assert.Empty(PagesLeft("Missing > 0"));
+        Assert.Equal([0, 1, 2, 3, 4], PagesLeft("Took > '30'"));
+        Assert.Equal([0, 1, 2, 3, 4], PagesLeft("not (Took > 30)"));
+
+        // The property of no name holds a number on the last page — under the template's bucket,
+        // which every group knows. It is not asked a range.
+        Assert.Equal([0, 1, 2, 3, 4], PagesLeft("[''] > 0"));
     }
 }

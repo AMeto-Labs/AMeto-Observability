@@ -370,7 +370,7 @@ public sealed class MergeCopiesPageIndexTests : IDisposable
     }
 
     /// <summary>
-    /// Page for page the same filters; and the same lists, or — where a group may list more than
+    /// Page for page the same filters and the same ranges; and the same lists, or — where a group may list more than
     /// its rows account for — every entry its rows make and possibly others.
     /// </summary>
     private static void AssertSamePages(byte[] ofRows, byte[] inFile, int pages, bool listsMayBeWider)
@@ -390,9 +390,17 @@ public sealed class MergeCopiesPageIndexTests : IDisposable
             var f = got.FiltersOf(p, out int ft, out int f3, out int fg);
             Assert.Equal((wt, w3, wg), (ft, f3, fg));
             Assert.True(w.SequenceEqual(f), $"page {p} has other filters than its rows make");
+
+            var wr = want.RangesOf(p, out bool wantCut);
+            var fr = got.RangesOf(p, out bool gotCut);
+            Assert.Equal(wantCut, gotCut);
+            Assert.True(wr.SequenceEqual(fr), $"page {p} has other ranges than its rows make");
+            Assert.False(wr.IsEmpty, $"page {p} has no range: its rows hold a number each");
         }
         Assert.Subset(Entries(got.BucketList), Entries(want.BucketList));
         Assert.Subset(Entries(got.NameList), Entries(want.NameList));
+        Assert.Subset(Entries(got.TextList), Entries(want.TextList));
+        Assert.False(want.TextList.IsEmpty);
     }
 
     private static HashSet<ulong> Entries(ReadOnlySpan<byte> list)

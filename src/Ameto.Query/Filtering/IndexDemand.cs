@@ -2,8 +2,8 @@ namespace Ameto.Query.Filtering;
 
 /// <summary>
 /// What a filter requires of every row it matches, in the terms an index files: a tree with
-/// equalities and runs of text at its leaves, put together as the filter puts its predicates
-/// together (<see cref="CompiledFilter.IndexDemand"/>).
+/// equalities, orderings against a number and runs of text at its leaves, put together as the
+/// filter puts its predicates together (<see cref="CompiledFilter.IndexDemand"/>).
 ///
 /// <para>A predicate an index holds nothing for has no demand. Under an <c>and</c> it is left
 /// out — the other parts are still required of every matching row. Under an <c>or</c> it leaves
@@ -40,6 +40,22 @@ internal abstract class IndexDemand
         /// equality on the field is hinted by.
         /// </summary>
         public bool Marker { get; } = marker;
+    }
+
+    /// <summary>
+    /// The property filed under <see cref="Key"/> holds a number on one side of <see cref="Literal"/>:
+    /// <c>P &gt; 5</c>, <c>P &gt;= 5</c>, <c>P &lt; 5</c>, <c>P &lt;= 5</c>.
+    /// </summary>
+    internal sealed class Range(string key, object literal, CompareOp op) : IndexDemand
+    {
+        /// <summary>The index bucket the property's values are filed under.</summary>
+        public string Key { get; } = key;
+
+        /// <summary>The number compared with: a number by its own type, never text that reads as one.</summary>
+        public object Literal { get; } = literal;
+
+        /// <summary>The ordering: <see cref="CompareOp.Lt"/>, <see cref="CompareOp.Le"/>, <see cref="CompareOp.Gt"/> or <see cref="CompareOp.Ge"/>.</summary>
+        public CompareOp Op { get; } = op;
     }
 
     /// <summary>The row holds <see cref="Run"/> somewhere in a text the index files: <c>contains</c>, <c>startsWith</c>, <c>endsWith</c>, a run of a <c>like</c>, a term of free text.</summary>

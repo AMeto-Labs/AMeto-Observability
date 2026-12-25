@@ -160,9 +160,15 @@ internal static partial class LogEngineBaseline
         foreach (var q in now.Queries)
         {
             var e = earlier.Queries.FirstOrDefault(e => e.Name == q.Name);
-            if (e is not null && e.Answer == q.Answer && e.Rows == q.Rows) continue;
+            if (e is null)
+            {
+                // A question the earlier run did not ask has no answer there to differ from.
+                Console.WriteLine($"not asked then: {q.Name}: {q.Rows} rows now");
+                continue;
+            }
+            if (e.Answer == q.Answer && e.Rows == q.Rows) continue;
             different++;
-            Console.WriteLine($"ANSWER DIFFERS: {q.Name}: {e?.Rows.ToString() ?? "not asked"} rows then, {q.Rows} now");
+            Console.WriteLine($"ANSWER DIFFERS: {q.Name}: {e.Rows} rows then, {q.Rows} now");
         }
         Console.WriteLine($"{now.Queries.Length} answers compared, {different} differ");
         return different == 0 ? 0 : 1;
@@ -456,7 +462,7 @@ internal static partial class LogEngineBaseline
     private static Weight Weigh(StorageEngine engine)
     {
         long total = 0, inverted = 0, trigram = 0, bloom = 0, events = 0;
-        long pageTerms = 0, pageTrigrams = 0, pageGrams = 0;
+        long pageTerms = 0, pageTrigrams = 0, pageGrams = 0, pageRanges = 0;
         int files = 0, groups = 0, pages = 0, indexedPages = 0;
         foreach (var s in engine.ListSegments())
         {
@@ -472,7 +478,7 @@ internal static partial class LogEngineBaseline
                 {
                     inverted += x.Span.Length;
                     // A page index lies where the inverted section did: weighed with it, and its
-                    // three filters apart.
+                    // three filters and its ranges of numbers apart.
                     if (r.IndexSectionLead(g) == PageIndexSection.Magic &&
                         PageIndexSection.TryOpen(x.Span, r.Groups[g].BlockCount, out var index))
                     {
@@ -483,6 +489,7 @@ internal static partial class LogEngineBaseline
                             pageTerms    += terms;
                             pageTrigrams += trigrams;
                             pageGrams    += grams;
+                            pageRanges   += index.RangeBytes(p);
                         }
                     }
                 }
@@ -492,7 +499,7 @@ internal static partial class LogEngineBaseline
             }
         }
         return new Weight(files, groups, events, total, total - inverted - trigram - bloom, inverted, trigram, bloom,
-                          pages, indexedPages, pageTerms, pageTrigrams, pageGrams);
+                          pages, indexedPages, pageTerms, pageTrigrams, pageGrams, pageRanges);
     }
 
     // ── Queries ──────────────────────────────────────────────────────────────
@@ -691,7 +698,7 @@ internal static partial class LogEngineBaseline
             string a = ids[ids.Length / 3], b = ids[ids.Length / 2], c = ids[ids.Length * 2 / 3];
             string rareEnum = en.Values.OrderBy(static v => v.Value).ThenBy(static v => v.Key, StringComparer.Ordinal).First().Key;
             num.Sample.Sort();
-            double p50 = num.Sample[num.Sample.Count / 2], p999 = num.Sample[(int)(num.Sample.Count * 0.999)];
+            double p50 = num.Sample[num.Sample.Count / 2], p999 = num.Sample[(int)(num.Sample.Count * 0.999)], top = num.Sample[^1];
             string service = Top(_services), template = Top(_templates);
             string[] words = [.. template.Split([' ', '{', '}', '(', ')', ':', ',', ';', '[', ']', '\'', '"', '@', '/'],
                                   StringSplitOptions.RemoveEmptyEntries)
@@ -714,6 +721,8 @@ internal static partial class LogEngineBaseline
                 new("short list, rare value",  $"{enumName} = {Q(rareEnum)}"),
                 new("number, 0.1 % of them",   $"{numName} > {N(p999)}"),
                 new("number, half of them",    $"{numName} > {N(p50)}"),
+                new("number, the largest",     $"{numName} >= {N(top)}"),
+                new("number, above the largest", $"{numName} > {N(top)}"),
                 new("count by level",          "select count(*) group by @l"),
                 new("count by service",        "select count(*) group by @service"),
                 new("count by template",       "select count(*) group by @mt"),
@@ -812,20 +821,21 @@ internal static partial class LogEngineBaseline
 
     private sealed record Weight(
         int Files, int Groups, long EventCount, long Total, long Events, long Inverted, long Trigram, long Bloom,
-        int Pages = 0, int IndexedPages = 0, long PageTerms = 0, long PageTrigrams = 0, long PageGrams = 0)
+        int Pages = 0, int IndexedPages = 0, long PageTerms = 0, long PageTrigrams = 0, long PageGrams = 0, long PageRanges = 0)
     {
         public void Print(string name)
         {
             Console.WriteLine(
                 $"{name,-14} {Files,6} {Total / (double)EventCount,8:F1} {Events / (double)EventCount,8:F1} {Inverted / (double)EventCount,9:F1} " +
                 $"{Trigram / (double)EventCount,8:F1} {Bloom / (double)EventCount,7:F1} {100.0 * (Inverted + Trigram + Bloom) / Total,8:F1}");
-            // The page index is the "inverted" column above; here its three filters apart, and
-            // what is left of it (headers, directories, checksums).
+            // The page index is the "inverted" column above; here its three filters and its ranges
+            // of numbers apart, and what is left of it (headers, directories, lists, checksums).
             if (IndexedPages > 0)
                 Console.WriteLine(
                     $"{"",-14} {"",6} page index of {IndexedPages:N0} of {Pages:N0} pages: terms {PageTerms / (double)EventCount:F2}, " +
                     $"trigrams {PageTrigrams / (double)EventCount:F2}, grams {PageGrams / (double)EventCount:F2}, " +
-                    $"frame {(Inverted - PageTerms - PageTrigrams - PageGrams) / (double)EventCount:F2} B/event");
+                    $"ranges {PageRanges / (double)EventCount:F2}, " +
+                    $"frame {(Inverted - PageTerms - PageTrigrams - PageGrams - PageRanges) / (double)EventCount:F2} B/event");
         }
     }
 

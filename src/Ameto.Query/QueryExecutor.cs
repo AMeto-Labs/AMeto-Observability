@@ -1269,6 +1269,12 @@ public sealed class QueryExecutor : IQueryExecutor
                     if (equal.Key.Length == 0) return maker.Template(equal.Values);
                     return maker.Equal(equal.Key, equal.Values, TopLevelKeys(equal.Key));
 
+                case IndexDemand.Range range:
+                    return maker.Range(range.Key, range.Literal,
+                                       above: range.Op is CompareOp.Gt or CompareOp.Ge,
+                                       inclusive: range.Op is CompareOp.Ge or CompareOp.Le,
+                                       TopLevelKeys(range.Key));
+
                 case IndexDemand.Text text:
                     return maker.Text([text.Run]);
 

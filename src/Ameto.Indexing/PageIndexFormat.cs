@@ -58,7 +58,7 @@ public sealed record PageIndexOptions
 
 /// <summary>
 /// The PAGE INDEX of one index group: for every page of the group, three small filters that say
-/// what the page cannot hold.
+/// what the page cannot hold, and the range of the numbers it holds under each property.
 ///
 /// <para>The index it replaced named ROWS — a posting for every (term, row) and every
 /// (trigram, row) — and was nine tenths of a segment file. A reader does not need rows named:
@@ -73,13 +73,16 @@ public sealed record PageIndexOptions
 ///     u32 magic "APIX"   u8 version
 ///     u8 term probes     u8 trigram probes (0: no such filter)   u8 gram probes (0: no such filter)
 ///     u8 gram length     u8 gram window    u8 depth the properties were flattened to (255: none was walked)
-///     u8 flags: 1 the bucket list was cut short, 2 the property list was (MaxListed)
+///     u8 flags: 1 the bucket list was cut short, 2 the property list was, 4 the list of text buckets was (MaxListed)
 ///     u32 page count     u64 fingerprint of the case-fold table the text was folded with
-///   directory, 12 bytes a page
+///   directory, 16 bytes a page
 ///     u32 bytes of its term filter   u32 of its trigram filter   u32 of its gram filter
+///     u32 bytes of its ranges, with the top bit set where the page had more than a list holds (MaxPageRanges)
 ///   buckets: u32 count, then u64 a bucket, ascending
 ///   properties: u32 count, then u64 a property's name, ascending
+///   text buckets: u32 count, then u64 a bucket a string was filed in, ascending
 ///   the filters, page after page, in that order
+///   the ranges, page after page: 24 bytes each — u64 a bucket, f64 floor, f64 ceiling — ascending by bucket
 ///   u32 CRC-32C of everything before it
 /// </code>
 ///
@@ -121,6 +124,18 @@ public sealed record PageIndexOptions
 /// group is asked first when it has no row of the kind the filter is after: without it every
 /// page of such a group was read to find that out. Where a row does have the key and the bucket
 /// is unknown all the same, the rule above stands.</para>
+///
+/// <para>THE NUMBERS OF A PAGE LIE IN A RANGE. For every bucket a row of the page filed a number
+/// in, the page keeps two doubles all those numbers lie between: the floor is not above the least
+/// of them and the ceiling not below the greatest (an integer a double cannot hold is rounded
+/// away from, <see cref="IndexValueForms.DoubleBounds(long, out double, out double)"/>; a NaN,
+/// which orders with nothing, is left out). An ordering against a number — <c>Elapsed &gt; 5000</c>
+/// — holds for no row of a page whose range lies wholly on the other side of it, and for no row
+/// of a page that lists no range for the bucket: it filed no number there. TEXT IS THE EXCEPTION,
+/// and it is the group's: a string under the property is compared with the number as text
+/// (<c>FilterEvaluator.Compare</c>), which a range of numbers says nothing about, so the section
+/// lists the buckets a string was filed in, and of such a bucket no page's range is asked. The
+/// rule of the unknown bucket stands here too.</para>
 /// </summary>
 internal static class PageIndexFormat
 {
@@ -147,11 +162,26 @@ internal static class PageIndexFormat
     // the walk files, how a value is spelled, how an entry is hashed or probed — has to change
     // this number with it: sections of another version are not taken, and their pages are
     // indexed from their rows again.
-    public const byte Version        = 2;
+    public const byte Version        = 3;
     public const int  HeaderSize     = 24;
-    public const int  DirectoryEntry = 12;
+    public const int  DirectoryEntry = 16;
     public const int  BucketEntry    = 8;
     public const int  NameEntry      = 8;
+    public const int  TextEntry      = 8;
+    public const int  RangeEntry     = 24;
+
+    /// <summary>
+    /// The top bit of a page's fourth directory field: the page filed numbers in more buckets than
+    /// its list holds (<see cref="MaxPageRanges"/>), and of a bucket the list does not hold it
+    /// says nothing. The other bits are the bytes of the list.
+    /// </summary>
+    public const uint RangesCut = 0x8000_0000;
+
+    /// <summary>
+    /// How many ranges a page lists at most: 24 KB of them. A page of rows that each bring a
+    /// numeric property no other row has lists the first it met and says so (<see cref="RangesCut"/>).
+    /// </summary>
+    public const int MaxPageRanges = 1024;
 
     /// <summary>
     /// How many entries a section's bucket list holds at most, and its property list. A group
@@ -172,6 +202,9 @@ internal static class PageIndexFormat
 
     /// <summary>Header byte 11: the property list does not hold every property a row of the group has.</summary>
     public const byte NamesCut   = 2;
+
+    /// <summary>Header byte 11: the list of text buckets does not hold every bucket a row of the group filed a string in.</summary>
+    public const byte TextsCut   = 4;
 
     public const int MinGramLength = 4;
     public const int MaxGramLength = 8;

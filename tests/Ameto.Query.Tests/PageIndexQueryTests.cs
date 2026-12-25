@@ -33,6 +33,9 @@ public sealed class PageIndexQueryTests(PageIndexQueryTests.Store store) : IClas
 
     private static ulong[] Ids(IEnumerable<LogEvent> events) => events.Select(static e => e.Id.RawValue).ToArray();
 
+    /// <summary>The filter language writes a number with its digits, with no exponent: 1e300 is a one and three hundred of these.</summary>
+    private static string Zeros(int count) => new('0', count);
+
     // What the fixture's own list has little of: an identifier asked for as text, text long enough
     // to have kept grams, and equalities under trees.
     private static readonly string[] MoreFilters =
@@ -75,6 +78,21 @@ public sealed class PageIndexQueryTests(PageIndexQueryTests.Store store) : IClas
         "endsWith(pad, 'mmmmmmmm')", "endsWith(Path, '/a')", "endsWith(Path, 'api/a')", "endsWith(Path, '404')", "endsWith(Elapsed, '007')",
         "endsWith(@mt, 'for {Path}')", "endsWith(@mt, 'ms')", "endsWith(Tags, 'eta')", "endsWith(Note, 'αβγ')", "endsWith(@x.type, 'Exception')",
         "endsWith(http.method, 'PUT') and Row > 10", "endsWith(@tr, '0006')", "endsWith(@service, 'Api')",
+        // An ordering against a number: the range of a page's numbers under the property — a
+        // property of numbers alone (Row, Wide, http.status), and ones that hold text beside them.
+        "Row > 5990", "Row >= 5999", "Row > 5999", "Row < 3", "Row <= 0", "Row < 0", "Row > 2000 and Row < 2010", "Row >= 4242 and Row <= 4242",
+        "Row > 2.5 and Row < 4.5", "Row > 5998.5", "Row < 0.5", "Row > -1 and Row < 2", "Row > 5990 or Row < 5", "Row > 5990 and Path = '/api/a'",
+        "Row > 5990 or RequestId = 'req-00000a01'", "@l = 'Error' and Row > 5900", "Row > 5990 and Row < 5", "not (Row <= 5995)",
+        "Wide > 9007199254740992", "Wide >= 9007199254740993", "Wide > 9007199254740993", "Wide < 9007199254740993", "Wide <= 9007199254740993",
+        "Wide > 9007199254740992.5", "Wide < 9007199254740994", "Wide > 18446744073709551613", "Wide >= 18446744073709551615",
+        "Wide > 18446744073709551615", "Wide < -9223372036854775807", "Wide <= -9223372036854775808", $"Wide > 1{Zeros(299)}.0", $"Wide >= 1{Zeros(300)}.0",
+        $"Wide > 1{Zeros(300)}.0", "Wide > 100000000000000000000.0", "Wide < 5", "Wide <= 5", "Wide > 4.5 and Wide < 5.5", "Wide > 5 and Wide < 9007199254740993", $"Wide < -1{Zeros(300)}.0",
+        "http.status > 499", "http.status >= 500 and http.method = 'GET'", "http.status < 201", "http.status > 500", "http.status <= 200",
+        "Elapsed.ms > 5900", "Elapsed.ms < 100", "Elapsed.ms >= 4007 and Elapsed.ms <= 4007", "Elapsed[%] > 999999", "Elapsed[1] >= 1000000",
+        "Elapsed > 5990", "Elapsed >= 5999.5", "Elapsed < 3", "Elapsed <= -1", "Elapsed > 1000000", "Elapsed >= 1000000",
+        "Odd > 0.2", "Odd >= 0.25", "Odd < 0", "Odd <= 0", $"Odd > 1{Zeros(308)}.0", $"Odd < -1{Zeros(308)}.0", "Odd > 4", "Path > 400", "Path < 405", "Path >= 404",
+        "Ok > 0", "Ok <= 1", "Tags > 5", "Tags < 'b'", "Ghost > 1", "Ghost <= 1 or Row >= 5999", "pad > 5", "Big < 5", "RequestId > 5",
+        "Row > 5990 or Elapsed > 5990", "Row > 5990 and Elapsed > 5990", "Row < 100 and Wide > 5", "Row > 5000 and Wide <= 5",
     ];
 
     public static TheoryData<string> Filters()
@@ -113,8 +131,10 @@ public sealed class PageIndexQueryTests(PageIndexQueryTests.Store store) : IClas
         "@l = 'Error'", "@l in ['Fatal', 'Debug']", "@mt = 'cache miss for {Path}'", "@service = 'Svc.Api'", "has(@x)",
         $"@tr = '{PageFilterTests.TraceHexOf(6)}'", "@sp = '0000000000005003'", "needle", "'req-000015b4'", "\"cache miss for\"",
         "endsWith(Big, 'thread')", "endsWith(@mt, 'ms')", "contains(pad, 'mmmmmmmmmmmmmmmm')",
+        // An ordering against a number: a range of the page's numbers.
+        "Elapsed > 5900", "Elapsed < 40", "Row > 5990", "Row <= 12", "Wide > 9007199254740992", "http.status >= 500", "Ghost > 1",
         // Nothing to ask.
-        "Elapsed > 5900", "Elapsed < 40", "Path = null", "not (Row > 30)", "Row != 4242", "endsWith(RequestId, 'f')", "RequestId >= 'req-00001700'",
+        "Path = null", "not (Row > 30)", "Row != 4242", "endsWith(RequestId, 'f')", "RequestId >= 'req-00001700'", "Row > '5'",
     ];
 
     private static string Tree(Random random, int depth)
@@ -361,6 +381,67 @@ public sealed class PageIndexQueryTests(PageIndexQueryTests.Store store) : IClas
     }
 
     /// <summary>
+    /// An ordering against a number opens the pages whose numbers may meet it. The rows are
+    /// numbered in the order they were written, so the last of them lie at the end of each file:
+    /// a page is opened for a row it holds, and a range is exact — no page for a filter's error.
+    /// </summary>
+    [Theory]
+    [InlineData("Row > 5990")]
+    [InlineData("Row >= 5999")]
+    [InlineData("Row < 3")]
+    [InlineData("Row <= 0")]
+    [InlineData("Row > 5999")]
+    [InlineData("Row < 0")]
+    [InlineData("Row > 5990.5")]
+    [InlineData("Row > 5990 and @l = 'Error'")]
+    [InlineData("Wide > 100000000000000000000.0 and Row < 100")]
+    public async Task AnOrderingAgainstANumberOpensThePagesOfItsNumbers(string filter)
+    {
+        int rows  = (await RunAsync(filter, forward: true)).Count;
+        var asked = new QueryExecutor.PageQuestions(CompiledFilter.Compile(filter), null);
+
+        int pages = 0, opened = 0;
+        foreach (var segment in _engine.ListSegments())
+        {
+            using var reader = SegmentReader.Open(segment.FilePath);
+            for (int g = 0; g < reader.Groups.Length; g++)
+            {
+                int blocks = reader.Groups[g].BlockCount;
+                pages += blocks;
+                var verdict = QueryExecutor.NarrowPages(reader, g, asked, out ulong[]? left);
+                opened += verdict switch
+                {
+                    QueryExecutor.GroupVerdict.Dropped => 0,
+                    QueryExecutor.GroupVerdict.Named   => left!.Sum(static w => System.Numerics.BitOperations.PopCount(w)),
+                    _                                  => blocks,
+                };
+            }
+        }
+
+        Assert.True(pages >= 12, $"{pages} pages in the fixture");
+        Assert.True(rows <= 12, $"{rows} rows for {filter}");
+        Assert.InRange(opened, rows == 0 ? 0 : 1, rows);
+    }
+
+    /// <summary>The same through a query: every page but the row's is ruled out, in the files of every level.</summary>
+    [Fact]
+    public async Task AQueryForTheLastRowByItsNumberLeavesTheOtherPagesClosed()
+    {
+        int pages = 0;
+        foreach (var segment in _engine.ListSegments())
+        {
+            using var reader = SegmentReader.Open(segment.FilePath);
+            pages += reader.BlockCount;
+        }
+
+        long ruledOut = QueryExecutor.PagesRuledOut, openedBefore = SegmentReader.PagesOpened;
+        var rows = await RunAsync("Row >= 5999", forward: false);
+        Assert.Single(rows);
+        Assert.Equal(pages - 1, QueryExecutor.PagesRuledOut - ruledOut);
+        Assert.Equal(1, SegmentReader.PagesOpened - openedBefore);
+    }
+
+    /// <summary>
     /// The same through a query: the prefilter asks the page index, and the scan leaves closed the
     /// pages it ruled out. The counters are the process's, so only what this query must add to
     /// them is asserted: three files of another level dropped page by page, and in the fourth
@@ -387,11 +468,14 @@ public sealed class PageIndexQueryTests(PageIndexQueryTests.Store store) : IClas
 
     /// <summary>A filter the index has nothing to ask about reads every page, and says so by leaving the group whole.</summary>
     [Theory]
-    [InlineData("Elapsed > 4500")]
+    [InlineData("Elapsed != 4500")]
+    [InlineData("Elapsed > '4500'")]
+    [InlineData("Elapsed > Row")]
+    [InlineData("not (Elapsed > 4500)")]
     [InlineData("not (Path = '/api/a')")]
     [InlineData("not (Path = '/api/a' or Path = '/api/b')")]
     // An or with a branch the index holds nothing for: a row may match through that branch alone.
-    [InlineData("RequestId = 'req-00000a01' or Elapsed > 4500")]
+    [InlineData("RequestId = 'req-00000a01' or Elapsed != 4500")]
     [InlineData("RequestId = 'req-00000a01' or not (Row = 1)")]
     [InlineData("RequestId = 'req-00000a01' or Path = null")]
     [InlineData("RequestId in ['req-00000a01', null]")]
@@ -611,7 +695,7 @@ public sealed class PageIndexQueryTests(PageIndexQueryTests.Store store) : IClas
     public async Task AQueryWithNothingToAskReadsNoSectionThrough()
     {
         var then = ChecksNow();
-        await RunAsync("Elapsed > 4500", forward: true);
+        await RunAsync("Elapsed != 4500", forward: true);
         Assert.Equal((0L, 0L), ChecksSince(then));
     }
 
