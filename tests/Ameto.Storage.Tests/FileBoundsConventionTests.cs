@@ -132,6 +132,9 @@ public sealed class FileBoundsConventionTests
             "capacity is TargetBlockBytes * 2, a constant, at the one call site",
         ["TraceIndexFile.cs:var offsets = new uint[end - i]"] =
             "TraceIndexWriter.AddSegment: end - i is one trace's run in the flush's own in-memory refs (TS#7(c))",
+        ["TraceIndexFile.cs:var pairs = new uint[2 * _blocks]"] =
+            "TraceIndexReader.BlockTally: _blocks is how many of its counters are not zero, counted here; the counters "
+          + "themselves are one for each 4 096 rows a 32-bit offset can name, 4 MB for the worst offset a damaged file holds",
         ["TraceIndexStore.cs:private Dictionary<string, TraceIndexReader> CopyOpen() => new(_open, StringComparer.Ordinal)"] =
             "copies the open-run map already in memory; not a capacity",
         ["TraceStorageEngine.cs:var live = new HashSet<ulong>(_manifest.Segments.Keys)"] =

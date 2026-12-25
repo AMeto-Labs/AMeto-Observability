@@ -5,7 +5,10 @@ using K4os.Compression.LZ4;
 
 namespace Ameto.Tracing.Storage;
 
-/// <summary>Where one trace's spans live: the segment, and their offsets inside it.</summary>
+/// <summary>
+/// Where one trace's spans live: the segment, and their offsets inside it — or, from a lookup asked for blocks, the
+/// blocks: pairs of a block's number and how many spans of the key are in it, a run's one hit for the segment.
+/// </summary>
 internal readonly record struct TraceIndexHit(ulong SegmentId, uint[] Offsets);
 
 /// <summary>
@@ -651,8 +654,16 @@ internal sealed class TraceIndexReader : IDisposable
     /// that to the walk as if it were complete draws a waterfall missing half its spans. The
     /// appended hits are rolled back so the caller cannot use them by accident.</para>
     /// </summary>
-    public TraceIndexOutcome Lookup(ulong key, List<TraceIndexHit> into)
+    /// <param name="rowsPerBlock">
+    /// Zero: the hits hold the offsets, a hit for every trace under the key. Otherwise the blocks of so many rows they
+    /// are in, as <see cref="TraceIndexHit"/> says, and no offset is kept: under the one key all the traces of a
+    /// producer of 64-bit ids share there is a hit for every trace of the store and an offset for every span. A key
+    /// that fills more than <see cref="MaxBlocksTallied"/> blocks of the run is not answered for: it is in nearly every
+    /// block of its segments, and to be told so takes as many reads of this file.
+    /// </param>
+    public TraceIndexOutcome Lookup(ulong key, List<TraceIndexHit> into, uint rowsPerBlock = 0)
     {
+        int last = _blockFirstKey.Length;
         if (Volatile.Read(ref _disposed)) return TraceIndexOutcome.Unreadable;
         if (!MightContain(key)) return TraceIndexOutcome.NotPresent;
 
@@ -664,9 +675,11 @@ internal sealed class TraceIndexReader : IDisposable
         // block in the middle of such a run contains nothing else — so "did this block end on the
         // key" is not the question. "Have we gone past it yet" is.
         int before = into.Count;
+        var tally  = rowsPerBlock > 0 ? new BlockTally(rowsPerBlock, into) : null;
+        if (tally is not null) last = (int)Math.Min(last, (long)b + MaxBlocksTallied);
         while (b < _blockFirstKey.Length)
         {
-            if (!ScanBlock(b, key, into, out bool wentPast))
+            if (b == last || !ScanBlock(b, key, into, tally, out bool wentPast))
             {
                 into.RemoveRange(before, into.Count - before);   // a truncated list is worse than none
                 return TraceIndexOutcome.Unreadable;
@@ -674,6 +687,7 @@ internal sealed class TraceIndexReader : IDisposable
             if (wentPast) break;
             b++;
         }
+        tally?.Close();
         return into.Count > before ? TraceIndexOutcome.Found : TraceIndexOutcome.NotPresent;
     }
 
@@ -715,7 +729,7 @@ internal sealed class TraceIndexReader : IDisposable
     /// then guarantees no later block can hold it either, so the walk stops.
     /// </param>
     /// <returns>False when the block could not be read — the caller stops rather than guesses.</returns>
-    private bool ScanBlock(int index, ulong key, List<TraceIndexHit> into, out bool wentPast)
+    private bool ScanBlock(int index, ulong key, List<TraceIndexHit> into, BlockTally? tally, out bool wentPast)
     {
         wentPast = false;
         // The seam the refcount test needs. Lifetime safety is a property about what happens WHILE
@@ -748,13 +762,16 @@ internal sealed class TraceIndexReader : IDisposable
                     return true;
                 }
 
-                var offs = k == key ? new uint[(int)n] : null;
+                var tallied = k == key ? tally : null;
+                tallied?.Open(segId);
+                var offs = k == key && tally is null ? new uint[(int)n] : null;
                 uint prev = 0;
                 for (ulong j = 0; j < n; j++)
                 {
                     if (!cur.TryUVar(out ulong d)) return false;
                     prev = unchecked(prev + (uint)d);
                     if (offs is not null) offs[j] = prev;
+                    else tallied?.Count(prev);
                 }
                 if (offs is not null) into.Add(new TraceIndexHit(segId, offs));
             }
@@ -762,6 +779,50 @@ internal sealed class TraceIndexReader : IDisposable
         }
         catch { return false; }
         finally { if (raw is not null) ArrayPool<byte>.Shared.Return(raw); }
+    }
+
+    /// <summary>The most blocks of this file a lookup asked for blocks reads: a megabyte of entries, some forty thousand traces under one key.</summary>
+    internal const int MaxBlocksTallied = 256;
+
+    /// <summary>
+    /// A key's offsets counted by block, one segment after another: a run's entries are sorted by key and then by
+    /// segment, so a segment's are together, however many traces share the key.
+    /// </summary>
+    private sealed class BlockTally(uint rowsPerBlock, List<TraceIndexHit> into)
+    {
+        private uint[] _rows = new uint[8];
+        private int    _blocks;    // those with a row, among _rows
+        private ulong  _segment;
+
+        public void Open(ulong segment)
+        {
+            if (segment != _segment) Close();
+            _segment = segment;
+        }
+
+        public void Count(uint offset)
+        {
+            uint block = offset / rowsPerBlock;
+            if (block >= _rows.Length) Array.Resize(ref _rows, (int)Math.Max(block + 1, 2 * _rows.Length));
+            if (_rows[block]++ == 0) _blocks++;
+        }
+
+        /// <summary>Makes the hit of the segment counted, if any was.</summary>
+        public void Close()
+        {
+            if (_blocks == 0) return;
+            var pairs = new uint[2 * _blocks];
+            int at    = 0;
+            for (uint block = 0; at < pairs.Length; block++)
+            {
+                if (_rows[block] == 0) continue;
+                pairs[at++] = block;
+                pairs[at++] = _rows[block];
+            }
+            into.Add(new TraceIndexHit(_segment, pairs));
+            Array.Clear(_rows);
+            _blocks = 0;
+        }
     }
 
     /// <summary>
