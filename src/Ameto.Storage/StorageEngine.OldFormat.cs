@@ -600,7 +600,8 @@ public sealed partial class StorageEngine
     private bool MemoryIsTight()
     {
         if (_migrationMemoryTight is { } asked) return asked();
-        // Only a reading of this process, or of the limit it runs under: a host's other tenants are not its to wait for.
+        // Only a reading of this process against its own ceiling — a container's limit, or the one
+        // config.yml gives it (ProcessLimits): a host's other tenants are not its to wait for.
         int percent = RamPressureService.GetSystemRamPercent(out bool scopedToThisProcess);
         return scopedToThisProcess && percent >= _options.RamTargetPercent;
     }
