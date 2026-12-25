@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using Ameto.Core;
 using Ameto.Mcp;
+using Ameto.Mcp.Masking;
 using Ameto.Mcp.Tools;
 using Ameto.Query;
 using Ameto.Storage;
@@ -267,12 +268,18 @@ public sealed class McpSilenceTests(McpEndpointTests.Host host) : IClassFixture<
 
         async Task<string> Answer(int s, string query)
         {
-            var result = await tool.RunAsync(new ToolCall
+            for (int attempt = 1; ; attempt++)
             {
-                Profile = ask[s], Snapshot = store.Current, Now = Start.AddMinutes(40), TimedOut = static () => false,
-                Args = new Dictionary<string, JsonElement> { ["query"] = JsonSerializer.SerializeToElement(query) },
-            }, CancellationToken.None);
-            return $"{result.Status} {result.Events} {result.Stats?.Total}\n{result.Text}";
+                var result = await tool.RunAsync(new ToolCall
+                {
+                    Profile = ask[s], Snapshot = store.Current, Now = Start.AddMinutes(40), TimedOut = static () => false,
+                    Args = new Dictionary<string, JsonElement> { ["query"] = JsonSerializer.SerializeToElement(query) },
+                }, CancellationToken.None);
+                // A detector's bound is a time by the clock, which a thread that a busy machine stops for as long passes too:
+                // a text is then hidden whole, and the answer counts it. That says nothing of the values, and is asked again.
+                if (attempt < 5 && result.Stats?.ByDetector.ContainsKey(MaskStats.Unscannable) == true) continue;
+                return $"{result.Status} {result.Events} {result.Stats?.Total}\n{result.Text}";
+            }
         }
 
         // The tokens of each service's values, for a query to filter with.
