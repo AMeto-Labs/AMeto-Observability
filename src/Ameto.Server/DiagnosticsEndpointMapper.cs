@@ -98,6 +98,9 @@ public static class DiagnosticsEndpointMapper
                 // System RAM
                 systemRamPercent  = RamPressureService.GetSystemRamPercent(),
                 ramTargetPercent  = options.RamTargetPercent,
+                // Ameto:Limits:MemoryMB as applied, which systemRamPercent is then a share of; null
+                // without one. Its CPU twin is processorCount below.
+                memoryLimitBytes  = ProcessLimits.MemoryBytes > 0 ? ProcessLimits.MemoryBytes : (long?)null,
 
                 // Process. Deliberately not via a Process instance: on Windows each of those
                 // reads snapshots EVERY process on the machine (NtQuerySystemInformation), and

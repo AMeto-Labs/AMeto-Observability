@@ -64,6 +64,12 @@ var serverOptions = AmetoSection.Get<ServerOptions>() ?? new ServerOptions();
 // one clear line, not half-configure a pipeline that then serves the UI from the wrong place.
 var basePath = UrlBasePath.Parse(serverOptions.BasePath);
 
+// ── Processors and memory (Ameto:Limits) ──────────────────────────────────────
+// ABOVE EVERY REGISTRATION: the budgets and the widths of the whole server are read once, many of
+// them into static fields, so a limit applied after the first of them is a limit that one never saw.
+// Logged as soon as there is a logger, right after the application is built.
+var limits = ProcessLimits.Apply(serverOptions.Limits, UpdateChecker.IsContainer());
+
 // ── File log ──────────────────────────────────────────────────────────────────
 // Needed because the Windows Event Log provider that AddWindowsService installs
 // applies its own Warning minimum: as a service, every Information diagnostic
@@ -303,6 +309,13 @@ builder.WebHost.ConfigureKestrel(k =>
 });
 var app = builder.Build();
 
+// Here and not in the startup banner: a start that fails under a limit has to have said which.
+{
+    var logger = app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Ameto");
+    logger.LogInformation("Limits: {Limits}", limits.Summary);
+    foreach (string warning in limits.Warnings)
+        logger.LogWarning("{Warning}", warning);
+}
 
 // ── Middleware ─────────────────────────────────────────────────────────────────
 // THE RECEIVERS' GATE, first and frame-free (round-6 review R6-H2): a receiver goes on only once every async frame

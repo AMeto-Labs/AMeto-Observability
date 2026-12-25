@@ -293,7 +293,8 @@ public sealed class DiagnosticsCostTests : IDisposable
     [Fact]
     public void Process_memory_is_reported_without_a_process_instance()
     {
-        Assert.True(Ameto.Storage.ProcessMemoryInfo.WorkingSetBytes > 0);
-        Assert.True(Ameto.Storage.ProcessMemoryInfo.PrivateBytes    > 0);
+        Assert.True(Ameto.Core.ProcessMemoryInfo.WorkingSetBytes      > 0);
+        Assert.True(Ameto.Core.ProcessMemoryInfo.PrivateBytes         > 0);
+        Assert.True(Ameto.Core.ProcessMemoryInfo.ResidentPrivateBytes > 0);
     }
 }

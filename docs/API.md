@@ -556,6 +556,7 @@ Server health snapshot.
   "diskTotalBytes": 107374182400,
   "systemRamPercent": 42,
   "ramTargetPercent": 85,
+  "memoryLimitBytes": null,
   "processWorkingSetBytes": 134217728,
   "processThreads": 18,
   "processStartedAt": "2026-05-20T09:00:00Z",

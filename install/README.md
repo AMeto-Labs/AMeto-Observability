@@ -133,6 +133,24 @@ docker compose -f install/docker/docker-compose.example.yml up -d --build
 
 ---
 
+## Limiting CPU and memory (Windows service and systemd)
+
+Open the `config.yml` of the install — `C:\Program Files\Ameto\config.yml` or
+`/opt/ameto/config.yml` — set the limits under `Ameto:`, and restart the service:
+
+```yaml
+Ameto:
+  Limits:
+    CpuCores: 4      # logical processors; 0 = no limit
+    MemoryMB: 2048   # megabytes, 512 or more; 0 = no limit
+```
+
+An upgrade keeps your `config.yml`, so an older one has no `Limits:` block: add it by hand.
+In Docker these are ignored — use `cpus` and `mem_limit` in the compose file. What each limit
+does on Windows and on Linux: [docs/CONFIGURATION.md](../docs/CONFIGURATION.md#limits-ametolimits).
+
+---
+
 ## After install — send data
 
 1. Open `http://localhost:5341`, log in as `admin` / `123123`, **change the password**.

@@ -24,7 +24,41 @@ Ameto__DataDirectory=/mnt/logs Ameto__HttpPort=5342 ./Ameto.Server
 | `SslCertPassword` | string | `""` | Password for the `.pfx` certificate. |
 | `TrustForwardedHeaders` | bool | `false` | Trust `X-Forwarded-Proto/Host/For` from a reverse proxy that terminates TLS. Required for correct OAuth redirect URIs behind nginx/traefik. Enable only when the server is reachable exclusively through the proxy. |
 | `KnownProxies` | string[] | `[]` | IPs of the reverse proxies whose forwarded headers are trusted. Empty trusts any source and logs a startup warning — list your proxy here whenever `TrustForwardedHeaders` is on. |
-| `RamTargetPercent` | int | `85` | When host/container RAM load exceeds this, the hot tier is flushed to disk to release the write buffer. |
+| `RamTargetPercent` | int | `85` | When RAM load exceeds this, the hot tier is flushed to disk to release the write buffer. A share of the container's memory limit or of [`Limits:MemoryMB`](#limits-ametolimits) where there is one, else of the whole machine. |
+
+---
+
+## Limits (`Ameto:Limits`)
+
+How much of the machine the server may take when it is installed as a **Windows service** or a **Linux systemd service**. Both are off by default. They are read once at startup, so restart the service after a change; the `Limits:` line in the startup log says what is in effect, and a warning beside it names a value that could not be applied as written. A value that is not a whole number (`2GB`) stops the server at startup, as in every numeric setting.
+
+```yaml
+Ameto:
+  Limits:
+    CpuCores: 4      # logical processors
+    MemoryMB: 2048   # 2 GB
+```
+
+| Key | Type | Default | Description |
+|-----|------|---------|-------------|
+| `CpuCores` | int | `0` | Logical processors the server may run on, counted as Task Manager and `nproc` count them. `0`, or a number no smaller than the machine has, is no limit. The process is **bound** to that many processors, the lowest-numbered of those it may already use, so it cannot take more whatever it is doing; searches, flushes and pools are sized for them as well. With hyper-threading two logical processors are usually one physical core. |
+| `MemoryMB` | int | `0` | Memory the server may use, in **megabytes**. `0`, or a number no smaller than the machine has, is no limit. The least is `512`; a smaller number is raised to it with a warning. |
+
+**What `MemoryMB` does.** 75 % of it becomes the hard limit of the managed heap — the share .NET takes of a container's limit — and every buffer and cache is sized as in a container with that much memory. `RamTargetPercent` and the *System RAM* figure in the diagnostics are then a share of this limit, not of the machine. **Set `RamTargetPercent` to 75–85 with it:** some installers wrote `99` into `config.yml`, and at 99 the server frees memory only when it is already at the limit. Beyond that the two systems differ:
+
+- **Windows** also caps the process's working set, so it never holds more physical memory than this. Memory past the cap goes to the page file: the server gets slower, it is not stopped.
+- **Linux** does not let an unprivileged service cap itself. The server keeps itself to the limit, but the kernel does not enforce it. For a limit it does enforce, add one to the unit with `sudo systemctl edit ameto`, somewhat above `MemoryMB` — at that one the kernel stops the process, and systemd starts it again:
+
+  ```ini
+  [Service]
+  MemoryMax=2560M
+  ```
+
+Memory-mapped data files that the operating system keeps in memory because there is room for them are not counted on Linux: they are given back as soon as anything needs the space.
+
+**In a container both are ignored**, with a warning if they are set. Limit the container instead: `--cpus` and `--memory`, or `cpus` and `mem_limit` in a compose file.
+
+The 32-bit Windows build has no heap limit to set, so there `MemoryMB` sizes the buffers and caps the working set only.
 
 ---
 
@@ -572,6 +606,11 @@ Ameto:
   BasePath: ""              # URL prefix, e.g. "/ameto"; empty = served at /
   SslCertPath: ""
   SslCertPassword: ""
+
+  Limits:                   # ignored in a container
+    CpuCores: 0               # logical processors; 0 = no limit
+    MemoryMB: 0               # megabytes, 512 or more; 0 = no limit
+
   RamTargetPercent: 85
 
   HotTier:

@@ -30,6 +30,11 @@ internal static class ChildProcessEntry
             return MetricRewriteUnderStandLimitsTests.RunChild(args[1], args[2], int.Parse(args[3], System.Globalization.CultureInfo.InvariantCulture),
                                                                rollup: args.Length == 5 && args[4] == "rollup");
 
+        // Puts the limits of Ameto:Limits on this process and prints what became of it.
+        if (args.Length == 3 && args[0] == ProcessLimitsProcessTests.Command)
+            return ProcessLimitsProcessTests.RunInChild(int.Parse(args[1], System.Globalization.CultureInfo.InvariantCulture),
+                                                        int.Parse(args[2], System.Globalization.CultureInfo.InvariantCulture));
+
         if (args.Length == 1 && args[0] == MemoryBudgetsCommand)
         {
             var b = MemoryBudgets.Current();
@@ -52,6 +57,7 @@ internal static class ChildProcessEntry
         }
 
         Console.Error.WriteLine($"usage: {MemoryBudgetsCommand} | {WriteFoldSegmentCommand} <dir> | "
+                              + $"{ProcessLimitsProcessTests.Command} <cores> <megabytes> | "
                               + $"{MetricRewriteUnderStandLimitsTests.Command} <sources> <engine dir> <ballast MiB> [rollup]");
         return 2;
     }
