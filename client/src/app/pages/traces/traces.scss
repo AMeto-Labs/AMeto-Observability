@@ -1136,6 +1136,16 @@
   flex-shrink: 0;
 
   lucide-icon { color: var(--text-muted); flex-shrink: 0; }
+
+  &.gap > lucide-icon { color: var(--accent); }
+  app-read-again { margin-left: auto; }
+}
+
+// No span of the open trace: the words, and under them the button when reading again may find it.
+.no-spans {
+  flex-direction: column;
+  padding: 8px 12px;
+  text-align: center;
 }
 
 // ── Span-attribute context menu ──────────────────────────────────────────────

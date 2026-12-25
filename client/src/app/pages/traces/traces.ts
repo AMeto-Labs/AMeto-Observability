@@ -13,8 +13,10 @@ import { ApiService } from '../../core/services/api.service';
 import { UserPreferencesService } from '../../core/services/user-preferences.service';
 import { serviceColor } from '../../shared/utils/service-color';
 import { copyToClipboard } from '../../shared/utils/clipboard';
+import { gapNote, noSpansGapNote, spansAfterReading } from '../../shared/utils/trace-gap';
+import { ReadAgainComponent } from '../../shared/components/read-again/read-again';
 import { EventDto } from '../../core/models/event.model';
-import { SpanDto, TraceRowDto, TraceStatsDto, rootSpanOf } from '../../core/models/span.model';
+import { SpanDto, TraceGap, TraceRowDto, TraceStatsDto, rootSpanOf } from '../../core/models/span.model';
 import { StreamEndDto, StreamFrame } from '../../core/models/stream.model';
 import { subHours, formatISO } from 'date-fns';
 import { ServiceGraphComponent } from './service-graph/service-graph';
@@ -167,7 +169,7 @@ const LOSS_SENTENCE: Readonly<Record<SegmentLoss, string>> = {
 
 @Component({
   selector: 'app-traces',
-  imports: [FormsModule, LucideAngularModule, ServiceGraphComponent, FlamegraphComponent, LatencyComponent, CompareTraceComponent, SuggestInputDirective, ModalComponent, EventDetailComponent, EventListRowComponent, PropertyMenuComponent, SearchHistoryComponent],
+  imports: [FormsModule, LucideAngularModule, ReadAgainComponent, ServiceGraphComponent, FlamegraphComponent, LatencyComponent, CompareTraceComponent, SuggestInputDirective, ModalComponent, EventDetailComponent, EventListRowComponent, PropertyMenuComponent, SearchHistoryComponent],
   templateUrl: './traces.html',
   styleUrls: ['./traces.scss', './traces.responsive.scss'],
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -196,6 +198,10 @@ export class TracesComponent implements OnInit, OnDestroy {
   traceLoading    = signal(false);
   /** The open trace has no spans to show because its read failed, not because it has none. */
   traceUnread     = signal(false);
+  /** Why the open trace may have spans that are not shown; null — it was read whole. */
+  readonly traceGap     = signal<TraceGap | null>(null);
+  /** The open trace is being read, its spans on screen or not. */
+  readonly traceReading = signal(false);
   selectedSpan    = signal<SpanDto | null>(null);
   private traceSub: Subscription | null = null;
   private logsSub: Subscription | null = null;
@@ -1800,6 +1806,7 @@ export class TracesComponent implements OnInit, OnDestroy {
     }
     this.selectedTraceId.set(traceId);
     this.traceSpans.set([]);
+    this.traceGap.set(null);
     this.selectedSpan.set(null);
     this.resetLogs();
     this.lateRootRead = false;
@@ -1810,21 +1817,26 @@ export class TracesComponent implements OnInit, OnDestroy {
   /**
    * Reads the open trace's spans, in place of any read still on its way: that one may be of the trace
    * open before it, and its answer stood under this one's id. With spans on screen they stay until the
-   * new ones come, the selected span among them, and stay for good when none do.
+   * new ones come, the selected span among them, and stay for good when none do (spansAfterReading).
    */
   private readTrace(traceId: string): void {
-    const shown = this.traceSpans().length > 0;
+    const before = this.traceSpans(), shown = before.length > 0;
     this.traceSub?.unsubscribe();
-    this.traceLoading.set(!shown);
+    // The words over a trace that was not found stay too: the button that reads again is under them.
+    this.traceLoading.set(!shown && !this.traceGap());
     this.traceUnread.set(false);
+    this.traceReading.set(true);
     this.traceSub = this.api.getTrace(traceId).subscribe({
-      next: spans => {
+      next: ({ spans, gap }) => {
         this.traceLoading.set(false);
-        if (shown && !spans.length) return;
-        this.traceSpans.set(spans.sort((a, b) => a.startTimeUnixNano - b.startTimeUnixNano));
+        this.traceReading.set(false);
+        this.traceGap.set(gap);
+        const all = spansAfterReading(spans, gap, before);
+        if (all === before) return;   // nothing new
+        this.traceSpans.set(all);
         if (shown) {
           const selected = this.selectedSpan()?.spanId;
-          this.selectedSpan.set(spans.find(s => s.spanId === selected) ?? null);
+          this.selectedSpan.set(all.find(s => s.spanId === selected) ?? null);
           this.traceReads.update(n => n + 1);
           // Its logs were read over the time the spans covered then.
           if (this.traceLogsLoaded() || this.traceLogsLoading()) this.readLogs();
@@ -1832,7 +1844,9 @@ export class TracesComponent implements OnInit, OnDestroy {
       },
       error: () => {
         this.traceLoading.set(false);
-        this.traceUnread.set(!shown);
+        this.traceReading.set(false);
+        // A trace that was not found for a file that did not open is still that: the words and the button stay.
+        this.traceUnread.set(!shown && !this.traceGap());
         this.lateRootRead = false;
       },
     });
@@ -1845,11 +1859,19 @@ export class TracesComponent implements OnInit, OnDestroy {
     this.readTrace(traceId);
   }
 
+  /** The button on a trace that lacks spans for now. */
+  readTraceAgain(): void {
+    const id = this.selectedTraceId();
+    if (id && !this.traceReading()) this.readTrace(id);
+  }
+
   closeTrace() {
     this.traceSub?.unsubscribe();
     this.traceLoading.set(false);
+    this.traceReading.set(false);
     this.selectedTraceId.set(null);
     this.traceSpans.set([]);
+    this.traceGap.set(null);
     this.selectedSpan.set(null);
     this.resetLogs();
     this.syncUrl();
@@ -2169,6 +2191,26 @@ export class TracesComponent implements OnInit, OnDestroy {
   totalDurLabel(): string {
     if (!this.traceSpans().length) return '—';
     return this.rootless() ? `≥ ${this.extentLabel()}` : this.extentLabel();
+  }
+
+  readonly gapNote = gapNote;
+
+  /** In place of the open trace when there is no span of it to show. */
+  noSpansNote(): string {
+    const gap = this.traceGap();
+    return gap ? noSpansGapNote(gap) : this.traceUnread() ? 'The trace could not be read' : 'No spans found for this trace';
+  }
+
+  /** A row's span count: the least there are, on a row that may lack some. */
+  spansLabel(trace: TraceRowDto): string {
+    return `${trace.partial ? '≥ ' : ''}${trace.spanCount} spans`;
+  }
+
+  /** Over that count, when a storage file is the reason. */
+  spansHint(trace: TraceRowDto): string {
+    return trace.partial && trace.partial !== 'limit'
+      ? 'Some spans of this trace may be missing: a storage file could not be read'
+      : '';
   }
 
   /** On a list row with no root, over its dash and over the words in place of its name. */
