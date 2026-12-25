@@ -1,4 +1,5 @@
 import { ChangeDetectionStrategy, Component, DestroyRef, OnInit, computed, inject, signal } from '@angular/core';
+import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { FormsModule } from '@angular/forms';
 import { LucideAngularModule } from 'lucide-angular';
 import { ModalComponent, SectionComponent } from '../../../../../shared/components/ui';
@@ -13,6 +14,12 @@ const MB = 1024 ** 2;
 
 /** How often the card asks again: the limit removes within a minute of a save, and on its own hour. */
 export const STORAGE_LIMIT_REFRESH_MS = 60_000;
+
+/**
+ * How long the window takes no press after it comes up. It opens when the server answers, a moment
+ * after the press on Save, and the second click of a double-click lands wherever it opened.
+ */
+export const STORAGE_LIMIT_CONFIRM_SETTLE_MS = 500;
 
 /** `142.3 GB`, and below a twentieth of a gigabyte `4.2 MB`, `812 KB`, `90 B`: a size that never reads `0.0 GB`. */
 export function fmtDiskSize(bytes: number): string {
@@ -92,6 +99,10 @@ export class StorageLimitCardComponent implements OnInit {
   readonly saveError = signal<string | null>(null);
   /** The limit Save was pressed with and what it would remove, while the window asks about it. */
   readonly confirming = signal<{ limit: StorageLimitRequest; plan: StorageLimitPlan } | null>(null);
+  /** The clock the window's first moment is measured by, in milliseconds; a test puts its own in. */
+  clock: () => number = () => performance.now();
+  /** When the window came up, by that clock. */
+  private shownAt = 0;
 
   readonly enabled = signal(false);
   readonly maxGb = signal<number | null>(null);
@@ -248,7 +259,8 @@ export class StorageLimitCardComponent implements OnInit {
 
   save(): void {
     const s = this.status();
-    if (!s) return;
+    // One question at a time: a press while the server is asked or the window is up asks nothing.
+    if (!s || this.saving() || this.confirming()) return;
     const enabled = this.enabled();
     const maxLogBytes = toBytes(this.maxGb());
     const minFreeBytes = toBytes(this.minFreeGb());
@@ -271,10 +283,12 @@ export class StorageLimitCardComponent implements OnInit {
       return;
     }
     this.saving.set(true);
-    this.api.planStorageLimit(limit).subscribe({
+    // An answer that comes after the card has gone saves nothing: the page was left with the save unasked.
+    this.api.planStorageLimit(limit).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
       next: plan => {
         if (plan.files > plan.savedFiles) {
           this.saving.set(false);
+          this.shownAt = this.clock();
           this.confirming.set({ limit, plan });
         } else {
           this.put(limit);
@@ -290,12 +304,21 @@ export class StorageLimitCardComponent implements OnInit {
   /** The window's red button: the limit is saved as it was asked about. */
   confirmSave(): void {
     const asked = this.confirming();
-    if (asked && !this.saving()) this.put(asked.limit);
+    if (asked && !this.saving() && this.settled()) this.put(asked.limit);
   }
 
   /** Cancel, the cross, Escape, the backdrop: nothing is saved, and the form stays as it was typed. */
   cancelConfirm(): void {
-    if (!this.saving()) this.confirming.set(null);
+    if (!this.saving() && this.settled()) this.confirming.set(null);
+  }
+
+  /**
+   * Whether the window has been up long enough to take a press. A press before that was aimed at
+   * the page under it: on the red button it would remove log files unread, and on the backdrop it
+   * would put the question away before it was seen.
+   */
+  private settled(): boolean {
+    return this.clock() - this.shownAt >= STORAGE_LIMIT_CONFIRM_SETTLE_MS;
   }
 
   private put(limit: StorageLimitRequest): void {

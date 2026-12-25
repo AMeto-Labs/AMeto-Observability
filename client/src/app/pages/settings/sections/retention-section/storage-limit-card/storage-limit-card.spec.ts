@@ -7,7 +7,9 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 import { AuthService } from '../../../../../core/services/auth.service';
 import { StorageLimitPlan, StorageLimitStatus } from '../../../../../core/models/storage-limit.model';
-import { STORAGE_LIMIT_REFRESH_MS, StorageLimitCardComponent, fmtBeside, fmtDiskSize, fmtRoundSize } from './storage-limit-card';
+import {
+  STORAGE_LIMIT_CONFIRM_SETTLE_MS, STORAGE_LIMIT_REFRESH_MS, StorageLimitCardComponent, fmtBeside, fmtDiskSize, fmtRoundSize,
+} from './storage-limit-card';
 
 const GB = 1024 ** 3;
 const MB = 1024 ** 2;
@@ -62,8 +64,13 @@ describe('Settings → Retention: the storage limit card', () => {
   const width = (selector: string) => (el().querySelector<HTMLElement>(selector)?.style.width ?? '');
   const input = (id: string) => el().querySelector<HTMLInputElement>('#' + id)!;
 
+  /** The card's clock for the window's first moment, moved by hand. */
+  let clock = 0;
+
   async function mount(answer: StorageLimitStatus | 'fails' = status()): Promise<void> {
     fixture = TestBed.createComponent(StorageLimitCardComponent);
+    clock = 7_000;
+    fixture.componentInstance.clock = () => clock;
     await fixture.whenStable();
     const req = http.expectOne('/api/storage-limit');
     expect(req.request.method).toBe('GET');
@@ -84,12 +91,16 @@ describe('Settings → Retention: the storage limit card', () => {
     await fixture.whenStable();
   }
 
-  /** Answers what Save asks of a limit that is on — what it would remove — and gives the request back. */
-  async function answerPlan(answer: StorageLimitPlan = nothingMore) {
+  /**
+   * Answers what Save asks of a limit that is on — what it would remove — and gives the request
+   * back. A window the answer brings up has been up for its first moment (`settled`) unless told not.
+   */
+  async function answerPlan(answer: StorageLimitPlan = nothingMore, settled = true) {
     const asked = http.expectOne('/api/storage-limit/plan');
     expect(asked.request.method).toBe('POST');
     asked.flush(answer);
     await fixture.whenStable();
+    if (settled) clock += STORAGE_LIMIT_CONFIRM_SETTLE_MS;
     return asked;
   }
 
@@ -628,6 +639,82 @@ describe('Settings → Retention: the storage limit card', () => {
       expect(el().querySelector<HTMLButtonElement>(SAVE)!.disabled).toBe(false);
       expect(el().querySelector('.save-error')).toBeNull();
     }
+  });
+
+  it('takes no press in its first moment: the second click of a double-click on Save lands in it', async () => {
+    await mount();
+    await type('sl-max', '100');
+    await click(SAVE);
+    await answerPlan(plan(), false);
+    expect(STORAGE_LIMIT_CONFIRM_SETTLE_MS).toBe(500);
+
+    // On the red button, on Cancel, on the cross: nothing is saved and the window stays.
+    clock += STORAGE_LIMIT_CONFIRM_SETTLE_MS - 1;
+    for (const pressed of ['.confirm-actions .btn.danger', '.confirm-actions .btn', '.modal__header .btn-icon']) {
+      await click(pressed);
+      expect(dialog()).not.toBeNull();
+      http.expectNone(r => r.method === 'PUT');
+    }
+
+    // A moment later the same presses are taken.
+    clock += 1;
+    await click('.confirm-actions .btn');
+    expect(dialog()).toBeNull();
+
+    await click(SAVE);
+    await answerPlan(plan(), false);
+    clock += STORAGE_LIMIT_CONFIRM_SETTLE_MS;
+    await click('.confirm-actions .btn.danger');
+    http.expectOne(r => r.method === 'PUT').flush(status({ maxLogBytes: 100 * GB }));
+    await fixture.whenStable();
+    expect(dialog()).toBeNull();
+  });
+
+  it('asks one question at a time: a press while the server is asked or the window is up asks nothing', async () => {
+    await mount();
+    await type('sl-max', '100');
+    await click(SAVE);
+
+    fixture.componentInstance.save();            // the button is disabled; a press that got past it
+    await answerPlan(plan());                    // one request, and it is answered
+    expect(dialog()).not.toBeNull();
+
+    fixture.componentInstance.save();
+    await fixture.whenStable();
+    http.expectNone('/api/storage-limit/plan');
+    expect(dialog()).not.toBeNull();
+    await click('.confirm-actions .btn');
+  });
+
+  it('saves nothing on an answer that comes after the card has gone', async () => {
+    await mount();
+    await type('sl-max', '100');
+    await click(SAVE);
+    const asked = http.expectOne('/api/storage-limit/plan');
+
+    fixture.destroy();
+
+    expect(asked.cancelled).toBe(true);
+    http.expectNone(r => r.method === 'PUT');
+  });
+
+  it('writes a whole size without a decimal, in the text and in both lines of what is left', async () => {
+    await mount();
+    await type('sl-max', '100');
+    await click(SAVE);
+    await answerPlan(plan({ files: 12, bytes: 40 * GB, unkept: { size: true, leftLogBytes: 2 * GB, freeBytes: 455 * GB } }));
+
+    expect(text('.confirm-text')).toContain(': 12 files, 40\u00A0GB, with events up to');
+    expect(text('.confirm-text.still')).toBe(
+      'The limit will still not be kept: 2\u00A0GB of log files are left, and they are never removed for it.');
+    await click('.confirm-actions .btn');
+
+    await type('sl-free', '470');
+    await click(SAVE);
+    await answerPlan(plan({ unkept: { size: false, leftLogBytes: 2 * GB, freeBytes: 455 * GB } }));
+    expect(text('.confirm-text.still')).toBe(
+      'The free space will still not be kept: the disk will have 455\u00A0GB free, less than the 470\u00A0GB to keep.');
+    await click('.confirm-actions .btn');
   });
 
   it('gives one file its singular, and a count in thousands its spaces', async () => {
