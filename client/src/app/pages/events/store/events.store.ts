@@ -1158,7 +1158,8 @@ export const EventsStore = signalStore(
         to: top ?? getToDate(),
         count: size,
         dir: 'backward',
-        levels: levelsParam(store.activeLevels()),
+        // The applied filter's levels, as in the tail: `activeLevels` reads the draft.
+        levels: levelsParam(parseLevelsFromFilter(store.filter())),
       }).subscribe({
         next: ev => {
           acc.push(ev);
@@ -1260,7 +1261,8 @@ export const EventsStore = signalStore(
         dir: 'backward',
         afterId: last.id,
         afterTs: afterTsTicks,
-        levels: levelsParam(store.activeLevels()),
+        // The applied filter's levels, as in the tail: `activeLevels` reads the draft.
+        levels: levelsParam(parseLevelsFromFilter(store.filter())),
       }).subscribe({
         next: ev => acc.push(ev),
         complete: () => {
@@ -1333,7 +1335,8 @@ export const EventsStore = signalStore(
         dir: 'forward',
         afterId: first.id,
         afterTs: isoToDotNetUtcTicksString(first['@t']),
-        levels: levelsParam(store.activeLevels()),
+        // The applied filter's levels, as in the tail: `activeLevels` reads the draft.
+        levels: levelsParam(parseLevelsFromFilter(store.filter())),
       }).subscribe({
         next: ev => acc.push(ev),
         complete: () => land(),
