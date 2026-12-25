@@ -9,35 +9,28 @@ using Ameto.Storage;
 namespace Ameto.Query.Tests;
 
 /// <summary>
-/// A client may send a property whose NAME is one of the inverted buckets the segment index
-/// files for itself from the event header — <c>@l</c>, <c>@service</c>, <c>@tr</c>, <c>@sp</c>,
+/// A client may send a property whose NAME is one of the buckets the segment index files for
+/// itself from the event header — <c>@l</c>, <c>@service</c>, <c>@tr</c>, <c>@sp</c>,
 /// <c>@x.type</c>, <c>@x.inner.type</c> and <c>@x.exists</c>, the marker "this row carries an
 /// exception". Its values then share that bucket, and a string that spells a value the header
 /// files there shares the header's own TERM.
 ///
-/// <para>In the marker's bucket that used to cost the query rows. The builder adds a value to
-/// the group's bloom filter only when the inverted index reports it as new, and the marker's
-/// posting had already made <c>"true"</c> an existing value of that bucket — while what the
-/// marker gives the bloom is the bucket's name, never the value. So the client's <c>"true"</c>
-/// was never added, and the bloom gate dropped the group for a filter on it:
-/// <c>['@x.exists'][0] = 'true'</c> returned the row while it was hot and nothing once the tier
-/// was flushed. It took three things at once, which is how it hid: the property as an ARRAY
-/// (no equality reaches a scalar of that name — the bare spelling is the built-in), an
-/// exception indexed before it (a row written before any exception made the value new, and it
-/// was added), and no other <c>true</c> in the group (a boolean under any property gives the
-/// bloom the same text).</para>
+/// <para>That meeting has cost a query rows before. An index that kept the marker apart from
+/// the values of its bucket returned <c>['@x.exists'][0] = 'true'</c> while the row was hot and
+/// nothing once the tier was flushed — and it took three things at once, which is how it hid:
+/// the property as an ARRAY (no equality reaches a scalar of that name — the bare spelling is
+/// the built-in), an exception indexed before it, and no other <c>true</c> in the group.</para>
 ///
-/// <para>The other six buckets are asked the same question here and always answered it: their
-/// header fields give the bloom the very text they file, so a client's string finds it there
-/// whichever came first. They are pinned beside the marker, and the list of them is checked
-/// against what a header really files (<see cref="TheBucketsTriedAreEveryBucketAHeaderFiles_EachWithTheValueFiledThere"/>),
-/// so that the next field filed marker-fashion — a posting whose bloom term is not its value —
-/// has to take its turn here and fails a test instead of a query.</para>
+/// <para>A page files the header's value and the client's as one term of one bucket, so there
+/// is nothing to keep apart; what is pinned here is that it stays so — for the marker and for
+/// the other six buckets, in every order of filing — and that the list of them is what a
+/// header really files (<see cref="TheBucketsTriedAreEveryBucketAHeaderFiles_EachWithTheValueFiledThere"/>),
+/// so that the next field filed from a header has to take its turn here and fails a test
+/// instead of a query.</para>
 ///
 /// <para>Each test asks the hot tier, flushes (or merges), and asks again — through the real
-/// <see cref="StorageEngine"/> and <see cref="QueryExecutor"/>, without the index cache and
-/// through it. The invariant is the usual one: the index may cost a query its acceleration,
-/// never its rows.</para>
+/// <see cref="StorageEngine"/> and <see cref="QueryExecutor"/>. The invariant is the usual one:
+/// the index may cost a query its acceleration, never its rows.</para>
 /// </summary>
 public sealed class ClientPropertyInAHeaderBucketTests : IAsyncLifetime
 {
@@ -96,15 +89,17 @@ public sealed class ClientPropertyInAHeaderBucketTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// What the theory stands on, read off the builder instead of trusted: the buckets tried are
+    /// What the theory stands on, read off the section instead of trusted: the buckets tried are
     /// EVERY bucket a header files a value in, and the value tried in each is the one this
     /// fixture's <c>header</c> row files there — so the client's string really does meet the
     /// header's term, and a case that passes is not passing for want of a meeting.
     ///
     /// <para>It is also what keeps the list from going stale. A field the builder starts to file
-    /// from the header turns up in this section, and has to be given its row in
-    /// <see cref="HeaderBuckets"/> — and so its turn in the theory — before this passes. A bucket
-    /// with no value in it is left out: it holds no term a client's value could share.</para>
+    /// from the header is one more bucket this section knows, and has to be given its row in
+    /// <see cref="HeaderBuckets"/> — and so its turn in the theory — before the count here
+    /// holds. Two buckets the section knows are not in the list: the row's own property, and
+    /// the template's, which has no name a client could give a property (the meeting of a
+    /// template with a property called <c>@mt</c> is <c>UnfiledValueHintTests</c>' matter).</para>
     /// </summary>
     [Fact]
     public async Task TheBucketsTriedAreEveryBucketAHeaderFiles_EachWithTheValueFiledThere()
@@ -114,26 +109,30 @@ public sealed class ClientPropertyInAHeaderBucketTests : IAsyncLifetime
         await store.Engine.FlushHotTierAsync();
 
         var segment = Assert.Single(store.Engine.ListSegments());
-        using var reader   = SegmentReader.Open(segment.FilePath);
-        using var inverted = reader.RentInvertedIndexBytes(0);
-        using var trigram  = reader.RentTrigramIndexBytes(0);
-        using var bloom    = reader.RentBloomFilterBytes(0);
+        using var reader  = SegmentReader.Open(segment.FilePath);
+        using var section = reader.RentInvertedIndexBytes(0);
+        int pages = reader.Groups[0].BlockCount;
+        Assert.Equal(1, pages);
+        Assert.True(PageIndexSection.TryOpen(section.Span, pages, out var index));
 
-        // Every property of the group's inverted section that holds a value, but the row's own.
-        string[] filed =
-        [
-            .. SegmentInvertedIndex.ReadCatalog(inverted.Span).Properties.Values
-                .Where(static p => p.Name != "Row" && p.Runs.Sum(static run => run.ValueCount) > 0)
-                .Select(static p => p.Name)
-                .Order(StringComparer.Ordinal),
-        ];
-        string[] tried = [.. HeaderBuckets.Select(static b => b.Bucket).Order(StringComparer.Ordinal)];
-        Assert.True(tried.AsSpan().SequenceEqual(filed),
-            $"the header files [{string.Join(", ", filed)}]; the theory tries [{string.Join(", ", tried)}]");
+        foreach (var (bucket, _) in HeaderBuckets)
+            Assert.True(index.Knows(PageIndexFormat.Bucket(System.Text.Encoding.UTF8.GetBytes(bucket))),
+                $"the section knows no bucket {bucket}");
+        Assert.True(index.Buckets == HeaderBuckets.Length + 2,
+            $"the section knows {index.Buckets} buckets; the theory tries {HeaderBuckets.Length}, beside the template's and the row's own");
 
-        using var index = SegmentIndexReader.Load(inverted.Span, trigram.Span, bloom.Span);
         foreach (var (bucket, value) in HeaderBuckets)
-            Assert.True(index.Lookup(bucket, value) is [0u], $"the header row does not file ({bucket}, {value})");
+        {
+            Assert.True(PageSectionProbe.PagesHolding(section.Span, pages, bucket, value) is [0],
+                $"the header row does not file ({bucket}, {value})");
+
+            // …and the bucket holds that value, not anything asked of it: a filter errs towards
+            // reading, so most of twenty other values are ruled out, not each of them.
+            int ruledOut = 0;
+            for (int i = 0; i < 20; i++)
+                if (PageSectionProbe.PagesHolding(section.Span, pages, bucket, $"{value}-{i}").Length == 0) ruledOut++;
+            Assert.True(ruledOut >= 15, $"{bucket}: only {ruledOut} of 20 values the header does not file were ruled out");
+        }
     }
 
     // ── The marker's bucket, the other ways in ────────────────────────────────
@@ -142,11 +141,11 @@ public sealed class ClientPropertyInAHeaderBucketTests : IAsyncLifetime
     /// The built-in keeps answering from the header beside such a property, in both tiers: it
     /// shadows a property of its name, array or not.
     ///
-    /// <para>Whether these predicates are scanned or answered from the marker's posting list,
-    /// the answer has to be this one. The list names the client's row as well — the two share
-    /// the term — so wherever it is read it is a superset the scan has to trim. The client's
-    /// own filter reads it from the other side in the theory above, and must not return the
-    /// <c>header</c> row; these read it only where the index answers for the built-in.</para>
+    /// <para>Whether these predicates are scanned or answered from the marker's term, the
+    /// answer has to be this one. The term is the client's row's as well — the two share it —
+    /// so a page it keeps is a superset the scan has to trim. The client's own filter reads it
+    /// from the other side in the theory above, and must not return the <c>header</c> row;
+    /// these read it only where the index answers for the built-in.</para>
     /// </summary>
     [Fact]
     public async Task TheBuiltInFieldStillAnswersFromTheHeader_BesideAClientPropertyOfItsName()
@@ -209,8 +208,8 @@ public sealed class ClientPropertyInAHeaderBucketTests : IAsyncLifetime
     /// <c>ExceptionExistsFieldTests</c>).
     ///
     /// <para>The marker's value is asked for as a bool literal as well. A stored string compares
-    /// with the literal's text, so the hot tier matches it — and the bloom gate then probes the
-    /// text a stored bool would have left, <c>True</c>, which folds to the same term.</para>
+    /// with the literal's text, so the hot tier matches it — and the index is then asked for
+    /// the term a stored bool would have left, beside the string's own.</para>
     /// </summary>
     private static string[] AskForTheClientValue(string bucket, string value, string row)
     {
@@ -233,22 +232,12 @@ public sealed class ClientPropertyInAHeaderBucketTests : IAsyncLifetime
             await AssertRowsAsync(store.Query, filter, expected, "hot tier");
     }
 
-    /// <summary>
-    /// Asks every filter of the flushed store: uncached, then twice through the index cache,
-    /// whose second answer comes from each group's memo.
-    /// </summary>
+    /// <summary>Asks every filter of the flushed store.</summary>
     private static async Task AssertFlushedAsync(
         TestStore store, string[] filters, string[] expected, int rows, string state = "flushed")
     {
-        using var cache = new SegmentIndexCache(16L * 1024 * 1024);
-        var cached = new QueryExecutor(store.Engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance, cache);
-
         foreach (string filter in filters)
-        {
             await AssertRowsAsync(store.Query, filter, expected, state);
-            await AssertRowsAsync(cached, filter, expected, state + ", through the index cache");
-            await AssertRowsAsync(cached, filter, expected, state + ", from the cache's memo");
-        }
 
         // And the store is all there for a query that asks the index nothing.
         Assert.Equal(rows, (await RowsAsync(store.Query, null)).Length);
@@ -262,7 +251,7 @@ public sealed class ClientPropertyInAHeaderBucketTests : IAsyncLifetime
     }
 
     /// <summary>The premise of every test here: all the rows share ONE index group, so the
-    /// header's posting and the client's value really did meet in one bucket.</summary>
+    /// header's value and the client's really did meet in one bucket.</summary>
     private static void AssertOneGroupOf(StorageEngine engine, int rows)
     {
         var segment = Assert.Single(engine.ListSegments());
@@ -296,7 +285,7 @@ public sealed class ClientPropertyInAHeaderBucketTests : IAsyncLifetime
     private static readonly byte[] BoomBytes = Boom.ToBytes();
 
     /// <summary>
-    /// Every bucket <c>SegmentIndexBuilder</c> files from the header, with the value the
+    /// Every bucket the index builder files from the header, with the value the
     /// <c>header</c> row of this fixture puts in it (see <see cref="Write"/>).
     /// </summary>
     private static readonly (string Bucket, string Value)[] HeaderBuckets =
@@ -310,7 +299,7 @@ public sealed class ClientPropertyInAHeaderBucketTests : IAsyncLifetime
         (ClefFields.ExceptionExists,    "true"),
     ];
 
-    /// <summary>An engine wired to the production index builder, and an executor with no index cache.</summary>
+    /// <summary>An engine wired to the production index builder, and an executor over it.</summary>
     private TestStore Store(string name)
     {
         string dir = Path.Combine(_dir, name);
@@ -321,8 +310,8 @@ public sealed class ClientPropertyInAHeaderBucketTests : IAsyncLifetime
             new RetentionStore(options, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
         _engines.Add(engine);
-        engine.IndexSinkFactory = static (events, terms) => new SegmentIndexBuilder(events, 5, terms);
-        return new TestStore(engine, new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance));
+        engine.IndexSinkFactory = static () => new PageIndexBuilder();
+        return new TestStore(engine, new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance));
     }
 
     /// <summary>

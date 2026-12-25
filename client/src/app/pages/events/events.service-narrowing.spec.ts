@@ -40,6 +40,7 @@ describe('Events — the service filter never hides rows the server returned', (
       // Reached on paths this spec does not travel; none is under test.
       streamLive: () => NEVER,
       aggregate: () => NEVER,
+  streamEventCounts: () => NEVER,
       getServiceNames: () => of([]),
       recordSearch: () => of(undefined as void),
     };

@@ -36,7 +36,7 @@
   samples and result.json stay in the round folder.
 
 .EXAMPLE
-  ./ab-round.ps1 -ServerDir C:\tmp\treeB\src\Ameto.Server\bin\Release\net10.0 -Label B `
+  ./ab-round.ps1 -ServerDir C:\tmp\treeB\src\Ameto.Server\bin\Release\net11.0 -Label B `
                  -Signal traces -OutRoot C:\tmp\rounds -Rate 50 -Duration 120s
 #>
 [CmdletBinding()]

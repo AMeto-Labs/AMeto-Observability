@@ -1,0 +1,129 @@
+<app-section title="Storage limit">
+  @if (loadFailed()) {
+    <span class="sublabel err" role="alert">The storage limit could not be loaded.</span>
+  } @else if (!status()) {
+    <span class="sublabel">Loading…</span>
+  } @else {
+    <div class="sw-row">
+      <button
+        type="button"
+        class="sl-sw"
+        role="switch"
+        aria-label="Limit the disk space of logs"
+        [attr.aria-checked]="enabled()"
+        [disabled]="!canEdit()"
+        (click)="enabled.set(!enabled())"
+      ></button>
+      <span class="sw-label">Limit the disk space of logs</span>
+    </div>
+
+    <div class="sizes">
+      <label for="sl-max">Keep log files under</label>
+      <input
+        id="sl-max"
+        class="size-input"
+        type="number"
+        min="0"
+        step="any"
+        inputmode="decimal"
+        [disabled]="!canEdit()"
+        [ngModel]="maxGb()"
+        (ngModelChange)="maxGb.set(size($event))"
+      />
+      <span class="unit">GB</span>
+      <label for="sl-free">Keep free on the disk at least</label>
+      <input
+        id="sl-free"
+        class="size-input"
+        type="number"
+        min="0"
+        step="any"
+        inputmode="decimal"
+        [disabled]="!canEdit()"
+        [ngModel]="minFreeGb()"
+        (ngModelChange)="minFreeGb.set(size($event))"
+      />
+      <span class="unit">GB</span>
+    </div>
+
+    @if (unkeptBanner(); as text) {
+      <div class="banner err" role="alert">
+        <lucide-icon name="triangle-alert" [size]="13" />
+        <span>{{ text }}</span>
+      </div>
+    } @else if (reachedBanner(); as text) {
+      <div class="banner" role="status">
+        <lucide-icon name="info" [size]="13" />
+        <span>{{ text }}</span>
+      </div>
+    }
+
+    <div class="meters">
+      @if (logsMeter(); as m) {
+        <div class="meter">
+          <div class="meter-head"><b>Logs</b><span class="nowrap">{{ m.text }}</span></div>
+          <div class="track" role="img" [attr.aria-label]="'Logs: ' + m.text">
+            <i class="fill" [class.whole]="m.over === 0" [style.width.%]="m.fill"></i>
+            @if (m.over > 0) {
+              <i class="over" [style.width.%]="m.over"></i>
+            }
+            <span class="mark" [style.left.%]="m.mark"></span>
+          </div>
+        </div>
+      }
+      @if (diskTitle(); as title) {
+        <div class="meter">
+          <div class="meter-head"><b>{{ title }}</b></div>
+          <div class="track stacked" aria-hidden="true">
+            @for (p of diskParts(); track p.name) {
+              <i [class]="p.cls" [style.width.%]="p.width"></i>
+            }
+          </div>
+          <div class="legend">
+            @for (p of diskParts(); track p.name) {
+              <span><i [class]="p.cls"></i>{{ p.name }} <b>{{ p.size }}</b></span>
+            }
+          </div>
+        </div>
+      }
+    </div>
+
+    <span class="sublabel">
+      When logs pass the limit, the oldest events are removed first, whatever their level or service, until they fit.
+      The same is done when the disk has less free space than set, and events newer than a day are never removed for either.
+      Checked every hour and whenever the disk runs low.
+    </span>
+    <span class="hint">Last removal for the limit: {{ lastRemoval() }}</span>
+
+    @if (canEdit()) {
+      <div class="card-footer">
+        @if (saveError(); as err) {
+          <span class="save-error" role="alert">{{ err }}</span>
+        } @else {
+          <span></span>
+        }
+        <button type="button" class="btn primary" [disabled]="saving()" (click)="save()">
+          <lucide-icon [name]="saving() ? 'loader-circle' : 'save'" [size]="13" />
+          {{ saving() ? 'Saving…' : 'Save' }}
+        </button>
+      </div>
+    }
+  }
+</app-section>
+
+<!-- ── A save that removes log files asks first ───────────────────────────────── -->
+<app-modal [open]="!!confirming()" [title]="confirmTitle()" [dismissable]="!saving()" (close)="cancelConfirm()">
+  <p class="confirm-text">{{ confirmText() }}</p>
+  @if (confirmStill(); as still) {
+    <p class="confirm-text still">{{ still }}</p>
+  }
+  <div class="confirm-actions">
+    <button type="button" class="btn" [disabled]="saving()" (click)="cancelConfirm()">Cancel</button>
+    <button type="button" class="btn danger filled" [disabled]="saving()" (click)="confirmSave()">
+      @if (saving()) {
+        <lucide-icon name="loader-circle" [size]="13" />
+      }
+      {{ saving() ? 'Saving…' : 'Save and remove' }}
+    </button>
+  </div>
+</app-modal>

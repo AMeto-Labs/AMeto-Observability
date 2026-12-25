@@ -33,7 +33,7 @@ public sealed class LogVolumeUnreadableSegmentTests : IDisposable
             Options.Create(opts),
             new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
             _log);
-        _engine.IndexSinkFactory = static (c, t) => new SegmentIndexBuilder(c, 5, t);
+        _engine.IndexSinkFactory = static () => new PageIndexBuilder();
 
         // One level, so the flush writes exactly one cold segment; then a hot tier on top that
         // the tear cannot touch.

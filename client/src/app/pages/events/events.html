@@ -6,6 +6,11 @@
   @if (!viewport.phone()) {
     <app-events-filter-bar />
   }
+  <!-- A look-around's banner: which event, whose neighbours, and the way back. Nothing outside one. -->
+  <app-events-around-banner (back)="backToResults()" />
+  <!-- The count over time: one line until opened, a strip of bars then; on a phone a row of
+       bars under the chips (design canvas, page "logs-next"). -->
+  <app-events-volume-strip />
 
   <!-- ── Main body ────────────────────────────────────────────────────── -->
   <div class="events-body">
@@ -41,11 +46,11 @@
       <!-- Column headers — for the EVENT list. An aggregation's columns are whatever its
            query asked for, so it brings its own header; the phone's two-line rows have no
            columns to head. -->
-      @if (!store.aggregation() && !viewport.phone()) {
+      @if (!store.aggregation() && !viewport.phone() && store.view() !== 'groups') {
       <div class="events-header">
         <span class="ev-h-stripe"></span>
         <span class="ev-h-col ev-h-ts">TIME <lucide-icon name="arrow-up" [size]="10" /></span>
-        <span class="ev-h-col ev-h-lvl">LEVEL</span>
+        <span class="ev-h-col ev-h-lvl" [class.ev-h-lvl--marked]="store.around()?.matches">LEVEL</span>
         <span class="ev-h-col ev-h-svc">SERVICE</span>
         <span class="ev-h-col ev-h-msg">
           MESSAGE
@@ -56,7 +61,7 @@
       </div>
       }
 
-      @if (store.loading()) {
+      @if (store.loading() || store.groupsState() === 'loading') {
         <div class="loading-bar"></div>
       }
       @if (store.error()) {
@@ -85,6 +90,17 @@
             </button>
           </div>
         }
+      } @else if (store.view() === 'groups') {
+        <!-- The message templates of the same filter and range, counted: a table of its own, with
+             its own header and footer (design canvas, "LogsNext-groups"). -->
+        @if (store.groupsState() === 'failed') {
+          <div class="error-banner">
+            <lucide-icon name="circle-alert" [size]="14" />
+            {{ store.groupsError() }}
+            <button class="err-retry" (click)="store.retryGroups()">Retry</button>
+          </div>
+        }
+        <app-events-groups />
       } @else {
 
       <!-- Held arrivals. While the reader is scrolled away the tail stops writing entirely, so
@@ -103,6 +119,30 @@
            the page. `#evRowEl` + `data-index` are what the component hands to
            virtualizer.measureElement; in fixed mode nothing reads them. On a phone the list also
            holds day separators (events.ts, withDaySeparators) in place of the date column. -->
+      <!-- The list was moved to a bar of the chart: there are rows above its first one. Pinned
+           over the list, not in it — the virtual rows are placed from the scroller's own top. -->
+      @if (store.hasNewer() && !store.live()) {
+        <button type="button" class="ev-load-row" [disabled]="store.loadingNewer()" (click)="store.loadNewer()">
+          @if (store.loadingNewer()) {
+            <span class="load-more-spin"></span>Loading newer events…
+          } @else {
+            <lucide-icon name="arrow-up" [size]="12" />Load {{ store.pageSize() }} newer
+          }
+        </button>
+      }
+
+      @let around = store.around();
+      <!-- A look-around pages by these two rows, not by the scroll: the rows after its event… -->
+      @if (around && (around.hasLater || around.loadingLater)) {
+        <button type="button" class="ev-load-row" [disabled]="around.loadingLater" (click)="store.loadAroundSide(true)">
+          @if (around.loadingLater) {
+            <span class="load-more-spin"></span>Loading later events…
+          } @else {
+            <lucide-icon name="arrow-up" [size]="12" />Load {{ aroundPage }} later
+          }
+        </button>
+      }
+
       <div #eventsScroll class="events-list" (scroll)="onEventsScroll($event)">
         @if (stickyDay(); as day) {
           <div class="ev-day ev-day--sticky" aria-hidden="true">
@@ -128,6 +168,8 @@
                   [dateless]="viewport.tablet()"
                   [touch]="touch()"
                   [isNew]="store.newEventIds().has(ev.id)"
+                  [mark]="around?.matches?.has(ev.id) ?? null"
+                  [anchor]="ev.id === around?.anchor?.id"
                   (selectRequested)="store.toggleEvent(ev.id)"
                   (filterSelected)="store.applyFilter($event)"
                   (messageActionsRequested)="openMessageSheet(ev)"
@@ -138,6 +180,16 @@
         </div>
         @if (store.loadingMore()) {
           <div class="load-more"><span class="load-more-spin"></span><span class="load-more-text">Loading older events…</span></div>
+        }
+        <!-- …and the rows before it, under the last of them. -->
+        @if (around && (around.hasEarlier || around.loadingEarlier)) {
+          <button type="button" class="ev-load-row ev-load-row--end" [disabled]="around.loadingEarlier" (click)="store.loadAroundSide(false)">
+            @if (around.loadingEarlier) {
+              <span class="load-more-spin"></span>Loading earlier events…
+            } @else {
+              <lucide-icon name="arrow-down" [size]="12" />Load {{ aroundPage }} earlier
+            }
+          </button>
         }
         @if (!store.loading() && !store.error() && store.displayedEvents().length === 0) {
           <!-- Three different nothings. `displayedEvents` is `events` narrowed client-side by
@@ -165,14 +217,20 @@
         <!-- During a tail the old line read "Showing 200 of 200 events" for ever — both halves
              are the same capped array — so the one number on screen was a constant, and a user
              on a busy stand had no way to know they were seeing a fraction of the stream. -->
-        @if (store.live()) {
+        @if (store.aroundSides(); as sides) {
+          <!-- A look-around counts its two sides, and says whose events they are. -->
+          <span class="ev-footer-count">{{ sides.after }} after · {{ sides.before }} before · {{ store.aroundService() ?? 'all services' }}</span>
+          @if (around?.matches && !viewport.phone()) {
+            <span class="ev-footer-legend"><i class="ev-footer-dot"></i>matches your filter</span>
+          }
+        } @else if (store.live()) {
           <span class="ev-footer-count"
             >Live · {{ store.liveRate() }}/s · {{ fmtCount(store.liveReceived()) }} received ·
             buffer {{ store.displayedEvents().length }}/{{ store.liveBufferSize() }}@if (store.liveDropped() > 0) {<span
               class="ev-footer-dropped"> · {{ fmtCount(store.liveDropped()) }} dropped</span>}</span
           >
         } @else {
-          <span class="ev-footer-count">Showing {{ store.displayedEvents().length }} of {{ fmtCount(store.totalCount()) }} events</span>
+          <span class="ev-footer-count">Showing {{ store.displayedEvents().length }} of {{ store.countIsFloor() ? '≥ ' : '' }}{{ fmtFull(store.totalCount()) }} events</span>
         }
         <div class="ev-footer-nav">
           <button class="ev-footer-btn" aria-label="Older logs" (click)="scrollToOlderLogs()">
@@ -205,6 +263,9 @@
           [currentFilter]="store.filter()"
           [phone]="viewport.phone()"
           [touch]="touch()"
+          [surrounding]="true"
+          [topValuesRange]="store.queryRange"
+          (surroundingRequested)="lookAround(ev)"
           (closed)="store.selectEvent(null)"
           (filterSelected)="store.applyFilter($event)"
           (seekRequested)="store.seek($event.from, $event.to)"
@@ -220,6 +281,8 @@
           <app-signals-panel
             [currentFilter]="store.filter()"
             (filterSelected)="store.applyFilter($event); store.toggleSignalsPanel()"
+            (messageSelected)="store.showEvents($event); store.toggleSignalsPanel()"
+            (newMessagesRequested)="store.showNewMessages(); store.toggleSignalsPanel()"
             (closed)="store.toggleSignalsPanel()"
           />
         </app-bottom-sheet>
@@ -230,6 +293,8 @@
         <app-signals-panel
           [currentFilter]="store.filter()"
           (filterSelected)="store.applyFilter($event)"
+          (messageSelected)="store.showEvents($event)"
+          (newMessagesRequested)="store.showNewMessages()"
           (closed)="store.toggleSignalsPanel()"
         />
       }

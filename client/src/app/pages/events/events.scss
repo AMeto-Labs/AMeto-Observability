@@ -60,6 +60,8 @@
 /* The widths mirror event-list-row.scss (.ev-ts / .ev-level / .ev-svc): header and rows move together. */
 .ev-h-ts  { width: 154px; flex-shrink: 0; padding-right: 6px; }
 .ev-h-lvl { width: 42px;  flex-shrink: 0; padding-right: 6px; }
+/* A look-around's rows carry a dot after the level badge (event-list-row: .ev-marked). */
+.ev-h-lvl--marked { width: 54px; }
 /* --svc-col is set on .events-list-wrap from the longest service name (EventsComponent.svcColWidth). */
 .ev-h-svc { width: var(--svc-col, 140px); flex-shrink: 0; padding-right: 10px; }
 .ev-h-msg { flex: 1; min-width: 0; }
@@ -121,6 +123,8 @@
                         bar; the buttons below inherit it */
 }
 .ev-footer-count { color: var(--txt-dim); white-space: nowrap; }
+.ev-footer-legend { display: inline-flex; align-items: center; gap: 5px; margin-left: 12px; color: var(--txt-dim); white-space: nowrap; }
+.ev-footer-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); }
 .ev-footer-nav {
   display: flex;
   align-items: center;
@@ -225,6 +229,30 @@
   color: var(--txt-dim);
 }
 .empty-state p { font-size: var(--fs-md); }
+
+/* A row that loads more: pinned over the list — newer rows after a jump to a bar of the chart,
+   later ones in a look-around — or, for a look-around's earlier ones, under its last row. */
+.ev-load-row {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-bottom: 1px solid var(--border-sub);
+  background: var(--surface);
+  color: var(--txt-muted);
+  font: inherit;
+  font-size: var(--fs-xs);
+
+  &:hover:not(:disabled) { background: var(--surface-hover); color: var(--txt); }
+  &:disabled { color: var(--txt-dim); cursor: default; }
+  &:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .load-more-spin { width: 12px; height: 12px; }
+}
 
 .load-more {
   display: flex;

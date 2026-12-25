@@ -103,7 +103,7 @@ public sealed class TraceIdFilterDispatchTests
             NullLogger<StorageEngine>.Instance);
         try
         {
-            var query     = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+            var query     = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
             long baseTicks = new DateTimeOffset(2026, 9, 15, 0, 0, 0, TimeSpan.Zero).UtcTicks;
             int  tmplIdx   = engine.TemplatePool.Intern("step {n} of the checkout");
             int  svcIdx    = engine.TemplatePool.Intern("Svc.Checkout");

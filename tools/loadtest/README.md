@@ -44,7 +44,7 @@ overlapped another process's CPU or a host near its RAM limit; `ab-summary.ps1` 
 the tables. Method, results and caveats: [docs/perf/TRACES-METRICS-RESULTS.md](../../docs/perf/TRACES-METRICS-RESULTS.md).
 
 ```powershell
-tools/loadtest/ab-compare.ps1 -A <buildA>\bin\Release\net10.0 -B <buildB>\bin\Release\net10.0 `
+tools/loadtest/ab-compare.ps1 -A <buildA>\bin\Release\net11.0 -B <buildB>\bin\Release\net11.0 `
     -OutRoot C:\tmp\rounds -Signal traces -Rate 50 -Pairs 3
 tools/loadtest/ab-summary.ps1 -OutRoot C:\tmp\rounds
 ```

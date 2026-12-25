@@ -456,7 +456,7 @@ public static class OtlpEndpointMapper
     ///
     /// <para><see cref="LoggerMessage.Define{T}"/> hands back a strongly typed delegate that
     /// asks <c>IsEnabled</c> first and formats nothing when the answer is no: 0 bytes, one
-    /// virtual call. The same shape <c>SegmentIndexBuilder</c> already uses.</para>
+    /// virtual call. The same shape <c>PageIndexBuilder</c> already uses.</para>
     /// </summary>
     private static readonly Action<ILogger, int, Exception?> _tracesDecoded =
         LoggerMessage.Define<int>(

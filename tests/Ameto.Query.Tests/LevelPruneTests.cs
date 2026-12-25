@@ -9,11 +9,11 @@ using Ameto.Storage;
 namespace Ameto.Query.Tests;
 
 /// <summary>
-/// The <c>levels</c> parameter prunes cold groups through the inverted index (union of
-/// the allowed levels' posting lists) and the bloom filter. The invariant these tests
-/// pin: pruning may only ever SKIP work — the result set must be byte-identical to the
-/// pre-pruning full scan, for indexed segments, for index-less segments (WAL-recovery
-/// style, where the index answers "no information"), and across both tiers.
+/// The <c>levels</c> parameter prunes cold groups through the index: a page is read when it
+/// holds a row of any of the allowed levels. The invariant these tests pin: pruning may only
+/// ever SKIP work — the result set must be byte-identical to the pre-pruning full scan, for
+/// indexed segments, for index-less segments (WAL-recovery style, where there is no section
+/// to ask), and across both tiers.
 /// </summary>
 public sealed class LevelPruneTests : IDisposable
 {
@@ -48,10 +48,9 @@ public sealed class LevelPruneTests : IDisposable
             NullLogger<StorageEngine>.Instance);
         _engines.Add(engine);
         if (withIndex)
-            engine.IndexSinkFactory = static (estimatedEventCount, termsPerEvent) =>
-                new SegmentIndexBuilder(estimatedEventCount, 5, termsPerEvent);
+            engine.IndexSinkFactory = static () => new PageIndexBuilder();
 
-        var query = new QueryExecutor(engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        var query = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
         long baseTicks = new DateTimeOffset(2026, 8, 2, 0, 0, 0, TimeSpan.Zero).UtcTicks;
 
         var buf = new ArrayBufferWriter<byte>(128);

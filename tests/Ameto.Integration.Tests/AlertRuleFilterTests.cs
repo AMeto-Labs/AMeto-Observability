@@ -50,7 +50,7 @@ public sealed class AlertRuleFilterTests : IAsyncLifetime
             Options.Create(opts),
             new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
             NullLogger<StorageEngine>.Instance);
-        _engine.IndexSinkFactory = static (c, t) => new SegmentIndexBuilder(c, 5, t);
+        _engine.IndexSinkFactory = static () => new PageIndexBuilder();
         await _engine.CatalogLoaded.WaitAsync(TimeSpan.FromSeconds(60));
 
         long baseTicks = DateTimeOffset.UtcNow.AddMinutes(-10).UtcTicks;
@@ -67,7 +67,7 @@ public sealed class AlertRuleFilterTests : IAsyncLifetime
         }
         await _engine.FlushHotTierAsync();
 
-        _query = new Recording(new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance));
+        _query = new Recording(new QueryExecutor(_engine, NullLogger<QueryExecutor>.Instance));
         _store = new AlertRuleStore(alertDir, new NoopProtector(), NullLogger<AlertRuleStore>.Instance);
         _evaluator = new AlertEvaluator(
             _store,

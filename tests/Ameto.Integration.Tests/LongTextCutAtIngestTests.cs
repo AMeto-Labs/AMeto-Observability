@@ -17,8 +17,8 @@ namespace Ameto.Integration.Tests;
 /// as they ship) is STORED, with that text cut to the limit and a mark at its end
 /// (<see cref="EventTextCut"/>). Held here from the outside in: the request is answered as one
 /// whose events were all taken, the event is read back with its text cut and marked, and it is
-/// counted once in <c>ingestTruncated</c> — whether the endpoint cut its template, its exception,
-/// or both as it staged the event.
+/// counted once in <c>ingestTruncated</c> — whether the endpoint cut its template as it staged it,
+/// the engine's door cut its exception, or both.
 /// </summary>
 public sealed partial class LongTextCutAtIngestTests : IClassFixture<AmetoWebAppFactory>
 {
@@ -165,8 +165,8 @@ public sealed partial class LongTextCutAtIngestTests : IClassFixture<AmetoWebApp
     }
 
     /// <summary>
-    /// One event with both texts over their limits — both cut by the endpoint as it stages the
-    /// event — is one event in the count.
+    /// One event with both texts over their limits — its template cut by the endpoint, its exception
+    /// by the engine's door — is one event in the count.
     /// </summary>
     [Fact]
     public async Task An_event_with_both_texts_over_their_limits_is_counted_once()

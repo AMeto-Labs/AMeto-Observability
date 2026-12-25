@@ -463,6 +463,9 @@ public static class OtlpLogStreamParser
 
         if (sevNumber != 0) level = (byte)MapSeverityNumber(sevNumber);
 
+        // The record's own attributes: what a template beside the body may name (below).
+        int attrCount = recKeyCount;
+
         // Append @tr / @sp into the record buffer.
         var trSpan = trLen == 32 ? trBuf.AsSpan(0, trLen) : default;
         var spSpan = spLen == 16 ? spBuf.AsSpan(0, spLen) : default;
@@ -492,12 +495,26 @@ public static class OtlpLogStreamParser
             return sink.TryIngestOversized(tsTicks, level, template, mapBytes,
                                            trHi, trLo, spanId, svcLen > 0 ? svcBuf.AsSpan(0, svcLen) : default, svcIdx);
 
+        // The template a sender carried beside a rendered body (OtlpMessageTemplate): read where it
+        // was written, and its pair left out of the map. Asked only of a record that fits as it
+        // came, the attribute in its map — one that does not is refused above, as it always was.
+        ReadOnlySpan<byte> rec = recBuf.WrittenSpan;
+        int cutFrom = 0, cutTo = 0;
+        if (OtlpMessageTemplate.TryTake(recBuf.WrittenMemory, attrCount, template, out var taken))
+        {
+            template = rec.Slice(taken.TextStart, taken.TextLength);
+            cutFrom  = taken.PairStart;
+            cutTo    = taken.PairEnd;
+            total--;
+        }
+
         // Assemble the final msgpack map: header(total) + resource KV bytes + record KV bytes.
         outBuf.ResetWrittenCount();
         var ow = new MessagePackWriter(outBuf);
         ow.WriteMapHeader(total);
-        if (resKeyCount > 0) ow.WriteRaw(resBuf.WrittenSpan);
-        if (recKeyCount > 0) ow.WriteRaw(recBuf.WrittenSpan);
+        if (resKeyCount > 0)    ow.WriteRaw(resBuf.WrittenSpan);
+        if (cutFrom > 0)        ow.WriteRaw(rec[..cutFrom]);
+        if (cutTo < rec.Length) ow.WriteRaw(rec[cutTo..]);
         ow.Flush();
 
         return sink.TryIngestRaw(

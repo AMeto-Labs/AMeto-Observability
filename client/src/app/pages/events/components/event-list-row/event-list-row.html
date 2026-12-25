@@ -17,6 +17,9 @@
       ></span>
       <span class="ev-level">
         <span class="ev-lvl-badge">{{ levelShort() }}</span>
+        @if (mark() !== null) {
+          <span class="ev-dot" [class.on]="mark()" [attr.title]="mark() ? 'Matches your filter' : null"></span>
+        }
       </span>
       <!-- Always there, empty or not: the message column starts in the same place on every row. -->
       <span class="ev-svc" [title]="service()">
@@ -25,8 +28,15 @@
           <span class="ev-svc-name">{{ service() }}</span>
         }
       </span>
+      <!-- The phone: at the end of the first line, over the message. -->
+      @if (anchor() && phone()) {
+        <span class="ev-anchor-tag">anchor</span>
+      }
     </div>
     <span class="ev-msg" [innerHTML]="renderedHtml()" (contextmenu)="openMessageMenu($event)"></span>
+    @if (anchor() && !phone()) {
+      <span class="ev-anchor-tag">anchor</span>
+    }
   </div>
 }
 

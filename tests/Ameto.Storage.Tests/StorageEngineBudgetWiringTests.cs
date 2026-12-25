@@ -14,8 +14,9 @@ namespace Ameto.Storage.Tests;
 /// 640 MB / 512 MB constants back left the whole suite green.
 ///
 /// <para>The tier is the console stand's 16 MB: two 9 MB chunks (1 MB of 64-byte headers + 8 MB of
-/// payload) = 18 MB native per frozen tier, and 32,768 events x 1,400 B = 43.75 MB of managed
-/// index-build state per flush.</para>
+/// payload) = 18 MB native per frozen tier; a flush of it is priced 29 MB of managed build state
+/// with the limits as they ship, and a merge 44 MB in the stand's 24 MB groups
+/// (<c>StorageEngine.FlushBuildBytes</c>, <c>StorageEngine.MergeBuildBytes</c>).</para>
 /// </summary>
 public sealed class StorageEngineBudgetWiringTests : IDisposable
 {
@@ -28,23 +29,22 @@ public sealed class StorageEngineBudgetWiringTests : IDisposable
 
     private StorageEngine NewEngine(
         MemoryBudgets budgets,
-        QueryOptions? query = null,
         Microsoft.Extensions.Logging.ILogger<StorageEngine>? logger = null,
-        long tierBytes = 16 * MB)
+        IngestionOptions? ingestion = null, long tierBytes = 16 * MB, int cores = 0, int width = 0)
     {
         string dir = Path.Combine(_root, Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
         var opts = new ServerOptions
         {
             DataDirectory = dir,
-            HotTier       = new HotTierOptions { MaxSizeBytes = tierBytes },
-            Query         = query ?? new QueryOptions(),
+            HotTier       = new HotTierOptions { MaxSizeBytes = tierBytes, FlushConcurrency = width },
+            Ingestion     = ingestion ?? new IngestionOptions(),
         };
         return new StorageEngine(
             Options.Create(opts),
             new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
             logger ?? NullLogger<StorageEngine>.Instance,
-            budgets);
+            budgets, cores: cores);
     }
 
     /// <summary>Keeps the formatted messages, so the one startup line an operator reads can be read back.</summary>
@@ -64,86 +64,126 @@ public sealed class StorageEngineBudgetWiringTests : IDisposable
     }
 
     /// <summary>
-    /// THE ONE LINE AN OPERATOR READS to verify the memory plan reported the DERIVED index-cache
-    /// ceiling, never the configured one — and the cache is the only one of the three that is
-    /// configurable. A 512 MB stand told to hold 48 MB was told it would hold 57; a big host told
-    /// to hold 4 GB was told 256 MB, which is the direction that ends in an OOM kill. The
-    /// diagnostics endpoint was given exactly this treatment in this same round — it reports what
-    /// the cache was BUILT with, pinned by DiagnosticsIndexCacheBudgetTests, because a fresh
-    /// derivation "could disagree with the budget the cache was actually built with". The startup
-    /// line was not.
+    /// THE ONE LINE AN OPERATOR READS to verify the memory plan: the two ceilings the engine was
+    /// built with and whether the host or the constants set them. Read back here for the stand and
+    /// for a host with room, so the line cannot come to report a derivation other than the one
+    /// the engine enforces.
     /// </summary>
-    [Fact]
-    public async Task The_startup_line_reports_the_index_cache_that_will_be_enforced()
-    {
-        var log = new CapturingLogger();
-        // Derives 57 MB; configured to 48 MB. The two must not be confusable.
-        await using var engine = NewEngine(
-            MemoryBudgets.Derive(managedLimitBytes: 384 * MB, physicalLimitBytes: 512 * MB),
-            new QueryOptions { IndexCacheBytes = 48 * MB },
-            log);
-
-        string line = Assert.Single(log.Lines, l => l.Contains("Flush budgets:", StringComparison.Ordinal));
-
-        Assert.Contains("index cache≤48 MB (configured)", line, StringComparison.Ordinal);
-        Assert.DoesNotContain("index cache≤57 MB", line, StringComparison.Ordinal);
-        // The eviction that is on by default for every install appears in no document and no
-        // other log line; an operator reading this one should not have to infer it.
-        Assert.Contains("idle evict 00:10:00", line, StringComparison.Ordinal);
-    }
-
-    /// <summary>
-    /// The cache's NATIVE ceiling is on that line too. It became operator-influenced — a configured
-    /// IndexCacheBytes raises it, clamped to a share of the host — and it bounds the one part of the
-    /// cache the GC cannot see and RAM pressure cannot reclaim, so the line that exists to be read
-    /// off a constrained host's log must not leave it to GET /api/diagnostics on a running server.
-    /// </summary>
-    [Fact]
-    public async Task The_startup_line_reports_the_index_caches_native_ceiling_too()
-    {
-        var log   = new CapturingLogger();
-        var query = new QueryOptions { IndexCacheBytes = 48 * MB };
-        await using var engine = NewEngine(
-            MemoryBudgets.Derive(managedLimitBytes: 384 * MB, physicalLimitBytes: 512 * MB), query, log);
-
-        string line = Assert.Single(log.Lines, l => l.Contains("Flush budgets:", StringComparison.Ordinal));
-
-        // The figure AddAmetoQuery hands the cache, resolved the same way the line resolves it —
-        // both read this process's budgets, so the assertion holds on a host of any size.
-        long native = query.EffectiveIndexCacheNativeBytes / MB;
-        Assert.True(native > 0);
-        Assert.Contains($"index cache≤48 MB (configured), native≤{native} MB", line, StringComparison.Ordinal);
-    }
-
-    /// <summary>
-    /// With nothing configured the same line says so, and prints the derived figure.
-    ///
-    /// <para>The figure is THIS PROCESS's derivation, not the budgets injected above: an unset
-    /// Query.IndexCacheBytes resolves through MemoryBudgets.Current(), which is also what
-    /// AddAmetoQuery passes to the cache — so the line reports exactly what will be enforced,
-    /// which is the whole point. In production the two sources are the same call anyway.</para>
-    /// </summary>
-    [Fact]
-    public async Task An_unconfigured_index_cache_is_reported_as_derived()
+    [Theory]
+    [InlineData(384L,     512L,     "managed≤96 MB, native≤128 MB (host-constrained)")]
+    [InlineData(65536L,   65536L,   "managed≤640 MB, native≤512 MB (fixed ceilings)")]
+    public async Task The_startup_line_reports_the_budgets_the_engine_was_built_with(
+        long managedMb, long physicalMb, string expected)
     {
         var log = new CapturingLogger();
         await using var engine = NewEngine(
-            MemoryBudgets.Derive(managedLimitBytes: 384 * MB, physicalLimitBytes: 512 * MB), query: null, log);
+            MemoryBudgets.Derive(managedLimitBytes: managedMb * MB, physicalLimitBytes: physicalMb * MB), log);
 
         string line = Assert.Single(log.Lines, l => l.Contains("Flush budgets:", StringComparison.Ordinal));
 
-        long willEnforce = new QueryOptions().EffectiveIndexCacheBytes / MB;
-        Assert.Contains($"index cache≤{willEnforce} MB (derived)", line, StringComparison.Ordinal);
+        Assert.Contains($"derived from a {managedMb} MB managed-heap limit and {physicalMb} MB physical", line, StringComparison.Ordinal);
+        Assert.EndsWith(expected, line, StringComparison.Ordinal);
     }
 
-    /// <summary>What the core-count half of the width formula allows, given what memory allows.</summary>
+    /// <summary>What this machine's cores allow of the width, given what memory allows: never more than three.</summary>
     private static int WidthFor(int widthByMemory) =>
-        Math.Clamp(Math.Min(Environment.ProcessorCount / 2, widthByMemory), 1, 8);
+        Math.Clamp(Math.Min(Environment.ProcessorCount / 2, widthByMemory), 1, 3);
+
+    /// <summary>
+    /// THE WIDTH A NODE GIVES ITSELF is the least of four: half its cores, what its managed share
+    /// has room for at the price of a build, what its native share has room for of frozen tiers,
+    /// and three. Never under one.
+    /// </summary>
+    [Theory]
+    [InlineData(16, 640, 96, 512, 72, 3)]   // a host with room: the cap, where memory has room for six and the cores for eight
+    [InlineData(64, 6400, 30, 5120, 18, 3)] // and however much room there is
+    [InlineData( 4, 640, 96, 512, 72, 2)]   // half the cores
+    [InlineData( 2, 640, 96, 512, 72, 1)]
+    [InlineData( 1, 640, 96, 512, 72, 1)]   // never under one
+    [InlineData(16,  96, 44, 128, 18, 2)]   // a 512 MB container with a 16 MB tier: two builds of 44 in 96
+    [InlineData(16,  96, 44, 128, 72, 1)]   // with a 64 MB tier: one frozen tier of 72 in 128, though two builds fit
+    [InlineData(16,  96, 44,  50, 72, 1)]   // no native room for even one: one
+    [InlineData(16,  16, 28, 512, 18, 1)]   // no managed room for even one: one
+    public void The_width_a_node_gives_itself_is_the_least_of_cores_memory_tiers_and_three(
+        int cores, long managedMb, long perBuildMb, long nativeMb, long tierMb, int expected)
+    {
+        Assert.Equal(expected, StorageEngine.DerivedFlushWidth(cores, managedMb * MB, perBuildMb * MB, nativeMb * MB, tierMb * MB));
+        Assert.Equal(3, StorageEngine.MaxDerivedFlushWidth);
+    }
+
+    /// <summary>
+    /// A 512 MB container with the tier as it ships, 64 MB, on four cores and on eight: ONE build
+    /// at a time and one frozen tier. Its managed share has room for two builds (96 MB, a merge
+    /// of 44), and by that alone it ran two — and, the slots being floored at the width, held two
+    /// frozen tiers of 72 MB in a native share of 128. A width the node is TOLD is taken as it
+    /// is, and its slots with it.
+    /// </summary>
+    [Theory]
+    [InlineData(4)]
+    [InlineData(8)]
+    public async Task In_a_512_mb_container_a_64_mb_tier_is_built_one_at_a_time(int cores)
+    {
+        var container = MemoryBudgets.Derive(managedLimitBytes: 384 * MB, physicalLimitBytes: 512 * MB);
+        var log = new CapturingLogger();
+        await using (var engine = NewEngine(container, log, tierBytes: 64 * MB, cores: cores))
+        {
+            Assert.Equal(1, engine.FlushWidth);
+            Assert.Equal(1, engine.FlushSlots);
+        }
+        string line = Assert.Single(log.Lines, l => l.Contains("Flush budgets:", StringComparison.Ordinal));
+        Assert.Contains("width=1 (×44 MB managed = 44 MB;", line, StringComparison.Ordinal);
+        Assert.Contains("slots=1 (×72 MB native = 72 MB)", line, StringComparison.Ordinal);
+        Assert.DoesNotContain(log.Lines, l => l.Contains("does not fit the flush budget", StringComparison.Ordinal));
+
+        await using var told = NewEngine(container, tierBytes: 64 * MB, cores: cores, width: 2);
+        Assert.Equal(2, told.FlushWidth);
+        Assert.Equal(2, told.FlushSlots);
+    }
+
+    /// <summary>
+    /// And the line an operator reads says so: three permits of the dearer build, a merge's 96 MB;
+    /// what the one merge may hold at the most — the three together less the two flushes beside
+    /// it; and the frozen tiers there is native room for.
+    /// </summary>
+    [Fact]
+    public async Task The_startup_line_of_a_host_with_room_says_three_builds_and_what_a_merge_may_hold()
+    {
+        var log = new CapturingLogger();
+        await using var engine = NewEngine(MemoryBudgets.Derive(64 * GB), log, tierBytes: 64 * MB, cores: 16);
+
+        string line = Assert.Single(log.Lines, l => l.Contains("Flush budgets:", StringComparison.Ordinal));
+        Assert.Contains("width=3 (×96 MB managed = 288 MB; a flush holds 30 MB,", line, StringComparison.Ordinal);
+        Assert.Contains("a merge 96 MB in 64 MB groups and 226 MB at the most), slots=7 (×72 MB native = 504 MB)", line, StringComparison.Ordinal);
+        Assert.Equal(3, engine.FlushWidth);
+        Assert.Equal(7, engine.FlushSlots);
+    }
+
+    /// <summary>
+    /// A host with room on sixteen cores runs THREE builds at a time, with the tier as it ships
+    /// and with a small one: what it ran while a flush was priced at 175 MB. Its memory has room
+    /// for six at today's price, and no node is wider than it was until a measurement says six
+    /// is better. On fewer cores it is half of them; told a width, that width.
+    /// </summary>
+    [Theory]
+    [InlineData(16, 64, 3)]
+    [InlineData(16, 16, 3)]
+    [InlineData( 4, 64, 2)]
+    [InlineData( 2, 64, 1)]
+    public async Task A_host_with_room_runs_three_builds_at_a_time_and_no_more(int cores, int tierMb, int expected)
+    {
+        await using var engine = NewEngine(MemoryBudgets.Derive(64 * GB), tierBytes: tierMb * MB, cores: cores);
+        Assert.Equal(expected, engine.FlushWidth);
+        Assert.True(engine.FlushSlots >= engine.FlushWidth);
+
+        await using var told = NewEngine(MemoryBudgets.Derive(64 * GB), tierBytes: tierMb * MB, cores: cores, width: 6);
+        Assert.Equal(6, told.FlushWidth);
+    }
 
     /// <summary>
     /// The stand as its container presents it: 384 MB heap limit, 512 MB physical. Native budget
     /// 128 MB / 18 MB = 7 slots (the flat 512 MB allowed 28 — half a gigabyte of frozen tiers on a
-    /// 512 MB host); managed budget 115 MB / 43.75 MB = 2 concurrent builds (the flat 640 MB allowed 14).
+    /// 512 MB host); managed budget 96 MB / 44 MB — a merge, dearer there than a flush's 29 — = 2
+    /// concurrent builds (the flat 640 MB allowed 14).
     /// </summary>
     [Fact]
     public async Task In_a_512_mb_container_a_16_mb_tier_gets_seven_slots_and_at_most_two_builds()
@@ -152,16 +192,17 @@ public sealed class StorageEngineBudgetWiringTests : IDisposable
 
         Assert.Equal(7, engine.FlushSlots);
         Assert.Equal(WidthFor(widthByMemory: 2), engine.FlushWidth);
-        Assert.True(engine.FlushWidth <= 2, $"width {engine.FlushWidth} exceeds what 115 MB of builds affords");
+        Assert.True(engine.FlushWidth <= 2, $"width {engine.FlushWidth} exceeds what 96 MB of builds affords");
     }
 
     /// <summary>
     /// A host with room keeps the native ceiling it always had — 512 MB / 18 MB = 28 slots — and
     /// prices the width on the HEAVIER of the two builds the same semaphore admits. With a 16 MB
-    /// tier a flush build is 43.75 MB, but a MERGE build of a full 64 MB group is ~96 MB, so the
-    /// width that bounds concurrent builds is 640 / 96 = 6 rather than the 640 / 43.75 = 14 the
-    /// tier alone suggested. That is the correction: the old figure let eight concurrent builds
-    /// of ~96 MB be admitted against a 640 MB budget.
+    /// tier a flush build is 29 MB, but a MERGE build of a full 64 MB group is 96 MB, so the
+    /// width memory has room for is 640 / 96 = 6 rather than the 640 / 29 = 22 the tier alone
+    /// suggests. That is the correction: the old figure let eight concurrent builds of ~96 MB
+    /// be admitted against a 640 MB budget. (Of the six a node gives itself three:
+    /// <c>StorageEngine.MaxDerivedFlushWidth</c>.)
     /// </summary>
     [Fact]
     public async Task On_a_64_gb_host_the_width_is_priced_on_the_heavier_build()
@@ -200,10 +241,9 @@ public sealed class StorageEngineBudgetWiringTests : IDisposable
 
     /// <summary>
     /// In a 512 MB container with its heap at 60 % a tier of 64 MB holds 18 MB of its events' own
-    /// text — the heap's share for it, not its own size — and the frozen tiers as much: one build of
-    /// such a tier is larger than the builds' whole share there, so one flush runs at a time and the
-    /// frozen tiers have its one tier's worth. The two are 0.12 of the heap. The startup line says
-    /// the bound.
+    /// text — the heap's share for it, not its own size — and the frozen tiers as much: one tier's
+    /// worth, which the one build that runs there leaves of the builds' share. So the two are 0.12
+    /// of the heap, and 0.06 beyond the six shares. The startup line says the bound.
     /// </summary>
     [Fact]
     public async Task In_a_512_mb_container_a_tier_holds_the_heaps_share_of_its_events_own_text_and_the_frozen_tiers_as_much()
@@ -213,7 +253,7 @@ public sealed class StorageEngineBudgetWiringTests : IDisposable
         var  log     = new CapturingLogger();
         try
         {
-            await using var engine = NewEngine(budgets, logger: log, tierBytes: 64 * MB);
+            await using var engine = NewEngine(budgets, log, tierBytes: 64 * MB);
 
             Assert.Equal(budgets.LogOwnTextBytes, engine.TierTextBytesForTest);
             Assert.Equal(18, engine.TierTextBytesForTest / MB);
@@ -224,12 +264,12 @@ public sealed class StorageEngineBudgetWiringTests : IDisposable
             string line = Assert.Single(log.Lines, l => l.Contains("Flush budgets:", StringComparison.Ordinal));
             Assert.Contains("frozen text≤18 MB, tier=131072 events / 64 MB payload / 18 MB of its events' own text;", line, StringComparison.Ordinal);
 
-            // The one build is past the builds' share, so nothing of it is left for the frozen tiers' text: they have the floor.
+            // The frozen tiers' text is paid for by the builds' share: the one build and it fit the share.
             var perBuild = System.Text.RegularExpressions.Regex.Match(line, @"width=1 \(×(\d+) MB managed");
             Assert.True(perBuild.Success, line);
             long buildMb = long.Parse(perBuild.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
-            Assert.True(buildMb * MB > budgets.ManagedBuildBytes,
-                $"setup: a build of {buildMb} MB fits the builds' {budgets.ManagedBuildBytes / MB} MB, so the frozen tiers' text is not the floor");
+            Assert.True((buildMb + 1) * MB + engine.FrozenTextBudgetForTest <= budgets.ManagedBuildBytes,
+                $"a build of {buildMb} MB and {engine.FrozenTextBudgetForTest / MB} MB of frozen text do not fit the builds' {budgets.ManagedBuildBytes / MB} MB");
         }
         finally { TestDataDirectory.Delete(_root); }   // the engine is disposed: what it opened there is closed
     }
@@ -268,5 +308,74 @@ public sealed class StorageEngineBudgetWiringTests : IDisposable
                 Assert.Equal(64 * MB, big.TierTextBytesForTest);
         }
         finally { TestDataDirectory.Delete(_root); }   // both engines are disposed: what they opened there is closed
+    }
+
+    // ── The largest event the limits admit ──────────────────────────────────
+
+    /// <summary>
+    /// The line says what a flush is given and how much of it is for the largest event the limits
+    /// admit, so that an operator who raises a limit reads what it costs. As the limits ship that
+    /// event is 2 114 KB (64 KB of properties, a megabyte of template, a megabyte of exception) and
+    /// costs a flush 8 MB of its 29; with the two text limits at 4 MB it is 8 258 KB and costs 56
+    /// of 77, and a merge is then given the whole 96 MB share of the builds.
+    /// </summary>
+    [Theory]
+    [InlineData(1, "a flush holds 29 MB, 8 MB of it for the largest event the limits admit (2114 KB), a merge 44 MB in 24 MB groups")]
+    [InlineData(4, "a flush holds 77 MB, 56 MB of it for the largest event the limits admit (8258 KB), a merge 96 MB in 24 MB groups")]
+    public async Task The_startup_line_says_what_a_flush_is_given_for_the_largest_event(int textLimitMb, string expected)
+    {
+        var log = new CapturingLogger();
+        await using var engine = NewEngine(
+            MemoryBudgets.Derive(managedLimitBytes: 384 * MB, physicalLimitBytes: 512 * MB), log,
+            new IngestionOptions { MaxEventMessageBytes = (int)(textLimitMb * MB), MaxEventExceptionBytes = (int)(textLimitMb * MB) });
+
+        string line = Assert.Single(log.Lines, l => l.Contains("Flush budgets:", StringComparison.Ordinal));
+        Assert.Contains(expected, line, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// A share smaller than a merge of the smallest group does not lower the merge's price to the
+    /// share. A heap limit of 48 MB leaves the builds their floor, 16 MB; a merge there is still
+    /// what one holds, 20 MB for its writer and a group of 8, and the line says that.
+    /// </summary>
+    [Fact]
+    public async Task A_share_under_a_merges_least_price_does_not_lower_the_price()
+    {
+        var log = new CapturingLogger();
+        await using var engine = NewEngine(MemoryBudgets.Derive(managedLimitBytes: 48 * MB, physicalLimitBytes: 64 * MB), log);
+
+        string line = Assert.Single(log.Lines, l => l.Contains("Flush budgets:", StringComparison.Ordinal));
+        Assert.Contains("managed≤16 MB", line, StringComparison.Ordinal);
+        Assert.Contains("a merge 28 MB in 8 MB groups", line, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// In a 512 MB container the limits as they ship leave every build inside the share of the
+    /// builds — with the stand's 16 MB tier and with the 64 MB tier that ships, which a flush
+    /// priced at 175 MB did not fit: the server warned of it at every start. With both text
+    /// limits at their most one flush is priced 141 MB against a share of 96, and the server says
+    /// so as it starts, with the three limits that make the event and which to lower.
+    /// </summary>
+    [Fact]
+    public async Task In_a_512_mb_container_the_limits_as_they_ship_fit_and_limits_at_their_most_are_said_not_to()
+    {
+        var container = MemoryBudgets.Derive(managedLimitBytes: 384 * MB, physicalLimitBytes: 512 * MB);
+
+        foreach (long tier in new[] { 16 * MB, 64 * MB })
+        {
+            var quiet = new CapturingLogger();
+            await using var engine = NewEngine(container, quiet, tierBytes: tier);
+            Assert.DoesNotContain(quiet.Lines, l => l.Contains("does not fit the flush budget", StringComparison.Ordinal));
+        }
+
+        var log = new CapturingLogger();
+        await using var most = NewEngine(container, log,
+            new IngestionOptions { MaxEventMessageBytes = int.MaxValue, MaxEventExceptionBytes = int.MaxValue });
+
+        string said = Assert.Single(log.Lines, l => l.Contains("does not fit the flush budget", StringComparison.Ordinal));
+        Assert.Contains("(141 MB managed + 18 MB native)", said, StringComparison.Ordinal);
+        Assert.Contains("120 MB is for the largest event the limits admit (64 KB of properties, 8192 KB of message template, 8192 KB of exception)", said, StringComparison.Ordinal);
+        Assert.Contains("lower Ingestion.MaxEventMessageBytes, Ingestion.MaxEventExceptionBytes or Ingestion.MaxEventPayloadBytes", said, StringComparison.Ordinal);
+        Assert.Equal(1, most.FlushWidth);
     }
 }

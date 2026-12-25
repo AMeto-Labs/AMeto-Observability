@@ -129,6 +129,56 @@ public sealed partial class IngestWriteAndSpillTests
         }
     }
 
+    /// <summary>
+    /// What a despilled block is charged to the frozen tiers for its events' own text, where a row of
+    /// its pool is past the limit in force and is cut. The cut is one string for all the row's events.
+    /// With the row in the live pool it is counted once, as it is made. A row the live pool does not
+    /// take — a text longer than a row of it holds — was each event's own text before it was cut: it is
+    /// counted for each event, and not once more for the cut.
+    /// </summary>
+    [Theory]
+    [InlineData(6_000, 1)]    // a row the live pool takes: one string
+    [InlineData(20_000, 5)]   // one it does not: counted for each of the five events
+    public async Task A_despilled_blocks_cut_row_is_charged_once_or_for_each_event_by_where_the_row_is(int chars, int strings)
+    {
+        const int   Limit = 4096, Events = 5;
+        const ulong Block = 9_000;
+        string dir  = NewDir();
+        var    opts = new ServerOptions
+        {
+            DataDirectory = dir,
+            HotTier       = new HotTierOptions { MaxSizeBytes = TierBytes, FlushConcurrency = 1, SpillEnabled = true, SpillMinFreeDiskBytes = 0 },
+            Ingestion     = new IngestionOptions { MaxEventMessageBytes = Limit },
+        };
+        string walDir = Path.Combine(dir, "wal");
+        Directory.CreateDirectory(walDir);
+        string row = "row {n} " + new string('r', chars);
+        using (var wal = WriteAheadLog.Open(Path.Combine(walDir, $"{opts.NodeId.Value}-{Block}{StorageEngine.SpillExtension}"),
+                                            opts.NodeId, new SegmentId(Block), 1 << 20))
+        {
+            for (int i = 0; i < Events; i++)
+                Assert.True(wal.Append(T0 + i * TimeSpan.TicksPerMillisecond, LogLevel.Information, 1, row, Props(i)), $"the block took no event {i}");
+        }
+
+        var hold = new TaskCompletionSource();
+        await using var engine = HeldOneSlotEngine(opts, hold);
+        Assert.True(engine.FlushConcurrencyForTest.Wait(0));   // held: the block's tier is listed and charged, and waits to be written
+        long charged;
+        try
+        {
+            hold.SetResult();
+            WaitFor(() => engine.FrozenTierCountForTest == 1 && engine.FrozenTextBytesForTest != 0, "the block's tier to be listed", ShortGuard);
+            charged = engine.FrozenTextBytesForTest;
+        }
+        finally { engine.FlushConcurrencyForTest.Release(); }
+
+        Assert.Equal(strings == 1, engine.TemplatePool.Intern(row) >= 0);   // setup: where the row is
+        Assert.Equal(strings * HotTierSegment.ManagedBytesOf(EventTextCut.CutMessage(row, Limit)), charged);
+        WaitFor(() => engine.SpillFilesPending == 0 && engine.DespilledEvents == Events, "the block to be despilled", ShortGuard);
+        Assert.Equal(Events, engine.IngestTruncated);
+        Assert.All(ReadAll(engine).Values, ev => Assert.True(ev.Template == EventTextCut.CutMessage(row, Limit), "an event of the row was not cut as the door cuts one"));
+    }
+
     /// <summary>An exception as it is stored — a map of its type and its stack — of about <paramref name="bytes"/>.</summary>
     private static byte[] LongException(int bytes)
     {

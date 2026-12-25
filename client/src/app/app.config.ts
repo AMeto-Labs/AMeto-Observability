@@ -10,13 +10,13 @@ import {
   Activity, AlertCircle, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Asterisk, Ban,
   Bell, BellOff, BellPlus, BellRing, BookOpen, Bot, Box, Boxes, Braces, Brackets,
   Calendar, CalendarClock, ChartBar, ChartLine, ChartPie, Check, CheckCheck, CheckCircle,
-  ChevronDown, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, CircleAlert, Clock, Copy,
-  CornerDownLeft, Database, Download, Ellipsis, EllipsisVertical, Equal, ExternalLink, FileQuestion,
+  ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsLeft, ChevronsRight, CircleAlert, Clock, Copy,
+  CornerDownLeft, Crosshair, Database, Download, Ellipsis, EllipsisVertical, Equal, ExternalLink, FileQuestion,
   Flame, GitBranch, GitCompare, Globe,
   Hash, History, Inbox, Info, Key, Layers, LayoutDashboard, List, ListFilter,
   Loader, LoaderCircle, Lock, LogOut, Mail, Maximize2, Network, Pause, Pencil,
   Pin, PinOff, Play, Plus, RefreshCw, Regex, Save, ScrollText, Search, Send,
-  Settings, Share2, Shuffle, Sigma, SlidersHorizontal, Sparkles, Terminal, TextWrap, ToggleLeft,
+  Settings, Share2, Shuffle, Sigma, SlidersHorizontal, Sparkles, Table, Terminal, TextWrap, ToggleLeft,
   ToggleRight, Trash2, TriangleAlert, Type, User, UserPlus, Users, X, ZoomOut,
 } from 'lucide-angular';
 import { authInterceptor } from './core/interceptors/auth.interceptor';
@@ -28,13 +28,13 @@ const APP_ICONS = {
   Activity, AlertCircle, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Asterisk, Ban,
   Bell, BellOff, BellPlus, BellRing, BookOpen, Bot, Box, Boxes, Braces, Brackets,
   Calendar, CalendarClock, ChartBar, ChartLine, ChartPie, Check, CheckCheck, CheckCircle,
-  ChevronDown, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, CircleAlert, Clock, Copy,
-  CornerDownLeft, Database, Download, Ellipsis, EllipsisVertical, Equal, ExternalLink, FileQuestion,
+  ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsLeft, ChevronsRight, CircleAlert, Clock, Copy,
+  CornerDownLeft, Crosshair, Database, Download, Ellipsis, EllipsisVertical, Equal, ExternalLink, FileQuestion,
   Flame, GitBranch, GitCompare, Globe,
   Hash, History, Inbox, Info, Key, Layers, LayoutDashboard, List, ListFilter,
   Loader, LoaderCircle, Lock, LogOut, Mail, Maximize2, Network, Pause, Pencil,
   Pin, PinOff, Play, Plus, RefreshCw, Regex, Save, ScrollText, Search, Send,
-  Settings, Share2, Shuffle, Sigma, SlidersHorizontal, Sparkles, Terminal, TextWrap, ToggleLeft,
+  Settings, Share2, Shuffle, Sigma, SlidersHorizontal, Sparkles, Table, Terminal, TextWrap, ToggleLeft,
   ToggleRight, Trash2, TriangleAlert, Type, User, UserPlus, Users, X, ZoomOut,
 };
 

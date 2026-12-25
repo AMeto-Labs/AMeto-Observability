@@ -104,3 +104,7 @@
   padding: 0 6px;
   white-space: nowrap;
 }
+
+/* An item the menu points out: its label and its icon in the accent. */
+.pm-item.pm-item--accent,
+.pm-item.pm-item--accent lucide-icon { color: var(--accent); opacity: 1; }

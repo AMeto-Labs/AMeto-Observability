@@ -1,6 +1,7 @@
 using Ameto.Core;
 using Ameto.Indexing;
 using Ameto.Query;
+using Ameto.Query.Filtering;
 using Ameto.Storage;
 using Xunit;
 using Xunit.Abstractions;
@@ -8,21 +9,20 @@ using Xunit.Abstractions;
 namespace Ameto.Query.Tests;
 
 /// <summary>
-/// The query side of index groups: the prefilter now runs PER GROUP, and it must find
-/// everything a per-file prefilter found while touching less of the file.
+/// The query side of index groups: the prefilter runs PER GROUP, over ONE file of several, and
+/// it must find everything a read of the whole file finds while opening less of it.
 ///
-/// <para>Why per group at all: one bloom sized for ~10 bits/term over a whole day answers
-/// "maybe" to every query, so a day-scale segment would survive every fast-skip and the
-/// prefilter would stop being a filter. Per group the filter keeps the selectivity it is
-/// sized for — but only if candidate ordinals from different groups still resolve to the
-/// right rows, which is what these tests pin down.</para>
+/// <para>A group's section answers for the group's own pages: a value that lives in one group
+/// rules out every page of the others. That is only worth having if a page kept in one group
+/// is read as that group's page — its place counted from the group's first block, its rows
+/// from the group's first row — which is what these tests pin down, with a window and without.</para>
 ///
 /// <para>The allocation-ratio probes over this same fixture stayed in <c>Ameto.Perf</c>
 /// (<c>IndexGroupPrefilterAllocProbe</c>): they assert a ratio between two process-wide
 /// counters, which is a different kind of claim from "this query returns these rows" and
-/// fails for different reasons. What is here asserts behaviour, including the two claims
-/// that happen to be counted rather than compared — a section read exactly twice per group,
-/// and exactly one group's bloom saying maybe.</para>
+/// fails for different reasons. What is here asserts behaviour, including the one claim that
+/// is asked of the sections rather than of a query — that a value leaves pages to read in the
+/// group that holds it and in no other.</para>
 /// </summary>
 public sealed class IndexGroupPrefilterTests : IAsyncLifetime
 {
@@ -57,8 +57,8 @@ public sealed class IndexGroupPrefilterTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// A value that exists in exactly one group must be found — and the groups that cannot
-    /// hold it must be rejected on their own bloom, before their multi-MB sections are read.
+    /// A value that exists in exactly one group must be found, whichever group that is: the
+    /// first, the last, or one in between.
     /// </summary>
     [Theory]
     [InlineData(0)]
@@ -124,79 +124,39 @@ public sealed class IndexGroupPrefilterTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// The selectivity claim, measured on the blooms themselves rather than through the
-    /// query: a value that lives in one group must read as "maybe" in that group and be
-    /// REJECTED by the others. One filter over the whole file cannot do this by construction —
-    /// which is why a day-scale segment used to survive every fast-skip.
+    /// The selectivity claim, asked of the groups' sections themselves rather than through a
+    /// query: a value that lives in one group leaves pages to read in that group, and every other
+    /// group is ruled out by its own section — whole, with none of its pages opened.
     /// </summary>
     [Fact]
-    public void OnlyTheGroupHoldingAValueSaysMaybe()
+    public async Task OnlyTheGroupHoldingAValueHasPagesToRead()
     {
+        // Where the row is, by its own timestamp: the groups of one file follow each other in time.
+        var row = Assert.Single(await RunAsync("OrderId = 'order-4321'"));
+        long at = row.Timestamp.UtcTicks;
+
         using var reader = SegmentReader.Open(_segPath);
         var groups = reader.Groups;
         Assert.True(groups.Length >= 4);
 
-        int surviving = 0, owner = -1;
+        var asked = new QueryExecutor.PageQuestions(CompiledFilter.Compile("OrderId = 'order-4321'"), null);
+        var kept  = new List<int>();
         for (int g = 0; g < groups.Length; g++)
         {
-            using var sec   = reader.RentBloomFilterBytes(g);
-            using var bloom = SegmentBloomFilter.Deserialise(sec.Span);
-            if (bloom.MightContain("order-4321")) { surviving++; owner = g; }
+            Assert.Equal(PageIndexSection.Magic, reader.IndexSectionLead(g));
+            var verdict = QueryExecutor.NarrowPages(reader, g, asked, out _);
+            Assert.NotEqual(QueryExecutor.GroupVerdict.NoInformation, verdict);
+            if (verdict != QueryExecutor.GroupVerdict.Dropped) kept.Add(g);
         }
 
-        _out.WriteLine($"'order-4321': {surviving} of {groups.Length} group blooms said maybe (group {owner})");
-        Assert.Equal(1, surviving);
-
-        // …and the surviving group is the one that actually owns that row.
-        var grp = groups[owner];
-        var ordinals = OrdinalsOf(reader, "order-4321");
-        Assert.Single(ordinals);
-        Assert.InRange(ordinals[0], grp.FirstOrdinal, grp.FirstOrdinal + grp.EventCount - 1);
-    }
-
-    private static uint[] OrdinalsOf(SegmentReader reader, string orderId)
-    {
-        for (int g = 0; g < reader.Groups.Length; g++)
-        {
-            using var sec = reader.RentInvertedIndexBytes(g);
-            using var idx = SegmentIndexReader.Load(sec.Span, default, default);
-            var hit = idx.Lookup("OrderId", orderId);
-            if (hit is { Length: > 0 }) return hit;
-        }
-        return [];
-    }
-
-    /// <summary>
-    /// The BLOOM SECTION IS RENTED ONCE PER GROUP, not once per phase. Both phases need the same
-    /// bytes, and renting them twice is invisible to every other instrument here: under 1 MB the
-    /// pool absorbs the second rent, which is exactly the size these tests run at. Over 1 MB —
-    /// where a production 64 MB-group file's sections live — <c>ArrayPool&lt;byte&gt;.Shared</c>
-    /// stops pooling and serves each rent from a fresh LOH allocation that Return drops, so the
-    /// redundant call becomes the most expensive thing on the prefilter path, once per group, per
-    /// segment, in parallel across the catalog.
-    ///
-    /// <para>Counted rather than weighed, for that reason — an exact expected number, not a
-    /// ratio, which is why this stayed with the functional tests when the allocation probes
-    /// moved out. The predicate is an equality on a low-cardinality value that every group holds
-    /// and no group can reject, so every group runs both phases: bloom once, then inverted.
-    /// Trigram is not read at all — the filter has no substring predicate — which is the other
-    /// thing this pins.</para>
-    ///
-    /// <para><c>PooledSectionRents</c> is process-wide, so this needs the assembly's
-    /// <c>DisableTestParallelization</c> to be attributable — see AssemblyInfo.cs.</para>
-    /// </summary>
-    [Fact]
-    public async Task EveryGroupReadsItsBloomSectionOnce()
-    {
-        await RunAsync("Customer = 'cust-7'");   // warm
-        int groups = GroupCount();
-
-        long before = SegmentReader.PooledSectionRents;
-        await RunAsync("Customer = 'cust-7'");
-        long rents = SegmentReader.PooledSectionRents - before;
-
-        _out.WriteLine($"{groups} groups → {rents} section rents ({rents / (double)groups:F1} per group)");
-        Assert.Equal(2L * groups, rents);
+        _out.WriteLine($"'order-4321': {kept.Count} of {groups.Length} groups have a page to read ({string.Join(", ", kept)})");
+        // A filter errs towards reading: one group beside the owner is its error, more are not.
+        Assert.InRange(kept.Count, 1, 2);
+        // …and the group that owns the row is among them.
+        int owner = -1;
+        for (int g = 0; g < groups.Length; g++)
+            if (groups[g].MinTs <= at && at <= groups[g].MaxTs) owner = g;
+        Assert.Contains(owner, kept);
     }
 
     private Task<List<LogEvent>> RunAsync(

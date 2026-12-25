@@ -84,7 +84,7 @@ public sealed class SegmentExceptionColumnTests
     {
         using var reader = SegmentReader.Open(path);
         var list = new List<LogEvent>();
-        var e = reader.ReadEventsAsync(null, null, null, false, default).GetAsyncEnumerator();
+        var e = reader.ReadEventsAsync(null, null, false, default).GetAsyncEnumerator();
         try
         {
             while (e.MoveNextAsync().AsTask().GetAwaiter().GetResult()) list.Add(e.Current);

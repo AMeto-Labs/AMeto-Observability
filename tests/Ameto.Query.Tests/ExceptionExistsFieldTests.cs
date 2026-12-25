@@ -19,8 +19,8 @@ namespace Ameto.Query.Tests;
 /// (<see cref="LogEvent.HasException"/>, so the same one <c>has(@x)</c> gives and with nothing
 /// decoded); the one question the index IS asked — "which rows carry an exception", for the
 /// predicates that are exactly that question and for no other; and how far the index's marker
-/// may answer it, over indexes the builder really wrote. The spellings also run through the
-/// production prefilter in <c>IndexHintKeyTests</c>, every payload shape through the
+/// may answer it, over sections the builder really wrote. The spellings also run through the
+/// production question in <c>IndexHintKeyTests</c>, every payload shape through the
 /// object-against-bytes oracle in <c>LazyExceptionEvaluationTests</c>, and whole stores through
 /// the executor in <c>ExceptionPresenceIndexTests</c>.</para>
 /// </summary>
@@ -343,14 +343,14 @@ public sealed class ExceptionExistsFieldTests
     private static readonly uint[] RowsWithout         = [1, 4];
 
     /// <summary>
-    /// The marker's list IS the scan's answer to "which rows carry an exception" — the row
+    /// The marker's pages ARE the scan's answer to "which rows carry an exception" — the row
     /// whose map the index could not read included — and that is the only thing it can be
     /// asked. It holds "true" and nothing else, so asked for <c>false</c> it says "no such row"
     /// about a group where two rows match: the reason the field gets no hint by value, and the
     /// positive question a hint of its own.
     /// </summary>
     [Fact]
-    public void The_marker_lists_what_the_scan_matches_and_knows_nothing_about_false()
+    public void The_marker_names_what_the_scan_matches_and_knows_nothing_about_false()
     {
         var events = Rows.Select(static (payload, i) => Event(rawException: payload, id: (uint)i)).ToArray();
         Assert.Equal(RowsWithAnException, Scan(events, "@x.exists = true"));
@@ -359,228 +359,49 @@ public sealed class ExceptionExistsFieldTests
         Assert.Equal(RowsWithout,         Scan(events, "@x.exists != true"));
         Assert.Equal(RowsWithout,         Scan(events, "not has(@x)"));
 
-        using var builder = Filled(new SegmentIndexBuilder(Rows.Length), Rows);
-        using var index   = Index(builder);
-        Assert.Equal(1, builder.MalformedExceptionPayloads);     // row 3: counted, and still marked
+        byte[] section = Section(Rows, out long malformed);
+        Assert.Equal(1, malformed);                   // row 3: counted, and still marked
 
-        uint[]? forTrue = index.LookupIntersect([(ClefFields.ExceptionExists, (object?)"true")]);
-        Assert.NotNull(forTrue);
-        Assert.Equal(RowsWithAnException, forTrue);
+        Assert.Equal(RowsWithAnException, RowsOf(PageSectionProbe.PagesHolding(section, Rows.Length, ClefFields.ExceptionExists, "true")));
 
-        uint[]? forFalse = index.LookupIntersect([(ClefFields.ExceptionExists, (object?)false)]);
-        Assert.NotNull(forFalse);                     // not "no information": the bucket is known…
-        Assert.Empty(forFalse);                       // …and proves no row matches, where two do
+        // Not "no information": the bucket is known — and it proves no row matches, where two do.
+        Assert.Empty(PageSectionProbe.PagesHolding(section, Rows.Length, ClefFields.ExceptionExists, false));
     }
 
     /// <summary>
-    /// The production narrowing, over a group of each kind. Written by this build: the marker's
-    /// rows, and a group that holds no exception is dropped unread. Written before it — a marker
-    /// that leaves out the unreadable row, and no word that it is complete: no information, so
-    /// the group is scanned and the row is still found.
+    /// The production question, over a group of each kind: the pages left are the marker's rows —
+    /// the row whose map cannot be read among them, the nil column not — and a group that holds
+    /// no exception is left no page at all, so it is dropped unread.
     /// </summary>
     [Theory]
     [InlineData("has(@x)")]
     [InlineData("isDefined(@x)")]
     [InlineData("@x.exists = true")]
     [InlineData("@x.exists != false")]
-    public void The_narrowing_follows_the_marker_only_as_far_as_its_builder_vouched(string expression)
+    public void The_narrowing_keeps_the_rows_the_marker_names_and_drops_a_group_that_has_none(string expression)
     {
         var filter = CompiledFilter.Compile(expression);
+
+        int[]? kept = PageSectionProbe.PagesFor(Section(Rows, out _), Rows.Length, filter);
+        Assert.NotNull(kept);
+        Assert.Equal(RowsWithAnException, RowsOf(kept));
 
         byte[][] noException = [[], NilPayload];
-
-        using (var builder = Filled(new SegmentIndexBuilder(Rows.Length), Rows))
-        using (var vouched = Index(builder))
-        {
-            Assert.True(QueryExecutor.TryNarrowWithIndex(filter, vouched, out uint[]? candidates));
-            Assert.NotNull(candidates);
-            Assert.Equal(RowsWithAnException, candidates);
-        }
-
-        using (var builder = Filled(new SegmentIndexBuilder(noException.Length), noException))
-        using (var none = Index(builder))
-            Assert.False(QueryExecutor.TryNarrowWithIndex(filter, none, out _), "a vouched group with no exception must be dropped");
-
-        using (var older = Filled(new PreVouchingIndexSink(Rows.Length, 0), Rows))
-        using (var index = Index(older))
-        {
-            // What narrowing by an older marker would have cost: read straight off the section,
-            // past the readers' rule, it lists rows 0 and 2 and not 3.
-            byte[] section = Sections(older).Inverted;
-            var    catalog = SegmentInvertedIndex.ReadCatalog(section);
-            Assert.False(catalog.VouchesForExceptionMarker);
-            int[]? listed = SegmentInvertedIndex.ScanBucket(
-                section, catalog.Codec, catalog.Properties[ClefFields.ExceptionExists].Runs, "true");
-            Assert.NotNull(listed);
-            Assert.Equal(new[] { 0, 2 }, listed);
-
-            Assert.True(QueryExecutor.TryNarrowWithIndex(filter, index, out uint[]? candidates));
-            Assert.Null(candidates);
-        }
-
-        using (var older = Filled(new PreVouchingIndexSink(noException.Length, 0), noException))
-        using (var index = Index(older))
-        {
-            Assert.True(QueryExecutor.TryNarrowWithIndex(filter, index, out uint[]? candidates),
-                "an older group without a marker proves nothing: it must be scanned, not dropped");
-            Assert.Null(candidates);
-        }
+        int[]? none = PageSectionProbe.PagesFor(Section(noException, out _), noException.Length, filter);
+        Assert.NotNull(none);
+        Assert.Empty(none);
     }
 
     /// <summary>
-    /// Every row of a level-split Error group carries an exception, so the marker's list is the
-    /// whole group. That is the third narrowing state — every row, named by nothing — rather
-    /// than a group-sized array to select all of them, and rather than "no information", which
-    /// would send the rest of the segment to a full scan with it.
-    /// </summary>
-    [Fact]
-    public void A_group_where_every_row_has_an_exception_contributes_every_row_without_naming_them()
-    {
-        byte[][] everyRow = [Boom.ToBytes(), Rows[2], Rows[3], Boom.ToBytes()];
-        var filter = CompiledFilter.Compile("has(@x)");
-
-        using var builder = Filled(new SegmentIndexBuilder(everyRow.Length), everyRow);
-        using var index   = Index(builder);
-
-        Assert.True(QueryExecutor.TryNarrowWithIndex(filter, index, null, (uint)everyRow.Length, out uint[]? candidates, out bool whole));
-        Assert.Null(candidates);
-        Assert.True(whole);
-
-        // With the group's size unknown the same rows arrive named — the state is about how the
-        // answer is carried, not which rows it is.
-        Assert.True(QueryExecutor.TryNarrowWithIndex(filter, index, null, 0, out uint[]? named, out whole));
-        Assert.False(whole);
-        Assert.NotNull(named);
-        Assert.Equal(new uint[] { 0, 1, 2, 3 }, named);
-
-        // In a group one row larger the list is a genuine narrowing again.
-        Assert.True(QueryExecutor.TryNarrowWithIndex(filter, index, null, (uint)everyRow.Length + 1, out named, out whole));
-        Assert.False(whole);
-        Assert.NotNull(named);
-        Assert.Equal(new uint[] { 0, 1, 2, 3 }, named);
-    }
-
-    /// <summary>
-    /// Where the line is: the marker's list stands for its group when it leaves out at most one
-    /// row in sixteen. The count it is judged by is an upper bound, so it may exceed the group;
-    /// a group whose size is unknown is never "nearly all"; and one of fewer than sixteen rows
-    /// only when the list is the whole of it.
+    /// …and the predicates that are not that question ask the section nothing, whatever it
+    /// holds: a marker cannot say which rows have NO exception, and is not asked to.
     /// </summary>
     [Theory]
-    [InlineData(16u,            16,           true)]
-    [InlineData(16u,            15,           true)]
-    [InlineData(16u,            14,           false)]
-    [InlineData(32u,            30,           true)]
-    [InlineData(32u,            29,           false)]
-    [InlineData(15u,            15,           true)]
-    [InlineData(15u,            14,           false)]
-    [InlineData(1u,             1,            true)]
-    [InlineData(1u,             0,            false)]
-    [InlineData(10_000u,        9_375,        true)]
-    [InlineData(10_000u,        9_374,        false)]
-    [InlineData(16u,            40,           true)]
-    [InlineData(0u,             0,            false)]
-    [InlineData(0u,             5,            false)]
-    [InlineData(4_000_000_000u, int.MaxValue, false)]   // compared as wide as the wider of the two
-    public void A_list_stands_for_its_group_when_it_leaves_out_at_most_one_row_in_sixteen(uint group, int rows, bool whole) =>
-        Assert.Equal(whole, QueryExecutor.NamesNearlyAllOf(group, rows));
-
-    /// <summary>
-    /// A marker that names nearly all of its group is not built and then discarded — it is never
-    /// ASKED for. The narrowing asks the index how many rows the marker lists, which costs one
-    /// read of the list's leading count, and stops there: alone, the group is carried as "every
-    /// row"; beside a hint that does narrow, that hint narrows by itself. The rows the list
-    /// would have left out arrive with the rest and are the scan's to reject.
-    ///
-    /// <para>What it replaced decoded the list, copied it and kept it, in every group of every
-    /// segment a first page touched, to find that it named the group. The marker was the first
-    /// hint to be counted this way; every equality is now, the level beside it included
-    /// (<c>NarrowByCountTests</c> pins the rule for the rest).</para>
-    /// </summary>
-    [Fact]
-    public void A_marker_that_names_nearly_all_of_its_group_is_counted_and_never_listed()
-    {
-        const int Rows = 32;
-
-        // One row in thirty-two has no exception: inside the one in sixteen a list may leave out.
-        using var dense = Sharded(Rows, static row => row != 9);
-        var asked = new RecordingIndex(dense);
-
-        Assert.True(QueryExecutor.TryNarrowWithIndex(CompiledFilter.Compile("has(@x)"), asked, null, Rows, out uint[]? candidates, out bool whole));
-        Assert.True(whole);
-        Assert.Null(candidates);
-        Assert.Equal([ClefFields.ExceptionExists], asked.Counted);
-        Assert.Empty(asked.Listed);
-
-        asked = new RecordingIndex(dense);
-        Assert.True(QueryExecutor.TryNarrowWithIndex(CompiledFilter.Compile("has(@x) and Shard = 'a'"), asked, null, Rows, out candidates, out whole));
-        Assert.False(whole);
-        Assert.NotNull(candidates);
-        Assert.Equal(new uint[] { 8, 9, 10, 11 }, candidates);      // row 9 has none: the scan rejects it
-        Assert.Equal([ClefFields.ExceptionExists, "Shard"], asked.Counted);
-        Assert.Equal(["Shard"], asked.Listed);
-
-        // Four rows in thirty-two without one is past the line: the list is worth having, and is
-        // asked for with the rest, as it always was.
-        using var sparser = Sharded(Rows, static row => row % 8 != 1);
-        asked = new RecordingIndex(sparser);
-        Assert.True(QueryExecutor.TryNarrowWithIndex(CompiledFilter.Compile("has(@x)"), asked, null, Rows, out candidates, out whole));
-        Assert.False(whole);
-        Assert.NotNull(candidates);
-        Assert.Equal(28, candidates.Length);
-        Assert.Equal([ClefFields.ExceptionExists], asked.Listed);
-
-        asked = new RecordingIndex(sparser);
-        Assert.True(QueryExecutor.TryNarrowWithIndex(CompiledFilter.Compile("has(@x) and Shard = 'a'"), asked, null, Rows, out candidates, out whole));
-        Assert.NotNull(candidates);
-        Assert.Equal(new uint[] { 8, 10, 11 }, candidates);         // row 9 has none, and the list says so
-        Assert.Equal([ClefFields.ExceptionExists + " + Shard"], asked.Listed);
-
-        // The level every row of the group has, beside it: counted like the marker, and like the
-        // marker never listed. It used to be listed in order to be recognised as the group.
-        asked = new RecordingIndex(dense);
-        Assert.True(QueryExecutor.TryNarrowWithIndex(CompiledFilter.Compile("has(@x) and @l = 'Error'"), asked, null, Rows, out candidates, out whole));
-        Assert.True(whole);
-        Assert.Null(candidates);
-        Assert.Equal([ClefFields.ExceptionExists, ClefFields.Level], asked.Counted);
-        Assert.Empty(asked.Listed);
-    }
-
-    /// <summary>
-    /// What the narrowing asks a compiled filter for, per index group: its inverted hints without
-    /// the ones whose lists that group makes not worth building, by position, in their order.
-    /// Asked once per group, so each subset is built the first time and the same list handed
-    /// back after that — and with nothing left out, the filter's own list, uncopied. A position
-    /// the filter does not have leaves nothing out.
-    /// </summary>
-    [Theory]
-    [InlineData("has(@x)",                                  0b001ul, "")]
-    [InlineData("has(@x) and Shard = 'a'",                  0b001ul, "Shard")]
-    [InlineData("has(@x) and Shard = 'a'",                  0b010ul, "@x.exists")]
-    [InlineData("has(@x) and Shard = 'a'",                  0b101ul, "Shard")]    // and a position it does not have
-    [InlineData("Shard = 'a' and has(@x) and @l = 'Error'", 0b010ul, "Shard,@l")]
-    [InlineData("Shard = 'a' and has(@x) and @l = 'Error'", 0b110ul, "Shard")]
-    [InlineData("Shard = 'a' and has(@x) and @l = 'Error'", 0b111ul, "")]
-    [InlineData("Shard = 'a' and has(@x) and @l = 'Error'", 0b000ul, "Shard,@x.exists,@l")]
-    [InlineData("Shard = 'a'",                              0b110ul, "Shard")]    // positions it does not have
-    [InlineData("not has(@x)",                              0b001ul, "")]
-    public void The_filter_hands_out_its_hints_without_the_ones_a_group_makes_worthless(
-        string expression, ulong skip, string rest)
-    {
-        var filter = CompiledFilter.Compile(expression);
-        var first  = filter.GetInvertedHintsWithout(skip);
-
-        Assert.Equal(rest, string.Join(",", first.Select(static hint => hint.property)));
-        Assert.Same(first, filter.GetInvertedHintsWithout(skip));
-
-        // Nothing left out — no mask, or only positions the filter does not have — nothing copied.
-        var all = filter.GetInvertedHints();
-        if (first.Count == all.Count) Assert.Same(all, first);
-
-        // The same subset, however the mask spells it, is one list.
-        int count = all.Count;
-        if (count < 64) Assert.Same(first, filter.GetInvertedHintsWithout(skip | (1UL << count)));
-    }
+    [InlineData("@x.exists = false")]
+    [InlineData("@x.exists != true")]
+    [InlineData("not has(@x)")]
+    public void Asked_for_the_rows_without_an_exception_the_section_is_asked_nothing(string expression) =>
+        Assert.Null(PageSectionProbe.PagesFor(Section(Rows, out _), Rows.Length, CompiledFilter.Compile(expression)));
 
     /// <summary>
     /// Which filters carry the marker's hint at all: the ones that cannot match a row without an
@@ -599,58 +420,6 @@ public sealed class ExceptionExistsFieldTests
     public void The_filter_says_whether_it_asks_for_an_exception(string expression, bool asks) =>
         Assert.Equal(asks, CompiledFilter.Compile(expression).GetInvertedHints().Contains(CompiledFilter.ExceptionPresentHint));
 
-    /// <summary>
-    /// One index group of <paramref name="rows"/> Error rows, as a query reads it: rows 8 to 11
-    /// carry <c>Shard = 'a'</c> and the rest <c>'b'</c>, and a row carries an exception where
-    /// <paramref name="hasException"/> says so.
-    /// </summary>
-    private static SegmentIndexReader Sharded(int rows, Func<int, bool> hasException)
-    {
-        byte[] a = Pack(static (ref MessagePackWriter w) => { w.WriteMapHeader(1); w.Write("Shard"); w.Write("a"); });
-        byte[] b = Pack(static (ref MessagePackWriter w) => { w.WriteMapHeader(1); w.Write("Shard"); w.Write("b"); });
-        byte[] boom = Boom.ToBytes();
-        long ticks = new DateTimeOffset(2026, 11, 16, 9, 0, 0, TimeSpan.Zero).UtcTicks;
-
-        using var builder = new SegmentIndexBuilder(rows);
-        for (int i = 0; i < rows; i++)
-        {
-            var ev = new SegmentEventRef(new EventId(0u, (uint)i).RawValue, ticks + i, LogLevel.Error,
-                                         0, 0, 0, "settle {OrderId}", "Billing.API",
-                                         i is >= 8 and < 12 ? a : b, hasException(i) ? boom : []);
-            builder.Add((uint)i, in ev);
-        }
-        return Index(builder);
-    }
-
-    /// <summary>An index that notes which keys it was asked to count and which to list.</summary>
-    private sealed class RecordingIndex(ISegmentIndex inner) : ISegmentIndex
-    {
-        public List<string> Counted { get; } = [];
-        public List<string> Listed  { get; } = [];
-
-        public uint[]? Lookup(string propertyName, object? value)
-        {
-            Listed.Add(propertyName);
-            return inner.Lookup(propertyName, value);
-        }
-
-        public bool MightContain(string propertyName, object? value) => inner.MightContain(propertyName, value);
-
-        public uint[]? LookupTrigram(ReadOnlySpan<char> text) => inner.LookupTrigram(text);
-
-        public uint[]? LookupIntersect(IReadOnlyList<(string property, object? value)> predicates)
-        {
-            Listed.Add(string.Join(" + ", predicates.Select(static p => p.property)));
-            return inner.LookupIntersect(predicates);
-        }
-
-        public int? CountAtMost(string propertyName, object? value)
-        {
-            Counted.Add(propertyName);
-            return inner.CountAtMost(propertyName, value);
-        }
-    }
-
     // ── Helpers ───────────────────────────────────────────────────────────────
 
     /// <summary>The ordinals of the events a filter matches — the scan, which is the answer owed.</summary>
@@ -663,27 +432,27 @@ public sealed class ExceptionExistsFieldTests
         return [.. hits];
     }
 
-    /// <summary>One index group pushed into <paramref name="sink"/>: a row per exception payload, at Error level.</summary>
-    private static TSink Filled<TSink>(TSink sink, byte[][] exceptions) where TSink : ISegmentIndexSink
+    /// <summary>
+    /// One index group as a page section: a row per exception payload, at Error level, ONE ROW A
+    /// PAGE — so the pages a question leaves are the rows it leaves.
+    /// </summary>
+    private static byte[] Section(byte[][] exceptions, out long malformedExceptions)
     {
         long ticks = new DateTimeOffset(2026, 11, 16, 9, 0, 0, TimeSpan.Zero).UtcTicks;
+        using var builder = new PageIndexBuilder();
         for (int i = 0; i < exceptions.Length; i++)
         {
             var ev = new SegmentEventRef(new EventId(0u, (uint)i).RawValue, ticks + i, LogLevel.Error,
                                          0, 0, 0, "settle {OrderId}", "Billing.API", EmptyProps, exceptions[i]);
-            sink.Add((uint)i, in ev);
+            builder.Add((uint)i, in ev);
+            builder.EndPage();
         }
-        return sink;
+        byte[] section = builder.Serialise();
+        malformedExceptions = builder.MalformedExceptionPayloads;
+        return section;
     }
 
-    private static (byte[] Inverted, byte[] Trigram, byte[] Bloom) Sections(ISegmentIndexSink sink) => sink.Serialise();
-
-    /// <summary>The group's index as a query reads it: the packed reader over the sink's sections.</summary>
-    private static SegmentIndexReader Index(ISegmentIndexSink sink)
-    {
-        var (inverted, trigram, bloom) = Sections(sink);
-        return SegmentIndexReader.Load(inverted, trigram, bloom);
-    }
+    private static uint[] RowsOf(int[] pages) => [.. pages.Select(static page => (uint)page)];
 
     /// <summary>msgpack fixmap of zero entries — an event with no properties.</summary>
     private static readonly byte[] EmptyProps = [0x80];

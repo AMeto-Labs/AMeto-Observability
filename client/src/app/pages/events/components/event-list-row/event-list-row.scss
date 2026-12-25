@@ -46,7 +46,8 @@
 
 /* Selected — this row is the one open in the detail drawer. Declared after the
    severity/hover tints so it wins at equal specificity. */
-:host.selected .ev-main {
+:host.selected .ev-main,
+:host.ev-anchor .ev-main {
   background: color-mix(in srgb, var(--accent) 20%, transparent);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
 }
@@ -137,6 +138,32 @@
   align-items: center;
   padding-right: 6px;
 }
+/* A look-around: the level column is 12px wider, for the dot of a row the set-aside filter
+   matches (design canvas, "LogsNext-around"). The page widens the LEVEL header with it. */
+:host.ev-marked .ev-level { width: 54px; gap: 4px; }
+.ev-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.ev-dot.on { background: var(--accent); }
+.ev-anchor-tag {
+  flex-shrink: 0;
+  align-self: center;
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-semibold);
+  letter-spacing: .02em;
+  line-height: 14px;
+  padding: 0 5px;
+  border: 1px solid var(--accent);
+  border-radius: 3px;
+  color: var(--accent);
+}
+:host.ev-phone.ev-marked .ev-level { width: auto; gap: 5px; }
+/* The phone's row is two lines: the tag ends the first, after the service. */
+:host.ev-phone .ev-anchor-tag { order: 4; }
+
 .ev-lvl-badge {
   font-size: var(--fs-2xs);
   font-weight: var(--fw-semibold);

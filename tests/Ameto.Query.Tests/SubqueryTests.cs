@@ -33,8 +33,8 @@ public sealed class SubqueryTests : IDisposable
         var opts = new ServerOptions { DataDirectory = _dir };
         _engine = new StorageEngine(
             Options.Create(opts), new RetentionStore(opts, NullLogger<RetentionStore>.Instance), NullLogger<StorageEngine>.Instance);
-        _engine.IndexSinkFactory = static (c, t) => new SegmentIndexBuilder(c, 5, t);
-        _query = new QueryExecutor(_engine, new SegmentIndexReaderFactory(), NullLogger<QueryExecutor>.Instance);
+        _engine.IndexSinkFactory = static () => new PageIndexBuilder();
+        _query = new QueryExecutor(_engine, NullLogger<QueryExecutor>.Instance);
         _run   = new StatementExecutor(_query, _engine);
 
         for (int i = 0; i < 200; i++) Operation(i);

@@ -10,8 +10,9 @@ namespace Ameto.Testing;
 /// unknown keys, repeated keys (the last wins, to nil included), nil fields, empty strings, a chain
 /// deeper than <see cref="ExceptionInfo.MaxDepth"/>, a legacy plain string, invalid UTF-8, a nil key —
 /// and the shapes that decode to no exception at all. Linked into the Core tests (every reader
-/// against the tree) and the Indexing tests (the index built from the bytes against the one built
-/// from the tree), so the two cannot drift apart on what "every shape" means.
+/// against the tree), the Indexing tests (the index built from the bytes against the one built
+/// from the tree) and the Query tests (what a page of a segment reads of an exception against
+/// what the event gives), so the three cannot drift apart on what "every shape" means.
 /// </summary>
 public static class ExceptionShapes
 {
@@ -86,6 +87,7 @@ public static class ExceptionShapes
         ["inner no type"]  = MapBytes(("type", "T"), ("inner", MapBytes(("msg", "typeless inner")))),
         ["inner nil type"] = MapBytes(("type", "T"), ("inner", MapBytes(("type", null), ("msg", "nil-typed inner")))),
         ["inner empty type"] = MapBytes(("type", "T"), ("inner", MapBytes(("type", ""), ("msg", "empty-typed inner")))),
+        ["inner nil message"] = MapBytes(("type", "T"), ("inner", MapBytes(("type", "I"), ("msg", null), ("stk", null)))),
         ["legacy string"]  = Pack((ref MessagePackWriter w) => w.Write("System.Exception: plain text")),
         ["legacy invalid"] = InvalidUtf8String(),
         ["legacy empty"]   = Pack((ref MessagePackWriter w) => w.Write("")),

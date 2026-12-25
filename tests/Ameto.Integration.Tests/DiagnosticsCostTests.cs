@@ -83,8 +83,33 @@ public sealed class DiagnosticsCostTests : IDisposable
         var s = new DataDirectoryStatsCache(TimeSpan.FromMinutes(1)).Get(_root);
 
         Assert.Equal(2300, s.QuarantinedSegmentBytes);
+        Assert.Equal(0, s.OldFormatSegmentBytes);
         long everythingElse = s.MetricsBytes + s.TracesBytes + s.WalBytes + s.DatabaseBytes + s.OtherBytes;
         Assert.Equal(920, everythingElse);        // not double-counted, and 200 000 B of .seg still excluded
+    }
+
+    /// <summary>
+    /// A segment of an older format (<c>*.seg.old</c>) is on the disk until retention removes it,
+    /// and the catalog does not list it either: counted on its own, apart from the quarantined ones —
+    /// those wait for an operator, these go by themselves.
+    /// </summary>
+    [Fact]
+    public void Old_format_segments_are_counted_apart_from_the_quarantined_ones()
+    {
+        Write(Path.Combine(_root, "segments", "n-42.seg.old"), 5000);
+        Write(Path.Combine(_root, "segments", "n-43.seg.old"), 70);
+        Write(Path.Combine(_root, "segments", "n-44.seg.corrupt"), 300);
+
+        var s = new DataDirectoryStatsCache(TimeSpan.FromMinutes(1)).Get(_root);
+
+        Assert.Equal(5070, s.OldFormatSegmentBytes);
+        Assert.Equal(300, s.QuarantinedSegmentBytes);
+        // And inside logsStorageBytes, with the logs and the quarantined files: what the endpoint
+        // adds to the catalog's own total.
+        Assert.Equal(s.WalBytes + 300 + 5070, s.LogBytesOutsideTheCatalog);
+        Assert.True(s.WalBytes > 0, "the fixture holds a write-ahead log, and the sum has to show it");
+        long everythingElse = s.MetricsBytes + s.TracesBytes + s.WalBytes + s.DatabaseBytes + s.OtherBytes;
+        Assert.Equal(920, everythingElse);
     }
 
     [Fact]

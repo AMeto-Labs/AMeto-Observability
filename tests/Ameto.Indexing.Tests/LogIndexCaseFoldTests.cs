@@ -1,7 +1,10 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Text;
 using Ameto.Core;
 using Ameto.Indexing;
+using Ameto.Storage;
+using MessagePack;
 using Xunit.Abstractions;
 
 namespace Ameto.Indexing.Tests;
@@ -12,18 +15,18 @@ namespace Ameto.Indexing.Tests;
 ///
 /// <para>The scan has two equivalences: <see cref="StringComparison.OrdinalIgnoreCase"/> for
 /// <c>=</c>, <c>in</c>, free text and the <c>ci</c> functions, and lowercase char by char for LIKE.
-/// The segment's bloom filter and trigram index may only answer "not here" where every text either
-/// one would accept was stored under the key asked. What is proved here, over every code point
+/// A bloom filter and a page's filters may only answer "not here" where every text either one
+/// would accept was stored under the key asked. What is proved here, over every code point
 /// rather than a list of letters:</para>
 /// <list type="bullet">
 ///   <item>the canonical fold (<see cref="CaseFold"/>) gives every pair either relation calls equal
 ///     ONE key, so a section this build writes is exact for every literal;</item>
-///   <item>a section an older build wrote — lowercased by its host — is never trusted for a literal
+///   <item>a bloom an older build wrote — lowercased by its host — is never trusted for a literal
 ///     whose lowercase could differ from what it stored, and still prunes ASCII ones;</item>
 ///   <item>a section folded by another build's table, and a host that compares a character
 ///     differently from the table, cost pruning and never rows;</item>
-///   <item>an older build reading a section this build wrote finds a bloom that never says no and a
-///     trigram index that holds nothing — slower, and complete;</item>
+///   <item>an older build reading a bloom this build wrote finds one that never says no —
+///     slower, and complete;</item>
 ///   <item>the fold itself: one unit per scalar, the same from UTF-16 and from UTF-8, ASCII upper.</item>
 /// </list>
 /// </summary>
@@ -335,7 +338,7 @@ public sealed class LogIndexCaseFoldTests
             Assert.True(CaseFold.HostDisagreesOnAscii);
             Assert.True(canonical.MightContain("Warning"));
             Assert.True(lowercase.MightContain("Warning"));
-            Assert.Equal(0, SegmentTrigramIndex.QueryKeys("timeout", SegmentTrigramIndex.TrigramFold.Canonical, CaseFold.Fingerprint, new long[16]));
+            Assert.Null(Left(PagesOf(["a timeout upstream"]), 1, text: "nothing like it"));      // asked nothing: the page is read
         }
         Assert.False(canonical.MightContain("Warning"));
     }
@@ -410,181 +413,45 @@ public sealed class LogIndexCaseFoldTests
         Assert.Equal(filter.SerialisedLength, ms.Length);
     }
 
-    // ── The trigram index ─────────────────────────────────────────────────────
+    // ── The page index ────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Every pair EITHER relation calls equal — OrdinalIgnoreCase for free text and <c>contains</c>,
-    /// lowercase for LIKE — is one trigram in a canonical section, so a substring the scan matches
-    /// is never ruled out.
+    /// Every pair EITHER relation calls equal — OrdinalIgnoreCase for <c>=</c>, free text and
+    /// <c>contains</c>, lowercase for LIKE — is one key in a page's filters: a page that holds
+    /// one spelling is left to read by a search for the other, as a text and as a whole value.
+    /// A page a pair, so that the page asked for is the pair's own.
     /// </summary>
     [Fact]
-    public void A_canonical_trigram_section_finds_every_spelling_the_scan_accepts()
+    public void A_page_section_finds_every_spelling_the_scan_accepts()
     {
         var pairs = ScanPairs();
-        var built = new SegmentTrigramIndex();
-        for (int i = 0; i < pairs.Count; i++) built.Add((uint)i, "q" + pairs[i].A + "z");
-        byte[] section = built.Serialise();
-        var oracle = SegmentTrigramIndex.Deserialise(section);
-        using var lazy = SegmentIndexReader.Load([], section, []);
-        Assert.Equal(SegmentTrigramIndex.TrigramFold.Canonical, oracle.Fold);
+        byte[] section = PagesOf([.. pairs.Select(static p => "q" + p.A + "z")]);
 
+        int asked = 0;
+        long kept = 0;
         for (int i = 0; i < pairs.Count; i++)
         {
             string search = "Q" + pairs[i].B + "Z";
-            var hits = oracle.Lookup(search);
-            Assert.True(hits is null || Array.IndexOf(hits, (uint)i) >= 0,
-                $"{(pairs[i].Ordinal ? "OrdinalIgnoreCase" : "lowercase")} pair U+{char.ConvertToUtf32(pairs[i].A, 0):X4} / U+{char.ConvertToUtf32(pairs[i].B, 0):X4}");
-            Assert.Equal(hits, lazy.LookupTrigram(search));
+            string pair   = $"{(pairs[i].Ordinal ? "OrdinalIgnoreCase" : "lowercase")} pair U+{char.ConvertToUtf32(pairs[i].A, 0):X4} / U+{char.ConvertToUtf32(pairs[i].B, 0):X4}";
+
+            int[]? byText = Left(section, pairs.Count, text: search);
+            Assert.True(byText is null || Array.IndexOf(byText, i) >= 0, "as a text: " + pair);
+            if (byText is not null) { asked++; kept += byText.Length; }
+
+            // The whole value is compared OrdinalIgnoreCase, so only those pairs are owed it.
+            if (!pairs[i].Ordinal) continue;
+            int[]? byValue = Left(section, pairs.Count, note: search);
+            Assert.True(byValue is null || Array.IndexOf(byValue, i) >= 0, "as a value: " + pair);
         }
+
+        // Not vacuously: most searches were asked of the pages, and each left few of them.
+        Assert.True(CaseFold.HostDisagreesOnAscii || asked * 2 > pairs.Count, $"only {asked} of {pairs.Count} texts were asked of a page");
+        Assert.True(asked == 0 || kept < (long)asked * pairs.Count / 10, $"{asked} texts left {kept} pages of {pairs.Count} each");
     }
 
     /// <summary>
-    /// A trigram section every build before the canonical fold wrote — V2, keys lowercased by the
-    /// writer — never rules out a substring the scan matches: a trigram holding anything but ASCII is
-    /// not asked of it, and every one that is asked was stored as asked.
-    /// </summary>
-    [Fact]
-    public void A_lowercase_trigram_section_never_rules_out_a_substring_the_scan_matches()
-    {
-        var pairs = ScanPairs();
-        var adds = new List<(uint, string)>();
-        for (int i = 0; i < pairs.Count; i++) adds.Add(((uint)i, "q" + pairs[i].A + "z"));
-        byte[] section = LowercaseTrigrams(adds);
-        var oracle = SegmentTrigramIndex.Deserialise(section);
-        using var lazy = SegmentIndexReader.Load([], section, []);
-        Assert.Equal(SegmentTrigramIndex.TrigramFold.Lower, oracle.Fold);
-
-        for (int i = 0; i < pairs.Count; i++)
-        {
-            string search = "Q" + pairs[i].B + "Z";
-            var hits = oracle.Lookup(search);
-            Assert.True(hits is null || Array.IndexOf(hits, (uint)i) >= 0,
-                $"{(pairs[i].Ordinal ? "OrdinalIgnoreCase" : "lowercase")} pair U+{char.ConvertToUtf32(pairs[i].A, 0):X4} / U+{char.ConvertToUtf32(pairs[i].B, 0):X4}");
-            Assert.Equal(hits, lazy.LookupTrigram(search));
-        }
-    }
-
-    /// <summary>
-    /// What a lowercase section still prunes: an ASCII term fully, a mixed term by its all-ASCII
-    /// windows, a term with none of those not at all ("no information", never "absent").
-    /// </summary>
-    [Theory]
-    [InlineData("REFUSED",              "1")]        // exact
-    [InlineData("nothing",              "")]         // absent, and provably so
-    [InlineData("ΟΔΟΣ.EXCEPTION",       "3")]        // ".ex", "exc", … — the Greek half asks nothing
-    [InlineData("ΟΔΟΣ",                 null)]       // nothing to ask
-    [InlineData("ОШИБКА",               null)]
-    [InlineData("Ошибка платежа",       null)]
-    [InlineData("\U0001F525 hot",        "4")]        // " ho", "hot"
-    public void A_lowercase_section_answers_what_its_ascii_trigrams_can(string search, string? expected)
-    {
-        byte[] section = LowercaseTrigrams(
-        [
-            (0, "Ошибка платежа"),
-            (1, "Connection refused"),
-            (2, "οδος"),
-            (3, "System.Οδος.Exception"),
-            (4, "\U0001F525 hot"),
-        ]);
-        var oracle = SegmentTrigramIndex.Deserialise(section);
-        using var lazy = SegmentIndexReader.Load([], section, []);
-
-        uint[]? hits = oracle.Lookup(search);
-        Assert.Equal(hits, lazy.LookupTrigram(search));
-        if (expected is null) Assert.Null(hits);
-        else Assert.Equal(expected.Length == 0 ? [] : expected.Split(',').Select(uint.Parse).ToArray(), hits);
-    }
-
-    /// <summary>
-    /// ROLLBACK. An older build reads a trigram section's first eight bytes as the V2 magic and a
-    /// bucket count; in a section this build wrote the count is zero, which it treats as an index
-    /// that holds nothing — "no information" — and so reads such a group instead of looking up
-    /// canonical keys with its own lowercase.
-    /// </summary>
-    [Fact]
-    public void An_older_build_reads_a_canonical_trigram_section_as_holding_nothing()
-    {
-        var built = new SegmentTrigramIndex();
-        built.Add(0, "Failed to process payment");
-        built.Add(1, "Ошибка платежа");
-        byte[] section = built.Serialise();
-
-        Assert.Equal(0xFFFFFFFEu, BinaryPrimitives.ReadUInt32LittleEndian(section));
-        Assert.Equal(0u, BinaryPrimitives.ReadUInt32LittleEndian(section.AsSpan(4)));
-
-        // This build reads the real buckets behind them.
-        var read = SegmentTrigramIndex.Deserialise(section);
-        Assert.Equal([0u], read.Lookup("PAYMENT")!);
-        Assert.Equal([1u], read.Lookup("ПЛАТЕЖА")!);
-
-        // And the eight bytes on their own are what every build reads as "never built".
-        Assert.Null(SegmentTrigramIndex.Deserialise(section.AsSpan(0, 8)).Lookup("payment"));
-        using var lazy = SegmentIndexReader.Load([], section.AsSpan(0, 8), []);
-        Assert.Null(lazy.LookupTrigram("payment"));
-    }
-
-    /// <summary>
-    /// A trigram section folded by ANOTHER build's table is asked only its ASCII windows: a
-    /// non-ASCII trigram may be stored under a key this build's table would not produce.
-    /// </summary>
-    [Fact]
-    public void A_trigram_section_another_table_folded_is_asked_only_its_ascii_windows()
-    {
-        var table = CaseFold.CopyOfTable();
-        table['ω'] = 'ω';                                   // a table that no longer folds ω
-        byte[] section;
-        using (CaseFold.UseTableForTest(table))
-        {
-            var built = new SegmentTrigramIndex();
-            built.Add(0, "ωμέγα point");
-            built.Add(1, "another point");
-            section = built.Serialise();
-        }
-        var read = SegmentTrigramIndex.Deserialise(section);
-        using var lazy = SegmentIndexReader.Load([], section, []);
-        Assert.Equal(SegmentTrigramIndex.TrigramFold.Canonical, read.Fold);
-
-        foreach (var (search, expected) in new (string, uint[]?)[]
-        {
-            ("ΩΜΈΓΑ",       null),      // stored (ω, Μ, Έ) there; this build would ask (Ω, Μ, Έ)
-            ("POINT",       [0, 1]),
-            ("another",     [1]),
-            ("absent",      []),
-            ("ΩΜΈΓΑ POINT", [0, 1]),    // " po", "poi", … only
-        })
-        {
-            Assert.Equal(expected, read.Lookup(search));
-            Assert.Equal(expected, lazy.LookupTrigram(search));
-        }
-    }
-
-    /// <summary>
-    /// A host whose comparer treats a character differently from the table: a trigram holding it is
-    /// not asked, and the term narrows by the rest of its windows — never to proof of absence by it.
-    /// </summary>
-    [Fact]
-    public void A_host_that_compares_a_character_differently_does_not_ask_a_trigram_holding_it()
-    {
-        var built = new SegmentTrigramIndex();
-        built.Add(0, "οδος");
-        built.Add(1, "οδοx");
-        byte[] section = built.Serialise();
-        var read = SegmentTrigramIndex.Deserialise(section);
-
-        Assert.Equal([0u], read.Lookup("ΟΔΟΣ")!);         // both windows asked
-        using (CaseFold.UseHostDriftForTest("Σσς"))
-        {
-            using var lazy = SegmentIndexReader.Load([], section, []);
-            Assert.Equal([0u, 1u], read.Lookup("ΟΔΟΣ")!);  // "ΔΟΣ" not asked; "ΟΔΟ" narrows
-            Assert.Equal([0u, 1u], lazy.LookupTrigram("ΟΔΟΣ")!);
-            Assert.Null(read.Lookup("ΔΟΣ"));               // its one window holds Σ
-            Assert.Null(lazy.LookupTrigram("ΔΟΣ"));
-        }
-    }
-
-    /// <summary>
-    /// LIKE MEETS THE TRIGRAM INDEX WITH THE PATTERN AS TYPED. On a host whose casing is newer than
-    /// the table, a typed character can share its host lowercase with a stored one the table does
+    /// LIKE MEETS THE PAGES WITH THE PATTERN AS TYPED. On a host whose casing is newer than the
+    /// table, a typed character can share its host lowercase with a stored one the table does
     /// not fold it with — here a build whose table predates the Ohm sign's lowercase (U+2126 → ω):
     /// LIKE takes a typed Ω (U+03A9) and a stored Ohm sign both to ω. The host-drift set marked
     /// the Ohm sign and ω, but not Ω, so <c>'%Ωyz%'</c> asked (Ω, Y, Z) of a group that stored
@@ -593,74 +460,47 @@ public sealed class LogIndexCaseFoldTests
     [Fact]
     public void A_pattern_typed_in_capitals_is_not_trusted_where_the_host_lowercases_what_the_table_does_not_fold()
     {
-        Assert.True(char.ToLowerInvariant('Ω') == 'ω', "this host does not lowercase the Ohm sign — the premise is gone");
+        // The two look alike in any font, so they are written by number: the Ohm sign U+2126,
+        // which is what the page stores, and the Greek capital U+03A9, which is what is typed.
+        const char Ohm = '\u2126', Omega = '\u03A9', Small = '\u03C9';
+        Assert.True(char.ToLowerInvariant(Ohm) == Small, "this host does not lowercase the Ohm sign — the premise is gone");
 
         var table = CaseFold.CopyOfTable();
-        table['Ω'] = 'Ω';
+        table[Ohm] = Ohm;
         using var fold  = CaseFold.UseTableForTest(table);
         using var drift = CaseFold.UseHostDriftAgainstTableForTest(table);
-        Assert.True(CaseFold.HostDisagrees('Ω'));
-        Assert.True(CaseFold.HostDisagrees('ω'));
-        Assert.True(CaseFold.HostDisagrees('Ω'), "the typed capital is not marked through its lowercase");
+        Assert.True(CaseFold.HostDisagrees(Ohm));
+        Assert.True(CaseFold.HostDisagrees(Small));
+        Assert.True(CaseFold.HostDisagrees(Omega), "the typed capital is not marked through its lowercase");
 
-        var built = new SegmentTrigramIndex();
-        built.Add(0, "xΩyz");
-        byte[] section = built.Serialise();
-        var read = SegmentTrigramIndex.Deserialise(section);
-        using var lazy = SegmentIndexReader.Load([], section, []);
-        foreach (string search in new[] { "Ωyz", "ωyz", "Ωyz", "xΩy" })
+        byte[] section = PagesOf([$"x{Ohm}yz", "abcdefgh"]);
+        foreach (string search in new[] { $"{Omega}yz", $"{Small}yz", $"{Ohm}yz", $"x{Omega}y" })
         {
-            var hits = read.Lookup(search);
-            Assert.True(hits is null || Array.IndexOf(hits, 0u) >= 0, $"'{search}' ruled out the row LIKE matches");
-            Assert.Equal(hits, lazy.LookupTrigram(search));
+            int[]? left = Left(section, 2, text: search);
+            Assert.True(left is null || Array.IndexOf(left, 0) >= 0, $"'{search}' ruled out the row LIKE matches");
         }
-    }
 
-    /// <summary>
-    /// A canonical trigram section cut short anywhere is either unreadable — which the executor
-    /// answers by reading the group — or "no information"; it never proves a term it holds absent.
-    /// </summary>
-    [Fact]
-    public void A_torn_canonical_trigram_section_never_proves_absence()
-    {
-        var built = new SegmentTrigramIndex();
-        built.Add(0, "Connection refused");
-        built.Add(1, "Ошибка платежа");
-        byte[] section = built.Serialise();
-
-        for (int length = 0; length < section.Length; length++)
-        {
-            byte[] torn = section.AsSpan(0, length).ToArray();
-            foreach (var (search, row) in new (string, uint)[] { ("refused", 0), ("ПЛАТЕЖА", 1) })
-            foreach (var ask in new Func<uint[]?>[]
-            {
-                () => SegmentTrigramIndex.Deserialise(torn).Lookup(search),
-                () => { using var lazy = SegmentIndexReader.Load([], torn, []); return lazy.LookupTrigram(search); },
-            })
-            {
-                uint[]? hits;
-                try { hits = ask(); }
-                catch (Exception) { continue; }            // unreadable: QueryExecutor reads the group
-                Assert.True(hits is null || Array.IndexOf(hits, row) >= 0,
-                    $"'{search}' lost its row in the section cut at {length} of {section.Length} bytes");
-            }
-        }
+        // Not because nothing is asked under these scopes: a text of no doubted character is.
+        Assert.Equal([1], Left(section, 2, text: "cdefg"));
+        Assert.Equal([],  Left(section, 2, text: "nowhere"));
     }
 
     /// <summary>
     /// A surrogate that is half of a pair in the stored text is half of the same collapsed scalar in
-    /// the search: a substring that starts or ends inside a pair still finds its trigrams.
+    /// the search: a substring that starts or ends inside a pair still finds its page.
     /// </summary>
     [Fact]
-    public void A_search_that_cuts_a_surrogate_pair_still_finds_its_row()
+    public void A_search_that_cuts_a_surrogate_pair_still_finds_its_page()
     {
-        var built = new SegmentTrigramIndex();
-        built.Add(7, "ab\U0001F600cd");
-        var read = SegmentTrigramIndex.Deserialise(built.Serialise());
+        byte[] section = PagesOf(["ab\U0001F600cd", "abcd", "zzzz"]);
 
-        Assert.Equal([7u], read.Lookup("AB\U0001F600CD")!);
-        Assert.Equal([7u], read.Lookup("ab\uD83D")!);                 // ends inside the pair
-        Assert.Equal([7u], read.Lookup("\uDE00cd")!);                 // starts inside it
+        Assert.Equal([0], Left(section, 3, text: "AB\U0001F600CD"));
+        foreach (string cut in new[] { "ab\uD83D", "\uDE00cd" })            // ends inside the pair; starts inside it
+        {
+            int[]? left = Left(section, 3, text: cut);
+            Assert.True(left is null || Array.IndexOf(left, 0) >= 0, "a text cut inside a pair ruled its page out");
+            Assert.True(left is null || Array.IndexOf(left, 2) < 0, "a text cut inside a pair was asked as nothing at all");
+        }
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
@@ -684,39 +524,43 @@ public sealed class LogIndexCaseFoldTests
         return filter.Serialise();
     }
 
-    /// <summary>
-    /// A trigram section as every build from the V2 layout up to the canonical fold wrote it: keys
-    /// lowercased with <c>ToLowerInvariant</c>, buckets in first-seen order, postings ascending.
-    /// </summary>
-    internal static byte[] LowercaseTrigrams(IEnumerable<(uint Offset, string Text)> adds)
+    /// <summary>A page-index section of one page a text: each the <c>Note</c> of its page's one row.</summary>
+    private static byte[] PagesOf(IReadOnlyList<string> notes)
     {
-        var sets = new Dictionary<(char, char, char), List<int>>();
-        foreach (var (offset, text) in adds)
+        using var builder = new PageIndexBuilder();
+        var buf = new ArrayBufferWriter<byte>(64);
+        for (int i = 0; i < notes.Count; i++)
         {
-            if (text.Length < 3) continue;
-            string lower = text.ToLowerInvariant();
-            for (int i = 0; i <= lower.Length - 3; i++)
-            {
-                var key = (lower[i], lower[i + 1], lower[i + 2]);
-                if (!sets.TryGetValue(key, out var list)) sets[key] = list = [];
-                if (list.Count == 0 || list[^1] < (int)offset) list.Add((int)offset);
-            }
-        }
+            buf.ResetWrittenCount();
+            var w = new MessagePackWriter(buf);
+            w.WriteMapHeader(1);
+            w.Write("Note"); w.Write(notes[i]);
+            w.Flush();
 
-        var ms = new MemoryStream();
-        Span<byte> tmp = stackalloc byte[4];
-        BinaryPrimitives.WriteUInt32LittleEndian(tmp, 0xFFFFFFFEu);       ms.Write(tmp);
-        BinaryPrimitives.WriteUInt32LittleEndian(tmp, (uint)sets.Count); ms.Write(tmp);
-        foreach (var ((c0, c1, c2), list) in sets)
-        {
-            BinaryPrimitives.WriteUInt16LittleEndian(tmp, c0); ms.Write(tmp[..2]);
-            BinaryPrimitives.WriteUInt16LittleEndian(tmp, c1); ms.Write(tmp[..2]);
-            BinaryPrimitives.WriteUInt16LittleEndian(tmp, c2); ms.Write(tmp[..2]);
-            var enc = new byte[SegmentBitmapCodec.MaxEncodedSize(list.Count)];
-            int n   = SegmentBitmapCodec.Encode(list.ToArray(), enc);
-            BinaryPrimitives.WriteUInt32LittleEndian(tmp, (uint)n); ms.Write(tmp);
-            ms.Write(enc, 0, n);
+            var ev = new SegmentEventRef(new EventId(0u, (uint)i).RawValue, 1_000 + i, LogLevel.Information,
+                                         0, 0, 0, "note", null, buf.WrittenSpan.ToArray());
+            builder.Add((uint)i, in ev);
+            builder.EndPage();
         }
-        return ms.ToArray();
+        return builder.Serialise();
+    }
+
+    /// <summary>
+    /// The pages a search leaves to read — for a text, or for a whole value of <c>Note</c> — and
+    /// null when the question asks the section nothing, which reads them all.
+    /// </summary>
+    private static int[]? Left(byte[] section, int pages, string? text = null, string? note = null)
+    {
+        Assert.True(PageIndexSection.TryOpen(section, pages, out var index), "the section does not open");
+        var question = PageIndexQuestion.Build(
+            index.Shape, note is null ? [] : [("Note", note)], false, null, null, text is null ? [] : [("Note", text)]);
+        if (question.AsksNothing) return null;
+
+        var bits = new ulong[(pages + 63) >> 6];
+        int left = index.Narrow(question, bits);
+        var held = new List<int>(left);
+        for (int p = 0; p < pages; p++)
+            if ((bits[p >> 6] & (1UL << (p & 63))) != 0) held.Add(p);
+        return [.. held];
     }
 }

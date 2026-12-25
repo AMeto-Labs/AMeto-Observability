@@ -63,7 +63,7 @@ public sealed class LogPageJsonProbe
             {
                 using var reader = SegmentReader.Open(path);
                 var list = new List<LogEvent>(Page);
-                await foreach (var ev in reader.ReadEventsAsync(null, null, null, reversed: false, default))
+                await foreach (var ev in reader.ReadEventsAsync(null, null, reversed: false, default))
                 {
                     list.Add(ev);
                     if (list.Count >= Page) break;
@@ -168,7 +168,7 @@ public sealed class LogPageJsonProbe
             {
                 using var reader = SegmentReader.Open(path);
                 int n = 0;
-                await foreach (var ev in reader.ReadEventsAsync(null, null, null))
+                await foreach (var ev in reader.ReadEventsAsync(null, null))
                 {
                     _ = ev.MessageTemplate; _ = ev.ServiceName; _ = ev.RawProperties.Length;
                     if (++n >= take) break;
@@ -227,7 +227,7 @@ public sealed class LogPageJsonProbe
             {
                 using var reader = SegmentReader.Open(path);
                 var list = new List<LogEvent>(Page);
-                await foreach (var ev in reader.ReadEventsAsync(null, null, null, reversed: false, default))
+                await foreach (var ev in reader.ReadEventsAsync(null, null, reversed: false, default))
                 {
                     list.Add(ev);
                     if (list.Count >= Page) break;
