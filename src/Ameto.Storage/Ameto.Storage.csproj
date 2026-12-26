@@ -2,6 +2,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Ameto.Core\Ameto.Core.csproj" />
+    <ProjectReference Include="..\Ameto.Columnar\Ameto.Columnar.csproj" />
   </ItemGroup>
 
   <ItemGroup>

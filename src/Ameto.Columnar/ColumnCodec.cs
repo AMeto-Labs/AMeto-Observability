@@ -1,7 +1,7 @@
 using System.Buffers.Binary;
 using System.Numerics;
 
-namespace Ameto.Storage.Columnar;
+namespace Ameto.Columnar;
 
 /// <summary>Reads the small fixed and variable-length fields of a page; a field past the end is corrupt data, not a crash.</summary>
 internal ref struct ByteReader

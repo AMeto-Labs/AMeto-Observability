@@ -3,7 +3,7 @@ using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
-namespace Ameto.Storage.Columnar;
+namespace Ameto.Columnar;
 
 /// <summary>
 /// A growable byte buffer on <see cref="ArrayPool{T}"/>. A page builder and a page reader keep theirs

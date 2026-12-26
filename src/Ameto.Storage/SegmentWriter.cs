@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Runtime.InteropServices;
 using System.Text;
 using MessagePack;
+using Ameto.Columnar;
 using Ameto.Core;
 using Ameto.Storage.Columnar;
 
