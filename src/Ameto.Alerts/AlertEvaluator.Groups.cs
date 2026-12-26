@@ -108,6 +108,7 @@ public sealed partial class AlertEvaluator
                 AlertGroup.Of(row.Key),
                 row.Values.Length > 0 && row.Values[0] is { } v ? v : double.NaN));
         SortWorstFirst(values, rule);
+        KeepWorstOfEachId(values);
 
         if (result.Partial && !preview) WarnPartialRead(rule, result.PartialReason, sampled: false);
         return new AlertReading
@@ -116,14 +117,15 @@ public sealed partial class AlertEvaluator
             Partial       = result.Partial,
             PartialReason = result.PartialReason,
             Scanned       = result.Scanned,
-            GroupsFound   = result.GroupsFound,
+            GroupsFound   = values.Count,   // every group the read kept is in its rows (LogQueryOf), and one id is one group
         };
     }
 
     /// <summary>
     /// Worst first — the largest for a rule that fires above its threshold, the smallest below — and
     /// no value last. Every road names a group once: a log or a metric group by the hash of its whole
-    /// key (<see cref="AlertGroup.Of"/>), a trace group by its figures summed before they are measured.
+    /// key (<see cref="AlertGroup.Of"/>; a log's two under one hash, <see cref="KeepWorstOfEachId"/>),
+    /// a trace group by its figures summed before they are measured.
     /// </summary>
     private static void SortWorstFirst(List<AlertGroupValue> values, AlertRule rule)
     {
@@ -134,6 +136,22 @@ public sealed partial class AlertEvaluator
             if (na || nb) return na == nb ? 0 : na ? 1 : -1;
             return above ? b.Value.CompareTo(a.Value) : a.Value.CompareTo(b.Value);
         });
+    }
+
+    /// <summary>
+    /// Leaves one value for each id, the worst of them, in values that are worst first. The id is the
+    /// hash of a key's parts with a control character between them and another for an absent one
+    /// (<see cref="AlertGroup.Of"/>), and rows and receivers go by it, so it stays as it is — while the
+    /// aggregation tells apart every two keys, those too that differ by such a character in a value.
+    /// Two of them under one id are still two keys: each is judged by its own events, nothing of them
+    /// is summed, and the quieter must not hide the one past the threshold. One the window no longer
+    /// holds is not missed while the other is there.
+    /// </summary>
+    private static void KeepWorstOfEachId(List<AlertGroupValue> values)
+    {
+        if (values.Count < 2) return;
+        var seen = new HashSet<string>(values.Count, StringComparer.Ordinal);
+        values.RemoveAll(v => !seen.Add(v.Group.Id));
     }
 
     /// <summary>

@@ -96,7 +96,7 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
 
     private readonly ArrayBufferWriter<byte> _buf = new(64);
 
-    private void Write(DateTimeOffset at, string service, LogLevel level = LogLevel.Error, double? elapsed = null)
+    private void Write(DateTimeOffset at, string? service, LogLevel level = LogLevel.Error, double? elapsed = null)
     {
         _buf.ResetWrittenCount();
         var w = new MessagePackWriter(_buf);
@@ -108,11 +108,11 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
             TimestampUtcTicks        = at.UtcTicks,
             Level                    = level,
             MessageTemplatePoolIndex = _engine.TemplatePool.Intern("request {Elapsed}"),
-            ServiceNamePoolIndex     = _engine.TemplatePool.Intern(service),
+            ServiceNamePoolIndex     = service is null ? -1 : _engine.TemplatePool.Intern(service),
         }, _buf.WrittenSpan, "request {Elapsed}"));
     }
 
-    private void Write(DateTimeOffset at, string service, int count)
+    private void Write(DateTimeOffset at, string? service, int count)
     {
         for (int i = 0; i < count; i++) Write(at.AddMilliseconds(i * 10), service);
     }
@@ -196,6 +196,47 @@ public sealed partial class AlertSmartRuleTests : IAsyncLifetime
         var history = _evaluator.GetHistory();
         Assert.Equal(new[] { "checkout", "payments" }, history.Select(h => h.Group!).Order());
         Assert.All(history, h => Assert.Equal(AlertState.Firing, h.State));
+    }
+
+    /// <summary>
+    /// A service called by the character that stands for no service in a group's id has the id of the events of no
+    /// service. The worse of the two is what the rule goes by, whichever way it compares: one quiet event under that
+    /// name does not keep the others from firing.
+    /// </summary>
+    [Theory]
+    [InlineData(AlertComparator.GreaterThan, 5, 1, 5)]
+    [InlineData(AlertComparator.GreaterThan, 1, 5, 5)]
+    [InlineData(AlertComparator.LessThan,    5, 1, 1)]
+    [InlineData(AlertComparator.LessThan,    1, 5, 1)]
+    public async Task Of_two_groups_under_one_id_the_rule_goes_by_the_worse(AlertComparator comparator, int ofNone, int ofTheMark, double value)
+    {
+        Write(_t0, null, ofNone);
+        Write(_t0, "\u0002", ofTheMark);
+        Write(_t0, "checkout", 3);
+        var rule = Save(SplitRule("one-id", 3, b => b.Comparator = comparator));
+
+        await _evaluator.EvaluateOnceAsync(_t0.AddMinutes(1));
+
+        var groups = StateOf(rule).Groups!;
+        Assert.Equal(2, groups.Count);
+        var firing = Assert.Single(groups, static g => g.State == AlertState.Firing);
+        Assert.Equal(AlertGroup.IdOf("\u0002"), firing.Id);
+        Assert.Equal(value, firing.Value);
+        Assert.Equal(firing.Id, Assert.Single(Assert.Single(_sent).Groups).Id);
+    }
+
+    /// <summary>And a preview shows the two as the one group it is, and counts no other beside it.</summary>
+    [Fact]
+    public async Task Of_two_groups_under_one_id_a_preview_shows_and_counts_one()
+    {
+        var at = DateTimeOffset.UtcNow.AddMinutes(-1);
+        Write(at, null, 5);
+        Write(at, "\u0002", 1);
+
+        var reading = await _evaluator.PreviewReadingAsync(SplitRule("one-id-preview", 3));
+
+        Assert.Equal(5, Assert.Single(reading.Values).Value);
+        Assert.Equal(1, reading.GroupsFound);
     }
 
     /// <summary>
