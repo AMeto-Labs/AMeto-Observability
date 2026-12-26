@@ -993,7 +993,8 @@ only — against a token, or against a value the person already has. Anything el
 refused, and so is an aggregate other than a count: `min(CardNumber)` is a card number. So is an
 `order by` on it in a query, and a subquery that compares it with a field hidden in another way: which
 rows come back would say what the hidden value is. The rows of a table grouped by it that are equal in
-what the table is ordered by come in the order their events were met, not in that of the values.
+what the table is ordered by come with the newest event first, not in the order of the values. So do the
+rows of a table grouped by the message template or by an exception's texts.
 
 A field is hidden by every road to it: under a rule on its parent or on the first part of its
 name, under a name that is empty, in any service the profile reads, through a list position
@@ -1068,7 +1069,7 @@ asked only about the spans the profile sees.
 - **A query stopped by its memory limit tells of sizes.** How many events it read before that depends on
   the length of the values it gathered, hidden ones too.
 - **The text of events is searched as it is — in Strict mode too.** Plain words, `like`,
-  `contains` and `regexMatch` work on the message template and on an exception's message and
+  `contains`, `regexMatch` and an `order by` work on the message template and on an exception's message and
   stack trace: they are what an investigation reads, and no rule and no mode hides them. A value
   that is *in* such a text — a card number a driver put into its error message, an address a
   service interpolated into its template — is replaced by a token in the answer, and can still be

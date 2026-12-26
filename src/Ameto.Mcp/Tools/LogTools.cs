@@ -553,8 +553,8 @@ internal sealed class LogTools(
 
     /// <summary>
     /// A group key as a cell. A built-in field — one the ENGINE reads as built-in, by its own
-    /// table — is never a hidden one; but three of them are text a service wrote (the template,
-    /// an exception's message, its stack) and go past the detectors as they do in a search.
+    /// table — is never a hidden one; but some of them are text a service wrote
+    /// (<see cref="FilterGuard.IsWrittenText"/>) and go past the detectors as they do in a search.
     /// Everything else is a property, whatever its name begins with, and the rules judge it.
     /// </summary>
     private static string? GroupKey(string encoded, string? value, MaskingPolicy policy, MaskStats stats, IReadOnlyList<string> services)
@@ -562,10 +562,7 @@ internal sealed class LogTools(
         if (value is null) return null;
         if (!BuiltinFields.TryResolve(encoded, out var field))
             return policy.MaskGroupKey(FilterGuard.RulePath(encoded), value, stats, services);
-        return field is BuiltinField.MessageTemplate or BuiltinField.ExceptionMessage
-                     or BuiltinField.ExceptionStack or BuiltinField.InnerExceptionMessage
-            ? policy.MaskText(value, stats)
-            : value;
+        return FilterGuard.IsWrittenText(field) ? policy.MaskText(value, stats) : value;
     }
 
     private static string? Number(double? value) => value is not { } v ? null
@@ -603,6 +600,7 @@ internal sealed class LogTools(
                     Keys       = shape.Keys,
                     FilterText = FilterGuard.Compose(where, call.Profile, service),
                     Limit      = shape.Limit,
+                    TiesByKey  = shape.Keys.All(static key => FilterGuard.IsShownAsStored(key.Property)),
                 }, from, to, ct);
                 if (result.Partial && notes.TrueForAll(static n => !n.StartsWith("PARTIAL", StringComparison.Ordinal)))
                     notes.Add($"PARTIAL — {result.PartialReason ?? "a scan stopped early"}. The numbers are floors, not totals.");

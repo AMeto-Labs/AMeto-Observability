@@ -306,6 +306,66 @@ public sealed class McpGroupKeyTests(McpEndpointTests.Host host) : IClassFixture
     }
 
     /// <summary>
+    /// Groups of a built-in field that are alike in what they are ordered by come as those of any other field do: the one
+    /// with the newest event first. Two services whose events differ in one masked part of a text are answered alike.
+    /// </summary>
+    [Fact]
+    public async Task EqualGroupsOfABuiltInField_ComeInTheOrderOfAnyOther()
+    {
+        const string Other = "5555 5555 5555 4444";
+        var admin = await host.AdminAsync();
+        var at    = DateTimeOffset.UtcNow.AddMinutes(-9);
+        var tables = new List<string>[2];
+        var engine = host.Services.GetRequiredService<Ameto.Storage.StorageEngine>();
+        for (int s = 0; s < 2; s++)
+        {
+            string service = McpTesting.NewService();
+            void Said(int n, string card)
+            {
+                string template = $"said {card} here";
+                Assert.True(engine.TryWrite(new Ameto.Core.LogEventHeader
+                {
+                    TimestampUtcTicks        = at.AddSeconds(n).UtcTicks,
+                    Level                    = n == 1 ? LogLevel.Error : LogLevel.Warning,
+                    MessageTemplatePoolIndex = engine.TemplatePool.Intern(template),
+                    ServiceNamePoolIndex     = engine.TemplatePool.Intern(service),
+                }, [0x81, 0xa1, (byte)'n', (byte)n], template, new ExceptionInfo      // { "n": n }
+                {
+                    Type = "System.InvalidOperationException", Message = $"outer {card} text", StackTrace = $"   at A.B({card})",
+                    Inner = new ExceptionInfo { Type = "System.ArgumentException", Message = $"inner {card} text" },
+                }.ToBytes()));
+            }
+            Said(1, s == 0 ? Card : Other);
+            Said(2, s == 0 ? Other : Card);
+
+            await using var client = await ReaderAsync(admin, [service]);
+            tables[s] = [];
+            foreach (string field in new[] { "@mt", "@x.message", "@x.stack", "@x.inner.message" })
+                foreach (string query in new[]
+                {
+                    $"select {field}, count(*), sum(n) group by {field}",
+                    $"select {field}, count(*), sum(n) from events group by {field}",
+                    $"select {field}, @l, count(*), sum(n) from events group by @l, {field}",
+                    $"select {field}, count(* where n > 0), sum(n) from events group by {field}",
+                    $"select {field}, count(* where n > 0) as c, sum(n) from events group by {field} order by c",
+                })
+                {
+                    string[] rows = Rows(await Table(client, query));
+                    Assert.True(rows.Length == 2, query + "\n" + string.Join("\n", rows));
+                    Assert.DoesNotContain(Card, string.Concat(rows));
+                    Assert.DoesNotContain(Other, string.Concat(rows));
+                    tables[s].Add($"{query}: the first is of event {Regex.Match(rows[0], @"([12])\s*$").Groups[1].Value}");
+                }
+            var (overview, failed) = await McpTesting.CallAsync(client, "logs_overview", []);
+            Assert.False(failed, overview);
+            string top = overview[overview.IndexOf("most frequent message templates", StringComparison.Ordinal)..].Split('\n')[2];
+            tables[s].Add("logs_overview: the first is of event " + (top.Contains("Warning") ? 2 : top.Contains("Error") ? 1 : 0));
+        }
+        Assert.Equal(tables[0], tables[1]);
+        Assert.All(tables[0], static first => Assert.EndsWith("event 2", first));
+    }
+
+    /// <summary>
     /// The server remembers which values the tokens of its answers stand for, of the latest ones: a table of many groups, of
     /// which one is shown, may not push the tokens of the answers before it out.
     /// </summary>

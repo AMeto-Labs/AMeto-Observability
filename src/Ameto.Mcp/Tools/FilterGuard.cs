@@ -297,6 +297,18 @@ internal static class FilterGuard
         return measured.Error is not null || where.Error is null ? measured : Refused(where.Error, where.Kind);
     }
 
+    /// <summary>A built-in field that is text a service wrote: it goes past the detectors, as it does in a search.</summary>
+    internal static bool IsWrittenText(BuiltinField field) =>
+        field is BuiltinField.MessageTemplate or BuiltinField.ExceptionMessage or BuiltinField.ExceptionStack or BuiltinField.InnerExceptionMessage;
+
+    /// <summary>
+    /// Whether an answer always has the field's values as they are stored. Rows with the same first number come in the
+    /// order of their keys where every key is such a field, and by the newest event of each group where one is not
+    /// (<see cref="AggregationQuery.TiesByKey"/>).
+    /// </summary>
+    internal static bool IsShownAsStored(string property) =>
+        BuiltinFields.TryResolve(property, out var field) && !IsWrittenText(field);
+
     /// <summary>
     /// The aggregation as it may run: over the events <paramref name="filter"/> lets through, which is judged already,
     /// and with no aggregate but a count over a hidden field.
@@ -336,9 +348,7 @@ internal static class FilterGuard
             Keys       = asWritten.Keys,
             FilterText = filter,
             Limit      = Math.Clamp(asWritten.Limit, 1, 200),
-            // The keys of rows with the same first number would come in their own order, and the order of two tokens is
-            // the order of the values behind them. A field no rule names may hold a document with such values in it.
-            TiesByKey  = ruled.Count == 0,
+            TiesByKey  = asWritten.Keys.All(static key => IsShownAsStored(key.Property)),
             Apart      = forms is null ? null : (key, text, service) => shown.TryGetValue(key, out var form) ? form.In(ofSpan: false, service, text) : null,
             // Which stored values a sum, a minimum, a maximum or an average is made of: the
             // measurements. Not a text that reads as a number — an identifier, more often than
