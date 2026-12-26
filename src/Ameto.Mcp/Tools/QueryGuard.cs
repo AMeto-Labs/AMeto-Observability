@@ -173,7 +173,7 @@ internal static class QueryGuard
                 FilterText = filter,
                 Source     = groups.Source,
                 OrderBy    = groups.OrderBy,
-                TiesByKey  = groups.Keys.All(static key => IsBuiltIn(key, out _)),   // see FilterGuard.Measured
+                TiesByKey  = groups.Keys.All(static key => key.Kind == SelectColumnKind.Property && FilterGuard.IsShownAsStored(key.Property)),
                 Admits     = (column, value) => kept.Contains(column) || Admits(column, value, first.Contains(column) ? leftOut : null),
                 Limit      = Math.Clamp(groups.Limit, 1, picks ? Math.Min(MaxGroups, maxRows) : MaxGroups),
             }, query.Reads), [.. groups.Columns.Select(c => c.IsKey ? KeyOf(keys[c.Index]) : ValueOf(values[c.Index]))]);
@@ -420,8 +420,7 @@ internal static class QueryGuard
             };
             return text is null ? null : field switch
             {
-                BuiltinField.MessageTemplate or BuiltinField.ExceptionMessage
-                    or BuiltinField.ExceptionStack or BuiltinField.InnerExceptionMessage => policy.MaskText(text, stats),
+                _ when FilterGuard.IsWrittenText(field) => policy.MaskText(text, stats),
                 BuiltinField.Timestamp when DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var at)
                     => at.UtcDateTime.ToString(Instant, CultureInfo.InvariantCulture),
                 _ => text,
