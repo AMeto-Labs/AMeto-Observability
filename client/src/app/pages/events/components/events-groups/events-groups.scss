@@ -9,13 +9,13 @@
   font-family: var(--font-ui);
 }
 
-/* A row's colour is its level's. */
-[data-level="verbose"]     { --lc: var(--lvl-v); --lc-bg: var(--lvl-v-bg); --lc-soft: 1; }
-[data-level="debug"]       { --lc: var(--lvl-d); --lc-bg: var(--lvl-d-bg); --lc-soft: 1; }
-[data-level="information"] { --lc: var(--lvl-i); --lc-bg: var(--lvl-i-bg); --lc-soft: .45; }
-[data-level="warning"]     { --lc: var(--lvl-w); --lc-bg: var(--lvl-w-bg); --lc-soft: 1; }
-[data-level="error"]       { --lc: var(--lvl-e); --lc-bg: var(--lvl-e-bg); --lc-soft: 1; }
-[data-level="fatal"]       { --lc: var(--lvl-f); --lc-bg: var(--lvl-f-bg); --lc-soft: 1; }
+/* A row's colour is its level's: --lc the marks, --lc-text the badge's letters. */
+[data-level="verbose"]     { --lc: var(--lvl-v); --lc-bg: var(--lvl-v-bg); --lc-text: var(--lvl-v); }
+[data-level="debug"]       { --lc: var(--lvl-d); --lc-bg: var(--lvl-d-bg); --lc-text: var(--lvl-d); }
+[data-level="information"] { --lc: var(--lvl-i-bar); --lc-bg: var(--lvl-i-bg); --lc-text: var(--lvl-i); }
+[data-level="warning"]     { --lc: var(--lvl-w); --lc-bg: var(--lvl-w-bg); --lc-text: var(--lvl-w-text); }
+[data-level="error"]       { --lc: var(--lvl-e); --lc-bg: var(--lvl-e-bg); --lc-text: var(--lvl-e-text); }
+[data-level="fatal"]       { --lc: var(--lvl-f); --lc-bg: var(--lvl-f-bg); --lc-text: var(--lvl-f-text); }
 
 /* ── Header ─────────────────────────────────────────────────────────────── */
 .gr-head {
@@ -118,11 +118,11 @@
 
 .gr-share { flex-shrink: 0; width: 96px; padding-right: 8px; display: flex; align-items: center; gap: 5px; }
 .gr-track { width: 48px; height: 6px; border-radius: 3px; background: var(--surface-up); overflow: hidden; flex-shrink: 0; }
-.gr-track i { display: block; height: 100%; border-radius: 3px; background: var(--lc); opacity: var(--lc-soft); }
+.gr-track i { display: block; height: 100%; border-radius: 3px; background: var(--lc); }
 .gr-pct { flex: 1; text-align: right; font-size: 10.5px; color: var(--txt-muted); white-space: nowrap; font-variant-numeric: tabular-nums; }
 
 .gr-trend { flex-shrink: 0; width: 132px; padding-right: 12px; }
-.gr-spark { display: flex; align-items: flex-end; gap: 1px; height: 16px; width: 120px; color: var(--lc); opacity: var(--lc-soft); }
+.gr-spark { display: flex; align-items: flex-end; gap: 1px; height: 16px; width: 120px; color: var(--lc); }
 .gr-spark i { display: block; flex: 1 1 0; min-width: 0; background: currentColor; border-radius: 1px 1px 0 0; }
 
 .gr-level { flex-shrink: 0; width: 42px; padding-right: 6px; display: flex; align-items: center; }
@@ -131,10 +131,10 @@
   font-weight: var(--fw-semibold);
   letter-spacing: var(--ls-badge);
   line-height: 14px;
-  padding: 1px 6px;
-  border-radius: 999px;
+  padding: 1px 5px;
+  border-radius: 3px;
   background: var(--lc-bg);
-  color: var(--lc);
+  color: var(--lc-text);
   white-space: nowrap;
 }
 
@@ -158,6 +158,8 @@
 .gr-seen .t, .go-ts .t { color: var(--row-ts-time); }
 
 .gr-tpl { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; color: var(--msg-tmpl); font-family: var(--font-log, var(--font-ui)); }
+/* Running text: Inter's tabular figures would set a hyphen as wide as a digit. */
+.gr-tpl-text, .go-msg { font-variant-numeric: normal; }
 .gr-tpl-text { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .gr-new {
   flex-shrink: 0;

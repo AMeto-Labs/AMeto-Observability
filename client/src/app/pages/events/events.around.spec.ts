@@ -780,7 +780,7 @@ describe('the chart strip in a look-around', () => {
     expect(el.querySelector('.vs-cap-text')!.textContent!.trim()).toBe('148 events of all services · 1 min per bar');
   });
 
-  it('says whose events its one line counts while it is collapsed, and is not drawn on a phone', async () => {
+  it('is not drawn on a phone, open or not', async () => {
     const phone = signal(false);
     const store = setUp([{ provide: ViewportService, useValue: { phone, tablet: signal(false), coarse: signal(false) } }]);
     const fixture = TestBed.createComponent(EventsVolumeStripComponent);
@@ -791,12 +791,16 @@ describe('the chart strip in a look-around', () => {
     last(counts).out.complete();
     fixture.detectChanges();
     await fixture.whenStable();
-    expect(el.querySelector('.vs-line-text')!.textContent).toBe('148 events of payments-api');
+    expect(el.querySelector('.vs')).toBeNull();
+    store.toggleChart();
+    fixture.detectChanges();
+    await fixture.whenStable();
+    expect(el.querySelector('.vs-cap-text')!.textContent!.trim()).toBe('148 events of payments-api · 1 min per bar');
 
     phone.set(true);
     fixture.detectChanges();
     await fixture.whenStable();
-    expect(el.querySelector('.vsp, .vs, .vs-line')).toBeNull();
+    expect(el.querySelector('.vsp, .vs')).toBeNull();
   });
 });
 

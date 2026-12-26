@@ -1,7 +1,5 @@
 import { AlertComparator, AlertPreviewHistory } from '../../../core/models/alert.model';
-
-/** The series colours, in the order the history lists its groups. */
-export const SERIES_COLORS = ['#38BDF8', '#A78BFA', '#2DD4BF', '#F472B6', '#FBBF24'];
+import { seriesColor } from '../../../shared/utils/series-palette';
 
 export interface RuleChart {
   w: number; h: number;
@@ -67,8 +65,8 @@ export function ruleChart(history: AlertPreviewHistory | null, threshold: number
   };
 
   const series = grouped
-    ? history.groups.map((g, k) => ({ label: g.label, color: SERIES_COLORS[k % SERIES_COLORS.length], d: path(i => points[i].groups[k] ?? null) }))
-    : [{ label: 'value', color: SERIES_COLORS[0], d: path(i => points[i].value) }];
+    ? history.groups.map((g, k) => ({ label: g.label, color: seriesColor(k), d: path(i => points[i].groups[k] ?? null) }))
+    : [{ label: 'value', color: seriesColor(0), d: path(i => points[i].value) }];
 
   const half = n > 1 ? pw / (n - 1) / 2 : 4;
   const bands: RuleChart['bands'] = [];

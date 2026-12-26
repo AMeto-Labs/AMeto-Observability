@@ -4,7 +4,7 @@
 .filter-bar {
   min-height: 32px;  /* the design's filter-bar row — a one-off, like the footer's 26px */
   /* One-off the design names for this bar (and the footer): every trigger, chip and the page-size
-     select inherit it, so the bar reads at one size. The chips' counts sit at --fs-2xs below. */
+     select inherit it, so the bar reads at one size. */
   font-size: var(--fs-meta);
   background: var(--surface);
   border-bottom: 1px solid var(--border);
@@ -68,53 +68,61 @@
 .fb-date-extra { color: var(--txt-dim); }
 
 /* ── Level count chips ──────────────────────────────────────────── */
+/* A chip is plain text, not a lamp: with every level on there is nothing to say, so nothing is
+   coloured. Colour is for a number worth a look — warnings and errors that are there. A level
+   that is off is struck through; when only a few are left on, those stand on a ground.
+   Where the bar is too narrow the chips are what gives way, scrolling in their own box: Chart is
+   the only way to the count over time, so it must not be what leaves the screen. */
 .lc-chips {
   display: flex;
   align-items: center;
-  gap: 3px;
-  flex-shrink: 0;
+  gap: 2px;
+  flex: 0 1 auto;
+  min-width: 120px;
   flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  &::-webkit-scrollbar { display: none; }
 }
 
 .lc-chip {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   height: var(--ctl-h-sm);
-  padding: 0 8px;
-  border-radius: 99px;
+  padding: 0 7px;
+  border-radius: var(--radius-sm);
+  flex-shrink: 0;
   background: none;
-  border: 1px solid transparent;
-  color: var(--txt-dim);
+  border: none;
+  color: var(--txt-muted);
   font-weight: var(--fw-medium);
   font-family: var(--font-ui);
   letter-spacing: var(--ls-badge);
   cursor: pointer;
-  transition: all .12s;
+  transition: color .12s, background .12s;
   white-space: nowrap;
-  opacity: .6;
 }
-.lc-chip:hover { opacity: 1; border-color: var(--border); }
-.lc-chip.active { opacity: 1; }
-
-.lc-all.active {
-  color: var(--txt);
-  border-color: var(--border);
-  background: var(--surface-hover);
-}
-
-.lc-chip[data-level="verbose"].active     { color: var(--lvl-v); border-color: var(--lvl-v); background: var(--lvl-v-bg); }
-.lc-chip[data-level="debug"].active       { color: var(--lvl-d); border-color: var(--lvl-d); background: var(--lvl-d-bg); }
-.lc-chip[data-level="information"].active { color: var(--lvl-i); border-color: var(--lvl-i); background: var(--lvl-i-bg); }
-.lc-chip[data-level="warning"].active     { color: var(--lvl-w); border-color: var(--lvl-w); background: var(--lvl-w-bg); }
-.lc-chip[data-level="error"].active       { color: var(--lvl-e); border-color: var(--lvl-e); background: var(--lvl-e-bg); }
-.lc-chip[data-level="fatal"].active       { color: var(--lvl-f); border-color: var(--lvl-f); background: var(--lvl-f-bg); }
-
+.lc-chip:hover { color: var(--txt); background: var(--surface-hover); }
 .lc-num {
-  font-size: var(--fs-2xs);
-  opacity: .75;
+  font-weight: var(--fw-regular);
+  letter-spacing: 0;
+  color: var(--txt-dim);
   font-variant-numeric: tabular-nums;
 }
+.lc-chip.zero { color: var(--txt-dim); }
+.lc-all.active,
+.few .lc-chip.active { color: var(--txt); background: var(--bg-elevated); }
+.lc-all.active .lc-num,
+.few .active .lc-num { color: var(--txt-muted); }
+.lc-chip:not(.lc-all, .active) { color: var(--txt-dim); text-decoration: line-through; }
+.active[data-level="warning"]:not(.zero) .lc-num { color: var(--lvl-w-text); font-weight: var(--fw-semibold); }
+.active[data-level="error"]:not(.zero) .lc-num,
+.active[data-level="fatal"]:not(.zero) .lc-num { color: var(--lvl-e-text); font-weight: var(--fw-semibold); }
+
+/* ── Chart ──────────────────────────────────────────────────────── */
+.fb-chart { margin-left: auto; flex-shrink: 0; }
+.fb-chart.failed { color: var(--lvl-w-text); }
 
 /* ── Page size ──────────────────────────────────────────────────── */
 .page-size-select {
@@ -128,7 +136,6 @@
   cursor: pointer;
   outline: none;
   flex-shrink: 0;
-  margin-left: auto;
 }
 .page-size-select:hover { color: var(--txt); border-color: var(--accent); }
 .page-size-select:focus { border-color: var(--accent); }
@@ -143,7 +150,7 @@
 }
 
 /* ── Tablet (640–899): two rows of 32px (design canvas, "Планшет 768 — логи") ─────────────────
-   The three triggers and the page-size select on the first row, the level chips on a second
+   The triggers, Chart and the page-size select on the first row, the level chips on a second
    under a rule — nothing scrolls sideways. The phone has no filter bar at all (events.html). */
 @include bp.between(bp.$bp-sm, bp.$bp-md) {
   .filter-bar-inner {
@@ -155,19 +162,23 @@
   .fb-group,
   .fb-agg-note,
   .page-size-select { margin: 4px 0 3px; }
+  .fb-chart { margin: 4px 0 3px auto; }
+  app-events-view-switch { margin: 4px 0 3px 10px; }
   .fb-group:first-child,
   .fb-agg-note { margin-left: 10px; }
   .page-size-select { margin-right: 10px; }
   .sep-v { display: none; }
   .lc-chips {
     flex: 1 0 100%;
+    min-width: 0;
     order: 10;
     height: 32px;
     padding: 0 10px;
     border-top: 1px solid var(--border-sub);
     box-sizing: border-box;
-    overflow-x: auto;
-    scrollbar-width: none;
-    &::-webkit-scrollbar { display: none; }
   }
+}
+/* The narrowest tablets: the word goes, or the first row breaks in two. */
+@include bp.between(bp.$bp-sm, 700px) {
+  .fb-chart span { display: none; }
 }

@@ -42,7 +42,7 @@
 .metric:last-child { border-bottom: none; }
 .metric-name  { font-size: var(--fs-md); font-weight: var(--fw-semibold); color: var(--text-primary); padding-top: 1px; }
 .metric-value { font-size: var(--fs-lg); font-weight: var(--fw-semibold); line-height: var(--lh-tight); color: var(--text-primary); }
-.metric-value.accent { color: var(--primary); }
+.metric-value.accent { color: var(--accent); }
 .metric-desc  { font-size: var(--fs-xs); color: var(--text-secondary); margin-top: 3px; line-height: var(--lh-body); }
 
 .ram-bar-track {
@@ -80,14 +80,14 @@
 .sb-val { margin-left: auto; color: var(--text-primary); font-variant-numeric: tabular-nums; white-space: nowrap; }
 /* Segment count sits inside .sb-val rather than beside it — a second auto margin
    on the row would split the free space and strand it mid-row. */
-.sb-seg { color: var(--text-muted, #888); margin-right: 6px; }
+.sb-seg { color: var(--text-muted); margin-right: 6px; }
 .sb-dot {
   width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0;
-  &.logs    { background: var(--info, #38bdf8); }
-  &.metrics { background: var(--success, #22c55e); }
-  &.traces  { background: #cf9be6; }
-  &.db      { background: var(--warning, #f59e0b); }
-  &.other   { background: var(--text-muted, #888); }
+  &.logs    { background: var(--info); }
+  &.metrics { background: var(--success); }
+  &.traces  { background: var(--syn-function); }
+  &.db      { background: var(--warning); }
+  &.other   { background: var(--text-muted); }
 }
 
 /* Phone: the name sits over its value instead of beside it. */

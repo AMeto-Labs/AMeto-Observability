@@ -51,7 +51,7 @@
   line-height: 15px;
   letter-spacing: .04em;
   text-transform: uppercase;
-  color: #5EEAD4;
-  background: color-mix(in srgb, #5EEAD4 14%, transparent);
-  &[data-format='json'] { color: #C4B5FD; background: color-mix(in srgb, #C4B5FD 14%, transparent); }
+  color: var(--fmt-xml);
+  background: color-mix(in srgb, var(--fmt-xml) 14%, transparent);
+  &[data-format='json'] { color: var(--fmt-json); background: color-mix(in srgb, var(--fmt-json) 14%, transparent); }
 }

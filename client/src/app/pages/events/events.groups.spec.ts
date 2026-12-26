@@ -416,9 +416,9 @@ describe('Groups table', () => {
     expect(bars).toHaveLength(24);
     expect(bars.slice(19)).toEqual(['0px', '7px', '16px', '1px', '0px']);
 
-    // The template, its holes in their properties' colours; NEW on the one first seen in the range.
+    // The template, its holes drawn as keys; NEW on the one first seen in the range.
     expect(text(rows[2].querySelector('.gr-tpl-text'))).toBe(CAPTURE_FAILED);
-    expect(all(rows[2], '.gr-tpl-text .msg-prop').map(text)).toEqual(['{PaymentId}', '{Elapsed}']);
+    expect(all(rows[2], '.gr-tpl-text .msg-key').map(text)).toEqual(['{PaymentId}', '{Elapsed}']);
     expect(rows.map(r => text(r.querySelector('.gr-new')))).toEqual(['', '', 'NEW']);
 
     expect(text(p.el.querySelector('.gr-more'))).toBe(n('35 more groups · 6 908 events'));

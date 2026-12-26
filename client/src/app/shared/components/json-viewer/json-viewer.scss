@@ -27,35 +27,35 @@
   vertical-align: middle;
   background: none;
   border: none;
-  color: var(--txt-muted, #6B7280);
+  color: var(--txt-muted);
   cursor: pointer;
   border-radius: 3px;
 
-  &:hover { color: var(--txt, #F9FAFB); background: var(--surface-up, #1F2937); }
+  &:hover { color: var(--txt); background: var(--surface-up); }
 }
 
 /* Header line: toggle + (preview | opening bracket) + filter icon. */
 .jv-head { display: inline; }
 
 .jv-preview {
-  color: var(--txt-muted, #93A1B5);
+  color: var(--txt-muted);
   cursor: pointer;
   white-space: pre;
 
-  &:hover { color: var(--txt, #F9FAFB); }
+  &:hover { color: var(--txt); }
 }
 
 /* The collapsed preview is injected via [innerHTML], so its token spans do not
    carry this component's encapsulation attribute — reach them with ::ng-deep
    (scoped under .jv-preview, so it stays local to the viewer). */
 .jv-preview ::ng-deep {
-  .jv-bracket { color: #E2E8F0; }
+  .jv-bracket { color: var(--msg-punct); }
   .jv-key     { color: var(--json-key); font-style: italic; }
-  .jv-colon   { color: #64748B; }
+  .jv-colon   { color: var(--msg-punct); }
   .jv-str     { color: var(--txt); }
   .jv-num     { color: var(--txt); }
   .jv-bool    { color: var(--txt); }
-  .jv-null    { color: #94A3B8; }
+  .jv-null    { color: var(--msg-null); }
 }
 
 .jv-leaf { display: inline; }
@@ -134,12 +134,12 @@
   background: none;
   border: none;
   border-radius: 3px;
-  color: var(--txt-muted, #6B7280);
+  color: var(--txt-muted);
   cursor: pointer;
   opacity: 0;
   transition: opacity .1s, color .1s, background .1s;
 
-  &:hover { color: var(--accent, #F59E0B); background: var(--surface-up, #1F2937); }
+  &:hover { color: var(--accent); background: var(--surface-up); }
 }
 
 .jv-head:hover > .jv-menu-btn,
@@ -149,7 +149,7 @@
 .jv-children {
   display: block;
   padding-left: 14px;
-  border-left: 1px solid var(--border, #263244);
+  border-left: 1px solid var(--border);
   margin-left: 4px;
 }
 
@@ -159,17 +159,16 @@
   word-break: break-word;
 }
 
-/* Keys are one uniform sandy yellow (italic) in both the collapsed preview and the
-   expanded tree; values are the plain primary text colour — the old green/amber value
-   colours collided with the level palette. */
-.jv-bracket { color: #E2E8F0; }
+/* The roles of a log row (_theme.scss, --msg-*): a key is teal and italic, in the collapsed preview
+   and in the expanded tree alike; the values are what is read here, in the primary text colour. */
+.jv-bracket { color: var(--msg-punct); }
 .jv-key     { color: var(--json-key); font-style: italic; }
-.jv-colon   { color: #64748B; }
+.jv-colon   { color: var(--msg-punct); }
 .jv-str     { color: var(--txt); }
 .jv-num     { color: var(--txt); }
 .jv-bool    { color: var(--txt); }
-.jv-null    { color: #94A3B8; }   /* muted — null */
-.jv-empty   { color: #94A3B8; }   /* muted — empty {}/[]  */
+.jv-null    { color: var(--msg-null); }   /* muted — null */
+.jv-empty   { color: var(--msg-null); }   /* muted — empty {}/[]  */
 
 /* A document in a value stands beside its key, in the width the row leaves it. */
 .jv-row--doc { display: flex; align-items: flex-start; }
@@ -180,11 +179,11 @@
 
 /* ── Search highlight ───────────────────────────────────────────── */
 mark.jv-hit {
-  background: rgba(245, 158, 11, .35);
+  background: color-mix(in srgb, var(--accent) 30%, transparent);
   color: inherit;
   border-radius: 2px;
   padding: 0 1px;
-  outline: 1px solid rgba(245, 158, 11, .55);
+  outline: 1px solid color-mix(in srgb, var(--accent) 55%, transparent);
 }
 
 .jv-row--hit > .jv-key,

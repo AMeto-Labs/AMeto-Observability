@@ -61,8 +61,8 @@
   &::selection { background: color-mix(in srgb, var(--info) 30%, transparent); color: transparent; }
 }
 
-[data-kind='keyword']  { color: var(--accent); }
-[data-kind='function'] { color: var(--info); }
+[data-kind='keyword']  { color: var(--syn-keyword); }
+[data-kind='function'] { color: var(--syn-function); }
 [data-kind='string']   { color: var(--param-string); }
 [data-kind='number']   { color: var(--param-integer); }
 [data-kind='mark']     { color: var(--text-secondary); }
@@ -116,15 +116,15 @@
   flex: none;
   padding: 0 5px;
   border-radius: 3px;
-  background: color-mix(in srgb, #5EEAD4 14%, transparent);
-  color: #5EEAD4;
+  background: color-mix(in srgb, var(--fmt-xml) 14%, transparent);
+  color: var(--fmt-xml);
   font-family: var(--font-ui);
   font-size: var(--fs-3xs);
   font-weight: var(--fw-semibold);
   line-height: 16px;
   text-transform: uppercase;
 
-  &[data-format='json'] { background: color-mix(in srgb, #C4B5FD 14%, transparent); color: #C4B5FD; }
+  &[data-format='json'] { background: color-mix(in srgb, var(--fmt-json) 14%, transparent); color: var(--fmt-json); }
 }
 
 @media (pointer: coarse) {

@@ -42,7 +42,7 @@
   padding-right: 4px;
 }
 .ev-h-stripe {
-  width: 11px; /* the row's 3px stripe + its 8px margin-right */
+  width: 10px; /* the row's 2px stripe + its 8px margin-right */
   flex-shrink: 0;
 }
 .ev-h-col {
@@ -58,10 +58,10 @@
   font-family: var(--font-ui);
 }
 /* The widths mirror event-list-row.scss (.ev-ts / .ev-level / .ev-svc): header and rows move together. */
-.ev-h-ts  { width: 154px; flex-shrink: 0; padding-right: 6px; }
-.ev-h-lvl { width: 42px;  flex-shrink: 0; padding-right: 6px; }
+.ev-h-ts  { width: 80px; flex-shrink: 0; padding-right: 6px; gap: 1px; letter-spacing: 0; font-variant-numeric: normal; }
+.ev-h-lvl { width: 38px;  flex-shrink: 0; padding-right: 6px; }
 /* A look-around's rows carry a dot after the level badge (event-list-row: .ev-marked). */
-.ev-h-lvl--marked { width: 54px; }
+.ev-h-lvl--marked { width: 50px; }
 /* --svc-col is set on .events-list-wrap from the longest service name (EventsComponent.svcColWidth). */
 .ev-h-svc { width: var(--svc-col, 140px); flex-shrink: 0; padding-right: 10px; }
 .ev-h-msg { flex: 1; min-width: 0; }
@@ -100,6 +100,21 @@
   font-feature-settings: normal;
   text-rendering: optimizeLegibility;
 }
+/* A day's first row is headed by its date: a row of its own, as high as the others (events.ts
+   takes the height as exact), the date where their times are. The phone draws its own
+   (events.responsive.scss). */
+.ev-day {
+  display: flex;
+  align-items: center;
+  height: var(--log-row-h);
+  padding: 0 10px;
+  background: var(--surface);
+  font-size: var(--fs-meta);
+  font-weight: var(--fw-medium);
+  font-variant-numeric: tabular-nums;
+  color: var(--txt-dim);
+}
+@media (pointer: coarse) { .ev-day { height: var(--log-row-h-touch); } }
 .ev-vrow {
   position: absolute;
   top: 0;
@@ -152,19 +167,20 @@
   padding: 3px 10px;
   background: none;
   border: 1px solid var(--border);
-  color: var(--accent);
+  color: var(--txt-muted);
   font-family: var(--font-ui);
   border-radius: var(--radius-sm);
   cursor: pointer;
-  transition: background .1s, border-color .1s;
+  transition: background .1s, border-color .1s, color .1s;
 }
 .ev-footer-live:hover {
-  background: var(--accent-subtle, rgba(99,102,241,.08));
+  background: var(--accent-dim);
   border-color: var(--accent);
+  color: var(--txt);
 }
 /* Lit while a tail is running — the button reads "Jump to live" then and "Go live" otherwise,
    so the state it acts on has to be visible before it is pressed. */
-.ev-footer-live.live-on { border-color: var(--accent); background: var(--accent-dim); }
+.ev-footer-live.live-on { border-color: var(--accent); background: var(--accent-dim); color: var(--txt); }
 .ev-footer-live:disabled {
   color: var(--txt-dim);
   border-color: var(--border);
@@ -196,7 +212,7 @@
 }
 .ev-new-pill:hover { background: var(--accent-dim); }
 
-.ev-footer-dropped { color: var(--lvl-w); }
+.ev-footer-dropped { color: var(--lvl-w-text); }
 
 /* ── Error + empty + loading states ──────────────────────────────── */
 .error-banner {
@@ -205,7 +221,7 @@
   gap: 8px;
   padding: 6px 12px;
   background: var(--lvl-e-bg);
-  color: var(--lvl-e);
+  color: var(--lvl-e-text);
   font-size: var(--fs-sm);
   flex-shrink: 0;
 }

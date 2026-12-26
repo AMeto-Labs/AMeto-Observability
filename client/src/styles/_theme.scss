@@ -1,62 +1,73 @@
 :root {
   color-scheme: dark;
 
-  --primary: #334155;
-  --accent: #F59E0B;
-  --brand-gradient: linear-gradient(135deg, #334155 0%, #F59E0B 100%);
+  /* The palette (design canvas, page "logs-calm", 2026-12). One ground hue, a green-blue, and no
+     violet anywhere: every hue here lies between 140 and 235 (OKLCH), the warm ones apart. Those
+     belong to trouble alone — amber is a warning and red an error, so a button, a link or a
+     selected row is never amber (the accent used to be the very colour of WRN). */
+  --primary: #376B80;
+  --accent: #73CBF0;
+  --brand-gradient: linear-gradient(135deg, #376B80 0%, #73CBF0 100%);
 
-  --bg-main: #0B0F17;
-  --bg-secondary: #111827;
-  --bg-card: #161E2E;
-  --bg-elevated: #1F2937;
+  --bg-main: #0B1113;
+  --bg-secondary: #121B1E;
+  --bg-card: #192427;
+  --bg-elevated: #243338;
   --bg-hover: var(--bg-elevated);
 
-  --text-primary: #F9FAFB;
-  --text-secondary: #CBD5E1;
-  --text-muted: #8B95A5;   /* was #6B7280 — 4.0:1 on the page ground at 11 px; 6.3:1 now. Secondary text
-                              recedes by weight and size, never below 4.5:1 (design canvas, "Шкала"). */
+  --text-primary: #E9EEF0;
+  --text-secondary: #BDCACE;
+  --text-muted: #89989E;   /* 6.4:1 on the page ground. Secondary text recedes by weight and size,
+                              never below 4.5:1 there (design canvas, "Шкала"). */
   --text-on-primary: #FFFFFF;
-  --text-on-accent: #111827;
+  --text-on-accent: #0B1113;
 
-  --param-string: #22C55E;
-  --param-integer: #F59E0B;
-  --param-bool: #38BDF8;
-  --param-null: #6B7280;
+  /* A value's colour is its kind's, the same in a log row, in a filter and in a query. */
+  --param-string: #8ED6F6;
+  --param-integer: #9DDDA6;
+  --param-bool: #9DDDA6;
+  --param-null: #78868B;
+  /* Words of the filter and query languages: a keyword, a function. */
+  --syn-keyword: #6CBFB7;
+  --syn-function: #D9CBA0;
+  /* The kind of a document in a value: JSON, XML. */
+  --fmt-json: var(--syn-function);
+  --fmt-xml: #5EEAD4;
 
-  /* ── Log-row palette ("1b" design spec, flat variant) ───────────────────
-     The level badge/stripe (--lvl-*) owns saturated colour. Message properties are
-     coloured by a stable hash of the property NAME (see clef-renderer: --prop inline,
-     flat foreground, no chip background) from a pastel palette in the free zone
-     (teal / rose / orchid) outside every level hue, so a value never reads as a
-     severity at a glance. The --param-* set above must not be used here — it matches
-     the level palette exactly (string == --lvl-i green, integer == --lvl-w amber). */
-  --msg-tmpl:  #C7CED9;  /* literal template text                    */
-  --msg-val:   #8C98A8;  /* JSON value — dimmed below the template   */
-  --msg-punct: #76829A;  /* JSON structure — recedes (was #566073, 3.0:1; 5.0:1 now) */
-  --msg-null:  #7E889C;  /* absent value — dim + italic (was #6B7488, 4.1:1; 5.4:1 now) */
+  /* ── The log message: colour means a ROLE, the same in every row (clef-renderer) ─────────
+     A key is teal and italic, a text sky, a number or a true/false green, a null grey. What an
+     embedded object holds is a step quieter than a value the message itself names. Colour used
+     to follow the property's NAME, a hash into six pastels, which said nothing and made each
+     row look unlike the next. Lightness is one per rank, so no role shouts over another. */
+  --msg-tmpl:  #DEE4E6;  /* the message's own words                        */
+  --msg-str:   #8ED6F6;  /* a text the message names                       */
+  --msg-num:   #9DDDA6;  /* a number, true, false the message names        */
+  --msg-key:   #6CBFB7;  /* a property's name — italic as well             */
+  --msg-val:   #A6BFCB;  /* a text inside an object                        */
+  --msg-val-num: #95C69B;  /* a number, true, false inside an object       */
+  --msg-punct: #78868B;  /* JSON structure, a leading rule of dashes       */
+  --msg-null:  #78868B;  /* an absent value — italic as well               */
 
-  /* Details JSON viewer (Overview properties + JSON tab): keys are one uniform
-     dimmed tone (the design's "dim key") — quiet landmarks, values stay bright. */
-  --json-key:  #7A8496;
+  /* Details JSON viewer (Overview properties + JSON tab): the same key. */
+  --json-key:  var(--msg-key);
 
-  /* Live-tail arrival wash. Teal, from the free zone named above and deliberately NOT a level
-     hue: the flash used to paint in --accent, which is byte-identical to --lvl-w, so a burst of
-     arrivals read as a wall of warnings. Blue was the obvious replacement and is also taken —
-     --lvl-d is #3982F6 — which leaves teal as the nearest genuinely free band. */
-  --ev-new-flash: #2DD4BF;
+  /* Live-tail arrival wash: the selected row's hue, never a level's. */
+  --ev-new-flash: #73CBF0;
 
-  --row-ts-date: #74839A;  /* date recedes … (was #5C6879, 3.4:1; 5.0:1 now) */
-  --row-ts-time: #AEB8C5;  /* … time carries the row               */
-  --row-svc:     #AEB8C5;  /* service name — same tone as the time */
+  --row-ts-date: #89989E;  /* time and date recede: the message is what is read */
+  --row-ts-time: #89989E;
+  --row-svc:     #B2C1C6;  /* service name — a step above the time            */
+  --row-hover:    rgba(100, 196, 238, .06);
+  --row-selected: #153644;
 
-  --border: #263244;
-  --border-soft: #1E293B;
+  --border: #273439;
+  --border-soft: #1C262A;
 
   --success: #22C55E;
-  --warning: #F59E0B;
-  --error: #EF4444;
-  --info: #38BDF8;
-  --neutral: #6B7280;
+  --warning: #F2B04A;
+  --error: #F0605A;
+  --info: #73CBF0;
+  --neutral: #69777C;
 
   --primary-soft: color-mix(in srgb, var(--primary) 22%, transparent);
   --accent-soft: color-mix(in srgb, var(--accent) 16%, transparent);
@@ -66,10 +77,6 @@
   --info-soft: color-mix(in srgb, var(--info) 14%, transparent);
   --neutral-soft: color-mix(in srgb, var(--neutral) 14%, transparent);
 
-  --glow-primary: 0 0 24px rgba(51, 65, 85, .35);
-  --glow-accent: 0 0 24px rgba(245, 158, 11, .25);
-  --glow-blue: var(--glow-primary);
-  --glow-purple: var(--glow-accent);
   --shadow-sm: 0 2px 8px rgba(0, 0, 0, .35);
   --shadow: 0 6px 24px rgba(0, 0, 0, .45);
 
@@ -99,10 +106,10 @@
      half-steps are the dense UI's own: they used to be one-offs ($fs-table and friends). */
   --fs-3xs:   9px;    /* axis ticks, kind tags, nav eyebrows — small caps only            */
   --fs-2xs:   10px;   /* column headers, section captions, level and status badges       */
-  --fs-meta:  10.5px; /* chips, counters, footers, sub-captions, property keys           */
-  --fs-xs:    11px;   /* buttons, tabs, metadata, row time and service, cells            */
+  --fs-meta:  10.5px; /* chips, counters, footers, a log row's time and service          */
+  --fs-xs:    11px;   /* buttons, tabs, metadata, a log row's message, cells             */
   --fs-dense: 11.5px; /* tables, lists, menus, property values, IDs, stack traces        */
-  --fs-sm:    12px;   /* the base: body, log rows and messages, inputs, JSON and code    */
+  --fs-sm:    12px;   /* the base: body, the detail's message, inputs, JSON and code     */
   --fs-md:    13px;   /* a row's lead text: trace path, alert rule name; a phone message */
   --fs-lg:    14px;   /* page and modal titles — one size instead of two                 */
   --fs-xl:    18px;   /* the number on a Stats / Traces tile, an alert rule's value       */
@@ -118,7 +125,7 @@
   --lh-tight: 1.25; /* titles, badges, tile numbers   */
   --lh-ui:    1.4;  /* controls, tabs, filter text    */
   --lh-base:  1.45; /* body default                   */
-  --lh-body:  1.5;  /* log rows, running text, JSON   */
+  --lh-body:  1.5;  /* running text, JSON, a phone's row */
 
   /* Letter-spacing: five values instead of sixteen. */
   --ls-tight: -0.01em; /* 18–22 px: tile numbers, large titles            */
@@ -137,9 +144,10 @@
   --radius-card: 8px;
   --radius: 6px;
   --radius-sm: 4px;
-  --log-font-size: var(--fs-sm);
+  --log-font-size: var(--fs-sm);   /* the detail's message, filters; a list row is --fs-xs (event-list-row) */
   --log-line-height: var(--lh-body);
-  --log-row-h: 24px;          /* one collapsed log row; the virtual list sizes rows by it (events.ts) */
+  --log-row-h: 17px;          /* one collapsed log row; the virtual list sizes rows by it (events.ts) */
+  --log-row-h-touch: 24px;    /* the same under a finger */
   --log-letter-spacing: var(--ls-0);
 
   --bg: var(--bg-main);
@@ -155,19 +163,28 @@
   --accent-dim: var(--accent-soft);
   --accent-bg: var(--accent-soft);
 
-  --lvl-v: #9CA3AF;
-  --lvl-d: #3982F6;
-  --lvl-i: #22C55E;
-  --lvl-w: #F59E0B;
-  --lvl-e: #EF4444;
-  --lvl-f: #A855F7;
-  --lvl-v-bg: #37415133;
-  --lvl-d-bg: #1E3A8A33;
-  --lvl-i-bg: #16653433;
-  --lvl-w-bg: #92400E33;
-  --lvl-e-bg: #991B1B33;
-  --lvl-f-bg: #6B21A833;
-  --svc-color: #A78BFA;
+  /* Levels. --lvl-x is the mark (a stripe, a dot, a bar); -bg and -text are the badge. Only what
+     needs a look is warm: WRN amber, ERR red, FTL a solid red badge with white letters. The rest
+     are quiet, INF least of all to be noticed — it is nearly every row. */
+  --lvl-v: #89989E;
+  --lvl-d: #84BED8;
+  --lvl-i: #8AC3A9;
+  --lvl-w: #F2B04A;
+  --lvl-e: #F0605A;
+  --lvl-f: #CF3A35;
+  --lvl-v-bg: rgba(137, 152, 158, .1);
+  --lvl-d-bg: rgba(132, 190, 216, .1);
+  --lvl-i-bg: rgba(100, 205, 165, .1);
+  --lvl-w-bg: rgba(242, 176, 74, .15);
+  --lvl-e-bg: rgba(240, 96, 90, .2);
+  --lvl-f-bg: #CF3A35;
+  --lvl-w-text: #F5BC62;
+  --lvl-e-text: #FF8F87;
+  --lvl-f-text: #FFFFFF;
+  --lvl-w-row: rgba(242, 176, 74, .055);  /* a whole row's tint */
+  --lvl-e-row: rgba(240, 96, 90, .1);
+  --lvl-i-bar: #3A685C;  /* INF in a chart: a wall of it, so that WRN and ERR stand out of it */
+  --svc-color: var(--row-svc);
 
   --c-str: var(--param-string);
   --c-num: var(--param-integer);

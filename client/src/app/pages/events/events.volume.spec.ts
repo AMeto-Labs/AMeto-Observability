@@ -587,23 +587,18 @@ describe('the chart strip', () => {
     vi.setSystemTime(NOW);
   });
 
-  it('is one line until asked for, and remembers being opened', async () => {
+  it('takes no room until asked for, and remembers being opened', async () => {
     store = setUp();
     fixture = TestBed.createComponent(EventsVolumeStripComponent);
     el = fixture.nativeElement;
     store.applyFilter('Elapsed > 5');
-    await settle();
-    expect(text('.vs-line-text')).toBe('Counting…');
-    expect(el.querySelector('.vs')).toBeNull();
-
     counts[0].out.next(dayFrame());
     counts[0].out.complete();
     await settle();
-    expect(text('.vs-line-text')).toBe('9\u202F912 events');
+    expect(el.children).toHaveLength(0);
 
-    el.querySelector<HTMLButtonElement>('.vs-link')!.click();
+    store.toggleChart();                            // the filter bar's Chart button
     await settle();
-    expect(el.querySelector('.vs-line')).toBeNull();
     expect(el.querySelector('.vs')).not.toBeNull();
     expect(localStorage.getItem('Ameto-events-chart-open')).toBe('1');
 
@@ -927,14 +922,14 @@ describe('the chart strip', () => {
     await open();
     store.applyFilter('select count(*) group by @l');
     await settle();
-    expect(el.querySelector('.vs, .vs-line, .vsp')).toBeNull();
+    expect(el.querySelector('.vs, .vsp')).toBeNull();
   });
 
   it('is a row of joined bars on a phone, and a tap moves the list', async () => {
     const phone = { phone: signal(true), tablet: signal(false), coarse: signal(true) };
     await open(dayFrame(), [{ provide: ViewportService, useValue: phone }]);
 
-    expect(el.querySelector('.vs, .vs-line')).toBeNull();
+    expect(el.querySelector('.vs')).toBeNull();
     expect(all('.vsp .vs-bar')).toHaveLength(48);
     expect(text('.vsp-cap')).toBe('9.9K · 1 d');
 

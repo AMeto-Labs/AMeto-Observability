@@ -51,23 +51,38 @@
 
   <!-- Level count chips -->
   <div class="sep-v"></div>
-  <div class="lc-chips">
-    <button class="lc-chip lc-all" [class.active]="store.allLevelsActive()" (click)="store.toggleAllLevels()">
+  <div class="lc-chips" [class.few]="fewLevels()">
+    <button class="lc-chip lc-all" [class.active]="store.allLevelsActive()" [attr.aria-pressed]="store.allLevelsActive()" (click)="store.toggleAllLevels()">
       ALL <span class="lc-num">{{ fmtCount(store.allLevelsCount()) }}</span>
     </button>
     @for (lvl of levelItems; track lvl.key) {
+      @let n = store.levelCounts()[lvl.key.toLowerCase()];
       <button
         class="lc-chip"
         [class.active]="isLevelActive(lvl.key)"
+        [class.zero]="!n"
+        [attr.aria-pressed]="isLevelActive(lvl.key)"
         [attr.data-level]="lvl.key.toLowerCase()"
         (click)="store.toggleLevel(lvl.key)">
-        {{ lvl.short }} <span class="lc-num">{{ fmtCount(store.levelCounts()[lvl.key.toLowerCase()]) }}</span>
+        {{ lvl.short }} <span class="lc-num">{{ fmtCount(n) }}</span>
       </button>
     }
   </div>
-  <div class="sep-v"></div>
 
-  <!-- Page size (right-aligned) -->
+  <!-- The count over time (app-events-volume-strip), off until asked for -->
+  <button
+    class="fb-btn fb-chart"
+    [class.open]="store.chartOpen()"
+    [class.failed]="store.volumeState() === 'failed'"
+    aria-label="Chart"
+    [attr.aria-expanded]="store.chartOpen()"
+    [title]="store.volumeState() === 'failed' ? 'Could not count the events' : store.chartOpen() ? 'Hide the count over time' : 'Show the count over time'"
+    (click)="store.toggleChart()">
+    <lucide-icon name="chart-column" [size]="13" />
+    <span>Chart</span>
+  </button>
+
+  <!-- Page size -->
   <select
     class="page-size-select"
     (change)="store.setPageSize(+$any($event.target).value)"

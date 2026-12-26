@@ -7,6 +7,7 @@ import { LucideAngularModule } from 'lucide-angular';
 import { Subscription } from 'rxjs';
 import { ApiService } from '../../../core/services/api.service';
 import { SpanDto, TraceGap, rootSpanOf } from '../../../core/models/span.model';
+import { serviceColor } from '../../../shared/utils/service-color';
 
 /** What the server reads as a trace ID, in either case. */
 const TRACE_ID = /^[0-9a-f]{32}$/i;
@@ -126,7 +127,7 @@ interface AlignedRow {
                 <div class="cmp-col-name">
                   <span class="cmp-dot"
                         [style.background]="row.aSpan ? svcColor(row.aSpan.serviceName)
-                                           : row.bSpan ? svcColor(row.bSpan.serviceName) : '#94a3b8'"></span>
+                                           : row.bSpan ? svcColor(row.bSpan.serviceName) : 'var(--text-muted)'"></span>
                   <div class="cmp-names">
                     <span class="cmp-op">{{ row.name }}</span>
                     @if (row.aSpan?.serviceName || row.bSpan?.serviceName) {
@@ -664,14 +665,7 @@ export class CompareTraceComponent {
     return root ? root.durationNanos / 1_000_000 : null;
   }
 
-  private readonly PALETTE = [
-    '#38bdf8','#f59e0b','#22c55e','#a78bfa',
-    '#f97316','#ec4899','#06b6d4','#84cc16',
-  ];
-
   svcColor(name: string): string {
-    let h = 0;
-    for (const c of name) h = (h * 31 + c.charCodeAt(0)) & 0x7fff_ffff;
-    return this.PALETTE[h % this.PALETTE.length];
+    return serviceColor(name);
   }
 }

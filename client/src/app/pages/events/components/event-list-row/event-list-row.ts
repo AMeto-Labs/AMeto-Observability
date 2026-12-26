@@ -7,7 +7,7 @@ import { DomSanitizer } from '@angular/platform-browser';
 import { LucideAngularModule } from 'lucide-angular';
 
 import { EventDto, levelShort } from '../../../../core/models/event.model';
-import { renderMessageHtml } from '../../../../shared/utils/clef-renderer';
+import { renderMessageRowHtml } from '../../../../shared/utils/clef-renderer';
 import { LongPress } from '../../../../shared/utils/long-press';
 import { ContextMenuService, OverlayPanelRef } from '../../../../shared/services/overlay';
 import { excludeLikeFilter, findLikeFilter } from '../../store/events-filter.util';
@@ -20,8 +20,11 @@ import { excludeLikeFilter, findLikeFilter } from '../../store/events-filter.uti
  * lightweight "find similar" filter ({@link filterSelected}). All inline detail,
  * trace/metrics/JSON tabs and heavyweight menus live in the drawer, not here.
  *
- * By default the host renders at a fixed --log-row-h (24px) and clips overflow so
- * heights stay uniform for virtual scrolling. In {@link wrap} mode the host grows to
+ * The message is drawn for scanning: an object in it is "Key value" pairs rather than JSON
+ * (clef-renderer, {@link renderMessageRowHtml}); the JSON itself is in the drawer.
+ *
+ * By default the host renders at a fixed height — --log-row-h (17px), or --log-row-h-touch
+ * (24px) on a touch screen — and clips overflow so heights stay uniform for virtual scrolling. In {@link wrap} mode the host grows to
  * fit the full message across multiple lines (the parent measures each wrapped row
  * instead of assuming a height).
  *
@@ -65,7 +68,8 @@ export class EventListRowComponent {
   readonly isNew = input<boolean>(false);
   /** The phone's two-line row (design canvas, Logs on a phone). The parent measures it. */
   readonly phone = input<boolean>(false);
-  /** The tablet's table: the TIME column holds the time alone, the date stays in its title. */
+  /** The Events table: the TIME column holds the time alone — the date is in the header and in the
+   *  list's day separators — while the Traces page, which has neither, keeps it in the row. */
   readonly dateless = input<boolean>(false);
   /** A touch screen: a long press opens the message actions; the right-click menu is not offered. */
   readonly touch = input<boolean>(false);
@@ -119,7 +123,8 @@ export class EventListRowComponent {
 
   readonly renderedHtml = computed(() =>
     this.sanitizer.bypassSecurityTrustHtml(
-      renderMessageHtml(this.event()['@mt'], this.event().props),
+      // A row that shows the whole message shows its long tokens whole as well.
+      renderMessageRowHtml(this.event()['@mt'], this.event().props, !this.wrap()),
     ));
 
   // ── Interaction ───────────────────────────────────────────────────────

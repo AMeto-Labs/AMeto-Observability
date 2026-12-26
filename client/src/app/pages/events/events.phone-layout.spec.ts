@@ -7,7 +7,7 @@ import { NEVER, Subject, of } from 'rxjs';
 import { describe, it, expect, afterEach, vi } from 'vitest';
 
 import {
-  DAY_SEPARATOR_H, EventsComponent, PHONE_ROW_ESTIMATE, dayOf, isDaySeparator, layerEventId,
+  DAY_SEPARATOR_H, EventsComponent, PHONE_ROW_ESTIMATE, ROW_H, ROW_H_TOUCH, dayOf, isDaySeparator, layerEventId,
   withDaySeparators,
 } from './events';
 import { ApiService } from '../../core/services/api.service';
@@ -38,8 +38,8 @@ const api: Partial<ApiService> = {
 };
 
 /** The ViewportService as a phone, a tablet or a desktop with a mouse. */
-const viewport = (phone: boolean, tablet = false) => ({
-  phone: signal(phone), tablet: signal(tablet), coarse: signal(phone),
+const viewport = (phone: boolean, tablet = false, coarse = phone) => ({
+  phone: signal(phone), tablet: signal(tablet), coarse: signal(coarse),
 });
 
 const mount = async (vp: ReturnType<typeof viewport>, rows: EventDto[]) => {
@@ -97,6 +97,25 @@ describe('withDaySeparators', () => {
     expect(items.map(i => isDaySeparator(i) ? `[${i.date}]` : i.id)).toEqual(['[2026-11-03]', 'x']);
   });
 
+  it('names no day the reader is told already, whichever it is', () => {
+    const rows = [ev('x', new Date(2026, 10, 3, 10, 0)), ev('y', new Date(2026, 10, 2, 10, 0))];
+    expect(withDaySeparators(rows, '2026-11-03').map(i => isDaySeparator(i) ? `[${i.date}]` : i.id))
+      .toEqual(['x', '[2026-11-02]', 'y']);
+  });
+
+  it('gives a day headed twice two keys: a straggler of yesterday among the first rows of today', () => {
+    const rows = [
+      ev('a', new Date(2026, 10, 5, 0, 0, 2)),
+      ev('late', new Date(2026, 10, 4, 23, 59, 59)),
+      ev('b', new Date(2026, 10, 5, 0, 0, 1)),
+      ev('c', new Date(2026, 10, 4, 23, 59, 58)),
+    ];
+    const items = withDaySeparators(rows, today);
+    expect(items.map(i => isDaySeparator(i) ? `[${i.date}]` : i.id))
+      .toEqual(['a', '[2026-11-04]', 'late', '[2026-11-05]', 'b', '[2026-11-04]', 'c']);
+    expect(new Set(items.map(i => i.id)).size).toBe(items.length);
+  });
+
   it('is the rows themselves for an empty list', () => {
     expect(withDaySeparators([], today)).toEqual([]);
   });
@@ -122,16 +141,56 @@ describe('Events page on a phone — the virtual list', () => {
     expect(page.measured()).toBe(true);
   });
 
-  it('on a desktop the list is the rows, 24px each and unmeasured', async () => {
+  it('on a desktop a list of one day is the store\'s own rows, 17px each and unmeasured', async () => {
     const page = await render(viewport(false), [
-      ev('a', new Date(2026, 10, 5, 9, 0)),
-      ev('c', new Date(2026, 10, 4, 23, 59)),
+      ev('a', new Date(2026, 10, 4, 9, 0)),
+      ev('c', new Date(2026, 10, 4, 8, 59)),
     ]);
     expect(page.listItems()).toBe(page.store.displayedEvents());
     const opts = page.virtualizer.options();
     expect(opts.count).toBe(2);
-    expect(opts.estimateSize(0)).toBe(24);
+    expect(ROW_H).toBe(17);
+    expect(opts.estimateSize(0)).toBe(ROW_H);
     // The library fills a default measurer into its options; what the page decides is here.
+    expect(page.measured()).toBe(false);
+  });
+
+  it('on a desktop a tail around midnight is parted by day though its two ends are of one', async () => {
+    const page = await render(viewport(false), [
+      ev('late', new Date(2026, 10, 3, 23, 59, 59)),
+      ev('b', new Date(2026, 10, 4, 0, 0, 2)),
+      ev('a', new Date(2026, 10, 4, 0, 0, 1)),
+      ev('first', new Date(2026, 10, 3, 23, 59, 58)),
+    ]);
+    expect(page.listItems().map(i => isDaySeparator(i) ? `[${i.date}]` : i.id))
+      .toEqual(['late', '[2026-11-04]', 'b', 'a', '[2026-11-03]', 'first']);
+  });
+
+  it('on a desktop a new day has a row of its own, as high as the others; the first day is the header\'s', async () => {
+    const page = await render(viewport(false), [
+      ev('a', new Date(2026, 10, 4, 9, 0)),
+      ev('c', new Date(2026, 10, 3, 23, 59)),
+    ]);
+    expect(page.listItems().map(i => isDaySeparator(i) ? `[${i.date}]` : i.id)).toEqual(['a', '[2026-11-03]', 'c']);
+    const opts = page.virtualizer.options();
+    expect([0, 1, 2].map(i => opts.estimateSize(i))).toEqual([ROW_H, ROW_H, ROW_H]);
+    expect(page.topDay()).toBe('2026-11-04');
+    expect(page.stickyDay()).toBeNull();            // the phone's; the table has its header
+  });
+
+  it('has no day to name over an empty table', async () => {
+    const page = await render(viewport(false), []);
+    expect(page.topDay()).toBeNull();
+  });
+
+  it('a touch screen keeps 24px rows, day rows with them', async () => {
+    const page = await render(viewport(false, true, true), [
+      ev('a', new Date(2026, 10, 4, 9, 0)),
+      ev('c', new Date(2026, 10, 3, 23, 59)),
+    ]);
+    expect(ROW_H_TOUCH).toBe(24);
+    const opts = page.virtualizer.options();
+    expect([0, 1, 2].map(i => opts.estimateSize(i))).toEqual([ROW_H_TOUCH, ROW_H_TOUCH, ROW_H_TOUCH]);
     expect(page.measured()).toBe(false);
   });
 

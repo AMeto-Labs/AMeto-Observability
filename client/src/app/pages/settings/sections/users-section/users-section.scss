@@ -29,7 +29,7 @@
   border: 1px solid var(--border);
   color: var(--text-secondary);
 
-  &.admin { border-color: var(--primary); color: var(--primary); }
+  &.admin { border-color: var(--primary); color: var(--accent); }
 }
 
 .blocked-badge {

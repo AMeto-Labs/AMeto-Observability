@@ -237,7 +237,7 @@
   i {
     flex: 1;
     min-width: 0;
-    background: var(--lvl-i);
+    background: var(--info);
     border-radius: 1px 1px 0 0;
     opacity: .75;
   }
@@ -274,9 +274,9 @@
 
   &.lvl-verbose { color: var(--lvl-v); }
   &.lvl-debug { color: var(--lvl-d); }
-  &.lvl-warning { color: var(--lvl-w); }
-  &.lvl-error { color: var(--lvl-e); }
-  &.lvl-fatal { color: var(--lvl-f); }
+  &.lvl-warning { color: var(--lvl-w-text); }
+  &.lvl-error,
+  &.lvl-fatal { color: var(--lvl-e-text); }
 }
 
 .s-service {
@@ -455,7 +455,7 @@
 .btn.danger.filled {
   background: var(--error);
   border-color: var(--error);
-  color: #fff;
+  color: var(--text-on-accent);
 
   &:hover:not(:disabled) {
     background: color-mix(in srgb, var(--error) 88%, #000);

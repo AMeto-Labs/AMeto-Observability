@@ -12,7 +12,7 @@ import { AuthService } from '../../../../core/services/auth.service';
 import { ViewportService } from '../../../../core/services/viewport.service';
 import { EventDto } from '../../../../core/models/event.model';
 import { EmptyStateComponent } from '../../../../shared/components/ui';
-import { renderMessageHtml, renderTemplateHtml } from '../../../../shared/utils/clef-renderer';
+import { renderMessageRowHtml, renderTemplateHtml } from '../../../../shared/utils/clef-renderer';
 import { copyToClipboard } from '../../../../shared/utils/clipboard';
 import { EventsStore } from '../../store/events.store';
 import { composeFilter, excludeLikeFilter, findLikeFilter } from '../../store/events-filter.util';
@@ -165,7 +165,7 @@ export class EventsGroupsComponent {
       id: ev.id,
       at: ev['@t'],
       service: ev['@service'] ?? '',
-      html: this.sanitizer.bypassSecurityTrustHtml(renderMessageHtml(ev['@mt'], ev.props)),
+      html: this.sanitizer.bypassSecurityTrustHtml(renderMessageRowHtml(ev['@mt'], ev.props)),
     };
   }
 
