@@ -339,7 +339,7 @@ internal static class FilterGuard
             // The keys of rows with the same first number would come in their own order, and the order of two tokens is
             // the order of the values behind them. A field no rule names may hold a document with such values in it.
             TiesByKey  = ruled.Count == 0,
-            Apart      = forms is null ? null : (key, text, ev) => shown.TryGetValue(key, out var form) ? form.In(ofSpan: false, ev.ServiceName, text) : null,
+            Apart      = forms is null ? null : (key, text, service) => shown.TryGetValue(key, out var form) ? form.In(ofSpan: false, service, text) : null,
             // Which stored values a sum, a minimum, a maximum or an average is made of: the
             // measurements. Not a text that reads as a number — an identifier, more often than
             // not — and not a number a search would hide. Masking the RESULT covers one value;

@@ -7,6 +7,7 @@ using Ameto.Indexing;
 using Ameto.Query;
 using Ameto.Query.Filtering;
 using Ameto.Storage;
+using Ameto.Testing;
 using MessagePack;
 using Xunit;
 using Xunit.Abstractions;
@@ -115,6 +116,65 @@ public sealed class AggregationPathProbe
             try { engine.DisposeAsync().AsTask().GetAwaiter().GetResult(); } catch { }
             try { Directory.Delete(dir, true); } catch { }
         }
+    }
+
+    /// <summary>
+    /// What it costs to tell the groups of one key apart by the service of their rows
+    /// (<see cref="AggregationQuery.Apart"/>), which is how a table is counted whose key the rules of
+    /// the AI endpoint show in more than one way. Off a page's columns it is one probe a row more
+    /// than nothing; the road of events, which it took before, is measured beside it.
+    /// </summary>
+    [Fact]
+    public void KeysToldApartByTheServiceAreCountedOffColumns()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "ameto-aggapart-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var opts = new ServerOptions { DataDirectory = dir };
+        var engine = new StorageEngine(
+            Options.Create(opts),
+            new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
+            NullLogger<StorageEngine>.Instance);
+        try
+        {
+            engine.IndexSinkFactory = static () => new PageIndexBuilder();
+            Fill(engine);
+            engine.FlushHotTierAsync().GetAwaiter().GetResult();
+
+            var query   = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
+            var columns = new AggregationExecutor(query);
+            var events  = new AggregationExecutor(new EventsOnly(query));
+            foreach (string key in new[] { "ApplicationContext", "Elapsed" })
+            {
+                var plain = AggregationParser.Parse($"select count(*) group by {key} limit 10000");
+                var apart = new AggregationQuery { Aggregates = plain.Aggregates, Keys = plain.Keys, Limit = plain.Limit, Apart = static (_, _, service) => service };
+
+                var told = columns.ExecuteAsync(apart, null, null).GetAwaiter().GetResult();
+                Assert.Equal(events.ExecuteAsync(apart, null, null).GetAwaiter().GetResult().GroupsFound, told.GroupsFound);
+                Assert.Equal((double)Events, told.Rows.Sum(static r => r.Values[0] ?? 0));
+
+                var (plainMs, plainBytes)   = Measure(3, () => columns.ExecuteAsync(plain, null, null).GetAwaiter().GetResult());
+                var (apartMs, apartBytes)   = Measure(3, () => columns.ExecuteAsync(apart, null, null).GetAwaiter().GetResult());
+                var (eventsMs, eventsBytes) = Measure(3, () => events.ExecuteAsync(apart, null, null).GetAwaiter().GetResult());
+
+                _out.WriteLine($"group by {key}: {Events:N0} events, {told.GroupsFound} groups told apart");
+                _out.WriteLine($"  columns, not told apart: {plainMs,8:F1} ms | {plainBytes / (double)Events,6:F1} B/event");
+                _out.WriteLine($"  columns, told apart    : {apartMs,8:F1} ms | {apartBytes / (double)Events,6:F1} B/event");
+                _out.WriteLine($"  events, told apart     : {eventsMs,8:F1} ms | {eventsBytes / (double)Events,6:F1} B/event");
+
+                Assert.True(apartBytes * 5 < eventsBytes, $"told apart off columns {apartBytes} B, from events {eventsBytes} B");
+            }
+        }
+        finally
+        {
+            try { engine.DisposeAsync().AsTask().GetAwaiter().GetResult(); } catch { }
+            TestDataDirectory.Delete(dir);
+        }
+    }
+
+    /// <summary>The executor as any other <see cref="IQueryExecutor"/>, which has a stream of events and no columns.</summary>
+    private sealed class EventsOnly(IQueryExecutor inner) : IQueryExecutor
+    {
+        public IAsyncEnumerable<LogEvent> ExecuteAsync(QueryRequest request, CancellationToken ct = default) => inner.ExecuteAsync(request, ct);
     }
 
     private static void Fill(StorageEngine engine)

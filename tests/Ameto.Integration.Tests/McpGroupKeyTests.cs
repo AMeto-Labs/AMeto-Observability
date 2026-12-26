@@ -69,6 +69,49 @@ public sealed class McpGroupKeyTests(McpEndpointTests.Host host) : IClassFixture
         },
     };
 
+    /// <summary>
+    /// Events in storage are counted off its columns, with none of them built, whatever the rules tell apart: and the table is
+    /// the one the events gave before they were stored.
+    /// </summary>
+    [Fact]
+    public async Task ATableOffTheColumnsOfStorage_IsTheOneOfItsEvents()
+    {
+        var admin = await host.AdminAsync();
+        string ruled = McpTesting.NewService(), kept = McpTesting.NewService(), free = McpTesting.NewService();
+        await Rule(admin, new { field = "buyer.tag", action = "hash",   services = new[] { ruled } });
+        await Rule(admin, new { field = "buyer.tag", action = "remove", services = new[] { kept } });
+        await Rule(admin, new { field = "*.docpin",  action = "hash",   services = new[] { ruled, kept } });
+        await Rule(admin, new { field = "size",      action = "hash",   services = new[] { kept } });
+        var at     = DateTimeOffset.UtcNow.AddMinutes(-4);
+        var events = Enumerable.Range(0, 60).Select(i =>
+        {
+            var written = Event(i % 3 == 0 ? ruled : i % 3 == 1 ? kept : free, i % 4 == 0 ? Name : i % 4 == 1 ? Card : "plain" + i % 5, at.AddSeconds(i));
+            written.Properties["size"] = i % 2 == 0 ? i % 7 : i % 7 + 0.5;
+            return written;
+        }).ToArray();
+        await McpTesting.IngestAsync(admin, events);
+
+        string[] queries =
+        [
+            "select buyer.tag, count(*) group by buyer.tag", "select doc, count(*), count(n) group by doc", "select size, sum(n) group by size",
+            "select @service, buyer.tag, size, count(*) group by @service, buyer.tag, size", "select @l, xml, buyer.tag, count(size) group by @l, xml, buyer.tag",
+        ];
+        await using var client = await ReaderAsync(admin, [ruled, kept, free]);
+        async Task<string[]> Tables() => [.. (await Task.WhenAll(queries.Select(query => Table(client, query + " limit 200")))).Select(static table => string.Join("\n", Rows(table).Order(StringComparer.Ordinal)))];
+
+        string[] ofEvents = await Tables();
+        await host.Services.GetRequiredService<Ameto.Storage.StorageEngine>().FlushHotTierAsync();
+        long made = Ameto.Storage.SegmentReader.RowsMaterialised, offColumns = Ameto.Storage.SegmentReader.RowsTakenOffColumns;
+        string[] ofColumns = await Tables();
+
+        Assert.Equal(ofEvents, ofColumns);
+        // Counters of the whole process: a server that runs may read an event or two for itself.
+        Assert.True(Ameto.Storage.SegmentReader.RowsTakenOffColumns - offColumns >= queries.Length * events.Length);
+        Assert.InRange(Ameto.Storage.SegmentReader.RowsMaterialised - made, 0, events.Length - 1);
+        Assert.Matches(McpTesting.Token, ofColumns[0]);
+        Assert.Contains(Name, ofColumns[0]);
+    }
+
     [Theory]
     [InlineData("hash",      "standard", Name)]
     [InlineData("remove",    "standard", Name)]

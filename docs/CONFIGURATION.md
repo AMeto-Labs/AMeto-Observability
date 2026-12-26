@@ -23,7 +23,7 @@ Ameto__DataDirectory=/mnt/logs Ameto__HttpPort=5342 ./Ameto.Server
 | `SslCertPath` | string | `""` | Path to a `.pfx` TLS certificate. Empty = plain HTTP. |
 | `SslCertPassword` | string | `""` | Password for the `.pfx` certificate. |
 | `TrustForwardedHeaders` | bool | `false` | Trust `X-Forwarded-Proto/Host/For` from a reverse proxy that terminates TLS. Required for correct OAuth redirect URIs behind nginx/traefik. Enable only when the server is reachable exclusively through the proxy. |
-| `KnownProxies` | string[] | `[]` | IPs of the reverse proxies whose forwarded headers are trusted. Empty trusts any source and logs a startup warning — list your proxy here whenever `TrustForwardedHeaders` is on. |
+| `KnownProxies` | string[] | `[]` | IPs of the reverse proxies whose forwarded headers are trusted, or their networks (`"172.18.0.0/16"`). Empty trusts any source and logs a startup warning — list your proxy here whenever `TrustForwardedHeaders` is on. An entry that is neither an IP nor a network, a host name for instance, is ignored and named in a startup warning; when no other entry is left, no source is trusted. One value in place of a list is read as its entries, separated by commas: `Ameto__KnownProxies=172.18.0.2,10.0.0.0/8`. Quote IPv6 addresses (`"::1"`). |
 | `RamTargetPercent` | int | `85` | When RAM load exceeds this, the hot tier is flushed to disk to release the write buffer. A share of the container's memory limit or of [`Limits:MemoryMB`](#limits-ametolimits) where there is one, else of the whole machine. |
 
 ---
