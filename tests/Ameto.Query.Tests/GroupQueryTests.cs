@@ -298,11 +298,11 @@ public sealed class GroupQueryTests
         ];
         var plain = AggregationParser.Parse("select G, count(*), H group by G, H");
         var asked = new List<string>();
-        AggregationQuery Asking(Func<GroupKeySpec, string, LogEvent, string?>? apart) => new() { Aggregates = plain.Aggregates, Keys = plain.Keys, Apart = apart };
-        var telling = Asking((key, text, row) =>
+        AggregationQuery Asking(Func<GroupKeySpec, string, string?, string?>? apart) => new() { Aggregates = plain.Aggregates, Keys = plain.Keys, Apart = apart };
+        var telling = Asking((key, text, service) =>
         {
             asked.Add(key.Property + text);
-            return key.Property == "G" && text == "a" && row.ServiceName == "two" ? far : null;
+            return key.Property == "G" && text == "a" && service == "two" ? far : null;
         });
 
         var result = await new AggregationExecutor(new StubExecutor(events), 1000).ExecuteAsync(telling, null, null);
@@ -312,7 +312,7 @@ public sealed class GroupQueryTests
 
         // Two keys that are each told apart by nothing are not told apart by which of them it is.
         var either = await new AggregationExecutor(new StubExecutor([Of("one", Event(1, ("G", "a"), ("H", "a"))), Of("two", Event(2, ("G", "a"), ("H", "a")))]), 1000)
-            .ExecuteAsync(Asking(static (key, _, row) => (key.Property == "G") == (row.ServiceName == "one") ? "form" : null), null, null);
+            .ExecuteAsync(Asking(static (key, _, service) => (key.Property == "G") == (service == "one") ? "form" : null), null, null);
         Assert.Equal(2, either.GroupsFound);
 
         // A table says of each key which event it is of, and of a query that tells nothing apart it says none.
@@ -324,6 +324,107 @@ public sealed class GroupQueryTests
             QueryStatement.Of(Asking(null), [new GroupColumn(true, 0), new GroupColumn(false, 0), new GroupColumn(true, 1)]), null, null);
         Assert.Equal(["a|3|1", "b|1|1", "null|2|1"], table.Rows.Select(static r => string.Join("|", r.Select(Text))).Order(StringComparer.Ordinal));
         Assert.All((await new AggregationExecutor(new StubExecutor(events), 1000).ExecuteAsync(Asking(null), null, null)).Rows, static r => Assert.Null(r.Service));
+    }
+
+    /// <summary>
+    /// What tells keys apart is asked of a key and the service of its row, once for each two of them, however many rows have
+    /// them; and no key and service are taken for another two, whatever either is called.
+    /// </summary>
+    [Fact]
+    public async Task What_tells_keys_apart_is_asked_once_of_a_key_and_a_service()
+    {
+        (string? Service, string? Key)[] rows =
+            [("bc", "a"), ("c", "ab"), ("", "abc"), (null, "abc"), ("abc", ""), ("abc", null), ("c", "a"), ("\u0002c", "a"), ("c", "a\u0002"), ("\0", "a"), ("", "a\0"), ("abc", "\u0002"), ("", "\0\0"), ("abc", "\0\0"), (new string('s', 300), "a")];
+        var events = Enumerable.Range(0, 3 * rows.Length).Select(i => rows[i % rows.Length] switch
+        {
+            (null, { } key)        => Event((uint)i, ("G", key)),
+            ({ } service, { } key) => Of(service, Event((uint)i, ("G", key))),
+            var (service, _)       => Of(service!, Event((uint)i)),
+        }).ToArray();
+
+        var plain  = AggregationParser.Parse("select count(*) group by G limit 100");
+        var asked  = new List<(string, string?)>();
+        var result = await new AggregationExecutor(new StubExecutor(events), 1000).ExecuteAsync(
+            new AggregationQuery
+            {
+                Aggregates = plain.Aggregates, Keys = plain.Keys, Limit = plain.Limit,
+                Apart = (_, text, service) => { asked.Add((text, service)); return service is null ? "no service" : "of " + service; },
+            }, null, null);
+
+        Assert.Equal(rows.Select(static r => (r.Service, r.Key, (double?)3)).ToHashSet(), result.Rows.Select(static r => (r.Service, r.Key[0], r.Values[0])).ToHashSet());
+        Assert.Equal(rows.Length, result.GroupsFound);
+        Assert.Equal(rows.Where(static r => r.Key is not null).Select(static r => (r.Key!, r.Service)).ToHashSet(), asked.ToHashSet());
+        Assert.Equal(rows.Length - 1, asked.Count);   // of a row without the key there is nothing to ask
+    }
+
+    /// <summary>
+    /// A value may hold any character, one that stands for a border or for no value elsewhere in a query too: keys are the
+    /// same group when each of their parts is the same, and not when they read the same one after the other.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Keys_are_one_group_only_when_each_part_is_the_same(bool toldApart)
+    {
+        string?[] parts = [null, "", "\0", "\0\0", "\u0001", "\u0002", "\0\u0002", "\u0001\u0001", "\u0001\u0002", "\u0002\u0001", "a", "a\u0001", "\u0001a", "a\u0001a", "a\u0002", "\u0002a", "\0\u0002a"];
+        string    many  = new('a', 65_534);      // with its length in two characters, 65 536: a length is more than one of them
+        (string? G, string? H)[] pairs = [.. from g in parts from h in parts select (g, h), ("", many + "\0\u0001"), ("\0\u0001" + many, "")];
+        var events = Enumerable.Range(0, 2 * pairs.Length).Select(i =>
+        {
+            var (g, h) = pairs[i % pairs.Length];
+            var fields = new List<(string, object?)>();
+            if (g is not null) fields.Add(("G", g));
+            if (h is not null) fields.Add(("H", h));
+            return Of("one", Event((uint)i, [.. fields]));
+        }).ToArray();
+
+        var plain  = AggregationParser.Parse("select count(*) group by G, H limit 1000");
+        var result = await new AggregationExecutor(new StubExecutor(events), 10_000).ExecuteAsync(
+            toldApart ? new AggregationQuery { Aggregates = plain.Aggregates, Keys = plain.Keys, Limit = plain.Limit, Apart = static (_, text, _) => text } : plain, null, null);
+
+        Assert.Equal(pairs.Length, result.GroupsFound);
+        Assert.Equal(pairs.ToHashSet(), result.Rows.Select(static r => (r.Key[0], r.Key[1])).ToHashSet());
+        Assert.All(result.Rows, static r => Assert.Equal(2, r.Values[0]));
+    }
+
+    /// <summary>Of keys past what is remembered each row is asked again, and the table is the same.</summary>
+    [Fact]
+    public async Task Keys_too_long_to_remember_are_asked_about_again()
+    {
+        string[] keys = [.. Enumerable.Range(0, 4).Select(static i => new string((char)('a' + i), 700_000))];
+        var events = Enumerable.Range(0, 16).Select(i => Of(i % 8 < 4 ? "one" : "two", Event((uint)i, ("G", keys[i % 4])))).ToArray();
+
+        var plain  = AggregationParser.Parse("select count(*) group by G");
+        int asked  = 0;
+        var result = await new AggregationExecutor(new StubExecutor(events), 1000).ExecuteAsync(
+            new AggregationQuery { Aggregates = plain.Aggregates, Keys = plain.Keys, Apart = (_, text, service) => { asked++; return text[0] == 'a' ? service : null; } }, null, null);
+
+        Assert.Equal(["a@one|2", "a@two|2", "b|4", "c|4", "d|4"],
+            result.Rows.Select(static r => $"{r.Key[0]![0]}{(r.Key[0]![0] == 'a' ? "@" + r.Service : "")}|{r.Values[0]}").Order(StringComparer.Ordinal));
+        Assert.InRange(asked, 9, 15);   // eight pairs, two of which are remembered: neither all of them nor none
+    }
+
+    /// <summary>
+    /// The cap is on groups, not on what is asked: past it a key that would be a group of its own is in none, and one that is
+    /// told apart by nothing is still counted into the group another service made.
+    /// </summary>
+    [Fact]
+    public async Task Past_the_cap_on_groups_a_key_of_another_service_is_counted_where_its_group_is()
+    {
+        var events = Enumerable.Range(0, AggregationParser.MaxGroups).Select(static i => Of("one", Event((uint)i, ("G", (long)i)))).ToList();
+        for (uint i = 0; i < 2; i++)
+            events.AddRange([Of("two", Event(20_000 + i, ("G", 7L))), Of("two", Event(20_100 + i, ("G", 8L))), Of("one", Event(20_200 + i, ("G", -1L)))]);
+
+        var plain  = AggregationParser.Parse("select count(*) group by G limit 3");
+        int asked  = 0;
+        var result = await new AggregationExecutor(new StubExecutor([.. events]), 100_000).ExecuteAsync(
+            new AggregationQuery { Aggregates = plain.Aggregates, Keys = plain.Keys, Limit = 3, Apart = (_, text, service) => { asked++; return text == "8" ? service : null; } }, null, null);
+
+        Assert.Equal(AggregationParser.MaxGroups, result.GroupsFound);
+        Assert.Contains("distinct groups", result.PartialReason);
+        Assert.Equal(["7|3"], result.Rows.Where(static r => r.Values[0] > 1).Select(static r => $"{r.Key[0]}|{r.Values[0]}"));
+        Assert.Equal(events.Count, result.Scanned);
+        Assert.Equal(AggregationParser.MaxGroups + 3, asked);   // of a key that is in no group once, too
     }
 
     [Fact]

@@ -336,8 +336,9 @@ public sealed class GroupExecutor(
 
     /// <summary>
     /// The group an event belongs to, written into storage of its own so that an event of a known group
-    /// allocates nothing. The encoding is <see cref="AggregationExecutor"/>'s: the parts apart by a
-    /// character no value holds, and another for a value the event does not have.
+    /// allocates nothing. The parts are apart by one control character, and another is for a value the
+    /// event does not have. A value that holds one of them may read as another key does, which the keys of
+    /// <see cref="AggregationExecutor"/>, each part behind its length, cannot.
     /// </summary>
     private sealed class KeyBuilder(GroupQuery query)
     {

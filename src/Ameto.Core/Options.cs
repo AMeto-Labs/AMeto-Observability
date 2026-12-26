@@ -1011,10 +1011,13 @@ public sealed class ServerOptions
     public bool             TrustForwardedHeaders { get; init; } = false;
 
     /// <summary>
-    /// IPs of the reverse proxies whose forwarded headers are trusted. When set
-    /// (with <see cref="TrustForwardedHeaders"/>), only these sources may spoof
-    /// scheme/host/for — far safer than trusting every client. Empty keeps the
-    /// legacy "trust any proxy" behaviour (a startup warning is logged).
+    /// IPs of the reverse proxies whose forwarded headers are trusted, or their
+    /// networks (<c>172.18.0.0/16</c>). When set (with <see cref="TrustForwardedHeaders"/>),
+    /// only these sources may spoof scheme/host/for — far safer than trusting every
+    /// client. Empty keeps the legacy "trust any proxy" behaviour (a startup warning is
+    /// logged). An entry that is neither is ignored with a startup warning, and a list
+    /// with no other entry trusts nobody. The server reads the setting itself, through
+    /// <c>TrustedProxies</c>: one value given instead of a list does not reach this array.
     /// </summary>
     public string[]         KnownProxies { get; init; } = [];
 
