@@ -61,6 +61,8 @@ public sealed class GroupColumnsTests(AggregationColumnsTests.Store store) : ICl
         "select Path, max(Elapsed) from events where Elapsed > 100 and request group by Path",
         "select Path, last(Row) from events where Elapsed > 5900 or request group by Path order by last(Row) desc",
         "select first(Tags[0]), min(Elapsed.ms) from events group by @l",
+        "select @l, max(fromJson(Elapsed)), first(fromJson(Elapsed)), last(Elapsed) from events group by @l",
+        "select fromJson(Elapsed), count(*), max(Row) from events group by fromJson(Elapsed) limit 1000",
     ];
 
     private static readonly string[] Sorted =
@@ -86,6 +88,7 @@ public sealed class GroupColumnsTests(AggregationColumnsTests.Store store) : ICl
         "select Row, Elapsed from events where request order by Elapsed limit 10",
         "select Row from events order by Row limit 10000",
         "select Row from events order by Tags[0], Row limit 10",
+        "select Row, Elapsed from events order by fromJson(Elapsed) desc, Row limit 20",
         "select Row from events where Row in (select Row where Row > 5000 and Row < 5200) order by RequestId desc limit 15",
     ];
 
@@ -146,24 +149,34 @@ public sealed class GroupColumnsTests(AggregationColumnsTests.Store store) : ICl
 
     /// <summary>Of a table of events in an order of their own, few more are built than it shows; all are counted.</summary>
     [Theory]
-    [InlineData("select Row from events order by RequestId desc limit 10")]
-    [InlineData("select Row from events order by RequestId limit 10")]
-    [InlineData("select Row from events order by @l desc, Row limit 10")]
-    public async Task ASortedTableBuildsFewOfItsEvents(string text)
+    [InlineData("select Row from events order by RequestId desc limit 10", 0)]        // the first ten are in the hot tier
+    [InlineData("select Row from events order by RequestId limit 10", 300)]
+    [InlineData("select Row from events where Row < 6000 order by Row desc limit 10", 400)]   // a page has its first ones at its end; some rows hold their number where no column does
+    public async Task ASortedTableBuildsFewOfItsEvents(string text, int built)
     {
         long made = SegmentReader.RowsMaterialised;
         var table = await RunAsync(_columns, text);
-        Assert.Equal(All, table.Scanned);
+        Assert.InRange(table.Scanned, Cold - 200, All);       // an event with no properties has no number
         Assert.True(table.More);
         // Read newest first, the rows of an ascending key are met from the last one on: each page has rows before all of the pages
-        // read so far. Of a descending one the hot tier has the first ten already.
-        Assert.InRange(SegmentReader.RowsMaterialised - made, 0, Cold / 4);
+        // read so far, and no more than ten of them are built.
+        Assert.InRange(SegmentReader.RowsMaterialised - made, 0, built);
     }
 
     /// <summary>What a caller tells apart, takes the row of, and lets a column have is asked of the same values and gives the same table.</summary>
     [Theory]
     [MemberData(nameof(GroupQueries))]
     public async Task ACallerIsAskedAboutTheSameValues(string text)
+    {
+        // The newest events are in memory, and what they have is not read off columns: so of the stored ones alone too.
+        await AskedAlikeAsync(text, toldApart: true,  to: null);
+        await AskedAlikeAsync(text, toldApart: true,  to: Stored);
+        await AskedAlikeAsync(text, toldApart: false, to: Stored);
+    }
+
+    private static readonly DateTimeOffset Stored = new(PageFilterTests.BaseTicks + (Cold - 1) * TimeSpan.TicksPerSecond, TimeSpan.Zero);
+
+    private async Task AskedAlikeAsync(string text, bool toldApart, DateTimeOffset? to)
     {
         var plain = AggregationParser.ParseStatement(text).Groups!;
 
@@ -173,11 +186,11 @@ public sealed class GroupColumnsTests(AggregationColumnsTests.Store store) : ICl
             var admitted = new Dictionary<string, int>(StringComparer.Ordinal);
             var query    = new GroupQuery
             {
-                Keys      = [.. plain.Keys.Select(static key => Rowed(key))],
+                Keys      = toldApart ? [.. plain.Keys.Select(static key => Rowed(key))] : plain.Keys,
                 Values    = [.. plain.Values.Select(static v => new GroupValue { Kind = v.Kind, Field = v.Field is null ? null : Rowed(v.Field), Where = v.Where, Alias = v.Alias })],
                 Columns   = plain.Columns, FilterText = plain.FilterText, OrderBy = plain.OrderBy, Limit = plain.Limit,
                 TiesByKey = false,
-                Apart     = (key, part, ofSpan, service) =>
+                Apart     = !toldApart ? null : (key, part, ofSpan, service) =>
                 {
                     told.Add($"{key.Property}|{part}|{ofSpan}|{service}");
                     return part.Length % 3 == 0 ? service ?? "none" : null;
@@ -189,7 +202,7 @@ public sealed class GroupColumnsTests(AggregationColumnsTests.Store store) : ICl
                     return value is not string { Length: 5 };
                 },
             };
-            return (await new GroupExecutor(executor).ExecuteAsync(query, null, null), told, admitted);
+            return (await new GroupExecutor(executor).ExecuteAsync(query, null, to), told, admitted);
         }
 
         var (fromEvents, told, admitted)            = await RunAsync(_events);
@@ -221,6 +234,61 @@ public sealed class GroupColumnsTests(AggregationColumnsTests.Store store) : ICl
 
         static SelectColumn Rowed(SelectColumn c) =>
             new() { Kind = c.Kind, Property = c.Property, JsonPath = c.JsonPath, XPath = c.XPath, Alias = c.Alias, WithRow = true };
+    }
+
+    /// <summary>The least and the greatest flag are the numbers a flag counts as, whether or not the caller asks what row a value is of.</summary>
+    [Fact]
+    public async Task AFlagIsMeasuredAsANumber()
+    {
+        foreach (var executor in new[] { _events, _columns })
+            foreach (bool withRow in new[] { false, true })
+            {
+                var field = new SelectColumn { Kind = SelectColumnKind.Property, Property = "Ok", Alias = "Ok", WithRow = withRow };
+                var query = new GroupQuery
+                {
+                    Keys    = [], Values = [new() { Kind = GroupValueKind.Min, Field = field, Alias = "min" }, new() { Kind = GroupValueKind.Max, Field = field, Alias = "max" }],
+                    Columns = [new GroupColumn(IsKey: false, 0), new GroupColumn(IsKey: false, 1)], FilterText = "Row = 6 or Row = 7",
+                };
+                Assert.Equal([0.0, 1.0], Assert.Single((await new GroupExecutor(executor).ExecuteAsync(query, null, null)).Rows));
+            }
+    }
+
+    /// <summary>A key is told apart by whether its row is a span as well as by the service, and is asked about once for each.</summary>
+    [Fact]
+    public void AKeyOfASpanIsNotTheOneOfAnEvent()
+    {
+        var asked  = new List<(string, bool, string?)>();
+        var groups = new GroupTable<object>(1, (_, text, ofSpan, service) => { asked.Add((text, ofSpan, service)); return ofSpan ? "span" : null; }, static (_, _, _) => new object());
+        object Of(string text, bool ofSpan, string? service)
+        {
+            groups.Key.Begin();
+            groups.Key.Part(text);
+            return groups.Of(ofSpan, service)!;
+        }
+
+        object ofEvent = Of("a", false, "s");
+        Assert.NotSame(ofEvent, Of("a", true, "s"));
+        Assert.Same(ofEvent, Of("a", false, "s"));
+        Assert.Same(ofEvent, Of("a", false, null));
+        Assert.Same(Of("a", true, "s"), Of("a", true, null));
+        Assert.Equal([("a", false, "s"), ("a", true, "s"), ("a", false, null), ("a", true, null)], asked);
+    }
+
+    /// <summary>A list that has room for the last value there is, is whole, however many events without one come after it.</summary>
+    [Fact]
+    public async Task AListIsCutOnlyByAnotherValue()
+    {
+        int whole = 0, cut = 0;
+        for (int below = 470; below < 620; below++)
+        {
+            string text = $"select list(Note), count(Note), count(*) from events where Row < {below}";
+            var table = await RunAsync(_columns, text);
+            AggregationColumnsTests.AssertSame(await RunAsync(_events, text), table);
+            bool more = (long)table.Rows[0][1]! > 100;
+            Assert.Equal(more, table.PartialReason is not null);
+            if (more) cut++; else whole++;
+        }
+        Assert.True(whole > 20 && cut > 20, $"{whole} whole, {cut} cut");
     }
 
     // ── The budgets ──────────────────────────────────────────────────────────
@@ -459,6 +527,21 @@ public sealed class GroupColumnsTests(AggregationColumnsTests.Store store) : ICl
             Assert.True(opened <= pages && all > 80, $"{opened} pages opened of {all}");
         }
         finally { await rows.DisposeAsync(); }
+    }
+
+    /// <summary>In the order of time a read ends at the row there is no room for, which is not counted among those read.</summary>
+    [Fact]
+    public async Task ATableInTheOrderOfTimeCountsTheRowsItHas()
+    {
+        var query = AggregationParser.ParseStatement("select RequestId, Row from events limit 2000").Rows!;
+        foreach (var executor in new[] { _events, _columns })
+        {
+            var ended = await new SelectExecutor(executor, answerBudget: 20_000).ExecuteAsync(query, null, null);
+            Assert.Contains("the rows take more than", ended.PartialReason);
+            Assert.InRange(ended.Rows.Count, 10, 1000);
+            Assert.Equal(ended.Rows.Count, ended.Scanned);
+            Assert.True(ended.More);
+        }
     }
 
     /// <summary>Where the rows take more than an answer may, they are the first ones by the order all the same.</summary>
