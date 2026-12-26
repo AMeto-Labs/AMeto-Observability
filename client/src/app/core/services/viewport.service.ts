@@ -14,7 +14,7 @@ import { Injectable, Signal, signal } from '@angular/core';
 export class ViewportService {
   /** Narrower than $bp-sm: the bottom bar, two-line log rows, sheets. */
   readonly phone: Signal<boolean> = mediaSignal('(max-width: 639px)');
-  /** From $bp-sm up to $bp-md: the rail, the table without its date column, slide-overs. */
+  /** From $bp-sm up to $bp-md: the rail, the filter bar in two rows, slide-overs. */
   readonly tablet: Signal<boolean> = mediaSignal('(min-width: 640px) and (max-width: 899px)');
   /** A touch screen with no fine pointer: targets of a finger's size, no hover-only controls. */
   readonly coarse: Signal<boolean> = mediaSignal('(pointer: coarse)');

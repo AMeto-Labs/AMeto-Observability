@@ -21,15 +21,7 @@
         </section>
       }
     }
-  } @else if (!store.chartOpen()) {
-    <!-- ── Collapsed, the default: the count and the way in ──────────────────────────────── -->
-    <div class="vs-line">
-      <span class="vs-line-text">{{ line() }}</span>
-      <button type="button" class="vs-link" aria-expanded="false" (click)="store.toggleChart()">
-        Show chart<lucide-icon name="chevron-down" [size]="11" />
-      </button>
-    </div>
-  } @else {
+  } @else if (store.chartOpen()) {
     <section class="vs" aria-label="Event count over time">
       <div class="vs-cap">
         <span class="vs-cap-text" [attr.title]="store.volumeState() === 'partial' ? store.volumeError() : null">{{ caption() }}</span>

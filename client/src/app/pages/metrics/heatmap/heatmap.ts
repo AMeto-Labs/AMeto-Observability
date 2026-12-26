@@ -83,7 +83,7 @@ export class HeatmapComponent implements OnDestroy {
 
     const ChartCtor = await loadChart();
     // The axes are canvas text: their size and colour come from the same tokens as the page.
-    const tick = rootToken('--text-muted', '#64748b');
+    const tick = rootToken('--text-muted', '#89989E');
     if (seq !== this.renderSeq) return; // superseded by a newer render while loading
     this.chart = new ChartCtor(canvas, {
       type: 'matrix',
@@ -135,8 +135,8 @@ export class HeatmapComponent implements OnDestroy {
         plugins: {
           legend: { display: false },
           tooltip: {
-            backgroundColor: '#0f172a', borderColor: '#263244', borderWidth: 1,
-            titleColor: '#e2e8f0', bodyColor: '#94a3b8', padding: 8,
+            backgroundColor: '#121B1E', borderColor: '#273439', borderWidth: 1,
+            titleColor: '#E9EEF0', bodyColor: '#BDCACE', padding: 8,
             callbacks: {
               title: (items: any) => format(new Date(Number(items[0].raw.x)), 'HH:mm:ss'),
               label: (item: any) => `${bucketRange(d.bounds, item.raw.y, scale)}: ${item.raw.v}`,

@@ -3,12 +3,13 @@
  * palette entry (stable across sessions and views), so a service reads as "one colour"
  * everywhere it appears — list rows, the detail drawer, dropdowns, trace waterfalls.
  *
- * Palette matches the one users already see in the Services filter dropdown.
+ * Every colour is light enough to be text on a panel (4.5:1) and to carry a dark label, and none
+ * is violet or pink: those are not colours of this product.
  */
 const SERVICE_PALETTE = [
-  '#4DA3FF', '#38BDF8', '#34D399', '#A78BFA',
-  '#FB923C', '#F472B6', '#22D3EE', '#818CF8',
-  '#E879F9', '#4ADE80', '#FACC15', '#F87171',
+  '#97F4D4', '#38BDF8', '#34D399', '#FBD3D4',
+  '#FB923C', '#BABC88', '#22D3EE', '#51AA3C',
+  '#919677', '#4ADE80', '#FACC15', '#F87171',
 ] as const;
 
 /** Neutral fallback for an empty/unknown service. */

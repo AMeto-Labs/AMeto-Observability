@@ -30,37 +30,45 @@ import { AROUND_PAGE, EventsStore } from './store/events.store';
 import { fmtFull, fmtShort } from './store/events-volume.util';
 import { UserPreferencesService } from '../../core/services/user-preferences.service';
 
-/** The SERVICE cell around its name: the 12px icon, the 5px gap and the 10px right padding. */
-const SVC_COL_CHROME = 27;
+/** The SERVICE cell around its name: the 10px right padding. */
+const SVC_COL_CHROME = 10;
 /** The SERVICE column is never wider than this — a longer name ends in an ellipsis… */
 const SVC_COL_MAX = 140;
 /** …and never narrower than its header. */
-const SVC_COL_MIN = 70;
+const SVC_COL_MIN = 60;
 /** The tablet's SERVICE column (design canvas, "Планшет 768 — логи"): one width, not measured. */
 const SVC_COL_TABLET = 120;
 /** The tablet's drawer: a 440px slide-over, whatever width the desktop drawer was dragged to. */
 const DRAWER_TABLET = 440;
 
 /**
- * A day separator in the phone's list (design canvas, "Анатомия строки на телефоне"): the date
- * has left the row, so a 24px line names the day before the first row of each new date — and
- * before the first row of the list when that is not today. An item of the virtual list in its
- * own right, so it scrolls with the rows and is counted in their indices.
+ * A day separator in the list: the date has left the row, so a line names the day before the
+ * first row of each new date. On a phone (design canvas, "Анатомия строки на телефоне") also
+ * before the first row of the list when that is not today; the table says that day in its header
+ * instead ({@link EventsComponent.topDay}). An item of the virtual list in its own right, so it
+ * scrolls with the rows and is counted in their indices.
  */
 export interface DaySeparator {
   kind: 'day';
   /** `yyyy-MM-dd`, local time, as the rows' times are local. */
   date: string;
-  /** The virtualizer's key: `day:` + the date, which no event id can be. */
+  /** The virtualizer's key: `day:` + the date, which no event id can be, and one of a kind. */
   id: string;
 }
 
-/** One entry of the virtual list: an event, or (phone only) a day separator. */
+/** One entry of the virtual list: an event, or a day separator. */
 export type ListItem = EventDto | DaySeparator;
 
+/** A collapsed row of the table: --log-row-h (_theme.scss, event-list-row.scss); the two move together. */
+export const ROW_H = 17;
+/** The same on a touch screen: --log-row-h-touch. */
+export const ROW_H_TOUCH = 24;
+/** A wrapped row of one line, which most are: 17 + 2 + 3 of padding and the 1px rule. Measured after. */
+const WRAPPED_ROW_ESTIMATE = 23;
 /** The phone's two-line rows are estimated at this height and measured (design: 49 / 67px). */
 export const PHONE_ROW_ESTIMATE = 60;
-/** The day separator's height: fixed by its stylesheet, so this is exact rather than a guess. */
+/** The phone's day separator: fixed by its stylesheet, so this is exact rather than a guess. The
+ *  table's is a row like any other, and as high as one. */
 export const DAY_SEPARATOR_H = 24;
 /** A separator's virtualizer key begins with this; an event id never does. */
 const DAY_KEY_PREFIX = 'day:';
@@ -97,17 +105,22 @@ function stampLayerEntry(id: string | null): void {
 }
 
 /**
- * The phone's list: the rows with a separator before the first of each new day, and before the
- * first row of all when it is not from today — today's rows need no heading, and a live tail at
- * the head would otherwise carry one that moves with every arrival.
+ * The rows with a separator before the first of each new day, `named` being the day that needs
+ * none at the head. On a phone that is today — today's rows need no heading, and a live tail at
+ * the head would otherwise carry one that moves with every arrival; in the table it is the first
+ * row's own, which the header names.
  */
-export function withDaySeparators(rows: readonly EventDto[], today: string): ListItem[] {
+export function withDaySeparators(rows: readonly EventDto[], named: string): ListItem[] {
   const items: ListItem[] = [];
-  let current = today;
+  const seen = new Set<string>();
+  let current = named;
   for (const ev of rows) {
     const day = dayOf(ev['@t']);
     if (day !== current) {
-      items.push({ kind: 'day', date: day, id: DAY_KEY_PREFIX + day });
+      // A tail around midnight can bring a straggler of the day before between two rows of the new
+      // one: the day is then headed twice, and the second heading needs a key of its own.
+      items.push({ kind: 'day', date: day, id: DAY_KEY_PREFIX + day + (seen.has(day) ? `:${ev.id}` : '') });
+      seen.add(day);
       current = day;
     }
     items.push(ev);
@@ -124,8 +137,8 @@ export function withDaySeparators(rows: readonly EventDto[], today: string): Lis
  * <p>Below 640px (design canvas, "Логи на телефоне") the toolbar and filter bar give way to the
  * phone header, search row and chip strip the toolbar component renders, the rows are two lines
  * each and measured, day separators replace the date, the detail is a layer over the list and
- * the filters, Signals and the row's actions are bottom sheets. From 640 to 899px the table
- * drops its date column and the drawer and Signals panel slide over the list behind a scrim.
+ * the filters, Signals and the row's actions are bottom sheets. From 640 to 899px the drawer and
+ * Signals panel slide over the list behind a scrim.
  * The breakpoints are read here through {@link ViewportService} and in the stylesheets through
  * `_breakpoints.scss`; the two name the same numbers.</p>
  */
@@ -166,7 +179,7 @@ export class EventsComponent implements OnInit {
 
   /**
    * Width of the SERVICE column, one for the header and every row: the widest service name in
-   * the loaded list with its icon and padding, between SVC_COL_MIN and SVC_COL_MAX. Sized per
+   * the loaded list with its padding, between SVC_COL_MIN and SVC_COL_MAX. Sized per
    * row it was a different width on each, and the message after it started somewhere else on
    * every line; a fixed width wasted room when the names were short.
    */
@@ -192,7 +205,7 @@ export class EventsComponent implements OnInit {
   private measureCtx?: CanvasRenderingContext2D | null;
   private readonly fontsReady = signal(false);
 
-  /** A service name's width in the row's font: --fs-xs (11px) in --font-log, what .ev-svc-name renders at. */
+  /** A service name's width in the row's font: --fs-meta (10.5px) in --font-log, what .ev-svc-name renders at. */
   private textWidth(name: string): number {
     let w = this.nameWidths.get(name);
     if (w !== undefined) return w;
@@ -203,7 +216,7 @@ export class EventsComponent implements OnInit {
       // Read from the same token the row's name is set in, so a change to the scale cannot leave
       // the measured column and the rendered name at different sizes. No stylesheet (a test
       // host): the token's value.
-      const size = root.getPropertyValue('--fs-xs').trim() || '11px';
+      const size = root.getPropertyValue('--fs-meta').trim() || '10.5px';
       if (this.measureCtx) this.measureCtx.font = `${size} ${family || 'sans-serif'}`;
     }
     // No canvas (a test host): a generous per-character guess rather than nothing.
@@ -223,6 +236,8 @@ export class EventsComponent implements OnInit {
   /** The last look-around the list was centred for, and the last return it was put back for. */
   private centredSeen = 0;
   private returnSeen = 0;
+  /** The last row when a page was asked for to fill the list, which had nothing to scroll. */
+  private filledBelow: string | undefined;
   /** The row at the top of the list when a look-around began — where "Back to results" returns to. */
   private aroundTop: string | undefined;
   readonly aroundPage = AROUND_PAGE;
@@ -238,14 +253,18 @@ export class EventsComponent implements OnInit {
   };
 
   /**
-   * What the virtual list holds: the rows, or on a phone the rows with their day separators.
-   * The desktop and tablet lists ARE the store's array — no copy per live flush — and the
-   * template reads either shape through {@link asEvent} / {@link asDay}.
+   * What the virtual list holds: the rows with their day separators. In the table a list of one
+   * day, which nearly every list is, IS the store's array — no copy per live flush. Every row is
+   * asked, not the two ends: a tail is in the order of arrival, and around midnight its ends can
+   * be of one day with another between them. The template reads either kind of item through
+   * {@link asEvent} / {@link asDay}.
    */
   readonly listItems = computed<readonly ListItem[]>(() => {
     const rows = this.store.displayedEvents();
-    if (!this.viewport.phone()) return rows;
-    return withDaySeparators(rows, dayOf(new Date()));
+    if (this.viewport.phone()) return withDaySeparators(rows, dayOf(new Date()));
+    if (rows.length === 0) return rows;
+    const first = dayOf(rows[0]['@t']);
+    return rows.every(ev => dayOf(ev['@t']) === first) ? rows : withDaySeparators(rows, first);
   });
 
   /** Whether rows are measured rather than assumed: wrapped rows, and every phone row. */
@@ -261,7 +280,7 @@ export class EventsComponent implements OnInit {
    * the page stopped responding. Measured rows are the answer to variable heights, and the
    * Traces list already does exactly this with the same library.</p>
    *
-   * <p>Fixed mode keeps its 24px (--log-row-h) and measures nothing, which is what the original
+   * <p>Fixed mode keeps its height (--log-row-h) and measures nothing, which is what the original
    * comment here was protecting: its rows are one line by construction, and measuring them
    * re-introduced an overlap on selection. Only wrap mode measures — and the phone, whose
    * two-line rows are 49 or 67px by their message ({@link measured}). `measureElement` is
@@ -286,16 +305,18 @@ export class EventsComponent implements OnInit {
     const items = this.listItems();
     const phone = this.viewport.phone();
     const measured = this.measured();
-    // Fixed mode: --log-row-h, the collapsed row's pinned height (event-list-row.scss) — the two
-    // numbers must move together. Wrapped rows are one line more often than not (4px of padding
-    // around an 18px line), so the estimate only has to be close enough that the scrollbar does
-    // not jump while the real heights arrive. The phone's rows are 49 or 67px by their message
-    // (event-list-row.scss), so 60 is the guess between the two; its separators are exactly 24.
-    const rowHeight = phone ? PHONE_ROW_ESTIMATE : this.store.wrapMessages() ? 40 : 24;
+    // Fixed mode: the collapsed row's pinned height (event-list-row.scss). Wrapped rows are one
+    // line more often than not, so the estimate only has to be close enough that the scrollbar
+    // does not jump while the real heights arrive. The phone's rows are 49 or 67px by their
+    // message, so 60 is the guess between the two; its separators are exactly 24, the table's
+    // are as high as a row.
+    const fixed = this.touch() ? ROW_H_TOUCH : ROW_H;
+    const rowHeight = phone ? PHONE_ROW_ESTIMATE : this.store.wrapMessages() ? WRAPPED_ROW_ESTIMATE : fixed;
+    const dayHeight = phone ? DAY_SEPARATOR_H : fixed;
     return {
       count: items.length,
       scrollElement: this.eventsScroll(),
-      estimateSize: (i: number) => isDaySeparator(items[i]) ? DAY_SEPARATOR_H : rowHeight,
+      estimateSize: (i: number) => isDaySeparator(items[i]) ? dayHeight : rowHeight,
       overscan: 20,
       getItemKey: (i: number) => items[i]?.id ?? i,
       measureElement: measured ? measureRenderedElement : undefined,
@@ -311,6 +332,13 @@ export class EventsComponent implements OnInit {
     } as const;
   });
 
+  /** The item under the list's top edge, or undefined while there is none. */
+  private readonly topItem = computed<ListItem | undefined>(() => {
+    const offset = this.virtualizer.scrollOffset() ?? 0;
+    const top = this.virtualizer.getVirtualItems().find(v => v.end > offset);
+    return top ? this.listItems()[top.index] : undefined;
+  });
+
   /**
    * The phone's sticky day heading: the date of the row under the list's top edge, drawn over
    * the list while that row's own separator has scrolled away. Nothing at the head (the first
@@ -318,14 +346,21 @@ export class EventsComponent implements OnInit {
    * topmost item, nothing for today — today's rows carry no separator either.
    */
   readonly stickyDay = computed<string | null>(() => {
-    if (!this.viewport.phone()) return null;
-    const offset = this.virtualizer.scrollOffset() ?? 0;
-    if (offset <= 0) return null;
-    const top = this.virtualizer.getVirtualItems().find(v => v.end > offset);
-    const item = top ? this.listItems()[top.index] : undefined;
+    if (!this.viewport.phone() || (this.virtualizer.scrollOffset() ?? 0) <= 0) return null;
+    const item = this.topItem();
     if (!item || isDaySeparator(item)) return null;
     const day = dayOf(item['@t']);
     return day === dayOf(new Date()) ? null : day;
+  });
+
+  /**
+   * The day the TIME column's header names: that of the row under the list's top edge, so the
+   * rows below it down to the next separator are of that day. Null for an empty list.
+   */
+  readonly topDay = computed<string | null>(() => {
+    const item = this.topItem() ?? this.listItems()[0];
+    if (!item) return null;
+    return isDaySeparator(item) ? item.date : dayOf(item['@t']);
   });
 
   /**
@@ -433,12 +468,30 @@ export class EventsComponent implements OnInit {
       if (!this.measured()) return;
       for (const el of this.rowEls()) this.virtualizer.measureElement(el.nativeElement);
     });
+    // A page of rows that does not fill the list leaves nothing to scroll, and older rows are read
+    // on a scroll (onEventsScroll): on a tall window fifty rows of 17px would be the end of the
+    // log. So the next page is asked for here, until the list is full or there is no more. Not
+    // under a tail's few rows — those are fewer than a page, and Stop leaves the list as it is.
+    afterRenderEffect(() => {
+      const { store } = this;
+      const height = this.virtualizer.scrollRect()?.height ?? 0;
+      const total = this.virtualizer.getTotalSize();
+      const rows = store.events();
+      if (store.loading()) { this.filledBelow = undefined; return; }
+      if (store.live() || store.loadingMore() || !store.hasMore()) return;
+      if (height <= 0 || total > height || rows.length < store.pageSize()) return;
+      // Once below any one row: a page that brought nothing new must not be asked for again.
+      const last = rows[rows.length - 1].id;
+      if (last === this.filledBelow) return;
+      this.filledBelow = last;
+      untracked(() => store.loadMore());
+    });
     // Every switch of wrap mode — and of the phone layout, whose rows are another height again —
     // starts the row heights over. The virtualizer keeps each MEASURED height by row key and
     // prefers it to the estimate whatever `measureElement` says, so turning wrap off left every
     // row that had been measured at its wrapped height: the one-line rows sat spread out down
     // the list with the gaps where their extra lines had been, and the list never came back to
-    // 24px. The reader is kept on the row at the top of the view — found in the OLD layout,
+    // its one-line height. The reader is kept on the row at the top of the view — found in the OLD layout,
     // before the heights go — rather than left at a pixel offset that now points somewhere else
     // entirely.
     effect(() => {
@@ -446,7 +499,7 @@ export class EventsComponent implements OnInit {
       this.viewport.phone();
       untracked(() => {
         const v = this.virtualizer;
-        // By key, not index: the phone's list holds separators the table's does not, so an index
+        // By key, not index: the phone's list can hold a separator the table's does not, so an index
         // taken in one layout lands a few rows off in the other.
         const topKey = this.atHead() ? undefined : this.topRowKey();
         v.measure();

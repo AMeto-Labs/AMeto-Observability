@@ -241,19 +241,20 @@
   opacity: .75;
   font-variant-numeric: tabular-nums;
 }
-/* A picked range chip is solid accent; a picked level chip wears its level. */
+/* A picked range chip is solid accent; a picked level chip is a quiet one, its count coloured
+   where it is of warnings or errors. */
 .bs-chip.active {
   border-color: var(--accent);
   background: var(--accent);
   color: var(--text-on-accent);
   font-weight: var(--fw-semibold);
 }
-.bs-chip[data-level="verbose"].active     { color: var(--lvl-v); border-color: var(--lvl-v); background: var(--lvl-v-bg); font-weight: var(--fw-medium); }
-.bs-chip[data-level="debug"].active       { color: var(--lvl-d); border-color: var(--lvl-d); background: var(--lvl-d-bg); font-weight: var(--fw-medium); }
-.bs-chip[data-level="information"].active { color: var(--lvl-i); border-color: var(--lvl-i); background: var(--lvl-i-bg); font-weight: var(--fw-medium); }
-.bs-chip[data-level="warning"].active     { color: var(--lvl-w); border-color: var(--lvl-w); background: var(--lvl-w-bg); font-weight: var(--fw-medium); }
-.bs-chip[data-level="error"].active       { color: var(--lvl-e); border-color: var(--lvl-e); background: var(--lvl-e-bg); font-weight: var(--fw-medium); }
-.bs-chip[data-level="fatal"].active       { color: var(--lvl-f); border-color: var(--lvl-f); background: var(--lvl-f-bg); font-weight: var(--fw-medium); }
+.bs-chip[data-level] { color: var(--txt-dim); }
+.bs-chip[data-level]:not(.active) { text-decoration: line-through; }
+.bs-chip[data-level].active { color: var(--txt); border-color: var(--text-muted); background: var(--bg-elevated); font-weight: var(--fw-medium); }
+.bs-chip[data-level="warning"].active .bs-chip-num { color: var(--lvl-w-text); opacity: 1; }
+.bs-chip[data-level="error"].active .bs-chip-num,
+.bs-chip[data-level="fatal"].active .bs-chip-num { color: var(--lvl-e-text); opacity: 1; }
 
 .bs-field {
   display: flex;

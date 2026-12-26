@@ -78,7 +78,7 @@ const ZOOM_MAX = 3;
 
           <defs>
             <marker id="arrow-ok"   markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
-              <path d="M0,0 L0,6 L8,3 z" fill="#475569"/>
+              <path d="M0,0 L0,6 L8,3 z" fill="#4C5D63"/>
             </marker>
             <marker id="arrow-err"  markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
               <path d="M0,0 L0,6 L8,3 z" fill="#ef4444"/>
@@ -94,14 +94,14 @@ const ZOOM_MAX = 3;
               <line
                 [attr.x1]="edgeSrc(e).x" [attr.y1]="edgeSrc(e).y"
                 [attr.x2]="edgeDst(e).x" [attr.y2]="edgeDst(e).y"
-                [attr.stroke]="isErr ? '#ef4444' : '#475569'"
+                [attr.stroke]="isErr ? '#ef4444' : '#4C5D63'"
                 [attr.stroke-width]="edgeWidth(e)"
                 [attr.marker-end]="isErr ? 'url(#arrow-err)' : 'url(#arrow-ok)'"
                 stroke-opacity="0.7"
               />
               <text [attr.x]="mid.x" [attr.y]="mid.y - 4"
                     text-anchor="middle" class="sg-edge-label"
-                    [attr.fill]="isErr ? '#ef4444' : '#94a3b8'">
+                    [attr.fill]="isErr ? '#ef4444' : '#A7B7BD'">
                 {{ fmtCount(e.callCount) }}{{ isErr ? ' ⚠' : '' }}
               </text>
             }
@@ -119,7 +119,7 @@ const ZOOM_MAX = 3;
                   [attr.stroke-width]="selected() === n ? 3 : 1.5"
                 />
                 <text y="4" text-anchor="middle" class="sg-node-label"
-                      [attr.fill]="n.errorRate > 0.1 ? '#fca5a5' : '#e2e8f0'">
+                      [attr.fill]="n.errorRate > 0.1 ? '#fca5a5' : '#E9EEF0'">
                   {{ n.label.length > 14 ? n.label.slice(0, 12) + '…' : n.label }}
                 </text>
                 @if (n.callCount > 0) {
@@ -585,13 +585,13 @@ export class ServiceGraphComponent implements OnChanges {
   nodeFill(n: LayoutNode): string {
     if (n.errorRate > 0.3) return '#7f1d1d';
     if (n.errorRate > 0.1) return '#451a03';
-    return '#1e293b';
+    return '#1F2C30';
   }
 
   nodeStroke(n: LayoutNode): string {
     if (n.errorRate > 0.3) return '#ef4444';
     if (n.errorRate > 0.1) return '#f97316';
-    return '#38bdf8';
+    return '#73CBF0';
   }
 
   // ── Interaction ───────────────────────────────────────────────────────────

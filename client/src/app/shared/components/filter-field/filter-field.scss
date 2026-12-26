@@ -48,10 +48,10 @@
 }
 
 /* Token colours */
-.filter-hl ::ng-deep .fh-str   { color: var(--lvl-i);      }
-.filter-hl ::ng-deep .fh-kw    { color: var(--accent);      }
+.filter-hl ::ng-deep .fh-str   { color: var(--param-string); }
+.filter-hl ::ng-deep .fh-kw    { color: var(--syn-keyword); }
 .filter-hl ::ng-deep .fh-op    { color: var(--txt-dim);     }
-.filter-hl ::ng-deep .fh-num   { color: var(--lvl-w);       }
+.filter-hl ::ng-deep .fh-num   { color: var(--param-integer); }
 .filter-hl ::ng-deep .fh-paren { color: var(--txt-muted);   }
 /* No font-weight here: the highlight div and the transparent textarea must stay
    glyph-for-glyph identical. The expression is set in --font-code (IBM Plex Mono), whose

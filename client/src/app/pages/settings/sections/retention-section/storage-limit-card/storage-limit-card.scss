@@ -295,7 +295,7 @@
 .btn.danger.filled {
   background: var(--error);
   border-color: var(--error);
-  color: #fff;
+  color: var(--text-on-accent);
 
   &:hover:not(:disabled) {
     background: color-mix(in srgb, var(--error) 88%, #000);

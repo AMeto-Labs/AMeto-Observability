@@ -84,19 +84,21 @@
     <div class="ph-strip ph-view"><app-events-view-switch class="wide" /></div>
     @if (store.view() !== 'groups') {
     <!-- ── The level chips, scrolled sideways; the counts the filter bar shows wider ───────── -->
-    <div class="ph-strip ph-chips">
+    <div class="ph-strip ph-chips" [class.few]="fewLevels()">
       <button type="button" class="lc-chip lc-all" [class.active]="store.allLevelsActive()" [attr.aria-pressed]="store.allLevelsActive()" (click)="store.toggleAllLevels()">
         ALL <span class="lc-num">{{ fmtCount(store.allLevelsCount()) }}</span>
       </button>
       @for (lvl of levelItems; track lvl.key) {
+        @let n = store.levelCounts()[lvl.key.toLowerCase()];
         <button
           type="button"
           class="lc-chip"
           [class.active]="isLevelActive(lvl.key)"
+          [class.zero]="!n"
           [attr.aria-pressed]="isLevelActive(lvl.key)"
           [attr.data-level]="lvl.key.toLowerCase()"
           (click)="store.toggleLevel(lvl.key)">
-          {{ lvl.short }} <span class="lc-num">{{ fmtCount(store.levelCounts()[lvl.key.toLowerCase()]) }}</span>
+          {{ lvl.short }} <span class="lc-num">{{ fmtCount(n) }}</span>
         </button>
       }
     </div>
@@ -118,7 +120,8 @@
 
     <div class="toolbar-right">
       <div class="sep-v"></div>
-      <button class="tb-live-btn fb-apply-btn" [disabled]="!store.canSearch()" (click)="store.search()">
+      <!-- Lit only while the field holds something the list does not show yet -->
+      <button class="tb-live-btn" [class.pending]="unapplied()" [disabled]="!store.canSearch()" (click)="store.search()">
         <lucide-icon name="play" [size]="12" />
         Apply
       </button>

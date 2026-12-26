@@ -1,44 +1,6 @@
 /* The count over time, above the log list — design canvas, boards "LogsNext-chart",
    "LogsNext-chart-states" and "LogsNext-chart-phone". The sizes are the boards'. */
 
-/* ── Collapsed: one 22 px line ───────────────────────────────────────────── */
-.vs-line {
-  flex-shrink: 0;
-  height: 22px;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 0 10px;
-  background: var(--surface);
-  border-bottom: 1px solid var(--border);
-  font-size: var(--fs-meta);
-  color: var(--txt-dim);
-  white-space: nowrap;
-}
-
-.vs-line-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-variant-numeric: tabular-nums;
-}
-
-.vs-link {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: var(--accent);
-  font: inherit;
-  font-size: var(--fs-xs);
-  white-space: nowrap;
-
-  &:hover { text-decoration: underline; }
-  &:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
-}
-
 /* ── Open: caption 16, bars 44, axis 15 ─────────────────────────────────── */
 .vs {
   flex-shrink: 0;
@@ -154,9 +116,9 @@
 }
 
 /* The quiet levels are drawn quieter, so a warning in a wall of INF is seen. */
-.vs-v { background: var(--lvl-v); opacity: .45; }
-.vs-d { background: var(--lvl-d); opacity: .45; }
-.vs-i { background: var(--lvl-i); opacity: .45; }
+.vs-v { background: color-mix(in srgb, var(--lvl-v) 45%, var(--surface-up)); }
+.vs-d { background: color-mix(in srgb, var(--lvl-d) 45%, var(--surface-up)); }
+.vs-i { background: var(--lvl-i-bar); }
 .vs-w { background: var(--lvl-w); }
 .vs-e { background: var(--lvl-e); }
 .vs-f { background: var(--lvl-f); }
@@ -343,7 +305,7 @@
   color: var(--txt-muted);
 
   &:first-of-type { margin-top: 3px; }
-  i { width: 7px; height: 7px; border-radius: 2px; flex-shrink: 0; opacity: 1; }
+  i { width: 7px; height: 7px; border-radius: 2px; flex-shrink: 0; }
   b { margin-left: auto; font-weight: 500; color: var(--txt); }
 }
 

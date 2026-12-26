@@ -1381,7 +1381,7 @@
     transition: background .12s;
   }
 
-  &:hover::before { background: var(--accent, #3b82f6); }
+  &:hover::before { background: var(--accent); }
 }
 
 /* Close affordance for the span panel (re-clicking the span row also toggles it off). */
@@ -1554,7 +1554,7 @@
 }
 
 // Trace Logs tab: the Events page's own collapsed rows (app-event-list-row), at the height that
-// component pins for itself — var(--log-row-h), 24px — so a log reads the same here as in the
+// component pins for itself (--log-row-h, --log-row-h-touch) — so a log reads the same here as in the
 // Events list. Only the separator and the match tint are this page's.
 .tl-log-row {
   display: block;

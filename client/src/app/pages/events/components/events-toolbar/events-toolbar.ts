@@ -147,6 +147,12 @@ export class EventsToolbarComponent {
   /** A count on a chip: `412`, `12.4K`, `2.0M` — a range holds more than a page does. */
   readonly fmtCount = fmtShort;
 
+  /** The typed expression is not the one the list was asked with. */
+  readonly unapplied = computed(() => !this.filterOff() && this.store.filterInput().trim() !== this.store.filter().trim());
+
+  /** Half the levels or fewer are on: the ones that are, are what the reader picked. */
+  readonly fewLevels = computed(() => this.store.activeLevels().size * 2 <= this.levelItems.length);
+
   isLevelActive(level: string): boolean {
     return this.store.activeLevels().has(level);
   }

@@ -148,9 +148,9 @@ code.ex.block {
 .lvl-chip[data-level="verbose"]     { color: var(--lvl-v); background: var(--lvl-v-bg); }
 .lvl-chip[data-level="debug"]       { color: var(--lvl-d); background: var(--lvl-d-bg); }
 .lvl-chip[data-level="information"] { color: var(--lvl-i); background: var(--lvl-i-bg); }
-.lvl-chip[data-level="warning"]     { color: var(--lvl-w); background: var(--lvl-w-bg); }
-.lvl-chip[data-level="error"]       { color: var(--lvl-e); background: var(--lvl-e-bg); }
-.lvl-chip[data-level="fatal"]       { color: var(--lvl-f); background: var(--lvl-f-bg); }
+.lvl-chip[data-level="warning"]     { color: var(--lvl-w-text); background: var(--lvl-w-bg); }
+.lvl-chip[data-level="error"]       { color: var(--lvl-e-text); background: var(--lvl-e-bg); }
+.lvl-chip[data-level="fatal"]       { color: var(--lvl-f-text); background: var(--lvl-f-bg); }
 
 /* ── Lists ─────────────────────────────────────────────────────────────────── */
 .path-list { margin: 0 0 var(--gap); padding-left: 18px; }

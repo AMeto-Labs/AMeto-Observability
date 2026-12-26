@@ -27,7 +27,7 @@ describe('the Logs toolbar', () => {
       live: signal(false), toggleLive: vi.fn(), isAggregation: signal(false), tailless: signal(null),
       signalsPanelOpen: signal(false), toggleSignalsPanel: vi.fn(), openFilterSheet: vi.fn(),
       restrictionCount: signal(0), allLevelsActive: signal(true), toggleAllLevels: vi.fn(), toggleLevel: vi.fn(),
-      activeLevels: signal(new Set<string>()), levelCounts: signal<Record<string, number>>({}), totalCount: signal(0), allLevelsCount: signal(0), around: signal(null),
+      activeLevels: signal(new Set<string>()), levelCounts: signal<Record<string, number>>({}), totalCount: signal(0), allLevelsCount: signal(0), around: signal<unknown>(null),
       view: signal('events'), setView: vi.fn(),
       timePreset: signal('1d'),
       // Counted: the real one walks the properties of every loaded event.
@@ -70,6 +70,28 @@ describe('the Logs toolbar', () => {
 
     key(area, 'Enter');
     expect(store.search).toHaveBeenCalledTimes(1);
+  });
+
+  it('lights Apply only while the field holds what the list was not asked with', () => {
+    const { fixture, store, el, area } = setup();
+    const apply = () => [...el.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Apply')!;
+    store.filterInput.set("@l = 'Error'");
+    fixture.detectChanges();
+    expect(apply().classList.contains('pending')).toBe(false);
+
+    type(area, "@l = 'Error' and Elapsed > 5");
+    fixture.detectChanges();
+    expect(apply().classList.contains('pending')).toBe(true);
+
+    type(area, "@l = 'Error' ");                    // a space at the end asks nothing new
+    fixture.detectChanges();
+    expect(apply().classList.contains('pending')).toBe(false);
+
+    // A look-around shows the applied filter, switched off: there is nothing to apply.
+    type(area, 'Elapsed > 5');
+    store.around.set({ scope: 'all' });
+    fixture.detectChanges();
+    expect(apply().classList.contains('pending')).toBe(false);
   });
 
   it('reads the suggestions only while the popup is open', () => {

@@ -1,18 +1,21 @@
-/* Fixed-height collapsed log row — extracted from the old EventRow `.ev-main`. The height is
-   pinned to --log-row-h (24px; events.ts estimates the virtual list with the same number, so
-   the two move together) and overflow is clipped so rows stay uniform for virtual scrolling;
-   the detail panel lives in a separate drawer. */
+/* Fixed-height collapsed log row (design canvas, page "logs-calm": 11px of text in 17px, forty
+   rows on a laptop). The height is pinned to --log-row-h (events.ts estimates the virtual list
+   with the same number, so the two move together) and overflow is clipped so rows stay uniform
+   for virtual scrolling; the detail panel lives in a separate drawer. */
 :host {
   display: block;
   position: relative;
   height: var(--log-row-h);
   box-sizing: border-box;
   overflow: hidden;
-  border-bottom: 1px solid rgba(255, 255, 255, .03);
-  --lc: var(--lvl-i);
+  /* No rule between the rows: the level badges and the even line height carry the eye along, and
+     a line under every 17px of text was one more thing to look at. */
+  --lc: transparent;
+  --lc-bg: var(--lvl-i-bg);
+  --lc-text: var(--lvl-i);
   font-family: var(--font-log);
-  font-size: var(--log-font-size);
-  line-height: var(--log-line-height);
+  font-size: var(--fs-xs);
+  line-height: var(--log-row-h);
   letter-spacing: var(--log-letter-spacing);
   font-variant-ligatures: none;
   font-feature-settings: normal;
@@ -23,33 +26,44 @@
   transition: background 120ms ease;
 }
 
-/* Level-specific stripe colour + badge background */
-:host.ev-verbose     { --lc: var(--lvl-v); --lc-bg: var(--lvl-v-bg); }
-:host.ev-debug       { --lc: var(--lvl-d); --lc-bg: var(--lvl-d-bg); }
-:host.ev-information { --lc: var(--lvl-i); --lc-bg: var(--lvl-i-bg); }
-:host.ev-warning     { --lc: var(--lvl-w); --lc-bg: var(--lvl-w-bg); }
-:host.ev-error       { --lc: var(--lvl-e); --lc-bg: var(--lvl-e-bg); }
-:host.ev-fatal       { --lc: var(--lvl-f); --lc-bg: var(--lvl-f-bg); }
+/* The level: a badge on every row; a stripe and a tint only where there is something to look at —
+   a warning, an error, a fatal. A green stripe down 99 rows of a hundred said nothing. */
+:host.ev-verbose     { --lc-bg: transparent; --lc-text: var(--lvl-v); }
+:host.ev-debug       { --lc-bg: transparent; --lc-text: var(--lvl-d); }
+:host.ev-warning     { --lc: var(--lvl-w); --lc-bg: var(--lvl-w-bg); --lc-text: var(--lvl-w-text); }
+:host.ev-error       { --lc: var(--lvl-e); --lc-bg: var(--lvl-e-bg); --lc-text: var(--lvl-e-text); }
+:host.ev-fatal       { --lc: var(--lvl-e); --lc-bg: var(--lvl-f-bg); --lc-text: var(--lvl-f-text); }
 
-/* Subtle row tint by severity — only for warning/error/fatal */
-:host.ev-warning  .ev-main { background: color-mix(in srgb, var(--lvl-w-bg) 30%, transparent); }
-:host.ev-error    .ev-main { background: color-mix(in srgb, var(--lvl-e-bg) 30%, transparent); }
-:host.ev-fatal    .ev-main { background: color-mix(in srgb, var(--lvl-f-bg) 30%, transparent); }
+:host.ev-warning  .ev-main { background: var(--lvl-w-row); }
+:host.ev-error    .ev-main,
+:host.ev-fatal    .ev-main { background: var(--lvl-e-row); }
 /* Hover tints only where a pointer can hover. A touch screen has no hover state to leave, so
    its rows would keep the lit tint after every tap; the phone rows get a :active press instead. */
 @media (hover: hover) {
-  :host:hover .ev-main { background: rgba(255, 255, 255, .03); }
-  :host.ev-warning:hover .ev-main { background: color-mix(in srgb, var(--lvl-w-bg) 50%, transparent); }
-  :host.ev-error:hover   .ev-main { background: color-mix(in srgb, var(--lvl-e-bg) 50%, transparent); }
-  :host.ev-fatal:hover   .ev-main { background: color-mix(in srgb, var(--lvl-f-bg) 50%, transparent); }
+  :host:hover .ev-main { background: var(--row-hover); }
+  :host.ev-warning:hover .ev-main { background: color-mix(in srgb, var(--lvl-w) 11%, transparent); }
+  :host.ev-error:hover   .ev-main,
+  :host.ev-fatal:hover   .ev-main { background: color-mix(in srgb, var(--lvl-e) 16%, transparent); }
 }
 
 /* Selected — this row is the one open in the detail drawer. Declared after the
    severity/hover tints so it wins at equal specificity. */
 :host.selected .ev-main,
-:host.ev-anchor .ev-main {
-  background: color-mix(in srgb, var(--accent) 20%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+:host.ev-anchor .ev-main { background: var(--row-selected); }
+/* Its stripe is the accent's; a warning's and an error's stay their own. */
+:host.selected:not(.ev-warning, .ev-error, .ev-fatal),
+:host.ev-anchor:not(.ev-warning, .ev-error, .ev-fatal) { --lc: var(--accent); }
+/* On that ground the quiet tones are too quiet: a step up each. */
+:host.selected,
+:host.ev-anchor {
+  --row-ts-date: var(--txt-muted);
+  --row-ts-time: var(--txt);
+  --row-svc: var(--txt-muted);
+  --msg-punct: #A7B7BD;
+  --msg-null: #A7B7BD;
+  --msg-key: #8AD6CE;
+  --msg-val: var(--txt-muted);
+  --msg-val-num: var(--msg-num);
 }
 
 /* Live tail — a just-arrived row WASHES OVER its own background rather than replacing it.
@@ -73,11 +87,10 @@
   pointer-events: none;
 }
 :host.is-new .ev-main::after { animation: ev-row-flash 900ms ease-out; }
-/* Selection wins. A negative-z pseudo-element paints after the element's own background AND its
-   inset box-shadow but before the text, so the wash sits directly on top of the frame at :44 —
-   verified in a browser, not reasoned about. The combination is rare and brief (a row cannot be
-   selected in the frame it arrives in), and of the two signals the one the user chose is the one
-   that has to survive. */
+/* Selection wins. A negative-z pseudo-element paints after the element's own background but
+   before the text, so the wash would sit directly on top of the selected ground. The combination
+   is rare and brief (a row cannot be selected in the frame it arrives in), and of the two signals
+   the one the user chose is the one that has to survive. */
 :host.selected .ev-main::after { animation: none; }
 @keyframes ev-row-flash {
   from { opacity: .22; }
@@ -87,8 +100,9 @@
   :host.is-new .ev-main::after { animation: none; }
 }
 @media (hover: hover) {
-  :host.selected:hover .ev-main {
-    background: color-mix(in srgb, var(--accent) 26%, transparent);
+  :host.selected:hover .ev-main,
+  :host.ev-anchor:hover .ev-main {
+    background: color-mix(in srgb, var(--accent) 6%, var(--row-selected));
   }
 }
 
@@ -108,21 +122,20 @@
 .ev-meta { display: contents; }
 
 .ev-stripe {
-  width: 3px;
-  min-width: 3px;
+  width: 2px;
+  min-width: 2px;
   align-self: stretch;
   background: var(--lc);
   flex-shrink: 0;
   margin-right: 8px;
-  opacity: .9;
 }
 
-/* The date repeats down the whole list, so it recedes; the time is what the eye
-   actually scans and carries the row. */
+/* The three cells before the message are its address: quieter than the message, and a half step
+   smaller. */
 .ev-ts {
   flex-shrink: 0;
-  width: 154px;
-  font-size: var(--fs-xs);
+  width: 148px;
+  font-size: var(--fs-meta);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   cursor: default;
@@ -133,14 +146,14 @@
 
 .ev-level {
   flex-shrink: 0;
-  width: 42px;
+  width: 38px;
   display: flex;
   align-items: center;
   padding-right: 6px;
 }
 /* A look-around: the level column is 12px wider, for the dot of a row the set-aside filter
    matches (design canvas, "LogsNext-around"). The page widens the LEVEL header with it. */
-:host.ev-marked .ev-level { width: 54px; gap: 4px; }
+:host.ev-marked .ev-level { width: 50px; gap: 4px; }
 .ev-dot {
   width: 6px;
   height: 6px;
@@ -154,7 +167,7 @@
   font-size: var(--fs-2xs);
   font-weight: var(--fw-semibold);
   letter-spacing: .02em;
-  line-height: 14px;
+  line-height: 13px;
   padding: 0 5px;
   border: 1px solid var(--accent);
   border-radius: 3px;
@@ -165,20 +178,19 @@
 :host.ev-phone .ev-anchor-tag { order: 4; }
 
 .ev-lvl-badge {
-  font-size: var(--fs-2xs);
-  font-weight: var(--fw-semibold);
-  letter-spacing: var(--ls-badge);
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--lc-bg, rgba(255, 255, 255, .06));
-  color: var(--lc);
+  font-size: 9.5px;  /* one-off: 13px of badge in a 17px row leaves 2px above and below */
+  font-weight: var(--fw-medium);
+  letter-spacing: .04em;
+  line-height: 13px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--lc-bg);
+  color: var(--lc-text);
   white-space: nowrap;
 }
 
-/* Service name is a single fixed, neutral colour — deliberately not the per-service
-   hash used elsewhere, and not a hue at all: the level badge is the only saturated
-   colour in the row, so nothing else can read as a severity at a glance. It shares
-   the timestamp's tone (--row-ts-time), keeping the row's metadata on one level. */
+/* Service name is a single fixed, neutral colour — deliberately not the per-service hash used
+   elsewhere, and not a hue at all: in this row a hue means a level or a value's kind. */
 /* One width for the column, the SERVICE header's: sized to its own name it was a different
    width on every row, and the message after it started somewhere else on each. The Events page
    sets --svc-col from its longest service name, up to 140px; a longer name ends in an ellipsis
@@ -188,19 +200,11 @@
   width: var(--svc-col, 140px);
   display: flex;
   align-items: center;
-  gap: 5px;
   overflow: hidden;
   padding-right: 10px;
-  color: var(--txt-muted);
-  --ev-svc-color: var(--row-svc);
-}
-.ev-svc-icon {
-  flex-shrink: 0;
-  opacity: .65;
-  color: var(--ev-svc-color);
 }
 .ev-svc-name {
-  font-size: var(--fs-xs);
+  font-size: var(--fs-meta);
   /* The column is sized from a canvas measurement (events.ts), and a canvas has no tabular
      figures — while Inter's tnum also widens hyphens. A name is not a number: keep its
      proportional forms, so what is drawn is exactly what was measured. */
@@ -208,45 +212,55 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  color: var(--ev-svc-color);
-  opacity: .85;
+  color: var(--row-svc);
 }
 
-/* Literal template text recedes; the interpolated values (.msg-* spans) sit a
-   brightness step above it — that contrast, not colour, is what marks a value. */
+/* The message's own words are the brightest text of the row; its values stand out of them by
+   hue, one hue a role (.msg-* in _base.scss). */
 .ev-msg {
   flex: 1;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-  font-size: var(--log-font-size);
   cursor: pointer;
   min-width: 0;
   // The message is the row's last column now, so its ellipsis needs its own gap from the edge.
   padding-right: 8px;
   color: var(--msg-tmpl);
+  // Running text, not a column of figures: a number in it is measured by its own widths.
+  font-variant-numeric: normal;
 }
+:host.ev-warning .ev-msg,
+:host.ev-error   .ev-msg,
+:host.ev-fatal   .ev-msg { color: var(--txt); }
 @media (hover: hover) {
   .ev-msg:hover { color: var(--txt); }
 }
 
-/* Wrap mode: the row grows to show the full message across multiple lines.
+/* A touch screen keeps a taller row: 17px is a mouse's target, not a finger's. By the screen, not
+   by the `touch` input: the Traces page does not set it, and its rows are pressed as well. */
+@media (pointer: coarse) {
+  :host { height: var(--log-row-h-touch); }
+}
+
+/* Wrap mode: the row grows to show the full message across multiple lines, and a rule parts the
+   rows, or the second line of one runs into the first of the next.
    (The parent measures each wrapped row instead of assuming a height, so variable heights are fine.) */
 :host.ev-wrap-mode {
   height: auto;
   min-height: var(--log-row-h);
   overflow: visible;
+  border-bottom: 1px solid var(--border-sub);
 }
 :host.ev-wrap-mode .ev-main {
   height: auto;
   min-height: var(--log-row-h);
   align-items: flex-start;
-  padding-top: 4px;
-  padding-bottom: 4px;
+  padding-top: 2px;
+  padding-bottom: 3px;
 }
-:host.ev-wrap-mode .ev-ts,
-:host.ev-wrap-mode .ev-level,
-:host.ev-wrap-mode .ev-svc { padding-top: 1px; }
+/* The badge is a 13px box: held to the first line by the line's own height, 17px. */
+:host.ev-wrap-mode .ev-level { height: var(--log-row-h); }
 :host.ev-wrap-mode .ev-msg {
   white-space: pre-wrap;
   overflow: visible;
@@ -255,11 +269,11 @@
   padding-right: 8px;
 }
 
-/* ── Tablet (the Events page from 640 to 899px): the TIME column holds the time alone ────────
-   88px instead of 154 — the date is in the cell's title and in the detail (design canvas,
-   "Планшет 768 — логи"). events.responsive.scss sizes the header's TIME to the same 88px. An
-   input, not a media query: the Traces page uses this row too and keeps its date. */
-:host.ev-dateless .ev-ts { width: 88px; }
+/* ── The Events table: the TIME column holds the time alone ──────────────────────────────────
+   80px instead of 148 — the date is in the header and the day separators, in the cell's title
+   and in the detail. events.scss sizes the header's TIME to the same 80px. An input, not the
+   rule: the Traces page uses this row too, has no header, and keeps its date. */
+:host.ev-dateless .ev-ts { width: 80px; }
 :host.ev-dateless .ev-ts-date { display: none; }
 
 /* ── Touch: the long press is the row's menu, so the browser must not select its text ─────── */
@@ -270,7 +284,7 @@
 }
 
 /* ── Phone: two lines (design canvas, "Анатомия строки на телефоне") ──────────────────────────
-   Line 1 — the level badge, the time (HH:mm:ss.SSS, 11px tabular; the date is the list's day
+   Line 1 — the level badge, the time (HH:mm:ss.SSS, 10.5px tabular; the date is the list's day
    separator) and the service at the right, at most 46 % of the line; line 2 — the message at
    12px / 1.5 clamped to two lines. 6 + 16 + 2 + 18·n + 7 = 49px of content for one line of
    message, 67 for two, 85 only with Full messages (wrap) on, plus the row's 1px border. The
@@ -278,7 +292,8 @@
 :host.ev-phone {
   height: auto;
   overflow: visible;
-  border-bottom-color: rgba(255, 255, 255, .04);
+  border-bottom: 1px solid var(--border-sub);
+  font-size: var(--log-font-size);
 }
 :host.ev-phone .ev-main {
   display: grid;
@@ -300,15 +315,16 @@
   gap: 6px;
   min-width: 0;
   padding-top: 6px;
-  line-height: 16px; /* the line is the badge: 14px of line plus 1px of padding each side */
+  line-height: 16px;
 }
 :host.ev-phone .ev-level {
   order: 1;
   width: auto;
+  height: auto;
   padding: 0;
 }
 :host.ev-phone .ev-lvl-badge {
-  letter-spacing: var(--ls-badge);
+  font-size: var(--fs-2xs);
   line-height: 14px;
 }
 :host.ev-phone .ev-ts {
@@ -324,13 +340,13 @@
   max-width: 46%;
   margin-left: auto;
   padding: 0;
-  gap: 0;
 }
-:host.ev-phone .ev-svc-icon { display: none; }
-:host.ev-phone .ev-svc-name { opacity: .9; }
+/* The space under the message is a margin: the clamp hides lines past the box, and a padding is
+   still the box — the third line showed its top in it. */
 :host.ev-phone .ev-msg {
   grid-column: 2;
-  padding: 2px 0 7px;
+  padding: 2px 0 0;
+  margin-bottom: 7px;
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
@@ -347,8 +363,5 @@
   overflow: visible;
 }
 :host.ev-phone.ev-wrap-mode .ev-main { padding-top: 0; padding-bottom: 0; }
-:host.ev-phone.ev-wrap-mode .ev-ts,
-:host.ev-phone.ev-wrap-mode .ev-level,
-:host.ev-phone.ev-wrap-mode .ev-svc { padding-top: 0; }
 /* No hover on a phone; a press is the design's 7 % wash. */
 :host.ev-phone .ev-main:active { background: rgba(255, 255, 255, .07); }
