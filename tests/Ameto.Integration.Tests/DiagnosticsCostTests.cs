@@ -106,10 +106,32 @@ public sealed class DiagnosticsCostTests : IDisposable
         Assert.Equal(300, s.QuarantinedSegmentBytes);
         // And inside logsStorageBytes, with the logs and the quarantined files: what the endpoint
         // adds to the catalog's own total.
+        Assert.Equal(0, s.MigratedCopyBytes);
         Assert.Equal(s.WalBytes + 300 + 5070, s.LogBytesOutsideTheCatalog);
         Assert.True(s.WalBytes > 0, "the fixture holds a write-ahead log, and the sum has to show it");
         long everythingElse = s.MetricsBytes + s.TracesBytes + s.WalBytes + s.DatabaseBytes + s.OtherBytes;
         Assert.Equal(920, everythingElse);
+    }
+
+    /// <summary>
+    /// An older-format segment that was written again is kept for some days as <c>*.seg.migrated</c>:
+    /// disk the catalog does not list either, counted on its own and inside <c>logsStorageBytes</c>.
+    /// </summary>
+    [Fact]
+    public void The_copies_kept_of_segments_written_again_are_counted_on_their_own()
+    {
+        Write(Path.Combine(_root, "segments", "n-42.seg.migrated"), 4000);
+        Write(Path.Combine(_root, "segments", "n-43.seg.migrated"), 11);
+        Write(Path.Combine(_root, "segments", "n-44.seg.old"), 70);
+
+        var s = new DataDirectoryStatsCache(TimeSpan.FromMinutes(1)).Get(_root);
+
+        Assert.Equal(4011, s.MigratedCopyBytes);
+        Assert.Equal(70, s.OldFormatSegmentBytes);
+        Assert.Equal(0, s.QuarantinedSegmentBytes);
+        Assert.Equal(s.WalBytes + 70 + 4011, s.LogBytesOutsideTheCatalog);
+        long everythingElse = s.MetricsBytes + s.TracesBytes + s.WalBytes + s.DatabaseBytes + s.OtherBytes;
+        Assert.Equal(920, everythingElse);        // not counted a second time as "other"
     }
 
     [Fact]

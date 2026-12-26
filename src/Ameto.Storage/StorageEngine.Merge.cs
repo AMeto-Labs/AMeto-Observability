@@ -367,6 +367,9 @@ public sealed partial class StorageEngine
             // Not a file a deletion by a filter holds, or its preview: merged, its rows would be in a
             // file nothing holds, shown again and never removed (see StorageEngine.Deletions).
             if (IsHeld(s)) continue;
+            // Nor one that serves the events of an older-format file still on disk under its key: merged,
+            // nothing would say that file's events are served, and it would be written again (HasOldFormatTwin).
+            if (HasOldFormatTwin(SegmentKey.Of(s))) continue;
             // Not a level a flush still owns (round-5 H-C, L-19): of a frozen tier's block, swapped or
             // despilled, with or without its retry, or a queued spill's — save the levels an earlier run
             // published, which no despill writes. Such an entry is not the block's publication — the

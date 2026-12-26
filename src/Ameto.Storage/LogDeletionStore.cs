@@ -210,6 +210,22 @@ public sealed class LogDeletionStore
     }
 
     /// <summary>
+    /// Every deletion that hid events — running, done, or done but for the files it could not write
+    /// again — oldest first: all but the stopped ones, whose filter nothing could read. For the
+    /// events of a file that was not served while they ran: written again, it leaves out what they
+    /// asked to remove.
+    /// </summary>
+    public IReadOnlyList<LogDeletion> NotStopped()
+    {
+        lock (_lock)
+        {
+            using var conn = OpenConn();
+            if (!TablesExist(conn)) return [];
+            return Read(conn, "WHERE d.state <> 3 ORDER BY d.id", null);
+        }
+    }
+
+    /// <summary>
     /// The deletions that still hold files: the ones running, and the ones that could not write
     /// some files again. Oldest first.
     /// </summary>

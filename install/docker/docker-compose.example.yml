@@ -108,6 +108,12 @@ services:
       Ameto__Retention__MetricsDays: "30"
       Ameto__Retention__TracesDays: "14"
 
+      # ── Log files of an older format (after an upgrade that changed the segment format) ──
+      # Written again in the background so that their events are served; the old file is then
+      # kept as *.seg.migrated for KeepOldFilesDays. See docs/CONFIGURATION.md.
+      # Ameto__LogMigration__Enabled: "true"
+      # Ameto__LogMigration__KeepOldFilesDays: "7"
+
       # ── Replication (multi-node cluster; single node: keep disabled) ──────
       Ameto__Replication__Enabled: "false"
       # Ameto__Replication__SeedNodes__0: "http://ameto-2:5341"

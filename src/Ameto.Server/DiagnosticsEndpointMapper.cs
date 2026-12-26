@@ -88,6 +88,7 @@ public static class DiagnosticsEndpointMapper
             // code pages (R2R images, ICU, etc.).
             var gcInfo          = GC.GetGCMemoryInfo();
             long hotTierBytes   = storage.HotTierAllocatedBytes;
+            var  migration      = storage.OldFormatMigration;
 
             return Results.Ok(new
             {
@@ -159,8 +160,25 @@ public static class DiagnosticsEndpointMapper
                 // that retention will never free — an operator has to inspect or remove it.
                 logsQuarantinedBytes = dir.QuarantinedSegmentBytes,
                 // Inside logsStorageBytes too: logs written before an upgrade changed the segment
-                // format, not read by this build; retention frees it as each file's period passes.
+                // format, not served until they are written again in this build's format (below);
+                // retention frees what is not, as each file's period passes.
                 logsOldFormatBytes   = dir.OldFormatSegmentBytes,
+                // And the copies kept of the old files that were written again, for a return to the
+                // release that wrote them: gone after Ameto:LogMigration:KeepOldFilesDays.
+                logsMigratedCopyBytes = dir.MigratedCopyBytes,
+
+                // ── The older-format log files, written again in the background ──
+                // "off" (Ameto:LogMigration:Enabled), "idle" (nothing waits), "waiting" — files wait
+                // for what logsMigrationWaitsFor names — or "working". The counters are since the
+                // process started; the files and bytes are what the last pass found.
+                logsMigrationState         = migration.State,
+                logsMigrationWaitsFor      = migration.WaitsFor,
+                logsMigrationWaitingFiles  = migration.WaitingFiles,
+                logsMigrationWaitingBytes  = migration.WaitingBytes,
+                logsMigrationLeftFiles     = migration.LeftFiles,
+                logsMigratedFiles          = migration.MigratedFiles,
+                logsMigratedEvents         = migration.MigratedEvents,
+                logsMigrationLeftOutEvents = migration.LeftOutEvents,
 
                 // Segment counts per signal. Logs come from the engine rather than the
                 // directory walk so this figure and the one on the Stats page cannot

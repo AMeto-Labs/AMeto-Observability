@@ -299,6 +299,17 @@ Ameto:
     ErrorDays: 90
     FatalDays: 90
 
+  # ── Log files of an older format ─────────────────────────────────────────
+  # After an upgrade that changed the format of log segments, the files of the older
+  # format are set aside as *.seg.old and written again in the background, one at a time,
+  # the newest first; the events of a file are served again once it is done. false = they
+  # stay set aside, unread, and retention removes each when its own period has passed.
+  # The old file is then kept as *.seg.migrated for KeepOldFilesDays (0 = not kept).
+  # See docs/CONFIGURATION.md, "Upgrading and rolling back".
+  # LogMigration:
+  #   Enabled: true
+  #   KeepOldFilesDays: 7
+
   # ── AI endpoint (Model Context Protocol) ─────────────────────────────────────
   # /mcp: read-only log tools for AI assistants, with confidential values replaced by
   # tokens before an answer leaves the server. It answers nobody until an admin creates

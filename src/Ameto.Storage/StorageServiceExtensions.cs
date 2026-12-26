@@ -325,6 +325,7 @@ public static class StorageServiceExtensions
         services.AddHostedService<StorageLimitBackgroundService>();
         services.AddHostedService<LogDeletionBackgroundService>();
         services.AddHostedService<CountsSummaryBackfillService>();
+        services.AddHostedService<LogMigrationBackgroundService>();
         // Shared so the 30 s attribution line and /api/diagnostics measure the same interval
         // — a CPU percentage only exists between two reads of the process total.
         services.AddSingleton<ProcessCpuSampler>();

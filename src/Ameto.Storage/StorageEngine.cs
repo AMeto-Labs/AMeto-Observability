@@ -1432,17 +1432,21 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
                 "Quarantined segments present: {Count} file(s), {Bytes:N0} bytes in {Dir} — " +
                 "unreadable at some earlier start, kept for an operator to inspect or remove.",
                 corrupt.Length, BytesStillOnDisk(corrupt), _segDir);
-        // Files of an older format, set aside by an earlier start's catalog scan, wait here for
-        // retention (DeleteExpiredOldFormatFiles). Said once per start too, at Information: nothing
-        // is wrong with them and nothing is asked of the operator, but they hold disk that no
-        // catalog figure counts, and this line is the answer to where it went.
+        // Files of an older format, set aside by an earlier start's catalog scan, wait here to be
+        // written again in this build's format (MigrateOldFormatOnceAsync), or for retention
+        // (DeleteExpiredOldFormatFiles). Said once per start too, at Information: nothing is wrong
+        // with them and nothing is asked of the operator, but they hold disk that no catalog
+        // figure counts, and this line is the answer to where it went.
         var old = Directory.GetFiles(_segDir, "*.seg" + OldFormatMark);
         if (old.Length > 0)
             _logger.LogInformation(
-                "Segments of an older format present: {Count} file(s), {Bytes:N0} bytes in {Dir} — not read by this " +
-                "build, set aside as .seg.old at an earlier start, and removed by retention when the period of " +
-                "each file's own events has passed.",
-                old.Length, BytesStillOnDisk(old), _segDir);
+                "Segments of an older format present: {Count} file(s), {Bytes:N0} bytes in {Dir} — set aside as " +
+                ".seg.old at an earlier start and not served yet; {Next}, and retention removes a file that is not " +
+                "when the period of its own events has passed.",
+                old.Length, BytesStillOnDisk(old), _segDir,
+                _options.LogMigration.Enabled
+                    ? "they are written again in this build's format in the background"
+                    : "writing them again is turned off (Ameto:LogMigration:Enabled)");
         // Two seams, one hold: #97's constructor parameter for a test that builds the engine itself,
         // and #95's AsyncLocal for one that gets it from the container (the host's DI).
         //

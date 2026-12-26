@@ -26,8 +26,10 @@ namespace Ameto.Server;
 /// with retention — so it is counted, from a top-level, pattern-filtered enumeration of
 /// <c>segments</c> that usually matches nothing (see <see cref="Snapshot.QuarantinedSegmentBytes"/>).
 /// The other is a segment of an OLDER FORMAT, <c>*.seg.old</c>: set aside unread at the first start
-/// after an upgrade and removed by retention when its own period has passed — storage that goes by
-/// itself, and until then is on the disk (<see cref="Snapshot.OldFormatSegmentBytes"/>).</para>
+/// after an upgrade, written again in this build's format in the background, and removed by
+/// retention when its own period has passed if it was not — storage that goes by itself, and until
+/// then is on the disk (<see cref="Snapshot.OldFormatSegmentBytes"/>). Written again, the old file
+/// is kept for some days as <c>*.seg.migrated</c> (<see cref="Snapshot.MigratedCopyBytes"/>).</para>
 ///
 /// <para>What is knowingly left out: transient <c>*.seg.tmp</c> and <c>*.mergemanifest</c> files in
 /// <c>segments</c>, which exist only during a flush, merge or replication transfer and are not
@@ -62,13 +64,19 @@ public sealed class DataDirectoryStatsCache
         /// the catalog does not list. Logs storage, and not in any other figure here.
         /// </summary>
         public long OldFormatSegmentBytes;
+        /// <summary>
+        /// <c>segments/*.seg.migrated</c>: the copies kept of older-format segments whose events are
+        /// served again from the files written in this build's format. Logs storage, and not in any
+        /// other figure here; retention removes each after the days it is kept for.
+        /// </summary>
+        public long MigratedCopyBytes;
 
         /// <summary>
         /// The log store's bytes that no catalog entry counts: the write-ahead logs, and the segment
-        /// files set aside — quarantined, or of an older format. Added to the catalog's own total
-        /// they are <c>logsStorageBytes</c>.
+        /// files set aside — quarantined, of an older format, or kept as a copy of one. Added to the
+        /// catalog's own total they are <c>logsStorageBytes</c>.
         /// </summary>
-        public long LogBytesOutsideTheCatalog => WalBytes + QuarantinedSegmentBytes + OldFormatSegmentBytes;
+        public long LogBytesOutsideTheCatalog => WalBytes + QuarantinedSegmentBytes + OldFormatSegmentBytes + MigratedCopyBytes;
         public int  MetricsSegments;
         public int  TracesSegments;
         /// <summary>The data root this snapshot describes.</summary>
@@ -187,6 +195,7 @@ public sealed class DataDirectoryStatsCache
                     // else lists them and they stay on disk until an operator acts.
                     s.QuarantinedSegmentBytes = BytesOf(d, "*.seg.corrupt");
                     s.OldFormatSegmentBytes   = BytesOf(d, "*.seg.old");
+                    s.MigratedCopyBytes       = BytesOf(d, "*.seg.migrated");
                     continue;
                 }
 

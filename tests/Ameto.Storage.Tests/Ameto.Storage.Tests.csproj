@@ -32,6 +32,8 @@
     <Compile Include="..\Shared\AllocationWindows.cs" Link="Shared\AllocationWindows.cs" />
     <!-- Segments written by this assembly keep the 64 KB blocks its fixtures were sized for. -->
     <Compile Include="..\Shared\TestPageSize.cs" Link="Shared\TestPageSize.cs" />
+    <!-- A log segment as the releases before format v8 wrote one: for the tests of the migration of those files. -->
+    <Compile Include="..\Shared\OldFormatSegmentFile.cs" Link="Shared\OldFormatSegmentFile.cs" />
   </ItemGroup>
 
   <ItemGroup>

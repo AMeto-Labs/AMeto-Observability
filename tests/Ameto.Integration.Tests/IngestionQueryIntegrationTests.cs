@@ -162,6 +162,12 @@ public class AmetoWebAppFactory : WebApplicationFactory<Program>
     protected virtual MetricsOptions ConfiguredMetrics => new();
 
     /// <summary>
+    /// Whether this host writes the log files of an older format again. Defaults for every suite but
+    /// the one that turns it off; see LogMigrationTurnedOffTests.
+    /// </summary>
+    protected virtual LogMigrationOptions ConfiguredLogMigration => new();
+
+    /// <summary>
     /// False keeps the application's own JWT bearer scheme as the default, for the suites that test
     /// sign-in itself (see RealAuthWebAppFactory). Everything else authenticates as the test admin.
     /// </summary>
@@ -225,6 +231,7 @@ public class AmetoWebAppFactory : WebApplicationFactory<Program>
                 Ingestion = ConfiguredIngestion,
                 Traces    = ConfiguredTraces,
                 Metrics   = ConfiguredMetrics,
+                LogMigration = ConfiguredLogMigration,
             };
 
             services.AddSingleton(opts);

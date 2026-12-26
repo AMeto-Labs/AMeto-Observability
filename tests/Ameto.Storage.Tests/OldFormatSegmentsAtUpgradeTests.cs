@@ -9,9 +9,9 @@ using MsLogLevel = Microsoft.Extensions.Logging.LogLevel;
 namespace Ameto.Storage.Tests;
 
 /// <summary>
-/// WHAT A START DOES WITH LOG FILES OF AN OLDER FORMAT. This build reads one segment format and does
-/// not migrate the files of the ones before it, so the first start after an upgrade meets a
-/// directory full of them. They were refused like torn bytes: an Error apiece, and the name
+/// WHAT A START DOES WITH LOG FILES OF AN OLDER FORMAT. The reader of segments reads one format, so
+/// the first start after an upgrade meets a directory full of files it does not read. They were
+/// refused like torn bytes: an Error apiece, and the name
 /// <c>.seg.corrupt</c>, which nothing ever removes — hundreds of Errors for a store in order, and
 /// its disk held for good.
 ///
@@ -19,6 +19,10 @@ namespace Ameto.Storage.Tests;
 /// ONE line, with how many and how many bytes; the store is Available; and retention removes each
 /// file when the period of its own events has passed — when it would have removed it anyway. Until
 /// then the build that wrote the files reads them again once they are renamed back.</para>
+///
+/// <para>What the start leaves is what the migration begins from: it writes those files again in
+/// this build's format, one at a time (<see cref="OldFormatMigrationTests"/>). No test here runs a
+/// pass of it, and retention's part is for the files it does not write.</para>
 ///
 /// <para>The files here are this build's own with the header's version field rewritten: the reader
 /// judges the version before it reads anything else, and the header's first 39 bytes are laid out

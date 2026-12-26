@@ -142,7 +142,13 @@ public sealed partial class StorageEngine
         // Degraded for an output "served by nobody" — and every later sweep returned here without
         // undoing either, until a restart. The manifest goes when the set-aside file does: see the
         // Absent case.
-        if (Look(output + OldFormatMark) == Presence.There && Look(output) != Presence.There)
+        //
+        // The same while the output's old file is kept as a copy (.seg.migrated), and whatever stands
+        // under the output's own name: once the migration has written the output again, the file there
+        // is this build's, served like any segment, and the manifest is still the old files' — a return
+        // to the release that wrote them, with the copies renamed back, needs it to tell that merge's
+        // sources from its output. It goes with the last of the two (see the Absent case).
+        if (Look(output + OldFormatMark) == Presence.There || Look(output + MigratedMark) == Presence.There)
         {
             LetGoOfMergeOutput(output);
             return;
@@ -173,7 +179,7 @@ public sealed partial class StorageEngine
                 // system says there is no such file. Asked again here, at the verdict: the looks
                 // above and this one are different moments, and a look that failed then — or one
                 // that fails now — is not an absence.
-                if (Look(output + OldFormatMark) != Presence.Gone) return;
+                if (Look(output + OldFormatMark) != Presence.Gone || Look(output + MigratedMark) != Presence.Gone) return;
                 _deleteMergeManifest(manifest);
                 _outputsWithKeptManifest.TryRemove(output, out _);
                 ForgetMergeOutputWarnings(output);
