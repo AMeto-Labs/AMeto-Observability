@@ -1199,27 +1199,8 @@ internal static class SpanWriter
     }
 
     /// <summary>Inline typed attribute map — no nested serializer, no per-span buffers.</summary>
-    internal static void WriteAttributes(ref MessagePackWriter w, IReadOnlyDictionary<string, object?> attrs)
-    {
-        w.WriteMapHeader(attrs.Count);
-        foreach (var (k, v) in attrs)
-        {
-            w.Write(k);
-            switch (v)
-            {
-                case null:       w.WriteNil();               break;
-                case string str: w.Write(str);               break;
-                case bool b:     w.Write(b);                 break;
-                case long l:     w.Write(l);                 break;
-                case int n:      w.Write((long)n);           break;
-                case short sh:   w.Write((long)sh);          break;
-                case byte by:    w.Write((long)by);          break;
-                case double d:   w.Write(d);                 break;
-                case float f:    w.Write((double)f);         break;
-                default:         w.Write(SpanAttributeBlob.InvariantText(v)); break;   // invariant, F2
-            }
-        }
-    }
+    internal static void WriteAttributes(ref MessagePackWriter w, IReadOnlyDictionary<string, object?> attrs) =>
+        SpanAttributeBlob.Write(ref w, attrs);
 }
 
 /// <summary>

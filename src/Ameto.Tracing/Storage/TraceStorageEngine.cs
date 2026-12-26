@@ -2002,10 +2002,10 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     internal Action<SpanSegmentInfo>? _traceSegmentOpeningForTest;
 
     /// <summary>When a span ended; its start when its duration is negative or runs past the last nanosecond there is.</summary>
-    internal static long EndOf(SpanRecord s) =>
-        s.DurationNanos > 0 && s.StartTimeUnixNano <= long.MaxValue - s.DurationNanos
-            ? s.StartTimeUnixNano + s.DurationNanos
-            : s.StartTimeUnixNano;
+    internal static long EndOf(SpanRecord s) => EndOf(s.StartTimeUnixNano, s.DurationNanos);
+
+    internal static long EndOf(long start, long duration) =>
+        duration > 0 && start <= long.MaxValue - duration ? start + duration : start;
 
     /// <summary>
     /// Whether data the store cannot read — left out at startup (<paramref name="unreadable"/>, as it was when the

@@ -29,7 +29,7 @@ public static class SpanAttributeReading
 
         var buffer = new ArrayBufferWriter<byte>(256);
         var writer = new MessagePackWriter(buffer);
-        Storage.SpanWriter.WriteAttributes(ref writer, map);
+        SpanAttributeBlob.Write(ref writer, map);
         writer.Flush();
         return buffer.WrittenMemory;
     }

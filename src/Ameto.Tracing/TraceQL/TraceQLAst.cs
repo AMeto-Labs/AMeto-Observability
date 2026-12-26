@@ -63,6 +63,12 @@ public abstract class SpanPredicate
 {
     /// <summary>True = matches, false = does not, null = the span cannot answer (absent field).</summary>
     public abstract bool? Evaluate(SpanRecord span);
+
+    /// <summary>
+    /// The attributes <see cref="Evaluate"/> looks at: a store may ask it of a span that is without the others. Null, any
+    /// of them. A predicate the store knows, as all of TraceQL's are, is not asked: the store reads for it what it needs.
+    /// </summary>
+    public virtual SpanAttributeKeys? AttributesRead => null;
 }
 
 /// <summary>Always-true placeholder (empty filter body <c>{ }</c>).</summary>

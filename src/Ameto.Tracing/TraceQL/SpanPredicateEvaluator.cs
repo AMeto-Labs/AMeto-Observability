@@ -139,8 +139,8 @@ internal sealed class SpanPredicateEvaluator
     /// <summary>Test hook: walks of a span's map so far — one per batch reached per span, and one per key asked alone after a walk that failed.</summary>
     internal long WalksForTest => _walks;
 
-    /// <summary>Test hook: the budget this evaluator's matches are timed against; null for a filter with no regular expression.</summary>
-    internal TraceQLMatchBudget? BudgetForTest => _budget;
+    /// <summary>What this evaluator's matches are timed against, for a filter over columns that answers part of the same query; null for a filter with no regular expression.</summary>
+    internal TraceQLMatchBudget? Budget => _budget;
 
     /// <summary>
     /// <see cref="SpanPredicate.Evaluate"/>'s three-valued answer for <paramref name="span"/>: true
@@ -290,7 +290,7 @@ internal sealed class SpanPredicateEvaluator
     /// stack, so a chain of any length costs one frame. Left to right is the AST's evaluation order,
     /// which is what keeps the n-ary node's short circuits exactly where the binary nodes' were.
     /// </summary>
-    private static List<SpanPredicate> Gather(SpanPredicate chain, bool and)
+    internal static List<SpanPredicate> Gather(SpanPredicate chain, bool and)
     {
         var operands = new List<SpanPredicate>();
         var pending  = new Stack<SpanPredicate>();

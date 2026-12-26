@@ -108,7 +108,7 @@ public sealed class TraceSpanInternTests : IDisposable
         long unshared = 0;
         foreach (var r in hot)
         {
-            if (!IsIn(pools.NamesForTest, r.Name))   unshared += SpanStringPools.UnpooledStringBytes(r.Name);
+            if (!IsIn(pools.Names, r.Name))   unshared += SpanStringPools.UnpooledStringBytes(r.Name);
             if (!IsIn(pools.Services, r.ServiceName)) unshared += SpanStringPools.UnpooledStringBytes(r.ServiceName);
         }
         static bool IsIn(Ameto.Core.StringInternPool pool, string s) => pool.TryGet(s, out string? own, out _) && ReferenceEquals(own, s);
@@ -126,13 +126,13 @@ public sealed class TraceSpanInternTests : IDisposable
         using var e = new TraceStorageEngine(Dir("shed"), NullLogger<TraceStorageEngine>.Instance);
 
         e.WriteSpan(Span(0, Fresh("GET /orders/{id}"), "billing"));
-        var poolBefore = e.PoolsForTest.NamesForTest;
+        var poolBefore = e.PoolsForTest.Names;
         var nameBefore = e.HotSpansForTest[0].Name;
 
         e.FlushHotTier();
 
         e.WriteSpan(Span(1, Fresh("GET /orders/{id}"), "billing"));
-        Assert.NotSame(poolBefore, e.PoolsForTest.NamesForTest);
+        Assert.NotSame(poolBefore, e.PoolsForTest.Names);
         // The old instance is not what the new tier gets — the old pool, and what it held, is gone.
         Assert.NotSame(nameBefore, e.HotSpansForTest[0].Name);
         Assert.Equal(nameBefore, e.HotSpansForTest[0].Name);

@@ -128,9 +128,9 @@ public sealed class TraceQLMatchBudgetTests
         var filter = TraceQLParser.Parse("""{ name =~ "GET.*" }""");
         var one    = new SpanPredicateEvaluator(filter);
         var two    = new SpanPredicateEvaluator(filter);
-        Assert.NotNull(one.BudgetForTest);
-        Assert.NotNull(two.BudgetForTest);
-        Assert.NotSame(one.BudgetForTest, two.BudgetForTest);
+        Assert.NotNull(one.Budget);
+        Assert.NotNull(two.Budget);
+        Assert.NotSame(one.Budget, two.Budget);
 
         // Pages of 60 spans, each 600 ms of 10 ms matches, under a shared second: the first is read
         // whole, the second ends at the 101st match of the two.
@@ -138,7 +138,7 @@ public sealed class TraceQLMatchBudgetTests
         var budget = new TraceQLMatchBudget(TimeSpan.FromSeconds(1), new TickingClock(Step));
         var first  = new SpanPredicateEvaluator(filter, budget);
         var second = new SpanPredicateEvaluator(filter, budget);
-        Assert.Same(budget, first.BudgetForTest);
+        Assert.Same(budget, first.Budget);
 
         var page = await TraceQLExecutor.ExecuteAsync(spans, first, From, To, 100, CancellationToken.None);
         Assert.Equal(60, page.Rows.Count);
@@ -233,7 +233,7 @@ public sealed class TraceQLMatchBudgetTests
     [InlineData("""{ .db.statement !~ "select.*" || duration > 1ms }""",             true)]
     [InlineData("""{ !(duration > 1ms || service =~ "check.*") }""",                 true)]
     public void Only_a_filter_with_a_pattern_is_timed(string query, bool timed) =>
-        Assert.Equal(timed, new SpanPredicateEvaluator(TraceQLParser.Parse(query)).BudgetForTest is not null);
+        Assert.Equal(timed, new SpanPredicateEvaluator(TraceQLParser.Parse(query)).Budget is not null);
 
     /// <summary>
     /// A BUDGET IS CURRENT FOR ONE SPAN'S EVALUATION AND NO LONGER — on the way out of a match that ended
@@ -414,7 +414,7 @@ public sealed class TraceQLMatchBudgetTests
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             TraceQLExecutor.ExecuteAsync(spans, walk, From, To, 100, cts.Token));
-        Assert.Equal(9, walk.BudgetForTest!.MatchesForTest);
+        Assert.Equal(9, walk.Budget!.MatchesForTest);
     }
 
     /// <summary>
