@@ -195,6 +195,87 @@ public sealed class ColumnPageOwnerTests
 
         reader.Open(page);
         Assert.Throws<InvalidDataException>(() => reader.TextSlots(-1));   // unpacked, but of the page before
+
+        // A property's column is no other: which columns the page has is known here, and one of them is unpacked.
+        byte[] guided = WritePage(properties, new Visit(1, "east", Map(("guide", "Ann"), ("ticket", "day"))),
+                                              new Visit(2, "west", Map(("guide", "Ben"), ("ticket", "week"))));
+        reader.Open(guided);
+        reader.ReadValues("guide"u8, new PageValueKind[2], new long[2], out int guide);
+        Assert.Equal(2, reader.TextSlots(guide));
+        reader.Open(guided);
+        reader.ReadValues("ticket"u8, new PageValueKind[2], new long[2], out int ticket);
+        Assert.Equal("dayweek", Encoding.UTF8.GetString(reader.TextBytes(ticket)));
+        Assert.Throws<InvalidDataException>(() => reader.TextSlots(guide));
+    }
+
+    [Fact]
+    public void An_events_service_and_its_template_are_each_under_its_own_number()
+    {
+        using var page   = new PageBuilder();
+        using var reader = new PageReader();
+        using var output = new PooledBytes();
+        page.Add(new SegmentEventRef(1, 1, LogLevel.Information, 0, 0, 0, "Visit {Place}", "gate", [], []));
+        page.WriteTo(output);
+        reader.Open(output.WrittenMemory);
+        Assert.Equal("gate", Encoding.UTF8.GetString(reader.TextBytes(reader.ServiceText())));
+        Assert.Equal("Visit {Place}", Encoding.UTF8.GetString(reader.TextBytes(reader.TemplateText())));
+    }
+
+    [Fact]
+    public void Codes_are_not_read_out_of_a_column_that_is_laid_out_as_numbers()
+    {
+        using var page   = new PageAssembler(ZstdCodec.StoredOnly);
+        using var output = new PooledBytes();
+        using var reader = new PageReader();
+        page.Begin();
+        page.IntChunk(ChunkKind.Levels, 0, [3, 3, 3], tryDelta: false);
+        page.Finish(3, 0, 0, output);
+        reader.Open(output.WrittenMemory);
+        Assert.Throws<InvalidDataException>(() => reader.Levels.Length);
+    }
+
+    /// <summary>Files are compared byte for byte, and what a page holds is no help there when its columns have changed places.</summary>
+    [Fact]
+    public void The_columns_of_a_page_lie_in_one_order()
+    {
+        using var page   = new PageBuilder();
+        using var output = new PooledBytes();
+        for (int i = 0; i < 3; i++)
+            page.Add(new SegmentEventRef((ulong)i, i, LogLevel.Information, 0, (ulong)i, (ulong)i, "Visit {Place}", "gate",
+                                         i == 1 ? [0xC1] : Map(("guide", "Ann"), ("adults", 2)), i == 2 ? Map(("t", "E")) : []));
+        page.WriteTo(output);
+        Assert.Equal(
+        [
+            ChunkKind.Timestamps, ChunkKind.Ids, ChunkKind.Levels, ChunkKind.Templates, ChunkKind.Services, ChunkKind.TracePresence, ChunkKind.TraceIds,
+            ChunkKind.SpanPresence, ChunkKind.SpanIds, ChunkKind.ExceptionPresence, ChunkKind.Exceptions,
+            ChunkKind.Schema, ChunkKind.Shapes, ChunkKind.RawProperties, ChunkKind.Property, ChunkKind.Property,
+        ], KindsOf(output.Written));
+
+        using var properties = new PropertyColumnsBuilder();
+        Assert.Equal([Moments, Places, ChunkKind.Schema, ChunkKind.Shapes, ChunkKind.RawProperties, ChunkKind.Property],
+                     KindsOf(WritePage(properties, new Visit(1, "east", [0xC1]), new Visit(2, "west", Map(("adults", 1))))));
+
+        static List<ChunkKind> KindsOf(ReadOnlySpan<byte> page)
+        {
+            var kinds = new List<ChunkKind>();
+            var r     = new ByteReader(page.Slice(PageFormat.HeaderSize));
+            for (int chunks = PageFormat.ChunkCountOf(page); chunks > 0; chunks--)
+            {
+                kinds.Add((ChunkKind)r.ReadByte());
+                r.ReadCount(int.MaxValue);                       // its column
+                r.ReadByte();                                    // how it is laid out
+                r.ReadCount(int.MaxValue);                       // its values
+                r.ReadBytes(r.ReadCount(r.Remaining));           // what is said of them
+                for (int streams = r.ReadByte(); streams > 0; streams--)
+                {
+                    r.ReadByte();
+                    r.ReadCount(int.MaxValue);
+                    r.ReadCount(int.MaxValue);
+                    r.ReadUInt32();
+                }
+            }
+            return kinds;
+        }
     }
 
     /// <summary>
