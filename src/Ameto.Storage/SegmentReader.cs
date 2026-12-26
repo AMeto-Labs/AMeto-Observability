@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.IO.MemoryMappedFiles;
 using Microsoft.Win32.SafeHandles;
+using Ameto.Columnar;
 using Ameto.Core;
 using Ameto.Core.Serialization;
 using Ameto.Storage.Columnar;
@@ -377,7 +378,7 @@ public sealed partial class SegmentReader : ISegmentReader
                 // read ahead of the page's checksum, which only reading the page verifies: a
                 // torn count is held to what a page may have, or the file would be priced out
                 // of every merge, and it is a merge that would find it damaged.
-                int chunks = Math.Min((int)(ushort)ReadInt16At(blockOffset + 8 + PageFormat.ChunkCountOffset), PageFormat.MaxChunks);
+                int chunks = Math.Min((int)(ushort)ReadInt16At(blockOffset + 8 + PageFormat.ChunkCountOffset), PageBuilder.MaxChunks);
                 if (chunks > widestChunks) widestChunks = chunks;
             }
         }

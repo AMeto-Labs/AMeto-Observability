@@ -1,4 +1,4 @@
-namespace Ameto.Storage.Columnar;
+namespace Ameto.Columnar;
 
 /// <summary>
 /// The values of one column of byte strings while a page is being filled: message templates, service

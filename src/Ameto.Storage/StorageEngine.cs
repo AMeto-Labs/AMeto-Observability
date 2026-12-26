@@ -662,7 +662,7 @@ public sealed partial class StorageEngine : ISegmentProvider, ISegmentManager, I
         MergeWriterBytes(groupPayloadBudgetBytes)
         + Math.Max(
             Math.Max(1L, groupPayloadBudgetBytes),
-            MergeSourceBytes(largestPageBytes, PageFormat.MaxChunks) + LargePageBuildBytes(largestPageBytes));
+            MergeSourceBytes(largestPageBytes, PageBuilder.MaxChunks) + LargePageBuildBytes(largestPageBytes));
 
     /// <summary>The writer's part of <see cref="MergeBuildBytes(long)"/>: half a group's payload budget, and no less than a flush's base.</summary>
     internal static long MergeWriterBytes(long groupPayloadBudgetBytes) =>

@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Diagnostics;
 using MessagePack;
+using Ameto.Columnar;
 using Ameto.Core;
 using Ameto.Indexing;
 using Ameto.Storage;

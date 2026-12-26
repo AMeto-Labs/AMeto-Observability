@@ -285,7 +285,7 @@ internal static partial class LogEngineBaseline
     /// by where the scheduler puts it and at what clock that core is running, as much as by what
     /// it does; on one core every burst of the run meets the same conditions.
     /// </summary>
-    private static void Pin(int processors)
+    internal static void Pin(int processors)
     {
         if (!OperatingSystem.IsWindows() && !OperatingSystem.IsLinux()) return;
         using var me = Process.GetCurrentProcess();
@@ -566,7 +566,7 @@ internal static partial class LogEngineBaseline
         return [.. results];
     }
 
-    private static double Median(double[] v)
+    internal static double Median(double[] v)
     {
         Array.Sort(v);
         return v.Length % 2 == 1 ? v[v.Length / 2] : (v[v.Length / 2 - 1] + v[v.Length / 2]) / 2;
@@ -760,7 +760,7 @@ internal static partial class LogEngineBaseline
     // ── Meters and records ───────────────────────────────────────────────────
 
     /// <summary>Adds up the windows between Start and Stop, process-wide.</summary>
-    private sealed class Meter(string name)
+    internal sealed class Meter(string name)
     {
         private long _t0, _wall, _a0, _alloc, _peak;
         private TimeSpan _c0, _cpu, _p0, _pause;
@@ -816,8 +816,19 @@ internal static partial class LogEngineBaseline
         return GetProcessMemoryInfo(-1, ref c, c.Size) ? c.PageFaultCount : 0;
     }
 
-    private static long PrivateBytes()
+    /// <summary>Memory only this process has: its private bytes on Windows, its anonymous resident pages on Linux — what a container's limit counts and cannot take back.</summary>
+    internal static long PrivateBytes()
     {
+        if (OperatingSystem.IsLinux())
+        {
+            Span<byte> text = stackalloc byte[4096];
+            using var status = File.OpenHandle("/proc/self/status");
+            ReadOnlySpan<byte> line = text[..RandomAccess.Read(status, text, 0)];
+            int at = line.IndexOf("RssAnon:"u8);
+            if (at < 0) return Environment.WorkingSet;
+            line = line[(at + 8)..].TrimStart("\t "u8);
+            return System.Buffers.Text.Utf8Parser.TryParse(line, out long kilobytes, out _) ? kilobytes * 1024 : Environment.WorkingSet;
+        }
         if (!OperatingSystem.IsWindows()) return Environment.WorkingSet;
         var c = new MemoryCounters { Size = (uint)Marshal.SizeOf<MemoryCounters>() };
         return GetProcessMemoryInfo(-1, ref c, c.Size) ? (long)c.PrivateUsage : 0;
@@ -835,7 +846,7 @@ internal static partial class LogEngineBaseline
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool GetProcessMemoryInfo(nint process, ref MemoryCounters counters, uint size);
 
-    private sealed record Phase(
+    internal sealed record Phase(
         string Name, double CpuMs, double WallMs, long AllocatedBytes, int Gen0, int Gen1, int Gen2, double GcPauseMs,
         long PeakPrivateBytes, double CpuMicrosPerEvent, double AllocatedPerEvent);
 

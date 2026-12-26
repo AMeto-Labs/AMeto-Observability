@@ -35,6 +35,8 @@
     <Compile Include="..\Shared\AllocationWindows.cs" Link="Shared\AllocationWindows.cs" />
     <!-- The corpus of LogEngineBaseline: the same events the load generator sends. -->
     <Compile Include="..\..\tools\loggen\EventGenerator.cs" Link="EventGenerator.cs" />
+    <!-- What "from spans" reads through, so TraceEngineBaseline asks its queries as the server does. -->
+    <Compile Include="..\..\src\Ameto.Server\TraceSpanSource.cs" Link="TraceSpanSource.cs" />
   </ItemGroup>
 
   <ItemGroup>
@@ -44,6 +46,7 @@
     <ProjectReference Include="..\..\src\Ameto.Indexing\Ameto.Indexing.csproj" />
     <ProjectReference Include="..\..\src\Ameto.Otel\Ameto.Otel.csproj" />
     <ProjectReference Include="..\..\src\Ameto.Query\Ameto.Query.csproj" />
+    <ProjectReference Include="..\..\src\Ameto.Tracing\Ameto.Tracing.csproj" />
   </ItemGroup>
 
 </Project>

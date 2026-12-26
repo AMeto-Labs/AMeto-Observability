@@ -10,7 +10,8 @@ namespace Ameto.Perf;
 
 /// <summary>
 /// Entry point: run "dotnet run -c Release" from the Ameto.Perf project directory.
-/// "dotnet run -c Release -- baseline" measures the whole log engine instead (<see cref="LogEngineBaseline"/>).
+/// "dotnet run -c Release -- baseline" measures the whole log engine instead (<see cref="LogEngineBaseline"/>),
+/// "dotnet run -c Release -- trace-baseline" the span engine (<see cref="TraceEngineBaseline"/>).
 /// Or run individual benchmarks via xUnit [Fact] smoke tests for CI correctness checks.
 /// </summary>
 public static class Program
@@ -19,6 +20,7 @@ public static class Program
     {
         if (args is ["baseline", .. var rest]) return await LogEngineBaseline.RunAsync(rest);
         if (args is ["pages", .. var corpus]) return await LogEngineBaseline.RunPagesAsync(corpus);
+        if (args is ["trace-baseline", .. var traces]) return await TraceEngineBaseline.RunAsync(traces);
         BenchmarkSwitcher.FromAssembly(typeof(Program).Assembly).Run(args);
         return 0;
     }

@@ -174,6 +174,7 @@ See [docs/OBSERVABILITY_PLAN.md](docs/OBSERVABILITY_PLAN.md) for the logs/traces
 Ameto.slnx
 ├── src/
 │   ├── Ameto.Core/          — shared models, interfaces, serialization
+│   ├── Ameto.Columnar/      — the columnar page: rows kept column by column, compressed, checked by CRC
 │   ├── Ameto.Storage/       — hot-tier NativeMemory arena, WAL, cold compressed segments
 │   ├── Ameto.Indexing/      — the page index of a log segment: per-page filters, built at flush and merge
 │   ├── Ameto.Ingestion/     — MPMC ring buffer, HTTP ingest endpoint

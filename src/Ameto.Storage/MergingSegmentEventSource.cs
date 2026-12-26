@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Text;
+using Ameto.Columnar;
 using Ameto.Core;
 using Ameto.Storage.Columnar;
 

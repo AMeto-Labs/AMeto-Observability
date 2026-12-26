@@ -1,4 +1,5 @@
 using System.Buffers;
+using Ameto.Columnar;
 using Ameto.Core;
 using Ameto.Indexing;
 using Ameto.Testing;
@@ -129,7 +130,7 @@ public sealed class MergeSourcesBudgetTests : IAsyncLifetime
         {
             Id = new SegmentId(1), NodeId = new NodeId(0), FilePath = "largest", EventCount = 1, MinLevel = LogLevel.Information,
             MinTimestampTicks = 0, MaxTimestampTicks = 1, CompressedBytes = 1, UncompressedBytes = 1,
-            LargestPageStagedBytes = (int)page, WidestPageChunks = Ameto.Storage.Columnar.PageFormat.MaxChunks,
+            LargestPageStagedBytes = (int)page, WidestPageChunks = Ameto.Storage.Columnar.PageBuilder.MaxChunks,
         };
         bool room = StorageEngine.MergeBuildBytes(group, page) <= budgets.ManagedBuildBytes;
         Assert.Equal(room, StorageEngine.MergeAloneBytes(largest) <= engine._mergeSourcesBudgetBytes);
@@ -197,7 +198,7 @@ public sealed class MergeSourcesBudgetTests : IAsyncLifetime
         try
         {
             int length = reader.ReadBlockInto(reader.BlockCount - 1, ref block);
-            return Columnar.PageFormat.ChunkCountOf(block.AsSpan(0, length));
+            return PageFormat.ChunkCountOf(block.AsSpan(0, length));
         }
         finally
         {
@@ -216,7 +217,7 @@ public sealed class MergeSourcesBudgetTests : IAsyncLifetime
             {
                 int length = reader.ReadBlockInto(i, ref block);
                 largest = Math.Max(largest, reader.StagedBytesOfBlock(i));
-                widest  = Math.Max(widest, Columnar.PageFormat.ChunkCountOf(block.AsSpan(0, length)));
+                widest  = Math.Max(widest, PageFormat.ChunkCountOf(block.AsSpan(0, length)));
             }
         }
         finally

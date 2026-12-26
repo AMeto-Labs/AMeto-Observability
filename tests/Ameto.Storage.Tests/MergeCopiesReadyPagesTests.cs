@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using Ameto.Columnar;
 using Ameto.Core;
 using Ameto.Testing;
 using MessagePack;
@@ -817,11 +818,11 @@ public sealed class MergeCopiesReadyPagesTests : IDisposable
         using (var reader = SegmentReader.Open(a, computeUncompressedBytes: true)) honest = reader.Info.WidestPageChunks;
         Assert.InRange(honest, 1, 64);
 
-        Patch(a, BlockOffsets(a)[1] + 8 + Columnar.PageFormat.ChunkCountOffset, [0xFF, 0xFF]);
+        Patch(a, BlockOffsets(a)[1] + 8 + PageFormat.ChunkCountOffset, [0xFF, 0xFF]);
 
         using (var reader = SegmentReader.Open(a, computeUncompressedBytes: true))
-            Assert.Equal(Columnar.PageFormat.MaxChunks, reader.Info.WidestPageChunks);
-        Assert.Equal(14 + 2_048, Columnar.PageFormat.MaxChunks);
+            Assert.Equal(Columnar.PageBuilder.MaxChunks, reader.Info.WidestPageChunks);
+        Assert.Equal(14 + 2_048, Columnar.PageBuilder.MaxChunks);
         Assert.Throws<InvalidDataException>(() => RowsOf(a));
     }
 

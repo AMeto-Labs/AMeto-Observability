@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Numerics;
 using System.Text;
+using Ameto.Columnar;
 using Ameto.Storage;
 using Ameto.Core;
 using Ameto.Indexing;

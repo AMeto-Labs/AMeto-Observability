@@ -1,13 +1,13 @@
 using System.Buffers.Binary;
 
-namespace Ameto.Storage.Columnar;
+namespace Ameto.Columnar;
 
 /// <summary>
 /// The one MessagePack spelling of a value that a page rebuilds, and the readers that accept only it.
 ///
 /// <para>A page stores a property value by its meaning (the integer 5, the string "abc") and writes
-/// the bytes again when the event is read. MessagePack has several spellings for one value (5 as
-/// <c>05</c>, <c>cc 05</c>, <c>d2 00 00 00 05</c>, …), and an event must come back byte for byte as it
+/// the bytes again when the row is read. MessagePack has several spellings for one value (5 as
+/// <c>05</c>, <c>cc 05</c>, <c>d2 00 00 00 05</c>, …), and a row must come back byte for byte as it
 /// was stored: the filter, the index and the JSON writer all read those bytes. So a value goes into
 /// a typed column only when its bytes are exactly what <c>Write…</c> here produces for it; any other
 /// spelling is kept whole, as bytes. The readers below return false for it, and for a value cut short,
