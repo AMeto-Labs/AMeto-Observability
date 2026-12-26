@@ -1955,6 +1955,56 @@ public sealed class OldFormatMigrationTests : IDisposable
         }
     }
 
+    /// <summary>
+    /// While a kept copy is left no log file goes for the limit, also where the disk owes space
+    /// from an earlier pass. A copy that is as large as what is owed writes it off as the disk
+    /// rises, and the limit is then passed as before it: the next copy goes, not a log file. One
+    /// that is smaller leaves the rest owed, and the limit holds with a copy left. The plan an
+    /// administrator is shown says the same before the pass does it.
+    /// </summary>
+    [Theory]
+    [InlineData(100, 200, 200, 0)]
+    [InlineData(400, 60, 330, 1)]
+    public async Task No_log_file_goes_while_a_copy_is_left_also_where_the_disk_owed_space(int first, int second, int third, int copiesLeft)
+    {
+        int[] rows = [first, second, third];
+        for (int i = 0; i < 3; i++) OldFormatSegmentFile.Write(SegDir, 7, Node, (ulong)(5 + i), Rows(i * 1000, rows[i]));
+        await using var engine = await StartAsync();
+        await AllPassesAsync(engine);
+
+        // The order they go in is by when each file's events were served again: said here.
+        string[] copies = Directory.GetFiles(SegDir, "*.migrated").Order(StringComparer.Ordinal).ToArray();
+        Assert.Equal(3, copies.Length);
+        long[] bytes = copies.Select(static c => new FileInfo(c).Length).ToArray();
+        for (int i = 0; i < 3; i++) File.SetLastWriteTimeUtc(copies[i], DateTime.UtcNow.AddHours(-3 + i));
+        if (copiesLeft == 0)
+            Assert.True(bytes[1] >= bytes[0] && bytes[2] >= bytes[0], string.Join(", ", bytes));
+        else
+            Assert.True(bytes[1] < bytes[0] / 2 && bytes[2] < bytes[0] && bytes[1] + 2 * bytes[2] >= bytes[0], string.Join(", ", bytes));
+
+        // A disk that never gives back the first copy, and gives back the others as they go.
+        const long Free = 1_000_000;
+        engine._volumeAvailableBytes = _ => Free + (File.Exists(copies[1]) ? 0 : bytes[1]) + (File.Exists(copies[2]) ? 0 : bytes[2]);
+        engine._volumeTotalBytes     = static _ => 1L << 40;
+        var now = DateTimeOffset.UtcNow.AddDays(2);   // past the day a limit never takes
+
+        var run = Assert.IsType<StorageLimitRun>(await engine.EnforceStorageLimitAsync(
+            new StorageLimitSettings(true, StorageLimitSettings.MaxBytes, Free + 1), now, CancellationToken.None));
+        Assert.Equal((0, bytes[0]), (run.RemovedFiles, run.UnfreedBytes));
+        Assert.Equal([false, true, true], copies.Select(File.Exists));
+
+        // More is to be kept free now, by exactly what the second copy takes.
+        var more = new StorageLimitSettings(true, StorageLimitSettings.MaxBytes, Free + bytes[0] + bytes[1]);
+        var plan = engine.PlanStorageLimit(more, now);
+        Assert.Equal((0, null), (plan.Files, plan.Unkept));
+        Assert.Equal([false, true, true], copies.Select(File.Exists));   // a plan removes nothing
+
+        run = Assert.IsType<StorageLimitRun>(await engine.EnforceStorageLimitAsync(more, now, CancellationToken.None));
+        Assert.Equal(0, run.RemovedFiles);
+        Assert.Equal(copiesLeft, copies.Count(File.Exists));
+        Assert.Equal(3, engine.ListSegments().Count);
+    }
+
     /// <summary>The service asks the storage limit in force before each file: while it is passed none is written, and once it holds the file is.</summary>
     [Fact]
     public async Task The_service_writes_no_file_while_the_storage_limit_in_force_is_passed()

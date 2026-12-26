@@ -282,20 +282,25 @@ public sealed partial class StorageEngine
         // count either: no event goes with them.
         if (need > 0 && copies.Count > 0)
         {
-            long fromCopies = 0;
             copies.Sort(OldestCopyFirst);
-            foreach (var copy in copies)
+            for (int next = 0; need > 0 && next < copies.Count;)
             {
-                if (fromCopies >= need) break;
-                fromCopies += copy.Bytes;
+                long fromCopies = 0, forFree = 0;
+                for (; next < copies.Count && fromCopies < need; next++)
+                {
+                    if (fromCopies < overFree) forFree += copies[next].Bytes;
+                    fromCopies += copies[next].Bytes;
+                }
+                total -= fromCopies;
+                if (disk >= 0)
+                {
+                    // Owed by the disk, as a pass writes it down, and then seen to rise by all of it.
+                    if (forFree > 0) (owed, owedOver) = (Math.Min(StorageLimitSettings.MaxBytes, owed + forFree), disk);
+                    disk = Counted(disk, fromCopies);
+                    (owed, owedOver) = WrittenOff(owed, owedOver, disk);
+                }
+                need = Over(limit, total, disk < 0 ? -1 : Counted(disk, owed), out overSize, out overFree);
             }
-            total -= fromCopies;
-            if (disk >= 0)
-            {
-                disk = Counted(disk, fromCopies);
-                (owed, owedOver) = WrittenOff(owed, owedOver, disk);
-            }
-            need = Over(limit, total, disk < 0 ? -1 : Counted(disk, owed), out overSize, out overFree);
         }
 
         bool onlyLastDay = usage.QuarantinedBytes == 0;
@@ -405,10 +410,12 @@ public sealed partial class StorageEngine
             return new StorageLimitRun(now, true, usage.Total, disk, 0, 0, cut, OwedBy(limit, now, usage.Total, disk, unfreed));
 
         // The copies kept of older-format files whose events are served again go before any log file:
-        // no event goes with them. Measured again after them: what is still passed is the log files'.
-        if (FreeKeptCopies(copies, need, overFree, disk) > 0)
+        // no event goes with them. Measured again after them, and more of them asked for while any is
+        // left: the space they give may write off what the disk owed from an earlier pass, and the
+        // limit is then passed still. What is passed with no copy left is the log files'.
+        while (FreeKeptCopies(copies, need, overFree, disk) > 0)
         {
-            usage = MeasureLogDisk(out oldFormat, out _);
+            usage = MeasureLogDisk(out oldFormat, out copies);
             free  = FreeForLimit(out disk, out unfreed);
             need  = Over(limit, usage.Total, free, out overSize, out overFree);
             if (need <= 0)
