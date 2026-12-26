@@ -74,7 +74,7 @@ public sealed class AggregationQuery
     /// <summary>
     /// Whether rows that are alike in what they are ordered by come in the order of their keys. False for a caller that
     /// does not show the keys as they are stored: the order alone would say which of two is the greater. Such rows come
-    /// in the order the scan met their groups, which is as steady.
+    /// in the order of the newest event of each, the latest first, which is as steady.
     /// </summary>
     public bool TiesByKey { get; init; } = true;
 

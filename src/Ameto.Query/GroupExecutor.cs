@@ -52,7 +52,7 @@ public sealed class GroupExecutor(
         var groups  = new Dictionary<string, Group>(StringComparer.Ordinal);
         var lookup  = groups.GetAlternateLookup<ReadOnlySpan<char>>();
         using var fields = new SelectFieldReader();
-        var key     = new KeyBuilder(query);
+        var key     = new KeyReader(query);
         var state   = new State { Admits = query.Admits, KeptBy = Shared(query.Values) };
         long scanned = 0;
         bool hitScanCap = false, hitGroupCap = false, hitMemory = false, cancelled = false;
@@ -335,56 +335,33 @@ public sealed class GroupExecutor(
     }
 
     /// <summary>
-    /// The group an event belongs to, written into storage of its own so that an event of a known group
-    /// allocates nothing. The parts are apart by one control character, and another is for a value the
-    /// event does not have. A value that holds one of them may read as another key does, which the keys of
-    /// <see cref="AggregationExecutor"/>, each part behind its length, cannot.
+    /// The group an event belongs to, in a key that allocates nothing for an event of a known group
+    /// beyond the texts of its parts (see <see cref="GroupKeyBuilder"/>).
     /// </summary>
-    private sealed class KeyBuilder(GroupQuery query)
+    private sealed class KeyReader(GroupQuery query)
     {
-        private readonly IReadOnlyList<SelectColumn> keys = query.Keys;
-        private readonly string?[] _parts = new string?[query.Keys.Count];
-        private char[] _buffer = new char[256];
-        private int    _length;
+        private readonly IReadOnlyList<SelectColumn> _keys = query.Keys;
+        private readonly string?[]       _parts = new string?[query.Keys.Count];
+        private readonly GroupKeyBuilder _key   = new(query.Keys.Count);
 
-        public ReadOnlySpan<char> Composite => _buffer.AsSpan(0, _length);
+        public ReadOnlySpan<char> Composite => _key.Composite;
 
         public string?[] TakeParts() => [.. _parts];
 
         public void Read(SelectFieldReader fields, LogEvent ev)
         {
-            _length = 0;
+            _key.Begin();
             for (int i = 0; i < _parts.Length; i++)
             {
-                object? value = fields.ReadValue(keys[i]);
+                object? value = fields.ReadValue(_keys[i]);
                 _parts[i] = value is JsonElement json
                     ? json.ValueKind == JsonValueKind.Number ? json.GetRawText() : null
                     : FilterScan.TextOf(value);
-                if (i > 0) Append(PropertyPath.Separator);
-                if (_parts[i] is not { } part) { Append(PropertyPath.IndexMarker); continue; }
-                Append(part);
-                if (query.Apart?.Invoke(keys[i], part, ev) is not { } apart) continue;
-                Append(PropertyPath.IndexMarker);
-                Append(apart);
+                if (_parts[i] is { } part) _key.Part(part);
+                else _key.Absent();
             }
-        }
-
-        private void Append(string text)
-        {
-            Reserve(text.Length);
-            text.CopyTo(_buffer.AsSpan(_length));
-            _length += text.Length;
-        }
-
-        private void Append(char c)
-        {
-            Reserve(1);
-            _buffer[_length++] = c;
-        }
-
-        private void Reserve(int more)
-        {
-            if (_length + more > _buffer.Length) Array.Resize(ref _buffer, Math.Max(_length + more, _buffer.Length * 2));
+            if (query.Apart is not { } apart) return;
+            for (int i = 0; i < _parts.Length; i++) _key.Tell(_parts[i] is { } part ? apart(_keys[i], part, ev) : null);
         }
     }
 }

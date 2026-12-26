@@ -66,6 +66,10 @@ public sealed class PageColumns
     /// <exception cref="InvalidDataException">The page does not read.</exception>
     public ReadOnlySpan<long> Timestamps => _page.Timestamps;
 
+    /// <summary>The id of every row's event, as the bits of the unsigned number it is.</summary>
+    /// <exception cref="InvalidDataException">The page does not read.</exception>
+    public ReadOnlySpan<long> Ids => _page.Ids;
+
     /// <summary>The level of every row, as the number of its <see cref="Ameto.Core.LogLevel"/>.</summary>
     /// <exception cref="InvalidDataException">The page does not read.</exception>
     public ReadOnlySpan<int> Levels => _page.Levels;

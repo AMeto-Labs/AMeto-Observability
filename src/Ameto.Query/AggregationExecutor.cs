@@ -151,9 +151,10 @@ public sealed class AggregationExecutor(
         // This server's own executor is asked for the rows a page can vouch for as columns; what
         // it hands over that way is not in the stream, and the stream is counted as before. Any
         // other executor — a test's, a decorator's — has only the stream, which is then all of it.
-        var columns = executor is QueryExecutor ? ColumnRows.TryCreate(tally) : null;
+        var scan    = executor as IColumnScan;
+        var columns = scan is { OffersColumns: true } ? ColumnRows.TryCreate(tally) : null;
         var events  = columns is not null
-            ? ((QueryExecutor)executor).ExecuteAsync(request, columns, ct)
+            ? scan!.ExecuteAsync(request, columns, ct)
             : executor.ExecuteAsync(request, ct);
 
         await foreach (var ev in events.ConfigureAwait(false))
@@ -165,8 +166,15 @@ public sealed class AggregationExecutor(
             // The key is built before the lookup, and probed as a SPAN, so a group that already
             // exists — which is the overwhelmingly common case — costs one dictionary probe and
             // no allocation at all.
-            tally.Key.Build(ev);
-            tally.Group(tally.Apart is null ? null : ev.ServiceName)?.Add(ev, aggs, query.Admits);
+            tally.Key.Begin();
+            for (int i = 0; i < keys.Count; i++)
+            {
+                if (Stringify(FilterEvaluator.ReadProperty(ev, keys[i].Property)) is { } part) tally.Key.Part(part);
+                else tally.Key.Absent();
+            }
+            if (tally.Group(tally.Apart is null ? null : ev.ServiceName) is not { } group) continue;
+            if (tally.KeepsNewest) group.Seen(ev.Timestamp.UtcTicks, ev.Id.RawValue);
+            group.Add(ev, aggs, query.Admits);
         }
         }
         catch (OperationCanceledException) { /* reported as partial below, like every other stop */ }
@@ -177,7 +185,7 @@ public sealed class AggregationExecutor(
         bool hitGroupCap = tally.HitGroupCap;
 
         var rows = OrderAndLimit(
-            groups.Values.Select(a => new AggregationRow { Key = a.Key, Values = a.Snapshot(aggs), Service = a.Service }),
+            groups.Values.Select(a => (new AggregationRow { Key = a.Key, Values = a.Snapshot(aggs), Service = a.Service }, a.Newest)),
             query.Limit, query.TiesByKey);
 
         string? reason =
@@ -202,12 +210,30 @@ public sealed class AggregationExecutor(
     /// Biggest first, ties broken by the key so the answer is stable, then the caller's limit.
     /// ONE spelling of the row order, shared by the scan and the header scan — two orderings
     /// that were meant to agree would eventually stop agreeing.
+    ///
+    /// <para>Nothing here is the order the groups were MET in: rows taken off columns are not met
+    /// newest first, so that order would be another for the same events once they are stored. Keys
+    /// that read the same one after the other (<c>['a','bc']</c> and <c>['ab','c']</c>) are told
+    /// apart part by part; where the keys may not have a say, the group with the newest event is
+    /// first (<see cref="AggregationQuery.TiesByKey"/>).</para>
     /// </summary>
-    private static AggregationRow[] OrderAndLimit(IEnumerable<AggregationRow> rows, int limit, bool tiesByKey = true) =>
-        rows.OrderByDescending(r => r.Values.Length > 0 ? r.Values[0] ?? double.MinValue : 0d)
-            .ThenBy(r => tiesByKey ? string.Concat(r.Key) : "", StringComparer.Ordinal)
-            .Take(limit)
-            .ToArray();
+    private static AggregationRow[] OrderAndLimit(
+        IEnumerable<(AggregationRow Row, (long Ticks, ulong Id) Newest)> rows, int limit, bool tiesByKey = true)
+    {
+        var ordered = rows.OrderByDescending(static r => r.Row.Values.Length > 0 ? r.Row.Values[0] ?? double.MinValue : 0d);
+        ordered = tiesByKey
+            ? ordered.ThenBy(static r => string.Concat(r.Row.Key), StringComparer.Ordinal).ThenBy(static r => r.Row.Key, PartByPart)
+            : ordered.ThenByDescending(static r => r.Newest);
+        return ordered.Take(limit).Select(static r => r.Row).ToArray();
+    }
+
+    /// <summary>The first part that differs decides; a value that is not there is before any that is.</summary>
+    private static readonly Comparer<string?[]> PartByPart = Comparer<string?[]>.Create(static (a, b) =>
+    {
+        for (int i = 0; i < a.Length; i++)
+            if (string.CompareOrdinal(a[i], b[i]) is var order && order != 0) return order;
+        return 0;
+    });
 
     /// <summary>
     /// The query's filter compiled, or null where it does not compile: the header road then declines, and the scan,
@@ -394,7 +420,7 @@ public sealed class AggregationExecutor(
         {
             KeyColumns    = keys.Select(k => k.Alias).ToArray(),
             ValueColumns  = aggs.Select(a => a.Alias).ToArray(),
-            Rows          = OrderAndLimit(rows, query.Limit),
+            Rows          = OrderAndLimit(rows.Select(static r => (r, default((long, ulong)))), query.Limit),
             Scanned       = counts.Scanned,
             GroupsFound   = rows.Count,
             Partial       = reason is not null,
@@ -406,121 +432,6 @@ public sealed class AggregationExecutor(
             var values = new double?[columns];
             for (int i = 0; i < columns; i++) values[i] = count;   // every column is count(*)
             return new AggregationRow { Key = key, Values = values };
-        }
-    }
-
-    /// <summary>
-    /// The group's identity, built ONCE per event into reusable storage.
-    ///
-    /// <para>The composite used to be a <c>string.Join</c> over a LINQ <c>Select</c> over a
-    /// fresh <c>string?[]</c>, with a <c>char.ToString()</c> for every absent part — three to
-    /// four heap objects per event, for a lookup that almost always finds a group that already
-    /// exists. Here the parts land in a buffer owned by the aggregation, which is the composite
-    /// as it stands, and the dictionary is probed through its span alternate lookup; nothing is allocated until a group is genuinely NEW, and then exactly once.</para>
-    ///
-    /// <para>Every text stands behind its own length (<see cref="Put"/>), so <c>['a','b']</c> and
-    /// <c>['ab']</c> are different groups, and so are a value the event did not carry and the empty
-    /// string. There is no character between the parts for a value to hold: nothing keeps a control
-    /// character out of an event, and one that stood for a border or for an absent value would
-    /// put two groups into one.</para>
-    /// </summary>
-    private sealed class GroupKeyBuilder
-    {
-        private readonly IReadOnlyList<GroupKeySpec> _keys;
-        private readonly int[] _starts;     // where each part begins in the buffer; -1 for an absent one
-        private readonly int[] _lengths;
-        private char[] _buffer = new char[256];
-        private int    _length, _count;
-
-        public GroupKeyBuilder(IReadOnlyList<GroupKeySpec> keys)
-        {
-            _keys    = keys;
-            _starts  = new int[keys.Count];
-            _lengths = new int[keys.Count];
-        }
-
-        /// <summary>The composite key of the parts given since <see cref="Begin"/>, and of what <see cref="TellApart"/> put behind them.</summary>
-        public ReadOnlySpan<char> Composite => _buffer.AsSpan(0, _length);
-
-        /// <summary>The key of <paramref name="ev"/>: each of its parts as the event holds it.</summary>
-        public void Build(LogEvent ev)
-        {
-            Begin();
-            for (int i = 0; i < _keys.Count; i++)
-            {
-                string? part = Stringify(FilterEvaluator.ReadProperty(ev, _keys[i].Property));
-                if (part is not null) Part(part);
-                else Absent();
-            }
-        }
-
-        /// <summary>
-        /// The current key in a row of <paramref name="service"/>: the service behind the parts. The key itself
-        /// stays as it was, and what is given is good until the key is written on.
-        /// </summary>
-        public ReadOnlySpan<char> InRowOf(string? service)
-        {
-            int end = Put(_length, service, none: service is null);     // before the buffer is read: it may be another after
-            return _buffer.AsSpan(0, end);
-        }
-
-        /// <summary>
-        /// After the parts, for each of them what else tells it apart in a row of the service
-        /// (<see cref="AggregationQuery.Apart"/>). The parts a group is named by are not touched.
-        /// </summary>
-        /// <param name="parts">What <see cref="TakeParts"/> gave.</param>
-        public void TellApart(string?[] parts, string? service, Func<GroupKeySpec, string, string?, string?> apart)
-        {
-            for (int i = 0; i < parts.Length; i++)
-                _length = Put(_length, parts[i] is { } part ? apart(_keys[i], part, service) ?? "" : "");
-        }
-
-        /// <summary>
-        /// Starts a key whose parts are given one at a time, in <c>group by</c> order, by
-        /// <see cref="Part"/> and <see cref="Absent"/>: for a reader that has the values and no
-        /// event to read them from.
-        /// </summary>
-        public void Begin() => _length = _count = 0;
-
-        public void Part(ReadOnlySpan<char> text)
-        {
-            _length            = Put(_length, text);
-            _starts[_count]    = _length - text.Length;
-            _lengths[_count++] = text.Length;
-        }
-
-        /// <summary>A part the event did not carry.</summary>
-        public void Absent()
-        {
-            _length           = Put(_length, default, none: true);
-            _starts[_count++] = -1;
-        }
-
-        /// <summary>
-        /// Writes a text at <paramref name="at"/> behind its length, and gives where it ends. The length is one more
-        /// than it is, in two characters, and zero for no text at all, which is not the empty one.
-        /// </summary>
-        private int Put(int at, ReadOnlySpan<char> text, bool none = false)
-        {
-            int length = none ? 0 : text.Length + 1, end = at + 2 + text.Length;
-            if (end > _buffer.Length) Array.Resize(ref _buffer, Math.Max(end, _buffer.Length * 2));
-            _buffer[at]     = (char)(length >> 16);
-            _buffer[at + 1] = (char)length;
-            text.CopyTo(_buffer.AsSpan(at + 2));
-            return end;
-        }
-
-        /// <summary>
-        /// The parts of the current key, copied out for a group that is being created: the
-        /// buffer is reused for the next key, so the accumulator cannot hold it.
-        /// </summary>
-        public string?[] TakeParts()
-        {
-            if (_count == 0) return [];
-            var parts = new string?[_count];
-            for (int i = 0; i < parts.Length; i++)
-                parts[i] = _starts[i] < 0 ? null : new string(_buffer, _starts[i], _lengths[i]);
-            return parts;
         }
     }
 
@@ -563,6 +474,9 @@ public sealed class AggregationExecutor(
         public long Scanned;
         public bool HitScanCap, HitGroupCap;
 
+        /// <summary>Whether a group has to know its newest event: what puts rows alike in their first value in order.</summary>
+        public readonly bool KeepsNewest;
+
         public Tally(AggregationQuery query, int budget)
         {
             Keys         = query.Keys;
@@ -570,7 +484,8 @@ public sealed class AggregationExecutor(
             Admits       = query.Admits;
             Budget       = budget;
             Apart        = query.Apart;
-            Key          = new GroupKeyBuilder(Keys);
+            KeepsNewest  = !query.TiesByKey && Keys.Count > 0;
+            Key          = new GroupKeyBuilder(Keys.Count);
             _byComposite = Groups.GetAlternateLookup<ReadOnlySpan<char>>();
             _byRowKey    = _byRow.GetAlternateLookup<ReadOnlySpan<char>>();
 
@@ -613,7 +528,8 @@ public sealed class AggregationExecutor(
             string? kept = size <= MostRemembered - _remembered ? new string(row) : null;     // before the key is written on
 
             var parts = Key.TakeParts();
-            Key.TellApart(parts, service, apart);
+            for (int i = 0; i < parts.Length; i++)
+                Key.Tell(parts[i] is { } part ? apart(Keys[i], part, service) ?? "" : "");
             if (!_byComposite.TryGetValue(Key.Composite, out var acc)) acc = New(parts, service);
 
             if (kept is not null)
@@ -783,6 +699,8 @@ public sealed class AggregationExecutor(
             }
 
             for (int i = 0; i < _sources.Length; i++) _sources[i].Open(page);
+            var ticks = _tally.KeepsNewest ? page.Timestamps : default;
+            var ids   = _tally.KeepsNewest ? page.Ids : default;
 
             var aggregates = _tally.Aggregates;
             for (int w = 0; w < rows.Length; w++)
@@ -810,6 +728,7 @@ public sealed class AggregationExecutor(
                     _tally.Key.Begin();
                     for (int k = 0; k < _keySource.Length; k++) _sources[_keySource[k]].AppendKey(row, _tally.Key);
                     if (_tally.Group(_service?.TextOf(row)) is not { } group) continue;      // past the cap on groups: read, and in none
+                    if (_tally.KeepsNewest) group.Seen(ticks[row], (ulong)ids[row]);
 
                     for (int i = 0; i < _valueSource.Length; i++)
                     {
@@ -1093,6 +1012,14 @@ public sealed class AggregationExecutor(
     {
         public string?[] Key     { get; } = key;
         public string?   Service { get; } = service;
+
+        /// <summary>The time and the id of the newest of its events, where <see cref="Tally.KeepsNewest"/>.</summary>
+        public (long Ticks, ulong Id) Newest { get; private set; } = (long.MinValue, 0);
+
+        public void Seen(long ticks, ulong id)
+        {
+            if (ticks > Newest.Ticks || (ticks == Newest.Ticks && id > Newest.Id)) Newest = (ticks, id);
+        }
 
         private readonly long[]   _counts = new long[columns];
         private readonly double[] _sums   = new double[columns];

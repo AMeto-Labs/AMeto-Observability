@@ -263,7 +263,7 @@ public sealed class LogGroupScan
         bool whole = false;
         try
         {
-            var events = _executor is QueryExecutor own
+            var events = _executor is IColumnScan { OffersColumns: true } own
                 ? own.ExecuteAsync(request, _columns, ct)
                 : _executor.ExecuteAsync(request, ct);
 

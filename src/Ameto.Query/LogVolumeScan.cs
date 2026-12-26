@@ -106,7 +106,7 @@ public sealed class LogVolumeScan
         {
             // This server's own executor hands over the rows a page vouches for as columns. Any
             // other — a test's, a decorator's — has only the stream, which is then all of it.
-            var events = _executor is QueryExecutor own
+            var events = _executor is IColumnScan { OffersColumns: true } own
                 ? own.ExecuteAsync(request, _columns, ct)
                 : _executor.ExecuteAsync(request, ct);
 
