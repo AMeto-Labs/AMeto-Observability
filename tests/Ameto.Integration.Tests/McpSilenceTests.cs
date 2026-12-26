@@ -380,8 +380,10 @@ public sealed class McpSilenceTests(McpEndpointTests.Host host) : IClassFixture<
                 string mine = query;
                 foreach (int value in (int[])[0, 3, 5]) mine = mine.Replace($"{{T{value}}}", tokens[s][value]);
                 string raw = await Answer(s, mine);
+                // A token may hold the digits of a number that is hidden, by chance: the secret of a host is another one each time.
+                string besideTokens = TokenOrItsStart.Replace(raw, "h:");
                 foreach (object value in Hidden[s])
-                    if (value is not bool && raw.Contains(Text(value), StringComparison.OrdinalIgnoreCase)) Assert.Fail($"{Text(value)} is shown by\n{mine}\n{raw}");
+                    if (value is not bool && besideTokens.Contains(Text(value), StringComparison.OrdinalIgnoreCase)) Assert.Fail($"{Text(value)} is shown by\n{mine}\n{raw}");
                 answers[s] = Read(raw, s, store).Replace(Services[s], "service");
             }
             if (answers[0] != answers[1])
@@ -396,6 +398,9 @@ public sealed class McpSilenceTests(McpEndpointTests.Host host) : IClassFixture<
         // Most of what is made up is a query, and many show a hidden value as its token: else the test has asked nothing.
         Assert.True(answered > queries / 4 && told > queries / 10, $"{answered} answered and {told} with a token, of {queries}");
     }
+
+    /// <summary>A token, or as much of one as a column's heading has room for: that is the query's own text, cut to a width.</summary>
+    private static readonly Regex TokenOrItsStart = new("h:[0-9a-f]{12}|h:[0-9a-f]{0,11}…");
 
     /// <summary>
     /// An answer with each token written as the number of the value it stands for, a token of a whole object as the object
