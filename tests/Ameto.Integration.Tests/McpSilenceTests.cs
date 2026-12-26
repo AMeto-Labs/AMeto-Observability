@@ -305,6 +305,25 @@ public sealed class McpSilenceTests(McpEndpointTests.Host host) : IClassFixture<
             };
         }
 
+        /// <summary>A query of numbers from plain properties, which storage answers off its columns.</summary>
+        public string PlainQuery()
+        {
+            string[] shown = ["N", "Shown", "Url", "Customer.Name", "@l", "@mt", "@service", "SpanPin"];
+            string[] other = ["CardNumber", "Customer.Iin", "Pan", "Buyer.Name", "Buyer.Age", "Rest", "['CardNumber']", "LogPin", "LogTwin", "Body", "Cards"];
+            string Any() => Once(2) ? Of(shown) : Of(other);
+
+            string[] keys  = [.. Enumerable.Range(0, random.Next(0, 3)).Select(_ => Any()).Distinct()];
+            string[] picks = [.. Enumerable.Range(0, random.Next(1, 4)).Select(_ => random.Next(3) switch
+            {
+                0 => "count(*)",
+                1 => $"count({Any()})",
+                _ => $"{Of("sum", "avg")}({(Once(6) ? Of(other) : Of("N", "N", "Shown", "Customer.Name"))})",
+            })];
+            string where = random.Next(3) switch { 0 => "", 1 => $" where {Compared(Any())}", _ => $" where {Compared(Any())} and {Compared(Any())}" };
+            string by    = keys.Length > 0 ? " group by " + string.Join(", ", keys) : "";
+            return $"select {string.Join("", keys.Select(static k => k + ", "))}{string.Join(", ", picks)} from events{where}{by}{(Once(3) ? " limit " + random.Next(1, 6) : "")}";
+        }
+
         public string Query()
         {
             _source = Source();
@@ -397,6 +416,65 @@ public sealed class McpSilenceTests(McpEndpointTests.Host host) : IClassFixture<
         }
         // Most of what is made up is a query, and many show a hidden value as its token: else the test has asked nothing.
         Assert.True(answered > queries / 4 && told > queries / 10, $"{answered} answered and {told} with a token, of {queries}");
+    }
+
+    /// <summary>An executor that has the stream of events and nothing else.</summary>
+    private sealed class EventsOnly(IQueryExecutor inner) : IQueryExecutor
+    {
+        public IAsyncEnumerable<LogEvent> ExecuteAsync(QueryRequest request, CancellationToken ct = default) => inner.ExecuteAsync(request, ct);
+    }
+
+    /// <summary>
+    /// The numbers of a table may be read off the columns of storage or off events. The answer is the same text both ways, the
+    /// order of its rows and its notes too, and so of the two services it is as silent on the one road as on the other.
+    /// </summary>
+    [Theory]
+    [InlineData(McpMaskingMode.Standard)]
+    [InlineData(McpMaskingMode.Strict)]
+    public async Task NumbersOffColumnsAndOffEvents_AreOneAnswer(McpMaskingMode mode)
+    {
+        var engine = host.Services.GetRequiredService<StorageEngine>();
+        var store  = host.Services.GetRequiredService<McpStore>();
+        await WrittenAsync(engine);
+        await engine.FlushHotTierAsync();
+        var executor = host.Services.GetRequiredService<IQueryExecutor>();
+        QueryTool[] roads = [new(executor, engine, store, null, null), new(new EventsOnly(executor), engine, store, null, null)];
+        // Each service alone, and the two together, where a key is told apart by the service it is of.
+        string[][] profiles = [[Services[0]], [Services[1]], Services];
+        var ask = profiles.Select((services, i) => new McpProfile { Id = "roads-" + i, Name = "roads", KeyHash = "", Services = services, MaskingMode = mode, MaxEvents = 40 }).ToArray();
+
+        async Task<string> Answer(QueryTool road, int p, string query)
+        {
+            var result = await road.RunAsync(new ToolCall
+            {
+                Profile = ask[p], Snapshot = store.Current, Now = Start.AddMinutes(40), TimedOut = static () => false,
+                Args = new Dictionary<string, JsonElement> { ["query"] = JsonSerializer.SerializeToElement(query) },
+            }, CancellationToken.None);
+            return $"{result.Status} {result.Events} {result.Stats?.Total}\n{result.Text}";
+        }
+
+        var write = new Writer(new Random(41 + (int)mode), spans: false, []);
+        int answered = 0, told = 0, offColumns = 0;
+        for (int q = 0; q < 500; q++)
+        {
+            string query = write.PlainQuery();
+            var alone = new string[2];
+            for (int p = 0; p < ask.Length; p++)
+            {
+                long before     = SegmentReader.RowsTakenOffColumns;
+                string columns  = await Answer(roads[0], p, query);
+                if (SegmentReader.RowsTakenOffColumns > before) offColumns++;
+                string events   = await Answer(roads[1], p, query);
+                Assert.True(columns == events, $"{mode}, {string.Join(" and ", profiles[p])}: {query}\n{columns}\n{events}");
+                foreach (object value in p < 2 ? Hidden[p] : [.. Hidden[0], .. Hidden[1]])
+                    if (value is not bool) Assert.DoesNotContain(Text(value), TokenOrItsStart.Replace(columns, "h:"), StringComparison.OrdinalIgnoreCase);
+                if (p < 2) alone[p] = Read(columns, p, store).Replace(Services[p], "service");
+                if (!columns.StartsWith(ToolResult.RefusedStatus, StringComparison.Ordinal)) answered++;
+                if (columns.Contains("h:")) told++;
+            }
+            Assert.True(alone[0] == alone[1], $"{mode}: {query}\n{alone[0]}\n{alone[1]}");
+        }
+        Assert.True(answered > 400 && told > 150 && offColumns > 300, $"{answered} answered, {told} with a token, {offColumns} off columns");
     }
 
     /// <summary>A token, or as much of one as a column's heading has room for: that is the query's own text, cut to a width.</summary>

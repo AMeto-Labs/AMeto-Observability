@@ -133,6 +133,15 @@ public sealed class AggregationColumnsTests(AggregationColumnsTests.Store store)
         return data;
     }
 
+    /// <summary>Those that are an <see cref="AggregationQuery"/> as a statement too: of one, a least or a greatest value may be a text.</summary>
+    public static TheoryData<string> QueriesOfNumbers()
+    {
+        var data = new TheoryData<string>();
+        foreach (string query in Queries)
+            if (!query.Contains("min(", StringComparison.Ordinal) && !query.Contains("max(", StringComparison.Ordinal)) data.Add(query);
+        return data;
+    }
+
     internal static void AssertSame(AggregationResult expected, AggregationResult actual)
     {
         Assert.Equal(expected.KeyColumns, actual.KeyColumns);
@@ -338,6 +347,144 @@ public sealed class AggregationColumnsTests(AggregationColumnsTests.Store store)
         var result = await _events.ExecuteAsync(AggregationParser.Parse("select count(*) group by @service"), null, null);
         Assert.Equal(All, result.Scanned);
         Assert.Equal(0, SegmentReader.RowsTakenOffColumns - offColumns);
+    }
+
+    // ── As a statement ───────────────────────────────────────────────────────
+
+    /// <summary>
+    /// A query as the Query page and <c>logs_query</c> run it (<see cref="StatementExecutor"/>) puts
+    /// its filter to a scan of its own, which passes the columns through: the table is the one
+    /// events give, and what is read off columns directly is read off them there.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(QueriesOfNumbers))]
+    public async Task AStatementIsAnsweredOffTheSameColumns(string text)
+    {
+        var statement = AggregationParser.ParseStatement(text);
+        Assert.NotNull(statement.Aggregation);
+
+        long direct = SegmentReader.RowsTakenOffColumns;
+        await _columns.ExecuteAsync(AggregationParser.Parse(text), null, null);
+        direct = SegmentReader.RowsTakenOffColumns - direct;
+
+        long offColumns = SegmentReader.RowsTakenOffColumns;
+        var fromColumns = await new StatementExecutor(_rows.Query).ExecuteAsync(statement, null, null);
+        Assert.Equal(direct, SegmentReader.RowsTakenOffColumns - offColumns);
+
+        offColumns = SegmentReader.RowsTakenOffColumns;
+        AssertSame(await new StatementExecutor(new EventsOnly(_rows.Query)).ExecuteAsync(statement, null, null), fromColumns);
+        Assert.Equal(0, SegmentReader.RowsTakenOffColumns - offColumns);
+    }
+
+    /// <summary>
+    /// A subquery is answered first and stands in the filter as what it found. One value the columns
+    /// are asked by; of several the event says whether it is one of them; none is no scan at all.
+    /// </summary>
+    [Theory]
+    [InlineData("select count(*), sum(Row) from events where RequestId in (select RequestId where Row = 100) group by Path", 1, true)]
+    [InlineData("select count(*), sum(Row) from events where Path in (select Path where Row < 40) group by @l, Path",        -1, false)]
+    [InlineData("select count(*) from events where Path in (select Path where Missing = 1) group by @l",                      0, false)]
+    [InlineData("select count(*) from events where Path in (select Path where Missing = 1)",                                  0, false)]
+    public async Task ASubqueryIsAnsweredBeforeTheColumnsAreAsked(string text, int matches, bool offColumns)
+    {
+        var statement = AggregationParser.ParseStatement(text);
+        var expected  = await new StatementExecutor(new EventsOnly(_rows.Query)).ExecuteAsync(statement, null, null);
+        long before   = SegmentReader.RowsTakenOffColumns;
+        var actual    = await new StatementExecutor(_rows.Query).ExecuteAsync(statement, null, null);
+        AssertSame(expected, actual);
+        Assert.Equal(offColumns, SegmentReader.RowsTakenOffColumns > before);
+        if (matches >= 0) Assert.Equal(matches, actual.Scanned);
+        else              Assert.InRange(actual.Scanned, 1_000, All);
+    }
+
+    /// <summary>
+    /// The filter is the scan's own, whatever the query put to it says; and one whose subquery was cut
+    /// short under a <c>not</c> finds nothing, though the columns could be asked by what is left of it.
+    /// </summary>
+    [Fact]
+    public async Task TheFilterOfAScanIsItsOwn()
+    {
+        var count = AggregationParser.Parse("select count(*)");
+        long offColumns = SegmentReader.RowsTakenOffColumns;
+        var scan     = await FilterScan.PrepareAsync(_rows.Query, "Row < 100", null, null);
+        var narrowed = await new AggregationExecutor(scan).ExecuteAsync(count, null, null);
+        long taken   = SegmentReader.RowsTakenOffColumns - offColumns;
+        AssertSame(await _events.ExecuteAsync(AggregationParser.Parse("select count(*) where Row < 100"), null, null), narrowed);
+        Assert.InRange(narrowed.Scanned, 50, 100);     // some rows have no properties at all
+        Assert.InRange(taken, 50, 100);
+
+        var cut = await FilterScan.PrepareAsync(_rows.Query, "Path not in (select Path where Row < 40)", null, null, maxValues: 1);
+        Assert.True(cut.MatchesNothing);
+        Assert.NotNull(cut.PartialReason);
+        offColumns = SegmentReader.RowsTakenOffColumns;
+        var none = await new AggregationExecutor(cut).ExecuteAsync(count, null, null);
+        Assert.Equal(0d, none.Rows[0].Values[0]);
+        Assert.Equal(0, none.Scanned);
+        Assert.Equal(0, SegmentReader.RowsTakenOffColumns - offColumns);
+    }
+
+    /// <summary>Columns are of the events: a table of spans, or of both, is read as a stream, each row of it once.</summary>
+    [Theory]
+    [InlineData("spans", 3)]
+    [InlineData("events, spans", All + 3)]
+    public async Task ATableWithSpansIsReadAsAStream(string source, int rows)
+    {
+        var read = source == "spans" ? QuerySource.Spans : QuerySource.Events | QuerySource.Spans;
+        long offColumns = SegmentReader.RowsTakenOffColumns;
+        var scan  = await FilterScan.PrepareAsync(_rows.Query, null, null, null, source: read, spans: new ThreeSpans());
+        var table = await new AggregationExecutor(scan).ExecuteAsync(AggregationParser.Parse("select count(*)"), null, null);
+        Assert.Equal(rows, table.Scanned);
+        Assert.Equal(rows, table.Rows[0].Values[0]);
+        Assert.Equal(0, SegmentReader.RowsTakenOffColumns - offColumns);
+    }
+
+    private sealed class ThreeSpans : ISpanSource
+    {
+        public async IAsyncEnumerable<SpanEvent> ScanAsync(
+            CompiledFilter filter, DateTimeOffset? fromUtc, DateTimeOffset? toUtc, int limit, SpanScanReport report,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+        {
+            await Task.CompletedTask;
+            for (int i = 3; i > 0; i--)
+                yield return new SpanEvent
+                {
+                    Id = new EventId(0u, (uint)i), Timestamp = new DateTimeOffset(PageFilterTests.BaseTicks + i, TimeSpan.Zero),
+                    Level = LogLevel.Information, MessageTemplate = "span",
+                };
+        }
+    }
+
+    private static void AssertSame(QueryTable expected, QueryTable actual)
+    {
+        Assert.Equal(expected.Columns, actual.Columns);
+        Assert.Equal(expected.Scanned, actual.Scanned);
+        Assert.Equal(expected.GroupsFound, actual.GroupsFound);
+        Assert.Equal(expected.More, actual.More);
+        Assert.Equal(expected.PartialReason, actual.PartialReason);
+        Assert.Equal(expected.Rows.Count, actual.Rows.Count);
+        for (int r = 0; r < expected.Rows.Count; r++) Assert.Equal(expected.Rows[r], actual.Rows[r]);
+    }
+
+    // ── The order of rows alike ──────────────────────────────────────────────
+
+    /// <summary>
+    /// Where the keys may not order rows that are alike (<see cref="AggregationQuery.TiesByKey"/>),
+    /// the newest event of each group does, which is the same whichever way the group was met.
+    /// </summary>
+    [Theory]
+    [MemberData(nameof(AllQueries))]
+    public async Task RowsAlikeComeInOneOrderWhicheverWayTheyAreRead(string text)
+    {
+        var plain = AggregationParser.Parse(text);
+        foreach (bool told in new[] { false, true })
+        {
+            var query = new AggregationQuery
+            {
+                Aggregates = plain.Aggregates, Keys = plain.Keys, FilterText = plain.FilterText, Limit = plain.Limit,
+                TiesByKey  = false, Apart = told ? static (_, _, service) => service : null,
+            };
+            AssertSame(await _events.ExecuteAsync(query, null, null), await _columns.ExecuteAsync(query, null, null));
+        }
     }
 
     // ── The budget ───────────────────────────────────────────────────────────

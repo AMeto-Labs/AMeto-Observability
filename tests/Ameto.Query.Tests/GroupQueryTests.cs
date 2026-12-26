@@ -151,9 +151,9 @@ public sealed class GroupQueryTests
 
     /// <summary>For a caller that does not show the keys as they are stored: their order would tell of them.</summary>
     [Fact]
-    public async Task Rows_alike_come_in_the_order_met_when_the_keys_may_not_order_them()
+    public async Task Rows_alike_come_newest_first_when_the_keys_may_not_order_them()
     {
-        LogEvent[] events = [.. "dbca".Select((g, i) => Event((uint)i, ("G", g.ToString()), ("N", 1L)))];
+        LogEvent[] events = [.. "dbca".Select((g, i) => Event((uint)(9 - i), ("G", g.ToString()), ("N", 1L)))];   // as a scan gives them
         async Task<string> Order(string text, bool byKey)
         {
             var q = Q(text);
@@ -173,6 +173,33 @@ public sealed class GroupQueryTests
         }, null, null)).Rows.Select(static r => r.Key[0]));
         Assert.Equal("abcd", await Counted(byKey: true));
         Assert.Equal("dbca", await Counted(byKey: false));
+    }
+
+    /// <summary>
+    /// The order of rows alike is one of the events, not of the way they were read: by the newest of each group, its time
+    /// first and then its id, and where the keys may order them, by what they are and not only by how they read together.
+    /// </summary>
+    [Fact]
+    public async Task Rows_alike_of_a_plain_aggregation_come_in_one_order_however_they_are_met()
+    {
+        LogEvent At(uint id, int second, string g, string h) => new()
+        {
+            Id = new EventId(0u, id), Timestamp = new DateTimeOffset(2026, 8, 24, 12, 0, second, TimeSpan.Zero), Level = LogLevel.Information, MessageTemplate = "evt",
+            Properties = new Dictionary<string, object?> { ["G"] = g, ["H"] = h },
+        };
+        LogEvent[] events = [At(9, 1, "a", "bc"), At(1, 5, "ab", "c"), At(3, 4, "abc", ""), At(4, 4, "", "abc"), At(8, 1, "ab", "c"), At(2, 1, "a", "bc"), At(5, 4, "abc", ""), At(6, 2, "", "abc")];
+        var plain = AggregationParser.Parse("select count(*) group by G, H");
+        for (int seed = 0; seed < 20; seed++)
+        {
+            var met = events.ToArray();
+            new Random(seed).Shuffle(met);
+            async Task<string[]> Order(bool byKey) => [.. (await new AggregationExecutor(new StubExecutor(met), 1000).ExecuteAsync(new AggregationQuery
+            {
+                Aggregates = plain.Aggregates, Keys = plain.Keys, TiesByKey = byKey,
+            }, null, null)).Rows.Select(static r => string.Join("|", r.Key))];
+            Assert.Equal(["ab|c", "abc|", "|abc", "a|bc"], await Order(byKey: false));
+            Assert.Equal(["|abc", "a|bc", "ab|c", "abc|"], await Order(byKey: true));
+        }
     }
 
     [Fact]
@@ -368,7 +395,7 @@ public sealed class GroupQueryTests
     {
         string?[] parts = [null, "", "\0", "\0\0", "\u0001", "\u0002", "\0\u0002", "\u0001\u0001", "\u0001\u0002", "\u0002\u0001", "a", "a\u0001", "\u0001a", "a\u0001a", "a\u0002", "\u0002a", "\0\u0002a"];
         string    many  = new('a', 65_534);      // with its length in two characters, 65 536: a length is more than one of them
-        (string? G, string? H)[] pairs = [.. from g in parts from h in parts select (g, h), ("", many + "\0\u0001"), ("\0\u0001" + many, "")];
+        (string? G, string? H)[] pairs = [.. from g in parts from h in parts select (g, h), ("", many + "\0\u0001"), ("\0\u0001" + many, ""), ("a\0\u0001b", "c"), ("a", "b\0\u0001c")];
         var events = Enumerable.Range(0, 2 * pairs.Length).Select(i =>
         {
             var (g, h) = pairs[i % pairs.Length];
@@ -385,6 +412,16 @@ public sealed class GroupQueryTests
         Assert.Equal(pairs.Length, result.GroupsFound);
         Assert.Equal(pairs.ToHashSet(), result.Rows.Select(static r => (r.Key[0], r.Key[1])).ToHashSet());
         Assert.All(result.Rows, static r => Assert.Equal(2, r.Values[0]));
+
+        // A table that takes more than numbers has the same groups.
+        var q       = Q("select G, H, count(* where not has(Missing)) from events group by G, H limit 1000");
+        var grouped = await new GroupExecutor(new StubExecutor(events), 10_000, 1 << 26).ExecuteAsync(new GroupQuery
+        {
+            Keys = q.Keys, Values = q.Values, Columns = q.Columns, Limit = q.Limit, Apart = toldApart ? static (_, text, _) => text : null,
+        }, null, null);
+        Assert.Equal(pairs.Length, grouped.GroupsFound);
+        Assert.Equal(pairs.ToHashSet(), grouped.Rows.Select(static r => ((string?)r[0], (string?)r[1])).ToHashSet());
+        Assert.All(grouped.Rows, static r => Assert.Equal(2L, r[2]));
     }
 
     /// <summary>Of keys past what is remembered each row is asked again, and the table is the same.</summary>

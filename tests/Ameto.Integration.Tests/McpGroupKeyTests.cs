@@ -87,6 +87,7 @@ public sealed class McpGroupKeyTests(McpEndpointTests.Host host) : IClassFixture
         {
             var written = Event(i % 3 == 0 ? ruled : i % 3 == 1 ? kept : free, i % 4 == 0 ? Name : i % 4 == 1 ? Card : "plain" + i % 5, at.AddSeconds(i));
             written.Properties["size"] = i % 2 == 0 ? i % 7 : i % 7 + 0.5;
+            written.Properties["paid"] = i % 10 == 3 ? 4111111111111111 : i;     // a number a search would hide
             return written;
         }).ToArray();
         await McpTesting.IngestAsync(admin, events);
@@ -95,9 +96,13 @@ public sealed class McpGroupKeyTests(McpEndpointTests.Host host) : IClassFixture
         [
             "select buyer.tag, count(*) group by buyer.tag", "select doc, count(*), count(n) group by doc", "select size, sum(n) group by size",
             "select @service, buyer.tag, size, count(*) group by @service, buyer.tag, size", "select @l, xml, buyer.tag, count(size) group by @l, xml, buyer.tag",
+            "select buyer.tag, count(paid), sum(paid), avg(paid) group by buyer.tag",
         ];
+        // The same as a whole query of the Query page's language, which has a road of its own to the columns.
+        queries = [.. queries, .. queries.Select(static query => query.Replace(" group by", " from events group by"))];
         await using var client = await ReaderAsync(admin, [ruled, kept, free]);
-        async Task<string[]> Tables() => [.. (await Task.WhenAll(queries.Select(query => Table(client, query + " limit 200")))).Select(static table => string.Join("\n", Rows(table).Order(StringComparer.Ordinal)))];
+        // As they come: rows alike are in one order, in storage as before it.
+        async Task<string[]> Tables() => [.. (await Task.WhenAll(queries.Select(query => Table(client, query + " limit 200")))).Select(static table => string.Join("\n", Rows(table)))];
 
         string[] ofEvents = await Tables();
         await host.Services.GetRequiredService<Ameto.Storage.StorageEngine>().FlushHotTierAsync();
@@ -110,6 +115,12 @@ public sealed class McpGroupKeyTests(McpEndpointTests.Host host) : IClassFixture
         Assert.InRange(Ameto.Storage.SegmentReader.RowsMaterialised - made, 0, events.Length - 1);
         Assert.Matches(McpTesting.Token, ofColumns[0]);
         Assert.Contains(Name, ofColumns[0]);
+        foreach (string paid in new[] { ofColumns[5], ofColumns[11] })
+        {
+            Assert.DoesNotContain("41111", paid);
+            Assert.DoesNotContain("e+", paid, StringComparison.OrdinalIgnoreCase);     // nor in what it adds to the others
+        }
+        Assert.Contains("left out of sum, min, max", await Table(client, queries[11]));
     }
 
     [Theory]

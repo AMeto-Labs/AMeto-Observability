@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Runtime.CompilerServices;
 using Ameto.Core;
 using Ameto.Query.Filtering;
+using Ameto.Storage;
 
 namespace Ameto.Query;
 
@@ -21,7 +22,7 @@ namespace Ameto.Query;
 /// subquery in it without knowing. The filter is this object's own: <see cref="QueryRequest.Filter"/>
 /// and <see cref="QueryRequest.Prepared"/> of a request put to it are not read.</para>
 /// </summary>
-public sealed class FilterScan : IQueryExecutor
+public sealed class FilterScan : IColumnScan
 {
     /// <summary>
     /// Values one subquery may give. The newest ones are kept, and an answer made with some of them
@@ -114,6 +115,18 @@ public sealed class FilterScan : IQueryExecutor
         };
     }
 
+    /// <summary>
+    /// Of the events alone, and where the executor under this one offers them. A table of spans, or
+    /// of both, is read as a stream: spans have pages of their own.
+    /// </summary>
+    bool IColumnScan.OffersColumns =>
+        !MatchesNothing && _source == QuerySource.Events && _executor is IColumnScan { OffersColumns: true };
+
+    IAsyncEnumerable<LogEvent> IColumnScan.ExecuteAsync(QueryRequest request, PageRowSink? sink, CancellationToken ct) =>
+        sink is not null && ((IColumnScan)this).OffersColumns
+            ? ((IColumnScan)_executor).ExecuteAsync(OfEvents(request), sink, ct)
+            : ExecuteAsync(request, ct);
+
     private IAsyncEnumerable<SpanEvent> Spans(QueryRequest request, CancellationToken ct)
     {
         if (_spans is null) throw new InvalidOperationException("The query reads spans, and nothing here has them.");
@@ -149,18 +162,21 @@ public sealed class FilterScan : IQueryExecutor
     }
 
     private IAsyncEnumerable<LogEvent> Events(QueryRequest request, CancellationToken ct) =>
-        _executor.ExecuteAsync(new QueryRequest
-        {
-            Filter              = Filter.Expression,
-            Prepared            = Filter,
-            FromUtc             = request.FromUtc,
-            ToUtc               = request.ToUtc,
-            Count               = request.Count,
-            Direction           = request.Direction,
-            AfterEventId        = request.AfterEventId,
-            AfterTimestampTicks = request.AfterTimestampTicks,
-            Levels              = request.Levels,
-        }, ct);
+        _executor.ExecuteAsync(OfEvents(request), ct);
+
+    /// <summary>The request with this object's filter in place of its own.</summary>
+    private QueryRequest OfEvents(QueryRequest request) => new()
+    {
+        Filter              = Filter.Expression,
+        Prepared            = Filter,
+        FromUtc             = request.FromUtc,
+        ToUtc               = request.ToUtc,
+        Count               = request.Count,
+        Direction           = request.Direction,
+        AfterEventId        = request.AfterEventId,
+        AfterTimestampTicks = request.AfterTimestampTicks,
+        Levels              = request.Levels,
+    };
 
     private static async IAsyncEnumerable<LogEvent> Nothing()
     {

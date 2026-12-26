@@ -31,7 +31,7 @@ namespace Ameto.Query;
 /// the pagination cursor, whatever tier an event happens to live in.
 /// Results are emitted in the requested <see cref="QueryDirection"/> order.
 /// </summary>
-public sealed class QueryExecutor : IQueryExecutor
+public sealed class QueryExecutor : IColumnScan
 {
     private readonly ISegmentProvider       _segments;
     private readonly ILogger<QueryExecutor> _logger;
@@ -67,6 +67,11 @@ public sealed class QueryExecutor : IQueryExecutor
 
     public IAsyncEnumerable<LogEvent> ExecuteAsync(QueryRequest request, CancellationToken ct = default)
         => ExecuteAsync(request, sink: null, ct);
+
+    bool IColumnScan.OffersColumns => true;
+
+    IAsyncEnumerable<LogEvent> IColumnScan.ExecuteAsync(QueryRequest request, PageRowSink? sink, CancellationToken ct)
+        => ExecuteAsync(request, sink, ct);
 
     /// <summary>
     /// The same query for a reader that wants something OF the matching events — how many, a sum,
