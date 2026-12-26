@@ -172,7 +172,9 @@ internal sealed class ColumnSource
         else
         {
             Array.Clear(_slotState, 0, _slots);
-            Array.Clear(_slotText, 0, Math.Max(_slots, before));     // the texts of the page before are let go, all of them
+            // The texts of the page before are let go, all of them; a rank holds its text.
+            Array.Clear(_slotText, 0, Math.Max(_slots, before));
+            Array.Clear(_slotRank, 0, Math.Min(_slotRank.Length, Math.Max(_slots, before)));
         }
     }
 

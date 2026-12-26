@@ -304,6 +304,37 @@ public sealed class GroupColumnsTests(AggregationColumnsTests.Store store) : ICl
         Assert.Equal(all.Rows.Select(static r => (long)r[0]!).Where(among.Contains).Take(query.Limit), cut.Rows.Select(static r => (long)r[0]!));
     }
 
+    /// <summary>
+    /// Past the budget no page is opened: the read ends with the rows of those open then, one for each file being read, and does not
+    /// go through the rest of a file for a row that waits in another.
+    /// </summary>
+    [Theory]
+    [InlineData("select Row from events order by Row limit 40", 1)]
+    [InlineData("select Row from events where Elapsed > 100 and request order by Row limit 40", 2)]    // half the rows match, and as events
+    public async Task ASortedTableCutShortOpensNoMorePages(string text, int pagesOfAFile)
+    {
+        var rows = new PageFilterTests.Store();
+        await rows.InitializeAsync();
+        try
+        {
+            for (int i = Cold; i < 5 * Cold; i++) rows.WriteRow(i);
+            await rows.Engine.FlushHotTierAsync();
+            int files = rows.Engine.ListSegments().Count;
+            var query = AggregationParser.ParseStatement(text).Rows!;
+
+            long opened = SegmentReader.PagesOpened;
+            Assert.False((await new SelectExecutor(rows.Query).ExecuteAsync(query, null, null)).Partial);
+            long all = SegmentReader.PagesOpened - opened;
+
+            opened = SegmentReader.PagesOpened;
+            var cut = await new SelectExecutor(rows.Query, scanBudget: 1500).ExecuteAsync(query, null, null);
+            opened = SegmentReader.PagesOpened - opened;
+            Assert.Equal((1500L, 40), (cut.Scanned, cut.Rows.Count));
+            Assert.True(opened <= pagesOfAFile * files && all > 10 * files, $"{opened} pages opened of {all}, in {files} files");
+        }
+        finally { await rows.DisposeAsync(); }
+    }
+
     /// <summary>The executor with an ear at what its pages offer: the numbers of the rows, page after page.</summary>
     private sealed class Watched(IQueryExecutor inner) : IColumnScan
     {
@@ -320,8 +351,9 @@ public sealed class GroupColumnsTests(AggregationColumnsTests.Store store) : ICl
         {
             private readonly ColumnSource _row = ColumnSource.TryCreate("Row")!;
 
-            public override bool Full    => sink.Full;
-            public override bool Pause() => sink.Pause();
+            public override bool Full          => sink.Full;
+            public override bool WantsRowsLeft => sink.WantsRowsLeft;
+            public override bool Pause()       => sink.Pause();
 
             public override void Take(PageColumns page, Span<ulong> rows)
             {

@@ -99,7 +99,7 @@ public sealed class PercentilesTests
         }
     }
 
-    /// <summary>Nor does a sum, to its last digit.</summary>
+    /// <summary>Nor does a sum, where adding plainly would.</summary>
     [Fact]
     public void A_sum_does_not_depend_on_it_either()
     {

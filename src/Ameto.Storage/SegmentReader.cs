@@ -874,7 +874,7 @@ public sealed partial class SegmentReader : ISegmentReader
             ulong[]? left = rowFilter is null
                 ? null
                 : NarrowPage(blockOffset, session, rowFilter, sink, rows, fromTicks, toTicks);
-            if (sink is { Full: true }) yield break;
+            if (sink is { Full: true, WantsRowsLeft: false }) yield break;
             for (int k = 0; k < rows; k++)
             {
                 int row = reversed ? rows - 1 - k : k;

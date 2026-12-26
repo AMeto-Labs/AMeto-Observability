@@ -608,8 +608,9 @@ public sealed class QueryExecutor : IColumnScan
         public PageRowFilter Filter => filter;
 
         public override void Take(PageColumns page, Span<ulong> rows) => sink?.Take(page, rows);
-        public override bool Full    => sink is { Full: true };
-        public override bool Pause() => pace.DueNow();
+        public override bool Full          => sink is { Full: true };
+        public override bool WantsRowsLeft => sink is { WantsRowsLeft: true };
+        public override bool Pause()       => pace.DueNow();
     }
 
     private async IAsyncEnumerable<LogEvent> MergeSourcesAsync(

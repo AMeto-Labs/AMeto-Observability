@@ -248,8 +248,14 @@ public abstract class PageRowSink
     /// <exception cref="InvalidDataException">The page does not read.</exception>
     public abstract void Take(PageColumns page, Span<ulong> rows);
 
-    /// <summary>True once the sink wants no more: the read stops at the page it is on.</summary>
+    /// <summary>True once the sink wants no more: the read stops at the page it is on, and opens no other.</summary>
     public virtual bool Full => false;
+
+    /// <summary>
+    /// Whether a full sink wants the rows it LEFT all the same: those of the pages open now are built
+    /// before the read ends. For a sink that answered for other rows on the strength of them.
+    /// </summary>
+    public virtual bool WantsRowsLeft => false;
 
     /// <summary>
     /// Asked after each page: true when the read should let other work have its thread before the

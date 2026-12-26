@@ -121,6 +121,8 @@ public sealed class SelectExecutor(
         }
         catch (OperationCanceledException) { cancelled = true; }
 
+        // Out of time a read ends where it is, and rows a page left may not have come: those are not counted,
+        // though others were passed over for them. Such an answer is partial, and says so.
         long scanned    = read.Rows - read.Awaited;
         bool more       = read.HitCap;
         bool hitScanCap = read.HitCap && sorted;
@@ -164,7 +166,7 @@ public sealed class SelectExecutor(
     private sealed class Reading(long budget)
     {
         // Rows a page left, which are counted and on their way as events. What a page took was judged against
-        // them: once the budget is spent the read ends when the last of them has come, and not before.
+        // them: once the budget is spent the read does not end before the last of them has come.
         private readonly HashSet<ulong> _awaited = [];
 
         public long Rows { get; private set; }
@@ -210,7 +212,7 @@ public sealed class SelectExecutor(
     /// twice, against those before them and then against all of it.</para>
     ///
     /// <para>Every row a page answers for is counted here, taken or left (<see cref="Reading"/>). When the
-    /// budget is spent the rest are taken uncounted, and the read goes on for the rows left alone.</para>
+    /// budget is spent the rest are taken uncounted, and the read ends with the rows left of the pages open then.</para>
     /// </summary>
     private sealed class KeysOffColumns(SelectQuery query, RowSet rows, Reading read, ColumnSources sources, ColumnSource[] keys) : PageRowSink
     {
@@ -235,7 +237,9 @@ public sealed class SelectExecutor(
             return new KeysOffColumns(query, rows, read, sources, keys);
         }
 
-        public override bool Full => read.IsOver;
+        /// <summary>No page is opened past the budget; the rows left of those open now are still to come.</summary>
+        public override bool Full          => read.HitCap;
+        public override bool WantsRowsLeft => true;
 
         public override void Take(PageColumns page, Span<ulong> matching)
         {
