@@ -168,7 +168,7 @@ public sealed partial class StorageEngine
                 limit = current();
                 if (!limit.Enabled) return StorageLimitRun.Off(now);
                 _afterStorageLimitGate?.Invoke();
-                return WithUnfreed(RemoveOldestForLimit(limit, now));
+                return RemoveOldestForLimit(limit, now) is { } run ? WithUnfreed(run) : null;
             }
             finally { Volatile.Write(ref _mergeGate, 0); }
         }
@@ -280,28 +280,9 @@ public sealed partial class StorageEngine
 
         // The copies kept of older-format files go next, as a pass removes them, and are not in the
         // count either: no event goes with them.
-        if (need > 0 && copies.Count > 0)
-        {
-            copies.Sort(OldestCopyFirst);
-            for (int next = 0; need > 0 && next < copies.Count;)
-            {
-                long fromCopies = 0, forFree = 0;
-                for (; next < copies.Count && fromCopies < need; next++)
-                {
-                    if (fromCopies < overFree) forFree += copies[next].Bytes;
-                    fromCopies += copies[next].Bytes;
-                }
-                total -= fromCopies;
-                if (disk >= 0)
-                {
-                    // Owed by the disk, as a pass writes it down, and then seen to rise by all of it.
-                    if (forFree > 0) (owed, owedOver) = (Math.Min(StorageLimitSettings.MaxBytes, owed + forFree), disk);
-                    disk = Counted(disk, fromCopies);
-                    (owed, owedOver) = WrittenOff(owed, owedOver, disk);
-                }
-                need = Over(limit, total, disk < 0 ? -1 : Counted(disk, owed), out overSize, out overFree);
-            }
-        }
+        long fromCopies = 0;
+        copies?.Sort(OldestCopyFirst);
+        for (int i = 0; copies is not null && i < copies.Count && fromCopies < need; i++) fromCopies += copies[i].Bytes;
 
         bool onlyLastDay = usage.QuarantinedBytes == 0;
         var  candidates  = OldestFirst(segments, oldFormat, now.UtcTicks - StorageLimitYoungest.Ticks, expired, ref onlyLastDay);
@@ -310,14 +291,14 @@ public sealed partial class StorageEngine
         long removed = 0, newest = 0;
         foreach (var c in candidates)
         {
-            if (removed >= need) break;
+            if (fromCopies + removed >= need) break;
             files++;
             removed += c.Bytes;
             newest   = c.MaxTicks;   // oldest first: the last one taken holds the newest event
         }
         return new StorageLimitPlan(
             files, removed, newest,
-            removed < need ? LeftUnkept(now, overSize, overFree, total, removed, disk, onlyLastDay, owed) : null);
+            fromCopies + removed < need ? LeftUnkept(now, overSize, overFree, total, fromCopies + removed, disk, onlyLastDay, owed) : null);
     }
 
     /// <summary>
@@ -400,7 +381,8 @@ public sealed partial class StorageEngine
     }
 
     /// <summary>Under the merge gate: measures, and removes the oldest files until the limit holds or none is old enough.</summary>
-    private StorageLimitRun RemoveOldestForLimit(StorageLimitSettings limit, DateTimeOffset now)
+    /// <returns>Null when the files could not be listed: the pass is left to the next look.</returns>
+    private StorageLimitRun? RemoveOldestForLimit(StorageLimitSettings limit, DateTimeOffset now)
     {
         var  usage = MeasureLogDisk(out var oldFormat, out var copies);
         long free  = FreeForLimit(out long disk, out long unfreed);
@@ -409,27 +391,27 @@ public sealed partial class StorageEngine
         if (need <= 0)
             return new StorageLimitRun(now, true, usage.Total, disk, 0, 0, cut, OwedBy(limit, now, usage.Total, disk, unfreed));
 
-        // The copies kept of older-format files whose events are served again go before any log file:
-        // no event goes with them. Measured again after them, and more of them asked for while any is
-        // left: the space they give may write off what the disk owed from an earlier pass, and the
-        // limit is then passed still. What is passed with no copy left is the log files'.
-        while (FreeKeptCopies(copies, need, overFree, disk) > 0)
+        // Which copies are kept is not known then, and a log file is not to go before one.
+        if (copies is null)
         {
-            usage = MeasureLogDisk(out oldFormat, out copies);
-            free  = FreeForLimit(out disk, out unfreed);
-            need  = Over(limit, usage.Total, free, out overSize, out overFree);
-            if (need <= 0)
-                return new StorageLimitRun(now, true, usage.Total, disk, 0, 0, cut, OwedBy(limit, now, usage.Total, disk, unfreed));
+            _logger.LogDebug("Storage limit: the log files could not be listed; the pass is left to the next look");
+            return null;
         }
+
+        // The copies kept of older-format files whose events are served again go before any log file:
+        // no event goes with them. They count towards the same need, by the figures measured once
+        // above: a disk asked again a moment after a file has gone may have given back a part of it
+        // only, and the rest would be asked of the log files.
+        long fromCopies = FreeKeptCopies(copies, need, overFree, out long forFree);
 
         bool onlyLastDay = usage.QuarantinedBytes == 0;
         var  candidates  = OldestFirst(_segments.Values, oldFormat, now.UtcTicks - StorageLimitYoungest.Ticks, null, ref onlyLastDay);
 
         int  files   = 0;
-        long removed = 0, forFree = 0;
+        long removed = 0;
         foreach (var c in candidates)
         {
-            if (removed >= need) break;
+            if (fromCopies + removed >= need) break;
             if (c.Segment is { } seg)
             {
                 // Gone since the listing — retention's, from the endpoint — frees nothing here.
@@ -449,7 +431,7 @@ public sealed partial class StorageEngine
                 }
             }
             files++;
-            if (removed < overFree) forFree += c.Bytes;   // gone while the free space was still short
+            if (fromCopies + removed < overFree) forFree += c.Bytes;   // gone while the free space was still short
             removed += c.Bytes;
             if ((uint)c.Level < (uint)cut.Length && c.MaxTicks > cut[c.Level]) cut[c.Level] = c.MaxTicks;
         }
@@ -464,9 +446,10 @@ public sealed partial class StorageEngine
             }
 
         // What the disk owed before this pass it owes still, whatever went now.
-        var unkept = removed < need
-            ? LeftUnkept(now, overSize, overFree, usage.Total, removed, disk, onlyLastDay, unfreed)
-            : OwedBy(limit, now, usage.Total - removed, disk, unfreed);
+        long gone   = fromCopies + removed;
+        var  unkept = gone < need
+            ? LeftUnkept(now, overSize, overFree, usage.Total, gone, disk, onlyLastDay, unfreed)
+            : OwedBy(limit, now, usage.Total - gone, disk, unfreed);
 
         if (files > 0)
             _logger.LogInformation(
@@ -476,7 +459,7 @@ public sealed partial class StorageEngine
         if (unkept is not null) SayStorageLimitUnkept(limit, unkept);
         else Volatile.Write(ref _storageLimitUnkeptSaidAt, 0);
 
-        return new StorageLimitRun(now, true, usage.Total, disk, files, removed, cut, unkept);
+        return new StorageLimitRun(now, true, usage.Total - fromCopies, disk, files, removed, cut, unkept);
     }
 
     /// <summary>Once an hour while it lasts: a pass runs every minute then, and the log is not where to count them.</summary>
@@ -514,17 +497,18 @@ public sealed partial class StorageEngine
 
     /// <summary>
     /// Removes kept copies of older-format files (<c>*.seg.migrated</c>), the oldest first, until
-    /// <paramref name="need"/> bytes have gone or none is left, and returns the bytes removed. What
-    /// goes while the free space is still short is owed by the disk until it is seen to rise, as
-    /// with a log file removed for the limit.
+    /// <paramref name="need"/> bytes have gone or none is left, and returns the bytes removed;
+    /// <paramref name="forFree"/> is what of them went while the free space was still short, owed by
+    /// the disk as with a log file removed for the limit.
     /// </summary>
-    private long FreeKeptCopies(List<OldFormatFile> copies, long need, long overFree, long disk)
+    private long FreeKeptCopies(List<OldFormatFile> copies, long need, long overFree, out long forFree)
     {
+        forFree = 0;
         if (copies.Count == 0) return 0;
         copies.Sort(OldestCopyFirst);
 
         int  files   = 0;
-        long removed = 0, forFree = 0;
+        long removed = 0;
         foreach (var copy in copies)
         {
             if (removed >= need) break;
@@ -539,12 +523,6 @@ public sealed partial class StorageEngine
             if (removed < overFree) forFree += copy.Bytes;
             removed += copy.Bytes;
         }
-        if (forFree > 0)
-            lock (_unfreedLock)
-            {
-                _unfreedBytes = Math.Min(StorageLimitSettings.MaxBytes, _unfreedBytes + forFree);
-                _unfreedBase  = disk;
-            }
         if (files > 0)
             _logger.LogInformation(
                 "Storage limit: removed {Files} kept copy(ies) of older-format log files, {Bytes:N0} bytes, before any log file: " +
@@ -619,8 +597,9 @@ public sealed partial class StorageEngine
     /// <param name="copies">
     /// The copies kept of older-format files whose events are served again (<c>*.seg.migrated</c>),
     /// each with the moment that was — its last write. Counted with the files of an older format.
+    /// Null when the directory could not be listed to its end: which there are is then not known.
     /// </param>
-    private LogDiskUsage MeasureLogDisk(out List<OldFormatFile> oldFormat, out List<OldFormatFile> copies)
+    private LogDiskUsage MeasureLogDisk(out List<OldFormatFile> oldFormat, out List<OldFormatFile>? copies)
     {
         oldFormat = new List<OldFormatFile>();
         copies    = new List<OldFormatFile>();
@@ -640,6 +619,7 @@ public sealed partial class StorageEngine
                 else
                     oldFormat.Add(new OldFormatFile(file.FullName, length, file.LastWriteTimeUtc.Ticks, -1));
             }
+            ThrowIfListFailsForTest(_segDir);
             foreach (var file in segments.EnumerateFiles("*.seg" + MigratedMark))
             {
                 long length = LengthOf(file);
@@ -650,6 +630,7 @@ public sealed partial class StorageEngine
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            copies = null;
             _logger.LogDebug(ex, "Storage limit: {Dir} could not be listed", _segDir);
         }
         try

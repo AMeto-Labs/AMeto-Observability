@@ -1958,9 +1958,9 @@ public sealed class OldFormatMigrationTests : IDisposable
     /// <summary>
     /// While a kept copy is left no log file goes for the limit, also where the disk owes space
     /// from an earlier pass. A copy that is as large as what is owed writes it off as the disk
-    /// rises, and the limit is then passed as before it: the next copy goes, not a log file. One
-    /// that is smaller leaves the rest owed, and the limit holds with a copy left. The plan an
-    /// administrator is shown says the same before the pass does it.
+    /// rises, and the next pass finds the limit passed as before it: the next copy goes, not a log
+    /// file. One that is smaller leaves the rest owed, and the limit holds with a copy left. The
+    /// plan an administrator is shown says the same before a pass does it.
     /// </summary>
     [Theory]
     [InlineData(100, 200, 200, 0)]
@@ -1999,10 +1999,96 @@ public sealed class OldFormatMigrationTests : IDisposable
         Assert.Equal((0, null), (plan.Files, plan.Unkept));
         Assert.Equal([false, true, true], copies.Select(File.Exists));   // a plan removes nothing
 
-        run = Assert.IsType<StorageLimitRun>(await engine.EnforceStorageLimitAsync(more, now, CancellationToken.None));
-        Assert.Equal(0, run.RemovedFiles);
-        Assert.Equal(copiesLeft, copies.Count(File.Exists));
+        for (int pass = 0; pass < 2; pass++)
+        {
+            run = Assert.IsType<StorageLimitRun>(await engine.EnforceStorageLimitAsync(more, now, CancellationToken.None));
+            Assert.Equal(0, run.RemovedFiles);
+            Assert.Equal(pass == 0 ? 1 : copiesLeft, copies.Count(File.Exists));   // the first takes what is needed, and no more
+            Assert.Equal((0, null), (engine.PlanStorageLimit(more, now).Files, engine.PlanStorageLimit(more, now).Unkept));
+        }
         Assert.Equal(3, engine.ListSegments().Count);
+    }
+
+    /// <summary>A disk that has given back only a part of a copy the moment after it went owes the rest: it is not asked of the log files.</summary>
+    [Fact]
+    public async Task A_disk_that_gives_a_copy_s_space_back_by_and_by_costs_no_log_file()
+    {
+        OldFormatSegmentFile.Write(SegDir, 7, Node, 5, Rows(0, 300));
+        await using var engine = await StartAsync();
+        await AllPassesAsync(engine);
+        string copy  = Assert.Single(Directory.GetFiles(SegDir, "*.migrated"));
+        long   bytes = new FileInfo(copy).Length;
+
+        const long Free = 1_000_000;
+        engine._volumeAvailableBytes = _ => Free + (File.Exists(copy) ? 0 : bytes * 6 / 10);
+        engine._volumeTotalBytes     = static _ => 1L << 40;
+
+        var run = Assert.IsType<StorageLimitRun>(await engine.EnforceStorageLimitAsync(
+            new StorageLimitSettings(true, StorageLimitSettings.MaxBytes, Free + bytes), DateTimeOffset.UtcNow.AddDays(2), CancellationToken.None));
+        Assert.False(File.Exists(copy));
+        Assert.Equal((0, null, bytes), (run.RemovedFiles, run.Unkept, run.UnfreedBytes));
+        Assert.Single(engine.ListSegments());
+    }
+
+    /// <summary>
+    /// What the copies do not cover is asked of the log files in the same pass, and no more than
+    /// that: the copies' bytes count towards it, in the pass and in the plan, and are not among what
+    /// is said of the log files.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task What_the_copies_do_not_cover_is_asked_of_the_log_files_in_the_same_pass(bool bySize)
+    {
+        for (uint id = 5; id < 8; id++) OldFormatSegmentFile.Write(SegDir, 7, Node, id, Rows((int)id * 300, 200));
+        await using var engine = await StartAsync();
+        await AllPassesAsync(engine);
+        long copies = Directory.GetFiles(SegDir, "*.migrated").Sum(static c => new FileInfo(c).Length);
+        var  oldest = engine.ListSegments().OrderBy(static s => s.MaxTimestampTicks).First();
+        long total  = engine.MeasureLogDisk().Total;
+
+        engine._volumeAvailableBytes = static _ => 1_000_000;
+        engine._volumeTotalBytes     = static _ => 1L << 40;
+        var limit = bySize ? new StorageLimitSettings(true, total - copies - 1, 0)
+                           : new StorageLimitSettings(true, StorageLimitSettings.MaxBytes, 1_000_000 + copies + 1);
+        var now   = DateTimeOffset.UtcNow.AddDays(2);
+
+        var plan = engine.PlanStorageLimit(limit, now);
+        Assert.Equal((1, oldest.CompressedBytes, null), (plan.Files, plan.Bytes, plan.Unkept));
+
+        var run = Assert.IsType<StorageLimitRun>(await engine.EnforceStorageLimitAsync(limit, now, CancellationToken.None));
+        Assert.Equal((1, oldest.CompressedBytes, total - copies, null), (run.RemovedFiles, run.RemovedBytes, run.LogBytes, run.Unkept));
+        Assert.Equal(bySize ? 0 : copies + oldest.CompressedBytes, run.UnfreedBytes);
+        Assert.Empty(Directory.GetFiles(SegDir, "*.migrated"));
+        Assert.Equal(2, engine.ListSegments().Count);
+        Assert.DoesNotContain(engine.ListSegments(), s => s.Id == oldest.Id);
+    }
+
+    /// <summary>While the directory cannot be listed, which copies are kept is not known: the pass removes nothing and is left to the next look.</summary>
+    [Fact]
+    public async Task While_the_kept_copies_cannot_be_listed_no_log_file_goes_for_the_limit()
+    {
+        OldFormatSegmentFile.Write(SegDir, 7, Node, 5, Rows(0, 200));
+        await using var engine = await StartAsync();
+        await AllPassesAsync(engine);
+        engine._volumeAvailableBytes = static _ => 1_000_000;
+        engine._volumeTotalBytes     = static _ => 1L << 40;
+        var limit = new StorageLimitSettings(true, StorageLimitSettings.MaxBytes, 1_000_001);
+        var now   = DateTimeOffset.UtcNow.AddDays(2);
+
+        StorageEngine.ListFailsForTest.Value = dir => dir == SegDir;
+        try
+        {
+            Assert.Null(await engine.EnforceStorageLimitAsync(limit, now, CancellationToken.None));
+            Assert.Single(Directory.GetFiles(SegDir, "*.migrated"));
+            Assert.Single(engine.ListSegments());
+        }
+        finally { StorageEngine.ListFailsForTest.Value = null; }
+
+        var run = Assert.IsType<StorageLimitRun>(await engine.EnforceStorageLimitAsync(limit, now, CancellationToken.None));
+        Assert.Equal(0, run.RemovedFiles);
+        Assert.Empty(Directory.GetFiles(SegDir, "*.migrated"));
+        Assert.Single(engine.ListSegments());
     }
 
     /// <summary>The service asks the storage limit in force before each file: while it is passed none is written, and once it holds the file is.</summary>
