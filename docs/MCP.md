@@ -898,7 +898,8 @@ and only a rule on `@name` for traces hides the name.
 ### Tokens
 
 A token is `h:` and twelve hex digits: the first six bytes of HMAC-SHA256 over the value, with a
-secret the server generates on first start and keeps encrypted in its database.
+secret the server generates on first start and keeps encrypted in its database. Where so many
+of the digits are decimal that they could read as a phone number or an IIN, one is a letter instead.
 
 - **A value hidden the same way has the same token**, in every answer and for every profile. The
   assistant can tell that two events concern the same customer, and can count and group by the
