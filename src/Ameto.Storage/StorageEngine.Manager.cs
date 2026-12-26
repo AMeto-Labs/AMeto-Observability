@@ -628,7 +628,11 @@ public sealed partial class StorageEngine
         // And the files no catalog names: those of an older format, set aside at a start.
         var (oldFiles, oldBytes) = DeleteExpiredOldFormatFiles(policy, ruling, now);
 
-        return new RetentionRunResult(expired.Count + oldFiles, expired.Sum(s => s.CompressedBytes) + oldBytes, 0, 0, now);
+        // And the copies kept of those that were written again, once their days have passed.
+        var (copies, copyBytes) = DeleteMigratedCopies(policy, ruling, now);
+
+        return new RetentionRunResult(
+            expired.Count + oldFiles + copies, expired.Sum(s => s.CompressedBytes) + oldBytes + copyBytes, 0, 0, now);
     }
 
     /// <summary>Whether a retention pass at <paramref name="now"/> removes <paramref name="seg"/>: by its level's term, or by the services' own where any is in force.</summary>

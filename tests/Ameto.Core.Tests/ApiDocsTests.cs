@@ -82,6 +82,10 @@ public sealed class ApiDocsTests
         foreach (string field in new[]
                  {
                      "ingestBufferPooledBytes", "logsQuarantinedBytes", "logsOldFormatBytes",
+                     // The log files of an older format, written again in the background.
+                     "logsMigratedCopyBytes", "logsMigrationState", "logsMigrationWaitsFor", "logsMigrationWaitingFiles",
+                     "logsMigrationWaitingBytes", "logsMigrationLeftFiles", "logsMigratedFiles", "logsMigratedEvents",
+                     "logsMigrationLeftOutEvents",
                      "indexMalformedExceptionPayloads", "indexOverfullPages", "indexGroupsWithCutLists",
                      // The log ingest path's own: what it gave up on, and the spill backlog on disk.
                      "ingestNotWritten", "ingestNotWrittenCancelled", "logsSpillFilesPending",

@@ -465,6 +465,7 @@ public sealed partial class StorageEngine
     {
         if (IndexSinkFactory is null && !_allowIndexlessMerge) return false;         // never a file without its indexes
         if (_outputsWithKeptManifest.ContainsKey(seg.FilePath)) return false;        // its own merge is not settled yet
+        if (HasOldFormatTwin(SegmentKey.Of(seg))) return false;                      // the old file of its events is not put away yet
         if (!_undecidedMergeOutputs.IsEmpty && OverlapsUndecidedMergeOutput(seg)) return false;
         if (seg.LargestPageStagedBytes == 0) return false;                           // its pages are not walked yet
         if (seg.NodeId.Value == _options.NodeId.Value && LevelIdsAFlushOwns() is { } owned && owned.Contains(seg.Id.Value))

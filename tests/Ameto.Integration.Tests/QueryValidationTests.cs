@@ -222,6 +222,9 @@ public sealed class QueryValidationTests : IClassFixture<AmetoWebAppFactory>
                      "logsQuarantinedBytes",
                      // Inside it too: logs of an older segment format, which retention frees by itself.
                      "logsOldFormatBytes",
+                     // And the old files kept as copies once they are written again; the counters of that work.
+                     "logsMigratedCopyBytes", "logsMigrationWaitingFiles", "logsMigrationWaitingBytes", "logsMigrationLeftFiles",
+                     "logsMigratedFiles", "logsMigratedEvents", "logsMigrationLeftOutEvents",
                  })
         {
             Assert.True(json.TryGetProperty(field, out var value), $"missing '{field}'");
@@ -230,6 +233,11 @@ public sealed class QueryValidationTests : IClassFixture<AmetoWebAppFactory>
 
         // Whether ingest is spilling right now: a flag, and not on a server nothing is overloading.
         Assert.False(json.GetProperty("logsSpilling").GetBoolean());
+
+        // The migration of older-format log files: on by default, and with none here it waits for nothing.
+        Assert.Contains(json.GetProperty("logsMigrationState").GetString(), new[] { "idle", "waiting" });
+        Assert.Equal(0, json.GetProperty("logsMigrationWaitingFiles").GetInt64());
+        Assert.Equal(0, json.GetProperty("logsMigratedFiles").GetInt64());
 
         // The cache of decoded segment indexes went with the index that named rows, and the
         // pools of its builder with it: their figures are absent, not zero (docs/API.md says so).
