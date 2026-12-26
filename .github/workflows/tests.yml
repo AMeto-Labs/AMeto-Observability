@@ -232,8 +232,7 @@ jobs:
       # IT NEVER FAILS THE JOB ITSELF: it reports, the tests decide. GitHub runs pwsh with
       # $ErrorActionPreference = 'stop', under which one entry it cannot list would end the step;
       # hence continue-on-error, and no listing error is fatal. And it sees what is named ameto-*
-      # only: a test that puts its files under another name (tracesum-*, secretprotector*) is
-      # outside it.
+      # only: a test that puts its files under another name (secretprotector*) is outside it.
       - name: Report what the suite left in TEMP
         if: ${{ !cancelled() && steps.seen.outputs.passed != 'true' }}
         continue-on-error: true
@@ -334,11 +333,11 @@ jobs:
   # call, its errno and the smaps check behind it were exercised by no CI run at all.
   #
   # This job runs that test's class, and the span ring's arena facts (its trim gives memory back with
-  # madvise(MADV_DONTNEED) on Linux — see the second step), and the span bloom under invariant
-  # globalization, the Docker image's mode (the third step), and the WALs' durable upgrade rename and
-  # the span WAL's relocation record (the fourth), the log WAL's flush tick (the fifth), the startup
-  # sweeps (the sixth), the WALs' block reservation (the seventh), log-merge recovery (the eighth),
-  # the trace store's deferred cold segments (the ninth), and the limits of Ameto:Limits (the tenth).
+  # madvise(MADV_DONTNEED) on Linux — see the second step), and the index of span pages under
+  # invariant globalization, the Docker image's mode (the third step), and the WALs' durable upgrade
+  # rename and the span WAL's relocation record (the fourth), the log WAL's flush tick (the fifth),
+  # the startup sweeps (the sixth), the WALs' block reservation (the seventh), log-merge recovery (the
+  # eighth), the trace store's files (the ninth), and the limits of Ameto:Limits (the tenth).
   # The whole
   # suite already runs above; this job exists for the code that only does anything on Linux, or only
   # in production's mode, or whose tests were written on Windows' share modes.
@@ -414,10 +413,10 @@ jobs:
             fi
           done
 
-      # THE SPAN BLOOM UNDER THE GLOBALIZATION MODE PRODUCTION RUNS. The Docker image is published
-      # with InvariantGlobalization (install/docker/Dockerfile), so its casing is .NET's own Unicode
-      # data, while every other CI run is ICU. The bloom's case fold is a table compiled into the
-      # binary (SpanBloomFold) precisely so the two cannot disagree; this step is where that table is
+      # THE INDEX OF SPAN PAGES UNDER THE GLOBALIZATION MODE PRODUCTION RUNS. The Docker image is
+      # published with InvariantGlobalization (install/docker/Dockerfile), so its casing is .NET's own
+      # Unicode data, while every other CI run is ICU. The index folds case by a table compiled into
+      # the binary (CaseFold) precisely so the two cannot disagree; this step is where that table is
       # checked against the runtime's invariant fold (The_embedded_fold_is_the_runtimes_invariant_fold
       # goes red the day a .NET update brings new casing), and where a segment written by an ICU child
       # process is read by an invariant one. AMETO_REQUIRE_INVARIANT_GLOBALIZATION=1 turns "this
@@ -428,7 +427,7 @@ jobs:
       # assert nothing culture-specific: a decimal comma or a U+2212 minus never appears. They are
       # listed for what they still check (the fold, the segment round trip); the culture half of
       # them runs for real in the Windows (ICU) backend job above.
-      - name: Test the span bloom under invariant globalization (Debug)
+      - name: Test the index of span pages under invariant globalization (Debug)
         if: ${{ steps.seen.outputs.passed != 'true' }}
         shell: bash
         env:
@@ -438,18 +437,21 @@ jobs:
         run: |
           set -o pipefail
           dotnet test tests/Ameto.Storage.Tests -c Debug --nologo -v minimal \
-            --filter "FullyQualifiedName~SpanBloomCanonicalTests" \
-            --logger "console;verbosity=normal" 2>&1 | tee bloom-output.txt
+            --filter "FullyQualifiedName~CaseFoldTests|FullyQualifiedName~SpanCultureTests" \
+            --logger "console;verbosity=normal" 2>&1 | tee fold-output.txt
 
-          for t in The_embedded_fold_is_the_runtimes_invariant_fold \
-                   A_segment_written_under_the_other_globalization_mode_loses_no_row \
-                   A_segment_folded_by_another_table_loses_no_row \
-                   Every_pair_OrdinalIgnoreCase_calls_equal_hashes_equal \
-                   A_literal_and_its_lowercase_probe_the_same_bits \
-                   Every_value_hashes_the_same_from_the_writer_and_from_the_query_that_matches_it \
-                   A_segment_flushed_under_ru_KZ_answers_in_full_under_another_culture; do
-            if ! grep -q "Passed Ameto.Storage.Tests.SpanBloomCanonicalTests.$t" bloom-output.txt; then
-              echo "::error::SpanBloomCanonicalTests.$t did not run and pass under invariant globalization."
+          for t in CaseFoldTests.The_embedded_fold_is_the_runtimes_invariant_fold \
+                   CaseFoldTests.Every_two_texts_the_comparer_calls_equal_are_one_entry \
+                   CaseFoldTests.A_file_written_under_the_other_globalization_mode_answers_in_full \
+                   CaseFoldTests.A_file_folded_by_another_table_answers_in_full \
+                   CaseFoldTests.The_host_is_held_against_the_compiled_table_whoever_asks_first \
+                   CaseFoldTests.A_host_that_folds_into_ASCII_goes_by_no_index \
+                   SpanCultureTests.Every_value_is_found_by_its_invariant_text \
+                   SpanCultureTests.A_number_is_compared_as_its_invariant_text_under_every_culture \
+                   SpanCultureTests.A_file_written_under_one_culture_answers_in_full_under_another \
+                   SpanCultureTests.Every_boxed_value_answers_the_same_before_the_flush_and_after; do
+            if ! grep -q "Passed Ameto.Storage.Tests.$t" fold-output.txt; then
+              echo "::error::$t did not run and pass under invariant globalization."
               exit 1
             fi
           done
@@ -639,49 +641,49 @@ jobs:
             fi
           done
 
-      # THE TRACE STORE'S DEFERRED COLD SEGMENTS, ON LINUX (#183). A segment the startup scan could
-      # not open for a reason other than its bytes is kept, its window reported unreadable, the store
-      # Degraded, and it is tried again in the background until a retry reads it or finds it newer, or
-      # two retries at least ten seconds apart agree that it is gone or damaged and unchanged, or
-      # retention passes it. The facts hold a file open with FileShare.None —
-      # which .NET emulates here with advisory locks its own opens honour, where Windows has share
-      # modes — and take a data volume away and back through a link: an NTFS junction on Windows, a
-      # symbolic link here, and a link that cannot be made fails the fact rather than returning early.
-      # Same guard as above, with the names read from the three classes' sources, so a fact added
+      # THE TRACE STORE'S FILES, ON LINUX (#183). A segment that cannot be opened for a reason other
+      # than its bytes is kept, its window reported unreadable, the store Degraded, and it is tried
+      # again in the background; merged files take the place of their sources under readers that hold
+      # them; files of an earlier version are renamed and wait for their term. The facts hold a file
+      # open with FileShare.None — which .NET emulates here with advisory locks its own opens honour,
+      # where Windows has share modes —, take the directory away and put it back, and delete and
+      # rename files that are open, which either platform allows in its own way.
+      # Same guard as above, with the names read from the three classes' sources (Name.cs, and
+      # Name.Part.cs where a class is in several files), so a fact added
       # there is held here too: the reading must find as many as the sources declare, each must
       # appear as Passed, and none may be skipped.
-      - name: Test the trace store's deferred cold segments (Debug)
+      - name: Test the trace store's files (Debug)
         if: ${{ steps.seen.outputs.passed != 'true' }}
         shell: bash
         run: |
           set -o pipefail
           dotnet test tests/Ameto.Storage.Tests -c Debug --nologo -v minimal \
-            --filter "FullyQualifiedName~DeferredColdSegmentRetryTests|FullyQualifiedName~ColdUnreadableRangeTests|FullyQualifiedName~TraceColdScanFailureLogTests" \
-            --logger "console;verbosity=normal" 2>&1 | tee deferred-output.txt
+            --filter "FullyQualifiedName~SpanSegmentStoreTests|FullyQualifiedName~TraceEngineFaultTests|FullyQualifiedName~TraceFilesWorkerTests" \
+            --logger "console;verbosity=normal" 2>&1 | tee files-output.txt
 
-          if grep -qE '^\s+Skipped Ameto\.' deferred-output.txt; then
-            echo "::error::a deferred-segment fact was skipped on Linux; each one must run here."
+          if grep -qE '^\s+Skipped Ameto\.' files-output.txt; then
+            echo "::error::a fact about the trace store's files was skipped on Linux; each one must run here."
             exit 1
           fi
-          for c in DeferredColdSegmentRetryTests ColdUnreadableRangeTests TraceColdScanFailureLogTests; do
-            src="tests/Ameto.Storage.Tests/$c.cs"
-            if [ ! -f "$src" ]; then
-              echo "::error::$src is gone; point this step at the class's new name."
+          for c in SpanSegmentStoreTests TraceEngineFaultTests TraceFilesWorkerTests; do
+            if [ ! -f "tests/Ameto.Storage.Tests/$c.cs" ]; then
+              echo "::error::tests/Ameto.Storage.Tests/$c.cs is gone; point this step at the class's new name."
               exit 1
             fi
-            names=$(awk '/^[[:space:]]*\[(Fact|Theory)/ { want = 1; next }
+            src=$(find tests/Ameto.Storage.Tests -maxdepth 1 \( -name "$c.cs" -o -name "$c.*.cs" \))
+            names=$(cat $src | awk '/^[[:space:]]*\[(Fact|Theory)/ { want = 1; next }
                          want && match($0, /public (async )?[A-Za-z]+ [A-Za-z0-9_]+\(/) {
-                           s = substr($0, RSTART, RLENGTH - 1); n = split(s, w, " "); print w[n]; want = 0 }' "$src")
+                           s = substr($0, RSTART, RLENGTH - 1); n = split(s, w, " "); print w[n]; want = 0 }')
             # `grep -c` counts zero lines with exit status 1, which ends this step under bash -e
             # before the line below that says why; `|| true` lets that line say it.
             found=$(printf '%s\n' "$names" | grep -c . || true)
-            declared=$(grep -cE '^[[:space:]]*\[(Fact|Theory)' "$src" || true)
+            declared=$(cat $src | grep -cE '^[[:space:]]*\[(Fact|Theory)' || true)
             if [ "$declared" -eq 0 ] || [ "$found" -ne "$declared" ]; then
-              echo "::error::read $found fact names from $src, which declares $declared; the guard's reading broke."
+              echo "::error::read $found fact names of $c, which declares $declared; the guard's reading broke."
               exit 1
             fi
             for t in $names; do
-              if ! grep -qE "Passed Ameto\.Storage\.Tests\.$c\.$t( |\(|$)" deferred-output.txt; then
+              if ! grep -qE "Passed Ameto\.Storage\.Tests\.$c\.$t( |\(|$)" files-output.txt; then
                 echo "::error::$c.$t did not run and pass on Linux; the filter no longer reaches it."
                 exit 1
               fi
