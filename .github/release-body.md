@@ -1,10 +1,21 @@
+## Upgrading from 1.0.7.176 or earlier
+
+**Traces recorded by those releases are set aside, not read or converted**: trace files have a new format. The first
+start after the upgrade renames each older one to `*.old` and leaves it on disk. The trace list, searches, statistics,
+the service map and alert rules over traces start empty and fill as new spans arrive, and a log event from before the
+upgrade no longer opens its trace. A rule that fires on too few spans may fire once. Retention removes each such file
+when the period of its own spans has passed (14 days unless changed); until then a rollback to the earlier release
+reads it again once the ending `.old` is taken off. Logs, metrics, settings and accounts are not affected. The details
+and the steps of a rollback:
+[docs/CONFIGURATION.md](https://github.com/AMeto-Labs/AMeto-Observability/blob/main/docs/CONFIGURATION.md), "Span segments (`traces/*.trc`), v2 to v4 → v5".
+
 ## Upgrading from 1.0.7.161 or earlier
 
 Log segments have a new format (v8). Log files written by those releases are **set aside and written again in the
 background**: the first start after the upgrade renames each older log segment to `*.seg.old`, and the server then
 writes them as v8 one at a time, the newest first. The events of a file are back in searches, counts and alert rules
 once that file is done; the old file is kept as `*.seg.migrated` for 7 days, for a rollback to the earlier release.
-`Ameto:LogMigration:Enabled: false` turns this off. Metrics, traces, settings and accounts are not affected. A
+`Ameto:LogMigration:Enabled: false` turns this off. Metrics, settings and accounts are not affected. A
 cluster is upgraded as a whole. The details and the steps of a rollback:
 [docs/CONFIGURATION.md](https://github.com/AMeto-Labs/AMeto-Observability/blob/main/docs/CONFIGURATION.md), "Log segments (`*.seg`), v7 → v8".
 
