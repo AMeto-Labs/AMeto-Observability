@@ -186,7 +186,7 @@
   outline: none;
   cursor: pointer;
   appearance: none;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='%2394a3b8'/%3E%3C/svg%3E");
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='%23AFB6B8'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right 4px center;
 
@@ -353,7 +353,7 @@
   outline: none;
   cursor: pointer;
   appearance: none;
-  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='%2394a3b8'/%3E%3C/svg%3E");
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='%23AFB6B8'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
   background-position: right 7px center;
 
@@ -822,7 +822,7 @@
   background: none;
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  color: var(--text-dim);
+  color: var(--txt-dim);
   font-size: var(--fs-xs);
   cursor: pointer;
 
@@ -830,7 +830,7 @@
 }
 
 .list-more-hint {
-  color: var(--text-dim);
+  color: var(--txt-dim);
   font-weight: var(--fw-regular);
 }
 
@@ -1010,7 +1010,7 @@
   &.m-post   { background: color-mix(in srgb, var(--info)    15%, transparent); color: var(--info); }
   &.m-put    { background: color-mix(in srgb, var(--accent)  15%, transparent); color: var(--accent); }
   &.m-patch  { background: color-mix(in srgb, var(--accent)  15%, transparent); color: var(--accent); }
-  &.m-delete { background: color-mix(in srgb, var(--error)   15%, transparent); color: var(--error); }
+  &.m-delete { background: color-mix(in srgb, var(--error)   15%, transparent); color: var(--lvl-e-text); }
 }
 
 // ── Status badge ──────────────────────────────────────────────────────────
@@ -1025,7 +1025,7 @@
   white-space: nowrap;
 
   &.badge-ok    { background: color-mix(in srgb, var(--success) 15%, transparent); color: var(--success); }
-  &.badge-error { background: color-mix(in srgb, var(--error)   15%, transparent); color: var(--error); }
+  &.badge-error { background: color-mix(in srgb, var(--error)   15%, transparent); color: var(--lvl-e-text); }
   &.badge-warn  { background: color-mix(in srgb, var(--accent)  15%, transparent); color: var(--accent); }
   &.badge-info  { background: color-mix(in srgb, var(--info)    15%, transparent); color: var(--info); }
 }
@@ -1538,6 +1538,7 @@
 // name left the message a stub; a trace's logs come from a handful of services anyway.
 .logs-wrap {
   --svc-col: 112px;
+  background: var(--bg-main);  /* the ground the colours of a log row are chosen on */
   flex: 1;
   overflow-y: auto;
   display: flex;

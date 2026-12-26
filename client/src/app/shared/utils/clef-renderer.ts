@@ -7,11 +7,11 @@ function escapeHtml(s: string): string {
 }
 
 /**
- * Rendered-message colouring (design canvas, page "logs-calm").
+ * Rendered-message colouring (design canvas, page "logs-fresh").
  *
- * Colour means a ROLE, the same in every row: a key is teal italic, a text sky, a number or a
- * true/false green, a null grey. The class names the role; the --msg-* tokens (_theme.scss) hold
- * the colours, and none of them is a level's hue, so a value never reads as a severity.
+ * A class names a ROLE, the same in every row: a key, a text, a number or a true/false, a null. The
+ * --msg-* tokens (_theme.scss) hold the colours: the values carry the one hue of the line, a key is
+ * grey italic, a null grey, and none is an amber or a red, so a value never reads as trouble.
  *
  * An object in a message is drawn in one of two ways:
  * - as the JSON it is ({@link renderMessageHtml}) — the detail, the full-message dialog, and what

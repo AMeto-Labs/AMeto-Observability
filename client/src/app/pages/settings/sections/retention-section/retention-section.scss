@@ -61,8 +61,8 @@
 .dot-w { background: var(--lvl-w); }
 .dot-e { background: var(--lvl-e); }
 .dot-f { background: var(--lvl-f); }
-.dot-metrics { background: var(--info); }
-.dot-traces  { background: var(--svc-color); }
+.dot-metrics { background: var(--store-metrics); }
+.dot-traces  { background: var(--store-traces); }
 
 .days-input {
   width: 72px;

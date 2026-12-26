@@ -550,7 +550,8 @@ export class MetricsComponent implements OnInit, OnDestroy {
       datasets.push({
         type: 'scatter', label: 'exemplars',
         data: this.exemplars.map(e => ({ x: Math.round(e.ts / 1e6), y: scaledValue(e.value, scale) })),
-        backgroundColor: '#f43f5e', borderColor: '#fff', borderWidth: 1,
+        // Neutral: an exemplar is an ordinary trace, and a red dot would read as a failed one.
+        backgroundColor: cssVar('--text-primary', '#F1F4F5'), borderColor: cssVar('--bg-card', '#323839'), borderWidth: 1,
         radius: 3.5, hoverRadius: 6, order: -1,
       });
     }
@@ -586,7 +587,7 @@ export class MetricsComponent implements OnInit, OnDestroy {
 
   // ── View helpers ──────────────────────────────────────────────────────────
   typeShort(t: string): string { return t === 'Histogram' ? 'H' : t === 'Counter' ? 'C' : 'G'; }
-  typeColor(t: string): string { return t === 'Histogram' ? '#D9CBA0' : t === 'Counter' ? '#73CBF0' : '#22C55E'; }
+  typeColor(t: string): string { return t === 'Histogram' ? 'var(--syn-function)' : t === 'Counter' ? 'var(--info)' : 'var(--success)'; }
   fmtNum(n: number): string {
     if (!isFinite(n)) return '—';
     if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + 'M';
@@ -687,11 +688,12 @@ function cssVar(name: string, fallback: string): string {
 }
 
 function lineOpts(showLegend: boolean): any {
-  const grid    = cssVar('--border', '#273439');
-  const tick    = cssVar('--text-muted', '#89989E');
-  const legendC = cssVar('--text-secondary', '#BDCACE');
-  const tipBg   = cssVar('--bg-elevated', '#243338');
-  const tipText = cssVar('--text-primary', '#E9EEF0');
+  const grid    = cssVar('--border', '#454C4D');
+  const tick    = cssVar('--text-muted', '#AFB6B8');
+  const legendC = cssVar('--text-secondary', '#D0D5D7');
+  const tipBg   = cssVar('--bg-elevated', '#41484A');
+  const tipText = cssVar('--text-primary', '#F1F4F5');
+  const accent  = cssVar('--accent', '#70E1D5');
   const tickPx  = rootPx('--fs-2xs', 10);
   return {
     responsive: true, maintainAspectRatio: false, animation: false,
@@ -719,7 +721,7 @@ function lineOpts(showLegend: boolean): any {
                  } },
       zoom: {
         pan:  { enabled: true, mode: 'x', modifierKey: 'shift' },
-        zoom: { drag: { enabled: true, backgroundColor: 'rgba(115,203,240,0.15)', borderColor: '#73CBF0', borderWidth: 1 },
+        zoom: { drag: { enabled: true, backgroundColor: accent + '26', borderColor: accent, borderWidth: 1 },
                 wheel: { enabled: true }, mode: 'x' },
       },
     },

@@ -531,7 +531,7 @@
 
   &:hover { background: rgba(255,255,255,.03); }
   &--current { background: var(--row-hover); .ev-wf-svc { color: var(--info); } }
-  &--selected { background: rgba(255,255,255,.05); .ev-wf-op { color: var(--txt); } }
+  &--selected { background: var(--accent-soft); .ev-wf-op { color: var(--txt); } }
   &--error .ev-wf-op { color: var(--lvl-e); }
 }
 .ev-wf-dot { flex-shrink: 0; width: 6px; height: 6px; border-radius: 50%; }

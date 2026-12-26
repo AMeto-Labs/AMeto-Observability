@@ -6,7 +6,7 @@
 .prop-menu {
   min-width: 220px;
   padding: 4px;
-  background: var(--bg-panel, var(--bg-main));
+  background: var(--bg-card);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm, 6px);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
@@ -49,7 +49,7 @@
   text-align: left;
   cursor: pointer;
 
-  &:hover { background: var(--bg-main); }
+  &:hover { background: var(--bg-hover); }
 }
 
 /* Groups (Copy / Find / Seek window / Open), each under its own heading, a rule between them. */

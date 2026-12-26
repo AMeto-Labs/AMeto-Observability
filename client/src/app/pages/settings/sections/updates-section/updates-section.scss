@@ -57,7 +57,7 @@
   &.ok    { color: var(--success); }
   &.avail { color: var(--info); }
   &.busy  { color: var(--text-secondary); }
-  &.err   { color: var(--danger, #e5484d); }
+  &.err   { color: var(--error); }
 }
 
 .upd-progress {
@@ -86,7 +86,7 @@
 }
 
 .upd-error {
-  color: var(--danger, #e5484d);
+  color: var(--error);
 }
 
 .upd-footer {

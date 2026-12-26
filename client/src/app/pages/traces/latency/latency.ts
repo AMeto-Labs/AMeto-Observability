@@ -82,9 +82,9 @@ import { serviceColor } from '../../../shared/utils/service-color';
                   @let p50x = pctToX(row.p50Ms, row.buckets);
                   @let p95x = pctToX(row.p95Ms, row.buckets);
                   @let p99x = pctToX(row.p99Ms, row.buckets);
-                  <line [attr.x1]="p50x" [attr.x2]="p50x" y1="0" y2="36" stroke="#22c55e" stroke-width="1.5" stroke-dasharray="3,2" />
-                  <line [attr.x1]="p95x" [attr.x2]="p95x" y1="0" y2="36" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="3,2" />
-                  <line [attr.x1]="p99x" [attr.x2]="p99x" y1="0" y2="36" stroke="#ef4444" stroke-width="1.5" stroke-dasharray="3,2" />
+                  <line [attr.x1]="p50x" [attr.x2]="p50x" y1="0" y2="36" stroke="var(--success)" stroke-width="1.5" stroke-dasharray="3,2" />
+                  <line [attr.x1]="p95x" [attr.x2]="p95x" y1="0" y2="36" stroke="var(--warning)" stroke-width="1.5" stroke-dasharray="3,2" />
+                  <line [attr.x1]="p99x" [attr.x2]="p99x" y1="0" y2="36" stroke="var(--error)" stroke-width="1.5" stroke-dasharray="3,2" />
                 </svg>
               </div>
 
@@ -100,15 +100,15 @@ import { serviceColor } from '../../../shared/utils/service-color';
 
         <div class="lat-legend">
           <span class="lat-leg-item">
-            <svg width="24" height="4"><line x1="0" y1="2" x2="24" y2="2" stroke="#22c55e" stroke-width="1.5" stroke-dasharray="3,2"/></svg>
+            <svg width="24" height="4"><line x1="0" y1="2" x2="24" y2="2" stroke="var(--success)" stroke-width="1.5" stroke-dasharray="3,2"/></svg>
             P50
           </span>
           <span class="lat-leg-item">
-            <svg width="24" height="4"><line x1="0" y1="2" x2="24" y2="2" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="3,2"/></svg>
+            <svg width="24" height="4"><line x1="0" y1="2" x2="24" y2="2" stroke="var(--warning)" stroke-width="1.5" stroke-dasharray="3,2"/></svg>
             P95
           </span>
           <span class="lat-leg-item">
-            <svg width="24" height="4"><line x1="0" y1="2" x2="24" y2="2" stroke="#ef4444" stroke-width="1.5" stroke-dasharray="3,2"/></svg>
+            <svg width="24" height="4"><line x1="0" y1="2" x2="24" y2="2" stroke="var(--error)" stroke-width="1.5" stroke-dasharray="3,2"/></svg>
             P99
           </span>
         </div>
@@ -265,7 +265,7 @@ import { serviceColor } from '../../../shared/utils/service-color';
       padding: 1px 5px;
       border-radius: 3px;
       background: color-mix(in srgb, var(--error) 15%, transparent);
-      color: var(--error);
+      color: var(--lvl-e-text);
       flex-shrink: 0;
       white-space: nowrap;
     }
@@ -289,9 +289,9 @@ import { serviceColor } from '../../../shared/utils/service-color';
       padding-right: 6px;
       white-space: nowrap;
 
-      &.p50  { color: #22c55e; }
-      &.p95  { color: #f59e0b; }
-      &.p99  { color: #ef4444; }
+      &.p50  { color: var(--success); }
+      &.p95  { color: var(--warning); }
+      &.p99  { color: var(--error); }
       &.p999 { color: var(--lvl-e-text); }
       &.red  { color: var(--error); }
     }
@@ -420,7 +420,7 @@ export class LatencyComponent implements OnChanges {
   barFill(b: LatencyBucketDto, row: LatencyServiceDto): string {
     if (b.count === 0) return 'transparent';
     const errorFraction = row.spanCount > 0 ? row.errorCount / row.spanCount : 0;
-    return errorFraction > 0.3 ? '#ef444488' : '#38bdf855';
+    return errorFraction > 0.3 ? 'color-mix(in srgb, var(--error) 55%, transparent)' : 'var(--lvl-i-bar)';
   }
 
   /** Convert a latency ms value to an X coordinate in the 300-wide SVG.

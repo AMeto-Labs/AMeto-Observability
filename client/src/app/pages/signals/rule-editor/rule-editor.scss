@@ -165,7 +165,7 @@ button.chip { cursor: pointer; }
 .pv-now { margin: 0; font-size: var(--fs-sm); color: var(--text-secondary);
   b { color: var(--text-primary); }
   &.fires { color: var(--error); b { color: var(--error); } } }
-.chart-box { border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-elevated); padding: 6px 4px 2px; }
+.chart-box { border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg-secondary); padding: 6px 4px 2px; }
 .chart { display: block; width: 100%; height: auto;
   .grid { stroke: var(--border); stroke-width: 1; }
   .tick { fill: var(--text-muted); font-size: 9.5px; font-family: var(--font-ui); }

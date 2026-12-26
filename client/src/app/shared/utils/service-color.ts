@@ -8,8 +8,8 @@
  */
 const SERVICE_PALETTE = [
   '#97F4D4', '#38BDF8', '#34D399', '#FBD3D4',
-  '#FB923C', '#BABC88', '#22D3EE', '#51AA3C',
-  '#919677', '#4ADE80', '#FACC15', '#F87171',
+  '#FB923C', '#BABC88', '#22D3EE', '#62BC4F',
+  '#A2A788', '#4ADE80', '#FACC15', '#FF7F7D',
 ] as const;
 
 /** Neutral fallback for an empty/unknown service. */

@@ -83,8 +83,8 @@ lucide-icon {
 }
 
 ::selection {
-  background: color-mix(in srgb, var(--info) 45%, transparent);
-  color: inherit;
+  background: color-mix(in srgb, var(--accent) 30%, transparent);
+  color: var(--text-primary);
 }
 
 ::-webkit-scrollbar {
