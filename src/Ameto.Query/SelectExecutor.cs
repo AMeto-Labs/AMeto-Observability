@@ -91,7 +91,7 @@ public sealed class SelectExecutor(
             ToUtc     = toUtc,
             // One more than is used, either way, so that the loop can SEE that there was more
             // (see AggregationExecutor, where the budget and the count once disagreed by one). Off columns
-            // the read goes on past the budget for the rows it has counted, and ends itself (Reading.IsOver).
+            // the read goes on past the budget for the rows it has counted, and ends itself (KeysOffColumns.Full).
             Count     = keys is not null ? int.MaxValue : (sorted ? scanBudget : query.Limit) + 1,
             Direction = direction,
         };
@@ -243,8 +243,6 @@ public sealed class SelectExecutor(
 
         public override void Take(PageColumns page, Span<ulong> matching)
         {
-            if (read.HitCap) { matching.Clear(); return; }
-
             sources.Open(page);
             var ticks = page.Timestamps;
             var ids   = page.Ids;

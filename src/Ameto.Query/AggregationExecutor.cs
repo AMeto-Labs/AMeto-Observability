@@ -191,8 +191,8 @@ public sealed class AggregationExecutor(
 
         string? reason =
             timedOut    ? "the query ran out of time — narrow the window or the filter" :
-            hitScanCap  ? $"more than {scanBudget:N0} events matched — narrow the window or the filter" :
-            hitGroupCap ? $"more than {AggregationParser.MaxGroups:N0} distinct groups — group by something coarser" :
+            hitScanCap  ? string.Create(CultureInfo.InvariantCulture, $"more than {scanBudget:N0} events matched — narrow the window or the filter") :
+            hitGroupCap ? string.Create(CultureInfo.InvariantCulture, $"more than {AggregationParser.MaxGroups:N0} distinct groups — group by something coarser") :
             null;
 
         return new AggregationResult
@@ -410,11 +410,11 @@ public sealed class AggregationExecutor(
         // when both apply, since a rerun does not clear that one.
         string? reason =
             counts.SkippedSegments > 0
-                ? $"{counts.SkippedSegments:N0} storage segment(s) in the window could not be read — the counts are a floor; the server log names the segments"
+                ? string.Create(CultureInfo.InvariantCulture, $"{counts.SkippedSegments:N0} storage segment(s) in the window could not be read — the counts are a floor; the server log names the segments")
                 : counts.MergedAwaySegments > 0
-                    ? $"storage changed during the scan — a merge rewrote {counts.MergedAwaySegments:N0} segment(s) in the window before they were read, so the counts are a floor; run the query again"
+                    ? string.Create(CultureInfo.InvariantCulture, $"storage changed during the scan — a merge rewrote {counts.MergedAwaySegments:N0} segment(s) in the window before they were read, so the counts are a floor; run the query again")
                     : hitGroupCap
-                        ? $"more than {AggregationParser.MaxGroups:N0} distinct groups — group by something coarser"
+                        ? string.Create(CultureInfo.InvariantCulture, $"more than {AggregationParser.MaxGroups:N0} distinct groups — group by something coarser")
                         : null;
 
         return new AggregationResult

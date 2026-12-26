@@ -516,7 +516,7 @@ public sealed class AggregationColumnsTests(AggregationColumnsTests.Store store)
 
             Assert.True(starved.Partial, $"a budget of {budget}");
             Assert.Equal(budget, starved.Scanned);
-            Assert.Contains($"more than {budget:N0} events matched", starved.PartialReason);
+            Assert.Contains(string.Create(System.Globalization.CultureInfo.InvariantCulture, $"more than {budget:N0} events matched"), starved.PartialReason);
             Assert.Equal((double)budget, starved.Rows.Sum(static r => r.Values[0]!.Value));
 
             var fromEvents = await new AggregationExecutor(new EventsOnly(_rows.Query), scanBudget: budget).ExecuteAsync(query, null, null);

@@ -603,12 +603,13 @@ public sealed class QueryExecutor : IColumnScan
     /// store in one synchronous step and its consumer would never get to send what it has. The
     /// reader asks after every page instead.</para>
     /// </summary>
-    private sealed class PagesTaken(PageRowFilter filter, PageRowSink? sink, ScanPace pace) : PageRowSink
+    /// <param name="until">For a read that hands no rows to the query's sink: it ends when the sink is full all the same.</param>
+    private sealed class PagesTaken(PageRowFilter filter, PageRowSink? sink, ScanPace pace, PageRowSink? until = null) : PageRowSink
     {
         public PageRowFilter Filter => filter;
 
         public override void Take(PageColumns page, Span<ulong> rows) => sink?.Take(page, rows);
-        public override bool Full          => sink is { Full: true };
+        public override bool Full          => (sink ?? until) is { Full: true };
         public override bool WantsRowsLeft => sink is { WantsRowsLeft: true };
         public override bool Pause()       => pace.DueNow();
     }
@@ -636,7 +637,7 @@ public sealed class QueryExecutor : IColumnScan
         // its columns has not been asked whether it may be shown, so such a segment gets the
         // filter's plain reading of its pages and no sink: every row it does not rule out is built,
         // and comes in the stream if the veil lets it.
-        PagesTaken? rowByRow = veils is null || filter.PageFilter is null ? null : new PagesTaken(filter.PageFilter, null, pace);
+        PagesTaken? rowByRow = veils is null || filter.PageFilter is null ? null : new PagesTaken(filter.PageFilter, null, pace, until: taken);
 
         // Priming order, for EVERY segment of the window and before any of them is opened: the
         // merge front moves one way through time, so segments are consumed in that order too —

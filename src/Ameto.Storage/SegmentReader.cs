@@ -511,7 +511,8 @@ public sealed partial class SegmentReader : ISegmentReader
     /// do not come out of this enumeration. Every other row does — a row the filter could not
     /// vouch for, and a row the sink left — so the caller still puts each row it is handed to
     /// the filter itself. The read stops once
-    /// the sink is <see cref="PageRowSink.Full"/>. A sink without a filter to vouch is never asked.
+    /// the sink is <see cref="PageRowSink.Full"/>, with the rows left of the page it is on if the sink
+    /// wants them (<see cref="PageRowSink.WantsRowsLeft"/>). A sink without a filter to vouch is never asked.
     /// </summary>
     public async IAsyncEnumerable<LogEvent> ReadEventsAsync(
         PageRowFilter? rowFilter,

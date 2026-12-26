@@ -275,43 +275,170 @@ public sealed class GroupColumnsTests(AggregationColumnsTests.Store store) : ICl
     }
 
     /// <summary>
-    /// A read cut short has read some of the events, and shows the first of those: a row a page left for its event is shown even
-    /// where the budget is spent before the event comes, for others were counted and forgotten on the strength of it.
+    /// Whatever a read cut short has counted, the table is the one of exactly those events: every query above and as many made up,
+    /// at budgets that fall in the memory, in the middle of a page and past several. Off columns and from events alike. A row that a
+    /// page left for its event is in the table even where the budget is spent before the event comes: others were passed over for it.
     /// </summary>
     [Theory]
-    [InlineData("select Row from events order by Row limit 40", 450)]
-    [InlineData("select Row from events order by Row limit 40", 340)]
-    [InlineData("select Row from events order by Row limit 40", 3000)]
-    [InlineData("select Row from events where Row < 6000 order by Row desc limit 25", 700)]
-    [InlineData("select Row from events where Row < 6000 order by RequestId limit 25", 200)]
-    [InlineData("select Row from events where Row < 6000 order by Missing limit 30", 31)]
-    public async Task ASortedTableCutShortHasTheFirstOfWhatWasRead(string text, int budget)
+    [InlineData(1)]
+    [InlineData(31)]
+    [InlineData(330)]
+    [InlineData(1100)]
+    [InlineData(3700)]
+    public async Task ATableCutShortIsTheOneOfTheEventsCounted(int budget)
     {
-        var query = AggregationParser.ParseStatement(text).Rows!;
-        var seen  = new Watched(store.Rows.Query);
-        var cut   = await new SelectExecutor(seen, scanBudget: budget).ExecuteAsync(query, null, null);
-        Assert.Contains("matched, and only that many were put in order", cut.PartialReason);
-        Assert.Equal(budget, cut.Scanned);
+        var random = new Random(budget);
+        int cut = 0, ofPages = 0;
+        foreach (string text in (string[])[.. Groups, .. Sorted, .. Enumerable.Range(0, 100).Select(_ => MadeUp(random))])
+            foreach (bool columns in new[] { true, false })
+            {
+                var statement = AggregationParser.ParseStatement(text);
+                var counted   = new Counted(store.Rows.Query, budget, columns, statement.Rows?.OrderBy);
+                var scan      = await FilterScan.PrepareAsync(counted, statement.FilterText, null, null, CancellationToken.None);
+                counted.Forget();        // what a subquery read
+                var those     = new Only(_events, counted.Ids);
+                var ofThose   = await FilterScan.PrepareAsync(those, statement.FilterText, null, null, CancellationToken.None);
+                those.On      = true;
 
-        // The rows of storage are read a page at a time, in the order they lie in it; the ones in memory before all of them.
-        long[] read = [.. (text.Contains("where") ? [] : Enumerable.Range(Cold, Hot).Select(static r => (long)r)), .. seen.Rows];
-        var    all  = await new SelectExecutor(_events).ExecuteAsync(new SelectQuery
+                (IReadOnlyList<object?[]> Rows, long Scanned, bool More, string? Reason) table, expected;
+                if (statement.Rows is { } rows)
+                {
+                    var r = await new SelectExecutor(scan, scanBudget: budget).ExecuteAsync(rows, null, null);
+                    var e = await new SelectExecutor(ofThose).ExecuteAsync(rows, null, null);
+                    (table, expected) = ((r.Rows, r.Scanned, r.More, r.PartialReason), (e.Rows, e.Scanned, e.More, e.PartialReason));
+                }
+                else if (statement.Aggregation is { } plain)
+                {
+                    var r = await new AggregationExecutor(scan, scanBudget: budget).ExecuteAsync(plain, null, null);
+                    var e = await new AggregationExecutor(ofThose).ExecuteAsync(plain, null, null);
+                    (table, expected) = ((Cells(r), r.Scanned, r.Partial, r.PartialReason), (Cells(e), e.Scanned, e.Partial, e.PartialReason));
+                }
+                else
+                {
+                    var r = await new GroupExecutor(scan, scanBudget: budget).ExecuteAsync(statement.Groups!, null, null);
+                    var e = await new GroupExecutor(ofThose).ExecuteAsync(statement.Groups!, null, null);
+                    (table, expected) = ((r.Rows, r.Scanned, r.Partial, r.PartialReason), (e.Rows, e.Scanned, e.Partial, e.PartialReason));
+                }
+
+                string what = $"{text}, {(columns ? "columns" : "events")}";
+                Assert.True(expected.Scanned == table.Scanned && counted.Ids.Count == table.Scanned, $"{what}: {table.Scanned} counted, {counted.Ids.Count} met, {expected.Scanned} expected");
+                if (counted.HadMore)
+                {
+                    cut++;
+                    if (counted.OfPages > 0) ofPages++;
+                    Assert.True(table.More && table.Reason is { } said && said.Contains(string.Create(CultureInfo.InvariantCulture, $"more than {budget:N0} events matched")), $"{what}: {table.Reason}");
+                    Assert.Equal(budget, table.Scanned);
+                }
+                else Assert.Equal((expected.More, expected.Reason), (table.More, table.Reason));
+
+                Assert.True(expected.Rows.Count == table.Rows.Count, $"{what}: {table.Rows.Count} rows for {expected.Rows.Count}");
+                for (int r = 0; r < table.Rows.Count; r++)
+                    try { Assert.Equal(expected.Rows[r], table.Rows[r]); }
+                    catch (Exception e) { Assert.Fail($"{what}, row {r}: {e.Message}"); }
+            }
+        Assert.True(cut > 150 && (budget < 1000 || ofPages > 50), $"{cut} cut short, {ofPages} of them past a page");
+
+        static object?[][] Cells(AggregationResult table) => [.. table.Rows.Select(static r => (object?[])[.. r.Key, .. r.Values.Cast<object?>()])];
+    }
+
+    private static string MadeUp(Random random)
+    {
+        string[] fields = ["Row", "Elapsed", "RequestId", "Path", "Ok", "Note", "Odd", "Wide", "@l", "@service", "@mt", "@t", "@tr", "@sp", "Missing", "Tags"];
+        string   Of(params string[] from) => from[random.Next(from.Length)];
+        string   Test() => Of($"Elapsed > {random.Next(6000)}", $"Row < {random.Next(6300)}", $"Path = '{Of("/health", "/api/a")}'", "@l = 'Error'", "request", "has(Note)", $"RequestId > 'req-{random.Next(6000):x8}'");
+        string   where = random.Next(2) == 0 ? "" : " where " + Test() + (random.Next(3) == 0 ? $" {Of("and", "or")} {Test()}" : "");
+        if (random.Next(2) == 0)
         {
-            Columns = query.Columns, FilterText = query.FilterText, OrderBy = query.OrderBy, Limit = 10_000,
-        }, null, null);
-        var among = read.Take(budget).ToHashSet();
-        Assert.Equal(budget, among.Count);
-        Assert.Equal(all.Rows.Select(static r => (long)r[0]!).Where(among.Contains).Take(query.Limit), cut.Rows.Select(static r => (long)r[0]!));
+            string order = string.Join(", ", Enumerable.Range(0, random.Next(1, 4)).Select(_ => Of(fields)).Distinct().Select(f => f + Of("", " desc")));
+            return $"select Row, {Of(fields)} from events{where} order by {order}, Row limit {Of("1", "7", "40", "400", "3000")}";
+        }
+        string by    = Of("@l", "@service", "Path", "Ok", "@tr", "Odd", "@l, @service");
+        string picks = string.Join(", ", Enumerable.Range(0, random.Next(1, 4)).Select(_ =>
+            $"{Of("min", "max", "first", "last", "sum", "avg", "p50", "p99", "count", "list")}({Of(fields)}{(random.Next(4) == 0 ? " where " + Test() : "")})"));
+        return $"select {by}, {picks} from events{where} group by {by}";
+    }
+
+    /// <summary>The executor, keeping the ids of the events a read of so many counts: rows its pages answer for, and events.</summary>
+    private sealed class Counted(IQueryExecutor inner, int budget, bool columns, IReadOnlyList<OrderKeySpec>? order) : IColumnScan
+    {
+        public HashSet<ulong> Ids { get; } = [];
+        public int  OfPages { get; private set; }
+        public bool HadMore { get; private set; }
+
+        public void Forget() { Ids.Clear(); OfPages = 0; HadMore = false; }
+
+        public bool OffersColumns => columns;
+
+        public IAsyncEnumerable<LogEvent> ExecuteAsync(QueryRequest request, CancellationToken ct = default) => Heard(inner.ExecuteAsync(request, ct));
+
+        public IAsyncEnumerable<LogEvent> ExecuteAsync(QueryRequest request, PageRowSink? sink, CancellationToken ct = default) =>
+            Heard(((IColumnScan)inner).ExecuteAsync(request, sink is null ? null : new Ear(this, sink), ct));
+
+        private async IAsyncEnumerable<LogEvent> Heard(IAsyncEnumerable<LogEvent> events)
+        {
+            await foreach (var ev in events)
+            {
+                Count(ev.Id.RawValue);
+                yield return ev;
+            }
+        }
+
+        private bool Count(ulong id)
+        {
+            if (Ids.Contains(id)) return true;
+            if (Ids.Count == budget) { HadMore = true; return false; }
+            return Ids.Add(id);
+        }
+
+        private sealed class Ear(Counted of, PageRowSink sink) : PageRowSink
+        {
+            private readonly ColumnSource[]? _keys = of.OrderOf();
+            private ulong[] _offered = [];
+
+            public override bool Full          => sink.Full;
+            public override bool WantsRowsLeft => sink.WantsRowsLeft;
+            public override bool Pause()       => sink.Pause();
+
+            public override void Take(PageColumns page, Span<ulong> rows)
+            {
+                _offered = rows.ToArray();
+                sink.Take(page, rows);
+                foreach (var key in _keys ?? []) key.Open(page);
+                for (int r = 0; r < page.RowCount; r++)
+                {
+                    if ((_offered[r >> 6] >> (r & 63) & 1) == 0) continue;
+                    // A table in an order counts every row whose keys the page has; a table of groups the rows it takes.
+                    bool answered = _keys is null ? (rows[r >> 6] >> (r & 63) & 1) == 0 : _keys.All(key => key.Readable(r));
+                    if (answered && of.Count((ulong)page.Ids[r])) of.OfPages++;
+                }
+                if (sink.Full) of.HadMore = true;
+            }
+        }
+
+        private ColumnSource[]? OrderOf() => order is null ? null : [.. order.Select(static o => ColumnSource.TryCreate(o.Column.Property)!)];
+    }
+
+    /// <summary>The events with these ids and no others.</summary>
+    private sealed class Only(IQueryExecutor inner, HashSet<ulong> ids) : IQueryExecutor
+    {
+        public bool On { get; set; }
+
+        public async IAsyncEnumerable<LogEvent> ExecuteAsync(QueryRequest request, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
+        {
+            await foreach (var ev in inner.ExecuteAsync(request, ct))
+                if (!On || ids.Contains(ev.Id.RawValue)) yield return ev;
+        }
     }
 
     /// <summary>
-    /// Past the budget no page is opened: the read ends with the rows of those open then, one for each file being read, and does not
-    /// go through the rest of a file for a row that waits in another.
+    /// Past the budget no page is opened: the read ends with the rows of those open then, and does not go through the rest of a file
+    /// for a row that waits in another. A page here has some three hundred rows, and the events of the budget are in as many as said.
     /// </summary>
     [Theory]
-    [InlineData("select Row from events order by Row limit 40", 1)]
-    [InlineData("select Row from events where Elapsed > 100 and request order by Row limit 40", 2)]    // half the rows match, and as events
-    public async Task ASortedTableCutShortOpensNoMorePages(string text, int pagesOfAFile)
+    [InlineData("select Row from events order by Row limit 40", 7)]
+    [InlineData("select Row from events where Elapsed > 100 or request order by Row limit 40", 7)]     // some of the rows only as events
+    [InlineData("select Row from events where Elapsed > 100 and request order by Row limit 40", 12)]   // half the rows match, all as events
+    public async Task ASortedTableCutShortOpensNoMorePages(string text, int pages)
     {
         var rows = new PageFilterTests.Store();
         await rows.InitializeAsync();
@@ -319,7 +446,6 @@ public sealed class GroupColumnsTests(AggregationColumnsTests.Store store) : ICl
         {
             for (int i = Cold; i < 5 * Cold; i++) rows.WriteRow(i);
             await rows.Engine.FlushHotTierAsync();
-            int files = rows.Engine.ListSegments().Count;
             var query = AggregationParser.ParseStatement(text).Rows!;
 
             long opened = SegmentReader.PagesOpened;
@@ -330,42 +456,9 @@ public sealed class GroupColumnsTests(AggregationColumnsTests.Store store) : ICl
             var cut = await new SelectExecutor(rows.Query, scanBudget: 1500).ExecuteAsync(query, null, null);
             opened = SegmentReader.PagesOpened - opened;
             Assert.Equal((1500L, 40), (cut.Scanned, cut.Rows.Count));
-            Assert.True(opened <= pagesOfAFile * files && all > 10 * files, $"{opened} pages opened of {all}, in {files} files");
+            Assert.True(opened <= pages && all > 80, $"{opened} pages opened of {all}");
         }
         finally { await rows.DisposeAsync(); }
-    }
-
-    /// <summary>The executor with an ear at what its pages offer: the numbers of the rows, page after page.</summary>
-    private sealed class Watched(IQueryExecutor inner) : IColumnScan
-    {
-        public List<long> Rows { get; } = [];
-
-        public bool OffersColumns => true;
-
-        public IAsyncEnumerable<LogEvent> ExecuteAsync(QueryRequest request, CancellationToken ct = default) => inner.ExecuteAsync(request, ct);
-
-        public IAsyncEnumerable<LogEvent> ExecuteAsync(QueryRequest request, PageRowSink? sink, CancellationToken ct = default) =>
-            ((IColumnScan)inner).ExecuteAsync(request, sink is null ? null : new Ear(this, sink), ct);
-
-        private sealed class Ear(Watched of, PageRowSink sink) : PageRowSink
-        {
-            private readonly ColumnSource _row = ColumnSource.TryCreate("Row")!;
-
-            public override bool Full          => sink.Full;
-            public override bool WantsRowsLeft => sink.WantsRowsLeft;
-            public override bool Pause()       => sink.Pause();
-
-            public override void Take(PageColumns page, Span<ulong> rows)
-            {
-                _row.Open(page);
-                // A row the columns do not hand out comes as an event, after its page and before the next one; its second is its number.
-                foreach (bool readable in new[] { true, false })
-                    for (int r = 0; r < page.RowCount; r++)
-                        if ((rows[r >> 6] >> (r & 63) & 1) != 0 && _row.Readable(r) == readable)
-                            of.Rows.Add((page.Timestamps[r] - PageFilterTests.BaseTicks) / TimeSpan.TicksPerSecond);
-                sink.Take(page, rows);
-            }
-        }
     }
 
     /// <summary>Where the rows take more than an answer may, they are the first ones by the order all the same.</summary>
