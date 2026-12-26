@@ -1,5 +1,5 @@
 import {
-  Component, inject, signal, HostListener, ChangeDetectionStrategy,
+  Component, computed, inject, signal, HostListener, ChangeDetectionStrategy,
 } from '@angular/core';
 import { LucideAngularModule } from 'lucide-angular';
 
@@ -20,7 +20,7 @@ import { fmtShort } from '../../store/events-volume.util';
 
 /**
  * Filter options bar: date-range / levels / services dropdown triggers, the
- * per-level count chips, and the page-size selector. Each dropdown is a CDK
+ * per-level count chips, the chart's button and the page-size selector. Each dropdown is a CDK
  * overlay opened via {@link DropdownService}; results are written back through
  * the shared {@link EventsStore}.
  */
@@ -61,6 +61,9 @@ export class EventsFilterBarComponent {
   isLevelActive(level: string): boolean {
     return this.store.activeLevels().has(level);
   }
+
+  /** Half the levels or fewer are on: the ones that are, are what the reader picked. */
+  readonly fewLevels = computed(() => this.store.activeLevels().size * 2 <= this.levelItems.length);
 
   async openDate(origin: HTMLElement): Promise<void> {
     if (this.dateDropdownOpen()) { this.dateRef?.close(); return; }

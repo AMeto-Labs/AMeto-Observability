@@ -8,8 +8,8 @@
   }
   <!-- A look-around's banner: which event, whose neighbours, and the way back. Nothing outside one. -->
   <app-events-around-banner (back)="backToResults()" />
-  <!-- The count over time: one line until opened, a strip of bars then; on a phone a row of
-       bars under the chips (design canvas, page "logs-next"). -->
+  <!-- The count over time: a strip of bars, opened by the filter bar's Chart button; on a phone a
+       row of bars under the chips (design canvas, page "logs-next"). -->
   <app-events-volume-strip />
 
   <!-- ── Main body ────────────────────────────────────────────────────── -->
@@ -49,8 +49,9 @@
       @if (!store.aggregation() && !viewport.phone() && store.view() !== 'groups') {
       <div class="events-header">
         <span class="ev-h-stripe"></span>
-        <span class="ev-h-col ev-h-ts">TIME <lucide-icon name="arrow-up" [size]="10" /></span>
-        <span class="ev-h-col ev-h-lvl" [class.ev-h-lvl--marked]="store.around()?.matches">LEVEL</span>
+        <!-- The rows hold the time alone: the day they are of stands here, over them. -->
+        <span class="ev-h-col ev-h-ts" title="Local time">{{ topDay() ?? 'TIME' }} <lucide-icon name="arrow-up" [size]="10" /></span>
+        <span class="ev-h-col ev-h-lvl" [class.ev-h-lvl--marked]="store.around()?.matches">LVL</span>
         <span class="ev-h-col ev-h-svc">SERVICE</span>
         <span class="ev-h-col ev-h-msg">
           MESSAGE
@@ -113,12 +114,12 @@
         </button>
       }
 
-      <!-- The virtual list. Rows are fixed-height (24px) and unmeasured by default; wrapped rows
+      <!-- The virtual list. Rows are fixed-height (17px) and unmeasured by default; wrapped rows
            and the phone's two-line rows are MEASURED — this is the mode that produces the tallest
            rows, so rendering all of them was how a wrapped answer of a few thousand logs stopped
            the page. `#evRowEl` + `data-index` are what the component hands to
-           virtualizer.measureElement; in fixed mode nothing reads them. On a phone the list also
-           holds day separators (events.ts, withDaySeparators) in place of the date column. -->
+           virtualizer.measureElement; in fixed mode nothing reads them. The list also holds day
+           separators (events.ts, withDaySeparators) in place of a date column. -->
       <!-- The list was moved to a bar of the chart: there are rows above its first one. Pinned
            over the list, not in it — the virtual rows are placed from the scroller's own top. -->
       @if (store.hasNewer() && !store.live()) {
@@ -165,7 +166,7 @@
                   [selected]="ev.id === store.selectedId() || ev.id === lastViewedMark()"
                   [wrap]="store.wrapMessages()"
                   [phone]="viewport.phone()"
-                  [dateless]="viewport.tablet()"
+                  [dateless]="true"
                   [touch]="touch()"
                   [isNew]="store.newEventIds().has(ev.id)"
                   [mark]="around?.matches?.has(ev.id) ?? null"

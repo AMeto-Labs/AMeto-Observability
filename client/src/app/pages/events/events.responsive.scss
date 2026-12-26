@@ -6,18 +6,14 @@
 @use 'breakpoints' as bp;
 
 // ═════════════════════════════════════════════════════════════════════════════
-// Tablet (640–899): the table without its date column; the drawer and the Signals panel slide
-// over the list behind a scrim. The filter bar's two rows are in events-filter-bar.scss. The
+// Tablet (640–899): the same table; the drawer and the Signals panel slide over the list behind a
+// scrim. The filter bar's two rows are in events-filter-bar.scss. The
 // band, not everything under 900: the phone's drawer is a layer and its Signals panel sits in a
 // sheet, and a slide-over rule reaching them put the panel at the sheet's right edge.
 // ═════════════════════════════════════════════════════════════════════════════
 @include bp.between(bp.$bp-sm, bp.$bp-md) {
   // Anchors the slide-overs; the list keeps the whole width under them.
   .events-body { position: relative; }
-
-  // TIME holds the time alone (event-list-row.scss, .ev-dateless); SERVICE is the fixed 120px
-  // events.ts sets in --svc-col for this width.
-  .ev-h-ts { width: 88px; }
 
   .body-scrim {
     display: block;

@@ -22,8 +22,8 @@ const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v
  * The count of what the query matches, over time, above the log list (design canvas, page
  * `logs-next`: boards "LogsNext-chart", "LogsNext-chart-states" and "LogsNext-chart-phone").
  *
- * Collapsed to one line until asked for; open, a 76 px strip: a caption, the bars stacked by
- * level, an axis. A click on a bar moves the LIST there and changes nothing else; a drag
+ * Not there until the filter bar's Chart button asks for it — a line for it was a row of the log
+ * less; open, a 76 px strip: a caption, the bars stacked by level, an axis. A click on a bar moves the LIST there and changes nothing else; a drag
  * selects bars, and "Zoom in" makes the selection the range. On a phone it is a 44 px row of
  * bars under the level chips, and a tap moves the list.
  *
@@ -100,17 +100,6 @@ export class EventsVolumeStripComponent {
     const at = Date.parse(around.anchor['@t']);
     const i = chart.bars.findIndex(bar => at >= bar.startMs && at < bar.endMs);
     return i < 0 ? null : ((i + 0.5) / chart.bars.length) * 100;
-  });
-
-  /** The collapsed form's one line. */
-  readonly line = computed(() => {
-    const state = this.store.volumeState();
-    const chart = this.chart();
-    if (this.store.live()) return 'Live tail';
-    if (state === 'failed') return 'Could not count the events';
-    if (!chart) return state === 'counting' ? 'Counting…' : state === 'done' ? events(0) : '';
-    if (state === 'counting') return `Counting… ${fmtFull(chart.total)} so far`;
-    return state === 'partial' ? `≥ ${events(chart.total)}` : events(chart.total) + this.ofScope();
   });
 
   /** The phone's caption over its bars: `12.4K · 1 d`. */

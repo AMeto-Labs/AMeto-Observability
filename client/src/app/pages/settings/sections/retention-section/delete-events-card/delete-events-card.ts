@@ -11,7 +11,7 @@ import { ApiService } from '../../../../../core/services/api.service';
 import { SearchHistoryService } from '../../../../../core/services/search-history.service';
 import { levelShort } from '../../../../../core/models/event.model';
 import { LogDeletionPreview, LogDeletionPreviewRequest, LogDeletionRow } from '../../../../../core/models/log-deletion.model';
-import { renderMessageHtml } from '../../../../../shared/utils/clef-renderer';
+import { renderMessageRowHtml } from '../../../../../shared/utils/clef-renderer';
 import { fmtBytes } from '../../../../../shared/utils/format';
 import { endOfMinuteIso, fmtDateInput, fmtPoint, quickRangeStart } from '../../../../../shared/utils/time-range';
 
@@ -176,7 +176,7 @@ export class DeleteEventsCardComponent implements OnInit {
     level: levelShort(ev['@l']),
     levelKey: (ev['@l'] ?? 'information').toLowerCase(),
     service: ev['@service'] ?? '',
-    html: this.sanitizer.bypassSecurityTrustHtml(renderMessageHtml(ev['@mt'], ev.props)),
+    html: this.sanitizer.bypassSecurityTrustHtml(renderMessageRowHtml(ev['@mt'], ev.props)),
   })));
 
   /** The Logs page on the same filter and range: the two ends, or the first and the last match. */

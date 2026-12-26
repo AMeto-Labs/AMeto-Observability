@@ -40,8 +40,8 @@ function saveWrap(on: boolean): void {
 }
 
 /**
- * Whether the chart above the list is open. Kept in this browser; collapsed to its one line until
- * the reader asks for it (design canvas, "LogsNext-chart-states": "Collapsed (default)").
+ * Whether the chart above the list is open. Kept in this browser; closed until the
+ * reader asks for it with the filter bar's Chart button.
  */
 const CHART_KEY = 'Ameto-events-chart-open';
 

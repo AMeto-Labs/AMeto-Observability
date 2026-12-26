@@ -54,7 +54,7 @@ h6 {
 }
 
 a {
-  color: var(--primary);
+  color: var(--accent);
   text-decoration: none;
 }
 
@@ -106,28 +106,24 @@ lucide-icon {
   background: var(--text-muted);
 }
 
-/* Rendered-message properties ("1b", flat variant): the renderer sets --prop inline —
-   a stable hash of the property NAME — so one field is always one colour, applied as
-   plain foreground (no chip background). The palette is pastel and outside the level
-   hues, so a value never reads as a severity (the old --param-* matched --lvl-i /
-   --lvl-w exactly). */
-.msg-prop {
-  color: var(--prop);
+/* A rendered message (shared/utils/clef-renderer): a span's class is the ROLE of its text, and
+   the role is its colour — see the --msg-* tokens. */
+.msg-str,
+.msg-num,
+.msg-key,
+.msg-val,
+.msg-val-num {
   font-family: var(--font-log);
 }
+.msg-str { color: var(--msg-str); }
+.msg-num { color: var(--msg-num); }
+.msg-key { color: var(--msg-key); font-style: italic; }
+.msg-val { color: var(--msg-val); }
+.msg-val-num { color: var(--msg-val-num); }
 
-/* JSON keys: the only highlighted part of an embedded JSON blob — property colour +
-   italic. Values are dimmed below the template text so the keys stay the landmarks. */
-.msg-key {
-  color: var(--prop);
-  font-family: var(--font-log);
-  font-style: italic;
-}
-
-.msg-val {
-  color: var(--msg-val);
-  font-family: var(--font-log);
-}
+/* A property in a list row, "Key value": the pairs stand apart by a gap, not by punctuation. */
+.msg-pair { margin-right: 7px; }
+.msg-pair .msg-key { margin-right: 1.5px; }
 
 .msg-punct {
   color: var(--msg-punct);
@@ -221,7 +217,7 @@ lucide-icon {
 .ctx-menu code {
   font-family: var(--font-code);
   font-size: var(--fs-dense);
-  color: var(--accent, #F59E0B);
+  color: var(--accent);
   max-width: 300px;
   overflow: hidden;
   text-overflow: ellipsis;

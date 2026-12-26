@@ -7,9 +7,8 @@
   /* 7 + --ctl-h + 6 + the 1px border = --toolbar-h: a one-line field makes the bar exactly 40px
      (the design counts 40 rows on 1080px with the four bars at 40 + 32 + 22 + 26). */
   padding: 7px 10px 6px;
-  background: rgba(11,16,32,.80);
-  backdrop-filter: blur(12px);
-  border-bottom: 1px solid #24304F;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
   flex-shrink: 0;
   position: sticky;
   top: 0;
@@ -21,14 +20,12 @@
   display: flex;
   align-items: flex-start;
   gap: 6px;
-  background: #111827;
-  border: 1px solid #24304F;
+  background: var(--bg);
+  border: 1px solid var(--border);
   border-radius: 12px;
   /* 3px: with the 1px border, a one-line field (12px × --lh-ui) stays inside --ctl-h; more rows grow it. */
   padding: 3px 8px;
   min-height: var(--ctl-h);
-  backdrop-filter: blur(12px);
-  box-shadow: inset 0 1px 0 rgba(255,255,255,.03), 0 8px 24px rgba(0,0,0,.25);
   transition: border-color .12s;
 }
 .filter-wrap:focus-within { border-color: var(--accent); }
@@ -92,7 +89,10 @@
   transition: all .12s;
 }
 .tb-live-btn:hover { color: var(--txt); border-color: var(--txt-muted); }
-.tb-live-btn.live-on { color: var(--lvl-e); border-color: var(--lvl-e); background: var(--lvl-e-bg); }
+/* On, and a filter typed but not applied: the accent. Red is an error's and nothing else's. */
+.tb-live-btn.live-on { color: var(--txt); border-color: var(--accent); background: var(--accent-dim); }
+.tb-live-btn.pending { color: var(--accent); border-color: var(--accent); background: var(--accent-dim); }
+.tb-live-btn:disabled { opacity: .35; cursor: default; }
 
 .live-dot {
   width: 7px;
@@ -103,8 +103,8 @@
   transition: background .15s;
 }
 .live-dot.on {
-  background: var(--lvl-e);
-  box-shadow: 0 0 6px var(--lvl-e);
+  background: var(--accent);
+  box-shadow: 0 0 6px var(--accent);
   animation: pulse-dot 1.2s ease-in-out infinite;
 }
 @keyframes pulse-dot {
@@ -134,12 +134,3 @@
 .tb-icon-btn:hover { color: var(--txt); background: var(--surface-hover); }
 .tb-icon-btn--on { color: var(--accent); background: var(--accent-dim); }
 .tb-icon-btn--on:hover { color: var(--accent); background: var(--accent-dim); }
-
-/* Apply button accent (shared class name with the old action bar) */
-.fb-apply-btn {
-  color: var(--accent) !important;
-  border-color: var(--accent) !important;
-  background: var(--accent-dim) !important;
-}
-.fb-apply-btn:hover { opacity: .85; }
-.fb-apply-btn:disabled { opacity: .35; cursor: default; }

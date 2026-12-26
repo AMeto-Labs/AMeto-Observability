@@ -9,7 +9,7 @@ import {
   // contributor to the initial bundle. Add an icon here when you use a new one.
   Activity, AlertCircle, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Asterisk, Ban,
   Bell, BellOff, BellPlus, BellRing, BookOpen, Bot, Box, Boxes, Braces, Brackets,
-  Calendar, CalendarClock, ChartBar, ChartLine, ChartPie, Check, CheckCheck, CheckCircle,
+  Calendar, CalendarClock, ChartBar, ChartColumn, ChartLine, ChartPie, Check, CheckCheck, CheckCircle,
   ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsLeft, ChevronsRight, CircleAlert, Clock, Copy,
   CornerDownLeft, Crosshair, Database, Download, Ellipsis, EllipsisVertical, Equal, ExternalLink, FileQuestion,
   Flame, GitBranch, GitCompare, Globe,
@@ -27,7 +27,7 @@ import { routes } from './app.routes';
 const APP_ICONS = {
   Activity, AlertCircle, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Asterisk, Ban,
   Bell, BellOff, BellPlus, BellRing, BookOpen, Bot, Box, Boxes, Braces, Brackets,
-  Calendar, CalendarClock, ChartBar, ChartLine, ChartPie, Check, CheckCheck, CheckCircle,
+  Calendar, CalendarClock, ChartBar, ChartColumn, ChartLine, ChartPie, Check, CheckCheck, CheckCircle,
   ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsLeft, ChevronsRight, CircleAlert, Clock, Copy,
   CornerDownLeft, Crosshair, Database, Download, Ellipsis, EllipsisVertical, Equal, ExternalLink, FileQuestion,
   Flame, GitBranch, GitCompare, Globe,

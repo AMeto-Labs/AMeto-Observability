@@ -5,6 +5,7 @@ import {
 import { LucideAngularModule } from 'lucide-angular';
 import { Subscription } from 'rxjs';
 import { ApiService } from '../../../core/services/api.service';
+import { serviceColor } from '../../../shared/utils/service-color';
 
 export interface FlamegraphNode {
   spanId:    string;
@@ -196,19 +197,19 @@ export const CUT_NOTE = 'cut here — its deeper spans are not drawn';
 
         <div class="fg-legend">
           <span class="fg-legend-item">
-            <span class="fg-legend-dot" style="background:#38bdf8"></span> Normal
+            <span class="fg-legend-dot" style="background:var(--info)"></span> Normal
           </span>
           <span class="fg-legend-item">
-            <span class="fg-legend-dot" style="background:#ef4444"></span> Error
+            <span class="fg-legend-dot" style="background:var(--error)"></span> Error
           </span>
           @if (orphansShown()) {
             <span class="fg-legend-item">
-              <span class="fg-legend-dot fg-legend-orphan" style="background:#38bdf8"></span> Parent not received
+              <span class="fg-legend-dot fg-legend-orphan" style="background:var(--info)"></span> Parent not received
             </span>
           }
           @if (cutCount()) {
             <span class="fg-legend-item">
-              <span class="fg-legend-dot fg-legend-cut" style="background:#38bdf8"></span> Cut — deeper spans not drawn
+              <span class="fg-legend-dot fg-legend-cut" style="background:var(--info)"></span> Cut — deeper spans not drawn
             </span>
           }
           <span class="fg-legend-item fg-legend-hint">{{ hint }}</span>
@@ -330,7 +331,7 @@ export const CUT_NOTE = 'cut here — its deeper spans are not drawn';
 
       &:hover { filter: brightness(1.25); outline: 1px solid #fff4; }
     }
-    .fg-bar.fg-bar--error   { outline: 1px solid #ef4444; }
+    .fg-bar.fg-bar--error   { outline: 1px solid var(--error); }
     .fg-bar.fg-bar--focused { outline: 2px solid var(--accent); filter: brightness(1.2); }
     .fg-bar.fg-bar--pressed { outline: 2px solid var(--text-primary); }
     /* A cut subtree: the bar keeps its width (the server's totalMs counts what was not sent) and
@@ -344,7 +345,7 @@ export const CUT_NOTE = 'cut here — its deeper spans are not drawn';
     .fg-label {
       display: block;
       font-size: var(--fs-2xs);
-      color: #0f172a;
+      color: var(--text-on-accent);
       padding: 0 4px;
       white-space: nowrap;
       overflow: hidden;
@@ -601,19 +602,10 @@ export class FlamegraphComponent implements OnChanges {
 
   // ── Colors ────────────────────────────────────────────────────────────────
 
-  private readonly PALETTE = [
-    '#38bdf8','#f59e0b','#22c55e','#a78bfa',
-    '#f97316','#ec4899','#06b6d4','#84cc16',
-  ];
-
   barColor(n: FlamegraphNode): string {
     if (n.noRoot) return 'var(--bg-elevated)';
-    if (n.status === 'Error') return '#ef4444';
-    let h = 0;
-    for (const c of n.service) h = (h * 31 + c.charCodeAt(0)) & 0x7fff_ffff;
-    const base = this.PALETTE[h % this.PALETTE.length];
-    // darken slightly for self-time visual distinction
-    return base;
+    if (n.status === 'Error') return 'var(--error)';
+    return serviceColor(n.service);
   }
 
   // ── Helpers ───────────────────────────────────────────────────────────────

@@ -6,6 +6,7 @@ import { format } from 'date-fns';
 
 import { ApiService } from '../../../core/services/api.service';
 import { MetricStatsDto } from '../../../core/models/metric.model';
+import { seriesColor } from '../../../shared/utils/series-palette';
 import {
   BreakdownTab, ChartBar, ChartSegment, SectionFailure, SectionState, StatTile, StatsSectionComponent, sectionFailure,
 } from '../components/stats-section/stats-section';
@@ -16,7 +17,6 @@ import {
 import { fmtBytes, fmtCount, fmtDateMs, fmtPct } from '../stats-format.util';
 
 /** The Metrics page's series palette, by rank: the chart's columns and the rows' badges share it. */
-const PALETTE = ['#38BDF8', '#F59E0B', '#22C55E', '#A78BFA', '#F97316', '#EC4899', '#06B6D4', '#84CC16', '#EAB308', '#F43F5E'];
 const OTHER_COLOR = 'var(--txt-dim)';
 /**
  * How many metrics keep a colour and a row; the server answers ten, and the ones past this fold
@@ -26,7 +26,7 @@ const OTHER_COLOR = 'var(--txt-dim)';
 const TOP_METRICS = 7;
 
 const KIND_LETTER: Readonly<Record<string, string>> = { Counter: 'C', Gauge: 'G', Histogram: 'H' };
-const KIND_COLOR: Readonly<Record<string, string>> = { Counter: 'var(--info)', Gauge: 'var(--success)', Histogram: '#A78BFA' };
+const KIND_COLOR: Readonly<Record<string, string>> = { Counter: 'var(--info)', Gauge: 'var(--success)', Histogram: 'var(--syn-function)' };
 
 interface MetricsResult { data: MetricStatsDto | null; failure: SectionFailure | null; }
 
@@ -137,7 +137,7 @@ export class StatsMetricsSectionComponent {
       d.byMetric.forEach((m, rank) => {
         const v = m.points[i] ?? 0;
         if (v <= 0) return;
-        if (rank < TOP_METRICS) segments.push({ color: PALETTE[rank % PALETTE.length], weight: v });
+        if (rank < TOP_METRICS) segments.push({ color: seriesColor(rank), weight: v });
         else other += v;
       });
       if (other > 0) segments.push({ color: OTHER_COLOR, weight: other });
@@ -184,7 +184,7 @@ export class StatsMetricsSectionComponent {
       key: m.name,
       name: m.name,
       badge: KIND_LETTER[m.kind] ?? '?',
-      badgeColor: PALETTE[rank % PALETTE.length],
+      badgeColor: seriesColor(rank),
       barPct: (m.bytes / top) * 100,
       cols: [{ text: fmtBytes(m.bytes) }, { text: fmtCount(m.series), muted: true }],
     }));

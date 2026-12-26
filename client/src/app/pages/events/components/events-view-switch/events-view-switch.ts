@@ -27,7 +27,7 @@ import { EventsStore } from '../../store/events.store';
       font-family: var(--font-ui); font-size: var(--fs-xs); color: var(--txt-muted); white-space: nowrap;
     }
     button:last-child { border-right: 0; }
-    button.on { background: var(--accent-soft); color: var(--accent); font-weight: var(--fw-medium); }
+    button.on { background: var(--bg-elevated); color: var(--txt); font-weight: var(--fw-medium); }
     @media (hover: hover) { button:not(.on):hover { color: var(--txt); background: var(--surface-hover); } }
     /* The phone's row: the halves share the width, at a finger's height. */
     :host(.wide) { display: flex; }

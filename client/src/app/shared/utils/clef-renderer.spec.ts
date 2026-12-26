@@ -1,4 +1,4 @@
-import { renderMessageHtml, renderTemplateHtml } from './clef-renderer';
+import { renderMessageHtml, renderMessageRowHtml, renderTemplateHtml } from './clef-renderer';
 
 /**
  * What the page takes for a hole of a message template, and which property fills it.
@@ -87,13 +87,108 @@ describe('the message template renderer — what a hole is', () => {
     expect(text(renderMessageHtml('Order {OrderId}', null))).toBe('Order {OrderId}');
   });
 
-  it('colours the holes of a bare template by the same names', () => {
+  it('draws the holes of a bare template as the keys they are', () => {
     const html = renderTemplateHtml('Paid {Amount:0.00} by {@Buyer}');
     expect(text(html)).toBe('Paid {Amount:0.00} by {@Buyer}');
-    const colour = (hole: string) => new RegExp(`style="--prop:(#[0-9a-f]+)">${hole.replace(/[{}.$@]/g, '\\$&')}<`).exec(html)?.[1];
-    const inMessage = (name: string) => /style="--prop:(#[0-9a-f]+)"/.exec(renderMessageHtml(`{${name}}`, { [name]: 'v' }))?.[1];
-    expect(colour('{Amount:0.00}')).toBe(inMessage('Amount'));
-    expect(colour('{@Buyer}')).toBe(inMessage('Buyer'));
-    expect(colour('{Amount:0.00}')).toBeTruthy();
+    expect(parts(html)).toEqual([['key', '{Amount:0.00}'], ['key', '{@Buyer}']]);
+  });
+});
+
+/** The coloured parts of a rendered message, in order: the role each class names, and its text. */
+function parts(html: string): [string, string][] {
+  const el = document.createElement('div');
+  el.innerHTML = html;
+  return Array.from(el.querySelectorAll('[class^="msg-"]:not(.msg-pair)'))
+    .map(s => [s.className.slice(4), s.textContent!]);
+}
+
+/** What the reader sees of it. */
+function seen(html: string): string {
+  const el = document.createElement('div');
+  el.innerHTML = html;
+  return el.textContent!;
+}
+
+/** Colour says what a thing is, never which property it is. */
+describe('the message template renderer — a colour is a role', () => {
+  it('gives a text, a number, a yes or no and a null each its own, whatever the property is called', () => {
+    const html = renderMessageHtml('{A} {B} {C} {D}', { A: 'x', B: 7, C: true, D: null });
+    expect(parts(html)).toEqual([['str', 'x'], ['num', '7'], ['num', 'true'], ['null', 'null']]);
+    expect(html).not.toContain('style=');
+  });
+
+  it('tells keys, values and structure apart in a JSON object, and changes none of its text', () => {
+    const value = { a: 'x "y"', n: -1.5, no: false, nil: null, list: [1, 'c'] };
+    const html = renderMessageHtml('{O}', { O: value });
+    expect(seen(html)).toBe(JSON.stringify(value));
+    expect(parts(html).filter(([role]) => role !== 'punct')).toEqual([
+      ['key', '"a"'], ['val', '"x \\"y\\""'], ['key', '"n"'], ['val-num', '-1.5'], ['key', '"no"'], ['val-num', 'false'],
+      ['key', '"nil"'], ['null', 'null'], ['key', '"list"'], ['val-num', '1'], ['val', '"c"'],
+    ]);
+  });
+
+  it('lets a rule of dashes that opens the message recede, and leaves a dash inside it alone', () => {
+    expect(parts(renderMessageHtml('----- Command {N} -- done', { N: 1 }))).toEqual([['punct', '-----'], ['num', '1']]);
+    expect(parts(renderMessageHtml('-5 degrees', {}))).toEqual([]);
+    expect(parts(renderMessageHtml('{N}--', { N: 1 }))).toEqual([['num', '1']]);
+  });
+});
+
+/** A list row is scanned, not copied: an object in it is "Key value" pairs. */
+describe('the message template renderer — a list row', () => {
+  const row = (value: unknown, cut?: boolean) => renderMessageRowHtml('{V}', { V: value }, cut);
+
+  it('is the message itself where it holds no object', () => {
+    const props = { A: 'x', B: 7, C: null };
+    expect(renderMessageRowHtml('Paid {A} {B} {C} {D}', props)).toBe(renderMessageHtml('Paid {A} {B} {C} {D}', props));
+    expect(renderMessageRowHtml('', props)).toBe('');
+  });
+
+  it('writes an object as keys and values, without quotes, braces or commas', () => {
+    const html = row({ Id: 42, State: 'paid', Ok: true, Note: null });
+    expect(seen(html)).toBe('Id 42 State paid Ok true Note null');
+    expect(parts(html)).toEqual([
+      ['key', 'Id'], ['val-num', '42'], ['key', 'State'], ['val', 'paid'], ['key', 'Ok'], ['val-num', 'true'],
+      ['key', 'Note'], ['null', 'null'],
+    ]);
+  });
+
+  it('names a nested field by its path, as the filter language does', () => {
+    expect(seen(row({ Field: { Account: '000100200300' }, Locales: [{ Title: 'Bonus' }, { Title: 'Sale' }] })))
+      .toBe('Field.Account 000100200300 Locales[0].Title Bonus Locales[1].Title Sale');
+    expect(seen(row([{ Id: 1 }, 5]))).toBe('[0].Id 1 [1] 5');
+  });
+
+  it('writes a list of plain values as one value', () => {
+    expect(seen(row({ Ids: [1, 2, 3], Tag: 'x' }))).toBe('Ids 1, 2, 3 Tag x');
+    expect(seen(row([1, 'b', null]))).toBe('1, b, null');
+  });
+
+  it('shows what is empty as empty, never as a key with nothing after it', () => {
+    expect(seen(row({ A: '', B: [], C: {} }))).toBe('A "" B [] C {}');
+    expect(seen(row({}))).toBe('{}');
+    expect(seen(row([]))).toBe('[]');
+  });
+
+  it('cuts a long token inside an object, and neither a sentence, nor a GUID, nor a value of the message', () => {
+    const token = 'a1b2'.repeat(20), words = 'one two three '.repeat(6).trim(), guid = '0f8fad5b-d9cb-469f-a165-70867728950e';
+    expect(seen(row({ Sign: token, Text: words, Id: guid }))).toBe(`Sign ${token.slice(0, 24)}… Text ${words} Id ${guid}`);
+    expect(seen(row(token))).toBe(token);
+    const jwt = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJl';
+    expect(seen(row({ Jwt: jwt }))).toBe(`Jwt ${jwt.slice(0, 24)}…`);
+    // What is read stays whole, however long and without a space.
+    for (const text of [
+      'Contoso.Payments.Processing.Events.CaptureFailedV2', 'https://api.example.com/v1/merchant/customers/42/orders',
+      '/var/lib/contoso/payments/2026/11/capture-failed', '支付网关在三十秒内没有响应因此交易被自动取消并且已经通知了商户系统管理员请稍后重试一次谢谢合作',
+      'ThePaymentGatewayDidNotAnswerWithinThirtySeconds',
+    ]) expect(seen(row({ Text: text }))).toBe(`Text ${text}`);
+    // A row that shows the whole message shows the whole token.
+    expect(seen(row({ Sign: token }, false))).toBe(`Sign ${token}`);
+  });
+
+  it('escapes keys and values alike', () => {
+    const html = row({ '<b>': '<i>&"' });
+    expect(html).not.toMatch(/<b>|<i>/);
+    expect(seen(html)).toBe('<b> <i>&"');
   });
 });

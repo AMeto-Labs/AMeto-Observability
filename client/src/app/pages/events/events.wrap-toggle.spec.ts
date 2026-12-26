@@ -96,12 +96,12 @@ describe('Events page — the SERVICE column fits its longest name, up to 140px'
 
   it('is no narrower than its header for short names', async () => {
     const page = await render(['api', 'db']);
-    expect(page.svcColWidth()).toBe(70);
+    expect(page.svcColWidth()).toBe(60);
   });
 
   it('follows the longest name between the bounds', async () => {
-    const page = await render(['api', 'payments-gw']);          // 11 × 7 + 27 = 104
-    expect(page.svcColWidth()).toBe(104);
+    const page = await render(['api', 'payments-gw']);          // 11 × 7 + 10 = 87
+    expect(page.svcColWidth()).toBe(87);
   });
 
   it('stops at 140px, however long a name is', async () => {

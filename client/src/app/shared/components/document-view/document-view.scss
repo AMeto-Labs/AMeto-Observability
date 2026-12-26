@@ -19,10 +19,10 @@ lucide-icon { display: inline-flex; flex: none; }
   font-weight: var(--fw-semibold);
   line-height: 15px;
   letter-spacing: .04em;
-  color: #5EEAD4;
-  background: color-mix(in srgb, #5EEAD4 14%, transparent);
+  color: var(--fmt-xml);
+  background: color-mix(in srgb, var(--fmt-xml) 14%, transparent);
 
-  &[data-format='json'] { color: #C4B5FD; background: color-mix(in srgb, #C4B5FD 14%, transparent); }
+  &[data-format='json'] { color: var(--fmt-json); background: color-mix(in srgb, var(--fmt-json) 14%, transparent); }
 }
 .dv-preview {
   min-width: 0;
@@ -120,7 +120,7 @@ lucide-icon { display: inline-flex; flex: none; }
 .dv-node { flex: 1; color: var(--txt-dim); }
 .dv-leaf { padding-left: 16px; }
 .dv-name { flex: none; color: var(--info); }
-.dv-name[data-kind='attribute'] { color: #F9A8D4; }
+.dv-name[data-kind='attribute'] { color: var(--syn-function); }
 .dv-name[data-kind='text'] { color: var(--txt-dim); }
 .dv-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: pre; color: var(--txt); }
 .dv-note { font-size: var(--fs-meta); color: var(--txt-dim); white-space: nowrap; }

@@ -61,7 +61,7 @@
 .agg-row {
   display: grid;
   align-items: center;
-  padding: 3px 14px; /* with the 12px cell and the border, about one log row (--log-row-h) */
+  padding: 3px 14px; /* with the 12px cell and the border, about 24px */
   border-bottom: 1px solid var(--border);
 
   &:last-child { border-bottom: none; }

@@ -87,7 +87,7 @@
   color: var(--text-primary);
   cursor: pointer;
 
-  input { cursor: pointer; accent-color: var(--accent, #F59E0B); }
+  input { cursor: pointer; accent-color: var(--accent); }
 }
 
 .btn-group {
@@ -118,7 +118,7 @@
   border: 1px solid var(--border);
   color: var(--text-secondary);
 
-  &.admin { border-color: var(--primary); color: var(--primary); }
+  &.admin { border-color: var(--primary); color: var(--accent); }
 }
 
 .state-badge {
@@ -130,7 +130,7 @@
   text-transform: uppercase;
   letter-spacing: var(--ls-badge);
 
-  &.active  { border-color: var(--success, #22C55E); color: var(--success, #22C55E); }
+  &.active  { border-color: var(--success); color: var(--success); }
   &.blocked { border-color: var(--error); color: var(--error); }
 }
 
@@ -148,7 +148,7 @@
   align-items: center;
   gap: 4px;
   font-size: var(--fs-xs);
-  color: var(--success, #22C55E);
+  color: var(--success);
 }
 
 /* Phone: the label column stacks over its value. */

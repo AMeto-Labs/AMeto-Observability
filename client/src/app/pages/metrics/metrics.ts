@@ -16,6 +16,7 @@ import {
   HeatmapDto, ExemplarDto, MetricExprOp,
 } from '../../core/models/metric.model';
 import { TraceRowDto } from '../../core/models/span.model';
+import { seriesColor } from '../../shared/utils/series-palette';
 import { serviceColor } from '../../shared/utils/service-color';
 import { unavailableMessage } from '../../shared/utils/unavailable';
 import { HeatmapComponent } from './heatmap/heatmap';
@@ -32,7 +33,6 @@ const PRESETS: readonly [string, number][] = [
 const AGGS: MetricAggregation[] = ['rate', 'increase', 'avg', 'min', 'max', 'last', 'sum', 'quantile'];
 const OPS: MetricExprOp[] = ['div', 'mul', 'add', 'sub'];
 const NICE_STEPS_SEC = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 10800, 21600];
-const PALETTE = ['#38BDF8', '#F59E0B', '#22C55E', '#a78bfa', '#f97316', '#ec4899', '#06b6d4', '#84cc16', '#eab308', '#f43f5e'];
 
 interface ExprSide { metric: string; agg: MetricAggregation; filters: string; }
 
@@ -575,7 +575,7 @@ export class MetricsComponent implements OnInit, OnDestroy {
 
   private seriesColor(s: MetricSeriesDto, i: number): string {
     const svc = s.labels['service.name'];
-    return svc ? serviceColor(svc) : PALETTE[i % PALETTE.length];
+    return svc ? serviceColor(svc) : seriesColor(i);
   }
 
   seriesLabel(s: MetricSeriesDto): string {
@@ -586,7 +586,7 @@ export class MetricsComponent implements OnInit, OnDestroy {
 
   // ── View helpers ──────────────────────────────────────────────────────────
   typeShort(t: string): string { return t === 'Histogram' ? 'H' : t === 'Counter' ? 'C' : 'G'; }
-  typeColor(t: string): string { return t === 'Histogram' ? '#a78bfa' : t === 'Counter' ? '#38BDF8' : '#22C55E'; }
+  typeColor(t: string): string { return t === 'Histogram' ? '#D9CBA0' : t === 'Counter' ? '#73CBF0' : '#22C55E'; }
   fmtNum(n: number): string {
     if (!isFinite(n)) return '—';
     if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + 'M';
@@ -687,11 +687,11 @@ function cssVar(name: string, fallback: string): string {
 }
 
 function lineOpts(showLegend: boolean): any {
-  const grid    = cssVar('--border', '#1e293b');
-  const tick    = cssVar('--text-muted', '#64748b');
-  const legendC = cssVar('--text-secondary', '#94a3b8');
-  const tipBg   = cssVar('--bg-elevated', '#0f172a');
-  const tipText = cssVar('--text-primary', '#e2e8f0');
+  const grid    = cssVar('--border', '#273439');
+  const tick    = cssVar('--text-muted', '#89989E');
+  const legendC = cssVar('--text-secondary', '#BDCACE');
+  const tipBg   = cssVar('--bg-elevated', '#243338');
+  const tipText = cssVar('--text-primary', '#E9EEF0');
   const tickPx  = rootPx('--fs-2xs', 10);
   return {
     responsive: true, maintainAspectRatio: false, animation: false,
@@ -719,7 +719,7 @@ function lineOpts(showLegend: boolean): any {
                  } },
       zoom: {
         pan:  { enabled: true, mode: 'x', modifierKey: 'shift' },
-        zoom: { drag: { enabled: true, backgroundColor: 'rgba(56,189,248,0.15)', borderColor: '#38BDF8', borderWidth: 1 },
+        zoom: { drag: { enabled: true, backgroundColor: 'rgba(115,203,240,0.15)', borderColor: '#73CBF0', borderWidth: 1 },
                 wheel: { enabled: true }, mode: 'x' },
       },
     },

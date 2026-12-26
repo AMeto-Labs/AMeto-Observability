@@ -292,7 +292,7 @@ import { serviceColor } from '../../../shared/utils/service-color';
       &.p50  { color: #22c55e; }
       &.p95  { color: #f59e0b; }
       &.p99  { color: #ef4444; }
-      &.p999 { color: #a78bfa; }
+      &.p999 { color: var(--lvl-e-text); }
       &.red  { color: var(--error); }
     }
 
