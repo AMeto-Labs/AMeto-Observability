@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using Ameto.Core;
 using Ameto.Testing;
+using K4os.Compression.LZ4;
 
 namespace Ameto.Storage.Tests;
 
@@ -277,13 +278,23 @@ public sealed class OldFormatSegmentSourceTests : IDisposable
         int at = (int)OldFormatSegmentFile.BlockAt(whole, 1);
         int unpacked = BinaryPrimitives.ReadInt32LittleEndian(whole.AsSpan(at)), packed = BinaryPrimitives.ReadInt32LittleEndian(whole.AsSpan(at + 4));
 
-        foreach (var (u, p) in new[] { (0, packed), (-1, packed), (20, packed), (unpacked, 0), (unpacked, -4), (unpacked, whole.Length), (255 * packed + 1, packed) })
+        foreach (var (u, p) in new[] { (0, packed), (-1, packed), (20, packed), (20, 20), (unpacked, 0), (unpacked, -4), (unpacked, whole.Length), (255 * packed + 1, packed) })
         {
             byte[] torn = (byte[])whole.Clone();
             BinaryPrimitives.WriteInt32LittleEndian(torn.AsSpan(at), u);
             BinaryPrimitives.WriteInt32LittleEndian(torn.AsSpan(at + 4), p);
             AssertDamaged(Put(torn), "a torn block frame");
         }
+
+        // A packed size one byte past the file's end, and no more than a block of that size packs
+        // into: nothing but the file's own length says it does not fit.
+        int last         = (int)OldFormatSegmentFile.BlockAt(whole, 2);
+        int lastUnpacked = BinaryPrimitives.ReadInt32LittleEndian(whole.AsSpan(last));
+        int past         = whole.Length - last - 8 + 1;
+        Assert.True(past <= LZ4Codec.MaximumOutputSize(lastUnpacked), "the rows of this test pack too little for the case");
+        byte[] over = (byte[])whole.Clone();
+        BinaryPrimitives.WriteInt32LittleEndian(over.AsSpan(last + 4), past);
+        AssertDamaged(Put(over), "a torn block frame");
 
         // A size that fits the file and is not the block's: the unpacking says so.
         byte[] other = (byte[])whole.Clone();
@@ -309,6 +320,9 @@ public sealed class OldFormatSegmentSourceTests : IDisposable
         AssertDamaged(With(b => b[..24]), "counts 20 rows in 24 bytes");
         AssertDamaged(With(b => { BinaryPrimitives.WriteUInt32LittleEndian(b, 0); return b[..24]; }), "ends inside the header of its column 0");
         AssertDamaged(With(b => { b[20] = 0; return b; }), "has no column of times, of levels or of ids");
+        // And without one of the three, whichever: its column under a number no reader knew.
+        foreach (int column in new[] { 21, 21 + (5 + 160), 21 + (5 + 160) + (5 + 20) })
+            AssertDamaged(With(b => { b[column] = 42; return b; }), "has no column of times, of levels or of ids");
 
         // The column of templates is the fourth: after the times (160), the levels (20) and the ids (160).
         const int templates = 21 + (5 + 160) + (5 + 20) + (5 + 160);
@@ -319,6 +333,11 @@ public sealed class OldFormatSegmentSourceTests : IDisposable
             BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(templates + 5 + 4 * 4), third - 1);
             return b;
         }), "runs back, or past the column's end");
+
+        // The column given fewer bytes than its offsets alone take.
+        AssertDamaged(With(b => { BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(templates + 1), 40); return b; }), "less than its 21 offsets take");
+        // And its last offset past the texts: no offset after it runs back to say so.
+        AssertDamaged(With(b => { BinaryPrimitives.WriteUInt32LittleEndian(b.AsSpan(templates + 5 + 4 * 20), 0xFFFF_FFF0); return b; }), "runs back, or past the column's end");
 
         // A level that is none, in the seventh row.
         AssertDamaged(With(b => { b[21 + (5 + 160) + 5 + 6] = 6; return b; }), "the level 6, which is none");

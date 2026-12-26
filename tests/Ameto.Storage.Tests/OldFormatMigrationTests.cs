@@ -888,9 +888,10 @@ public sealed class OldFormatMigrationTests : IDisposable
         await engine.EnforceRetentionAsync(now.AddDays(6.9), CancellationToken.None);
         Assert.True(File.Exists(file + ".migrated"));
 
+        long copyBytes = new FileInfo(file + ".migrated").Length;
         var run = await engine.EnforceRetentionAsync(now.AddDays(7.1), CancellationToken.None);
         Assert.False(File.Exists(file + ".migrated"));
-        Assert.Equal(1, run.DeletedSegments);
+        Assert.Equal((1, copyBytes), (run.DeletedSegments, run.FreedBytes));   // counted with what the run removed
         Assert.Equal(file, Assert.Single(engine.ListSegments()).FilePath);   // the events stay
     }
 
@@ -947,6 +948,11 @@ public sealed class OldFormatMigrationTests : IDisposable
         await AllPassesAsync(engine);
         string[] copies = Directory.GetFiles(SegDir, "*.migrated");
         Assert.Equal(2, copies.Length);
+        // When a copy's events were served again is its last write: said here, not left to the clock.
+        string first  = copies.Single(c => Path.GetFileName(c).StartsWith($"{Node}-6-", StringComparison.Ordinal));
+        string second = copies.Single(c => Path.GetFileName(c).StartsWith($"{Node}-5-", StringComparison.Ordinal));
+        File.SetLastWriteTimeUtc(first, DateTime.UtcNow.AddHours(-2));
+        File.SetLastWriteTimeUtc(second, DateTime.UtcNow.AddHours(-1));
 
         long all  = engine.MeasureLogDisk().Total;        // what a limit is compared with: the logs of blocks too
         long kept = copies.Sum(static c => new FileInfo(c).Length);
@@ -960,7 +966,7 @@ public sealed class OldFormatMigrationTests : IDisposable
 
         var run = Assert.IsType<StorageLimitRun>(await engine.EnforceStorageLimitAsync(limit, now, CancellationToken.None));
         Assert.Equal(0, run.RemovedFiles);
-        Assert.Single(Directory.GetFiles(SegDir, "*.migrated"));
+        Assert.Equal(second, Assert.Single(Directory.GetFiles(SegDir, "*.migrated")));
         Assert.Equal(2, engine.ListSegments().Count);
 
         // A limit only the log files can keep: the last copy first, then the oldest file.
@@ -972,10 +978,14 @@ public sealed class OldFormatMigrationTests : IDisposable
         Assert.Equal(5UL, Assert.Single(engine.ListSegments()).Id.Value);   // the newer one stays
     }
 
-    [Fact]
-    public async Task The_number_of_a_kept_copy_is_not_given_to_a_new_segment()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]    // a replica's, named by its node and number alone
+    public async Task The_number_of_a_kept_copy_is_not_given_to_a_new_segment(bool replica)
     {
-        string file = OldFormatSegmentFile.Write(SegDir, 7, Node, 5_000, Rows(0, 20));
+        string file = replica
+            ? OldFormatSegmentFile.Write(SegDir, 7, node: 7, id: 5_000, Rows(0, 20), replica: true)
+            : OldFormatSegmentFile.Write(SegDir, 7, Node, 5_000, Rows(0, 20));
         File.Move(file, file + ".migrated");   // all that is left of it: its segment was merged away since
 
         await using var engine = await StartAsync();
@@ -1805,6 +1815,178 @@ public sealed class OldFormatMigrationTests : IDisposable
         var pass = await PassAsync(engine);
         Assert.Equal((1, 19L, 1L), (pass.Migrated, pass.Events, pass.LeftOut));
         Assert.Equal(rows.Where(r => r.Ticks != at).Select(Stored.Of), Served(engine));
+    }
+
+    // ── The files of a merge the release before left unfinished: what cannot be read ──
+
+    /// <summary>
+    /// A merged file whose first bytes cannot be read goes as the merge's other files do — with the
+    /// kept copies, once the output is served: nothing says it is another segment under that name.
+    /// </summary>
+    [Fact]
+    public async Task A_merged_file_that_cannot_be_read_goes_with_the_copies_as_the_others_do()
+    {
+        var (output, sources, _, other, rows) = AnUnfinishedMerge();
+        byte[] bytes = File.ReadAllBytes(sources[0]);
+        bytes[38] = 99;   // its lowest level: none there is
+        File.WriteAllBytes(sources[0], bytes);
+
+        await using var engine = await StartAsync();
+        await AllPassesAsync(engine);
+
+        Assert.Equal(new[] { output, other }.Order(StringComparer.Ordinal), engine.ListSegments().Select(static s => s.FilePath).Order(StringComparer.Ordinal));
+        Assert.Equal(rows.Select(Stored.Of), Served(engine));   // each once
+        Assert.True(File.Exists(sources[0] + ".migrated"));
+        Assert.False(File.Exists(sources[0] + ".old"));
+        Assert.Equal(0, (await PassAsync(engine)).Left);
+    }
+
+    /// <summary>
+    /// An output whose first bytes cannot be read just now — a holder that lets nothing read the
+    /// file — says nothing of what it is: it is not ruled out, and the files of its merge wait with it.
+    /// </summary>
+    [Fact]
+    public async Task An_output_that_cannot_be_read_just_now_is_not_ruled_out()
+    {
+        var (output, _, manifest, other, rows) = AnUnfinishedMerge();
+        await using var engine = await StartAsync(arm: static e => e.MigrationRetryAfter = TimeSpan.Zero);
+
+        using (new FileStream(output + ".old", FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+        {
+            var held = await PassAsync(engine);
+            Assert.Equal((1, 2, 1), (held.Migrated, held.Waiting, held.Left));   // the file of no merge is written; the two merged files wait
+            Assert.NotEqual(0, new FileInfo(manifest).Length);
+        }
+
+        await AllPassesAsync(engine);
+        Assert.Equal(new[] { output, other }.Order(StringComparer.Ordinal), engine.ListSegments().Select(static s => s.FilePath).Order(StringComparer.Ordinal));
+        Assert.Equal(rows.Select(Stored.Of), Served(engine));   // each once
+    }
+
+    /// <summary>
+    /// An output whose rewrite failed for a reason of the moment is left until the next start and
+    /// is not ruled out: the files it was merged from wait with it, and the next start writes it.
+    /// </summary>
+    [Fact]
+    public async Task An_output_that_failed_for_the_moment_is_not_ruled_out_and_the_next_start_writes_it()
+    {
+        var (output, sources, manifest, other, rows) = AnUnfinishedMerge();
+        await using (var engine = await StartAsync(arm: e =>
+        {
+            e.MigrationRetryAfter   = TimeSpan.Zero;
+            e.MigrationStrikes      = 2;
+            e._beforeMigrationWrite = path => { if (path == output + ".old") throw new IOException("the disk said no"); };
+        }))
+        {
+            Assert.Equal(1, (await PassAsync(engine)).Migrated);                            // the file of no merge
+            Assert.Equal("a failure of the moment", (await PassAsync(engine)).WaitsFor);
+            Assert.Equal(1, (await PassAsync(engine)).Left);                                // left until the next start
+
+            var pass = await PassAsync(engine);
+            Assert.Equal((0, 2, 1, true, "a merge of the release before, whose output is not written again yet"),
+                         (pass.Migrated, pass.Waiting, pass.Left, pass.PutOff, pass.WaitsFor));
+            Assert.NotEqual(0, new FileInfo(manifest).Length);
+            Assert.All(sources, static s => Assert.True(File.Exists(s + ".old")));
+            Assert.Equal(other, Assert.Single(engine.ListSegments()).FilePath);
+        }
+
+        await using var next = await StartAsync();
+        await AllPassesAsync(next);
+        Assert.Equal(new[] { output, other }.Order(StringComparer.Ordinal), next.ListSegments().Select(static s => s.FilePath).Order(StringComparer.Ordinal));
+        Assert.Equal(rows.Select(Stored.Of), Served(next));   // each once
+    }
+
+    /// <summary>A manifest that is gone between its listing and its read is no manifest that cannot be read: the pass goes on.</summary>
+    [Fact]
+    public async Task A_merge_manifest_gone_since_it_was_listed_puts_no_pass_off()
+    {
+        AnUnfinishedMerge();
+        await using var engine = await StartAsync();
+        engine._readMergeManifest = static _ => throw new FileNotFoundException("gone since the listing");
+
+        var pass = await PassAsync(engine);
+        Assert.Equal((1, false), (pass.Migrated, pass.PutOff));
+    }
+
+    /// <summary>A start that cannot look for the kept copy of a merge's output keeps the manifest: a look that fails is not an absence.</summary>
+    [Fact]
+    public async Task A_start_that_cannot_look_for_the_copy_of_a_merge_s_output_keeps_its_manifest()
+    {
+        var (output, _, manifest, _, _) = AnUnfinishedMerge();
+        await using (var engine = await StartAsync())
+            await AllPassesAsync(engine);
+        File.Delete(output);   // the segment written from the output is gone since; its old file is kept as a copy
+
+        StorageEngine.LookFailsForTest.Value = p => p == output + ".migrated";
+        try
+        {
+            await using var next = await StartAsync();
+            Assert.True(File.Exists(manifest));
+        }
+        finally { StorageEngine.LookFailsForTest.Value = null; }
+    }
+
+    // ── The storage limit ────────────────────────────────────────────────────
+
+    /// <summary>
+    /// On a disk that does not give back what is removed, a copy that went for the free space is
+    /// owed by the disk as a log file is: no log file is removed for the same shortfall.
+    /// </summary>
+    [Fact]
+    public async Task What_a_removed_copy_does_not_give_back_is_not_asked_of_the_log_files()
+    {
+        OldFormatSegmentFile.Write(SegDir, 7, Node, 5, Rows(100, 200));
+        OldFormatSegmentFile.Write(SegDir, 7, Node, 6, Rows(0, 200));
+        await using var engine = await StartAsync();
+        await AllPassesAsync(engine);
+        Assert.Equal(2, Directory.GetFiles(SegDir, "*.migrated").Length);
+
+        engine._volumeAvailableBytes = static _ => 1_000_000;   // whatever is removed
+        engine._volumeTotalBytes     = static _ => 1L << 40;
+        var limit = new StorageLimitSettings(true, StorageLimitSettings.MaxBytes, 1_000_001);   // a byte short of what is to be kept free
+        var now   = DateTimeOffset.UtcNow.AddDays(2);                                // past the day a limit never takes
+
+        for (int pass = 0; pass < 2; pass++)   // the second: the same shortfall, and the disk owes what the copy took
+        {
+            var run = Assert.IsType<StorageLimitRun>(await engine.EnforceStorageLimitAsync(limit, now, CancellationToken.None));
+            Assert.Equal(0, run.RemovedFiles);
+            Assert.Single(Directory.GetFiles(SegDir, "*.migrated"));
+            Assert.Equal(2, engine.ListSegments().Count);
+        }
+    }
+
+    /// <summary>The service asks the storage limit in force before each file: while it is passed none is written, and once it holds the file is.</summary>
+    [Fact]
+    public async Task The_service_writes_no_file_while_the_storage_limit_in_force_is_passed()
+    {
+        string file = OldFormatSegmentFile.Write(SegDir, 7, Node, 5, Rows(0, 30));
+        await using var engine = await StartAsync();
+        engine._volumeAvailableBytes = static _ => 1_000_000;
+        engine._volumeTotalBytes     = static _ => 1L << 40;
+
+        var limit = new StorageLimitStore(new ServerOptions { DataDirectory = _dir }, NullLogger<StorageLimitStore>.Instance);
+        limit.Set(new StorageLimitSettings(true, StorageLimitSettings.MaxBytes, 1_000_001));   // a byte short of what is to be kept free
+        var service = new LogMigrationBackgroundService(engine, limit, NullLogger<LogMigrationBackgroundService>.Instance)
+        {
+            FirstPassDelay = TimeSpan.Zero,
+            LeastRest      = TimeSpan.FromMilliseconds(1),
+            MostRest       = TimeSpan.FromMilliseconds(5),
+            PutOff         = TimeSpan.FromMilliseconds(5),
+            Idle           = TimeSpan.FromMilliseconds(20),
+        };
+        await service.StartAsync(CancellationToken.None);
+        try
+        {
+            Assert.True(SpinWait.SpinUntil(() => service.Passes >= 3, Timeout), "the service did not look");
+            Assert.Empty(engine.ListSegments());
+            Assert.True(File.Exists(file + ".old"));
+            var state = engine.OldFormatMigration;
+            Assert.Equal(("waiting", "the storage limit", 1), (state.State, state.WaitsFor, state.WaitingFiles));
+
+            limit.Set(new StorageLimitSettings(false, StorageLimitSettings.MaxBytes, 1_000_001));
+            Assert.True(SpinWait.SpinUntil(() => engine.ListSegments().Count == 1, Timeout), "the service did not write the file once the limit held");
+        }
+        finally { await service.StopAsync(CancellationToken.None); }
     }
 
     [Fact]

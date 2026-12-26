@@ -4,6 +4,7 @@ using System.Net;
 using System.Text.Json;
 using Ameto.Core;
 using Ameto.Indexing;
+using Ameto.Server;
 using Ameto.Storage;
 using Ameto.Testing;
 using MessagePack;
@@ -45,28 +46,30 @@ public sealed class LogMigrationEndToEndTests : IClassFixture<LogMigrationEndToE
             OldFormatSegmentFile.Write(SegmentsDirectory, 5, NodeId.Local.Value, 11, Rows(Five, 0, FiveEvents));
             OldFormatSegmentFile.Write(SegmentsDirectory, 7, NodeId.Local.Value, 12, Rows(Seven, FiveEvents, SevenEvents));
 
-            builder.ConfigureTestServices(services =>
-            {
-                // The service as it ships, less the rests it takes for a busy host's sake.
-                var shipped = services.Single(static s => s.ImplementationType == typeof(LogMigrationBackgroundService));
-                services.Remove(shipped);
-                services.AddHostedService(static sp => new LogMigrationBackgroundService(
-                    sp.GetRequiredService<StorageEngine>(), sp.GetRequiredService<StorageLimitStore>(),
-                    sp.GetRequiredService<ILogger<LogMigrationBackgroundService>>())
-                {
-                    FirstPassDelay = TimeSpan.FromMilliseconds(100),
-                    LeastRest      = TimeSpan.FromMilliseconds(50),
-                    MostRest       = TimeSpan.FromMilliseconds(50),
-                    PutOff         = TimeSpan.FromMilliseconds(200),
-                });
-            });
+            builder.ConfigureTestServices(WithoutItsRests);
         }
+    }
+
+    /// <summary>The service as it ships, less the rests it takes for a busy host's sake.</summary>
+    internal static void WithoutItsRests(IServiceCollection services)
+    {
+        var shipped = services.Single(static s => s.ImplementationType == typeof(LogMigrationBackgroundService));
+        services.Remove(shipped);
+        services.AddHostedService(static sp => new LogMigrationBackgroundService(
+            sp.GetRequiredService<StorageEngine>(), sp.GetRequiredService<StorageLimitStore>(),
+            sp.GetRequiredService<ILogger<LogMigrationBackgroundService>>())
+        {
+            FirstPassDelay = TimeSpan.FromMilliseconds(100),
+            LeastRest      = TimeSpan.FromMilliseconds(50),
+            MostRest       = TimeSpan.FromMilliseconds(50),
+            PutOff         = TimeSpan.FromMilliseconds(200),
+        });
     }
 
     private readonly Factory _factory;
     public LogMigrationEndToEndTests(Factory factory) => _factory = factory;
 
-    private static List<OldRow> Rows(string service, int first, int count)
+    internal static List<OldRow> Rows(string service, int first, int count)
     {
         var rows = new List<OldRow>(count);
         for (int i = first; i < first + count; i++)
@@ -91,7 +94,7 @@ public sealed class LogMigrationEndToEndTests : IClassFixture<LogMigrationEndToE
         return buf.WrittenSpan.ToArray();
     }
 
-    private static async Task<int> SearchAsync(HttpClient client, string filter)
+    internal static async Task<int> SearchAsync(HttpClient client, string filter)
     {
         string from = Uri.EscapeDataString(At.AddMinutes(-5).ToString("O")), to = Uri.EscapeDataString(At.AddMinutes(10).ToString("O"));
         var list = await TestHelpers.CaptureSseAsync(client, $"/api/events?from={from}&to={to}&count=1000&filter={Uri.EscapeDataString(filter)}");
@@ -99,7 +102,7 @@ public sealed class LogMigrationEndToEndTests : IClassFixture<LogMigrationEndToE
         return list.Rows.Count;
     }
 
-    private static async Task<JsonElement> DiagnosticsAsync(HttpClient client)
+    internal static async Task<JsonElement> DiagnosticsAsync(HttpClient client)
     {
         using var response = await client.GetAsync("/api/diagnostics");
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
@@ -138,6 +141,14 @@ public sealed class LogMigrationEndToEndTests : IClassFixture<LogMigrationEndToE
         foreach (string? copy in names.Where(static n => n!.EndsWith(".seg.migrated", StringComparison.Ordinal)))
             Assert.Contains(copy![..^".migrated".Length], names);
 
+        // And the copies are counted for what they take. The figure is of a walk of the data directory
+        // that an answer repeats once in most of a minute; a walk of another directory in between
+        // makes the next answer walk this one again.
+        DiagnosticsEndpointMapper.DirCache.Get(_factory.WebRootPath);
+        long copies = Directory.GetFiles(_factory.SegmentsDirectory, "*.seg.migrated").Sum(static f => new FileInfo(f).Length);
+        Assert.True(copies > 0);
+        Assert.Equal(copies, (await DiagnosticsAsync(client)).GetProperty("logsMigratedCopyBytes").GetInt64());
+
         var storage = _factory.Services.GetRequiredService<StorageEngine>();
         var served  = storage.ListSegments().Where(static s => s.Id.Value is 11 or 12).ToList();
         Assert.Equal(2, served.Count);
@@ -161,5 +172,64 @@ public sealed class LogMigrationEndToEndTests : IClassFixture<LogMigrationEndToE
         Assert.Equal(1, await SearchAsync(client, "word = 'mig-00642'"));    // in the v7 file
         Assert.Equal(1, await SearchAsync(client, "n = 305"));
         Assert.Equal(0, await SearchAsync(client, "word = 'mig-00800'"));    // one past the last
+    }
+}
+
+/// <summary>
+/// The same start with <c>Ameto:LogMigration:Enabled</c> off: the file is set aside and stays as
+/// it is, its events are not served, and <c>/api/diagnostics</c> says that it waits and why
+/// nothing is done about it.
+/// </summary>
+public sealed class LogMigrationTurnedOffTests : IClassFixture<LogMigrationTurnedOffTests.Factory>
+{
+    private const int    Events  = 40;
+    private const string Service = "mig.old.off";
+
+    /// <summary>A host whose data directory holds one file a release before left, and which is told not to write it again.</summary>
+    public sealed class Factory : AmetoWebAppFactory
+    {
+        public string SegmentsDirectory { get; private set; } = "";
+
+        protected override LogMigrationOptions ConfiguredLogMigration => new() { Enabled = false };
+
+        protected override void ConfigureWebHost(IWebHostBuilder builder)
+        {
+            base.ConfigureWebHost(builder);
+            SegmentsDirectory = Path.Combine(Path.GetDirectoryName(WebRootPath)!, "segments");
+            OldFormatSegmentFile.Write(SegmentsDirectory, 7, NodeId.Local.Value, 21, LogMigrationEndToEndTests.Rows(Service, 0, Events));
+            builder.ConfigureTestServices(LogMigrationEndToEndTests.WithoutItsRests);   // the passes still run, and soon
+        }
+    }
+
+    private readonly Factory _factory;
+    public LogMigrationTurnedOffTests(Factory factory) => _factory = factory;
+
+    [Fact]
+    public async Task Turned_off_the_file_stays_as_it_is_and_diagnostics_say_that_it_waits()
+    {
+        var client = _factory.CreateClient();
+
+        JsonElement diagnostics = default;
+        for (int i = 0; i < 600; i++)
+        {
+            diagnostics = await LogMigrationEndToEndTests.DiagnosticsAsync(client);
+            if (diagnostics.GetProperty("logsMigrationWaitingFiles").GetInt64() == 1) break;
+            await Task.Delay(100);
+        }
+        await Task.Delay(500);   // several passes' worth, at the rests this host gives the service
+        diagnostics = await LogMigrationEndToEndTests.DiagnosticsAsync(client);
+
+        Assert.Equal("off", diagnostics.GetProperty("logsMigrationState").GetString());
+        Assert.Equal("", diagnostics.GetProperty("logsMigrationWaitsFor").GetString());
+        Assert.Equal(1, diagnostics.GetProperty("logsMigrationWaitingFiles").GetInt64());
+        Assert.True(diagnostics.GetProperty("logsMigrationWaitingBytes").GetInt64() > 0);
+        Assert.Equal(0, diagnostics.GetProperty("logsMigrationLeftFiles").GetInt64());
+        Assert.Equal(0, diagnostics.GetProperty("logsMigratedFiles").GetInt64());
+
+        var names = Directory.GetFiles(_factory.SegmentsDirectory).Select(Path.GetFileName).ToList();
+        Assert.Single(names, static n => n!.EndsWith(".seg.old", StringComparison.Ordinal));
+        Assert.DoesNotContain(names, static n => n!.EndsWith(".seg", StringComparison.Ordinal) || n.EndsWith(".seg.migrated", StringComparison.Ordinal));
+        Assert.DoesNotContain(_factory.Services.GetRequiredService<StorageEngine>().ListSegments(), static s => s.Id.Value == 21);
+        Assert.Equal(0, await LogMigrationEndToEndTests.SearchAsync(client, $"@service = '{Service}'"));
     }
 }
