@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Net;
 using System.Text.Json;
 using Ameto.Core;
+using Ameto.Indexing;
 using Ameto.Storage;
 using Ameto.Testing;
 using MessagePack;
@@ -141,6 +142,16 @@ public sealed class LogMigrationEndToEndTests : IClassFixture<LogMigrationEndToE
         var served  = storage.ListSegments().Where(static s => s.Id.Value is 11 or 12).ToList();
         Assert.Equal(2, served.Count);
         Assert.Equal(FiveEvents + SevenEvents, served.Sum(static s => (long)s.EventCount));
+
+        // Each new file with the page index of its pages: built as it is written, by the layer the server gives the engine.
+        foreach (var seg in served)
+        {
+            using var reader = SegmentReader.Open(seg.FilePath);
+            Assert.True(reader.Groups.Length > 0, $"{Path.GetFileName(seg.FilePath)} has no index group");
+            for (int g = 0; g < reader.Groups.Length; g++)
+                Assert.True(PageIndexSection.TryOpen(reader.ReadInvertedIndexBytes(g), reader.Groups[g].BlockCount, out _),
+                            $"{Path.GetFileName(seg.FilePath)}: group {g} has no page index of its {reader.Groups[g].BlockCount} pages");
+        }
 
         // And in the answers: by service, by level, and by a property — which only the index built for the new file finds.
         Assert.Equal(FiveEvents, await SearchAsync(client, $"@service = '{Five}'"));

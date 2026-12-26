@@ -170,7 +170,7 @@ public sealed partial class StorageEngine
     /// <para>True for every key while the directory could not be listed: without the list nothing
     /// says which segment is such a twin.</para>
     /// </summary>
-    private bool HasOldFormatTwin(SegmentKey key)
+    internal bool HasOldFormatTwin(SegmentKey key)
     {
         if (!_oldFormatKeysKnown)
         {
@@ -191,6 +191,7 @@ public sealed partial class StorageEngine
     {
         try
         {
+            ThrowIfListFailsForTest(_segDir);
             var seen = new HashSet<SegmentKey>();
             foreach (var path in Directory.EnumerateFiles(_segDir, "*.seg" + OldFormatMark))
             {
@@ -208,6 +209,18 @@ public sealed partial class StorageEngine
             _logger.LogDebug(ex, "Log migration: {Dir} could not be listed for the files of an older format", _segDir);
             return false;
         }
+    }
+
+    /// <summary>
+    /// Test seam: true for a directory the migration cannot list — the segments, for the files of
+    /// an older format, or the logs of blocks. A static AsyncLocal, as <see cref="LookFailsForTest"/>
+    /// is: it reaches the scan the constructor starts, and only the test's flows.
+    /// </summary>
+    internal static readonly AsyncLocal<Func<string, bool>?> ListFailsForTest = new();
+
+    private static void ThrowIfListFailsForTest(string dir)
+    {
+        if (ListFailsForTest.Value is { } fails && fails(dir)) throw new IOException("the directory cannot be listed");
     }
 
     /// <summary>
@@ -572,6 +585,7 @@ public sealed partial class StorageEngine
         var blocks = new HashSet<ulong>();
         try
         {
+            ThrowIfListFailsForTest(_walDir);
             foreach (var file in Directory.EnumerateFiles(_walDir))
                 if ((file.EndsWith(".wal", StringComparison.OrdinalIgnoreCase) || file.EndsWith(SpillExtension, StringComparison.OrdinalIgnoreCase))
                     && TryParseBlockId(file, out ulong block))

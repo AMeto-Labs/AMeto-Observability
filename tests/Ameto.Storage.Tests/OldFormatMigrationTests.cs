@@ -1,5 +1,6 @@
 using System.Buffers;
 using MessagePack;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
@@ -62,6 +63,7 @@ public sealed class OldFormatMigrationTests : IDisposable
             Assert.Equal(new SegmentKey(new NodeId(Node), new SegmentId(5)), SegmentKey.Of(seg));
             Assert.Equal(file, seg.FilePath);
             Assert.Equal(150u, seg.EventCount);
+            Assert.NotNull(SegmentCountsSummary.Read(seg.FilePath, seg));   // with its counts, as a flush writes them
             Assert.Equal((rows[0].Ticks, rows[^1].Ticks), (seg.MinTimestampTicks, seg.MaxTimestampTicks));
             Assert.Equal(rows.Select(Stored.Of), Served(engine));
 
@@ -100,6 +102,10 @@ public sealed class OldFormatMigrationTests : IDisposable
         {
             var pass = await PassAsync(engine);
             Assert.Equal((1, 20L, waiting), (pass.Migrated, pass.Events, pass.Waiting));
+            var state = engine.OldFormatMigration;
+            Assert.Equal(
+                (waiting, Directory.GetFiles(SegDir, "*.seg.old").Sum(static f => new FileInfo(f).Length)),
+                (state.WaitingFiles, state.WaitingBytes));
             order.Add(engine.ListSegments().Select(static s => s.Id.Value).Except(order).Single());
         }
         Assert.Equal([3UL, 4UL, 5UL], order);
@@ -317,9 +323,11 @@ public sealed class OldFormatMigrationTests : IDisposable
 
         var log = new Entries();
         await using var engine = await StartAsync(log);
+        int slots = engine.FlushConcurrencyForTest.CurrentCount;
 
         var first = await PassAsync(engine);
         Assert.Equal((0, 1, 1, false), (first.Migrated, first.Waiting, first.Left, first.PutOff));
+        Assert.Equal(slots, engine.FlushConcurrencyForTest.CurrentCount);   // the slot of the rewrite that failed is given back
         Assert.Empty(engine.ListSegments());
         Assert.Equal(before, File.ReadAllBytes(damaged + ".old"));
         Assert.Empty(Directory.GetFiles(SegDir, "*.tmp"));
@@ -398,11 +406,14 @@ public sealed class OldFormatMigrationTests : IDisposable
     public void Memory_holds_a_file_back_only_by_this_process_s_own_ceiling(int percent, bool scoped, int target, bool tight) =>
         Assert.Equal(tight, StorageEngine.MemoryIsTightAt(percent, scoped, target));
 
-    [Fact]
-    public async Task A_file_named_after_another_segment_than_its_header_names_is_left_as_it_is()
+    [Theory]
+    [InlineData(false)]   // another number
+    [InlineData(true)]    // another node
+    public async Task A_file_named_after_another_segment_than_its_header_names_is_left_as_it_is(bool node)
     {
         string file  = OldFormatSegmentFile.Write(SegDir, 7, Node, 5, Rows(0, 20));
-        string other = Path.Combine(SegDir, Path.GetFileName(file).Replace($"{Node}-5-", $"{Node}-9-", StringComparison.Ordinal));
+        string named = node ? $"{Node + 7}-5-" : $"{Node}-9-";
+        string other = Path.Combine(SegDir, Path.GetFileName(file).Replace($"{Node}-5-", named, StringComparison.Ordinal));
         File.Move(file, other);
 
         var log = new Entries();
@@ -430,7 +441,7 @@ public sealed class OldFormatMigrationTests : IDisposable
         for (int tries = 1; tries <= 2; tries++)
         {
             var pass = await PassAsync(engine);
-            Assert.Equal((0, 1, 0, "a failure of the moment"), (pass.Migrated, pass.Waiting, pass.Left, pass.WaitsFor));
+            Assert.Equal((0, 1, 0, false, "a failure of the moment"), (pass.Migrated, pass.Waiting, pass.Left, pass.PutOff, pass.WaitsFor));   // the file's own: no pass is put off
         }
         Assert.DoesNotContain(log.Snapshot(), static e => e.Level >= MsLogLevel.Warning && e.Message.StartsWith("Log migration", StringComparison.Ordinal));
 
@@ -806,11 +817,13 @@ public sealed class OldFormatMigrationTests : IDisposable
     /// not a copy of the output's events, and is written itself — put away unwritten, its events
     /// were served by nothing.
     /// </summary>
-    [Fact]
-    public async Task Another_segment_under_the_name_of_a_merged_file_is_written_itself()
+    [Theory]
+    [InlineData(false)]   // newer than the merge: written before its output
+    [InlineData(true)]    // older: the output is written first, and meets it under the name of a file it was merged from
+    public async Task Another_segment_under_the_name_of_a_merged_file_is_written_itself(bool older)
     {
-        var merged  = Rows(0, 60);
-        var pushed  = Rows(500, 30);
+        var merged  = Rows(older ? 1000 : 0, 60);
+        var pushed  = Rows(older ? 0 : 500, 30);
         string output   = OldFormatSegmentFile.Write(SegDir, 7, Node, 30, merged);
         string manifest = output + ".mergemanifest";
         File.WriteAllLines(manifest, ["9-10.seg", "9-11.seg"]);   // two replicas of node 9, both unlinked by the merge
@@ -821,7 +834,7 @@ public sealed class OldFormatMigrationTests : IDisposable
         await AllPassesAsync(engine);
 
         Assert.Equal(new[] { output, other }.Order(StringComparer.Ordinal), engine.ListSegments().Select(static s => s.FilePath).Order(StringComparer.Ordinal));
-        Assert.Equal(merged.Concat(pushed).Select(Stored.Of), Served(engine));
+        Assert.Equal(merged.Concat(pushed).OrderBy(static r => r.Ticks).Select(Stored.Of), Served(engine));
         Assert.True(File.Exists(manifest));
     }
 
@@ -867,6 +880,7 @@ public sealed class OldFormatMigrationTests : IDisposable
     public async Task A_copy_is_kept_for_its_days_and_then_removed_by_retention()
     {
         string file = OldFormatSegmentFile.Write(SegDir, 7, Node, 5, Rows(0, 20));
+        File.SetLastWriteTimeUtc(file, DateTime.UtcNow.AddDays(-3));   // written before the upgrade: the days are counted from the rewrite
         await using var engine = await StartAsync(keepDays: 7);
         Assert.Equal(1, (await PassAsync(engine)).Migrated);
 
@@ -1119,6 +1133,680 @@ public sealed class OldFormatMigrationTests : IDisposable
         Assert.Equal(1, (await PassAsync(engine)).Migrated);
     }
 
+    // ── What the migration says of itself ────────────────────────────────────
+
+    [Fact]
+    public async Task What_waits_is_said_from_the_start_before_a_pass_has_looked()
+    {
+        string one = OldFormatSegmentFile.Write(SegDir, 7, Node, 5, Rows(0, 20));
+        string two = OldFormatSegmentFile.Write(SegDir, 7, Node, 6, Rows(100, 40));
+        await using var engine = await StartAsync();
+
+        var state = engine.OldFormatMigration;
+        Assert.Equal(
+            ("waiting", "the start", 2, new FileInfo(one + ".old").Length + new FileInfo(two + ".old").Length),
+            (state.State, state.WaitsFor, state.WaitingFiles, state.WaitingBytes));
+    }
+
+    [Fact]
+    public async Task While_a_file_is_being_written_the_migration_says_it_is_working()
+    {
+        OldFormatSegmentFile.Write(SegDir, 7, Node, 5, Rows(0, 20));
+        string? during = null;
+        await using var engine = await StartAsync(arm: e => e._beforeMigrationWrite = _ => during = e.OldFormatMigration.State);
+
+        Assert.Equal("waiting", engine.OldFormatMigration.State);
+        Assert.Equal(1, (await PassAsync(engine)).Migrated);
+        Assert.Equal("working", during);
+        Assert.Equal("idle", engine.OldFormatMigration.State);
+    }
+
+    /// <summary>What the migration says it waits for is what holds the file it would take first — the newest.</summary>
+    [Fact]
+    public async Task With_files_held_by_different_things_the_one_said_is_what_holds_the_newest()
+    {
+        OldFormatSegmentFile.Write(SegDir, 7, Node, 45, Rows(100, 20));   // the newer: a level of block 40
+        OldFormatSegmentFile.Write(SegDir, 7, Node, 46, Rows(0, 20));     // of no block here
+        await using var engine = await StartAsync();
+        engine._volumeAvailableBytes = static _ => 1;                     // room for no file
+        engine._volumeTotalBytes     = static _ => 1L << 40;
+
+        string log = Path.Combine(WalDir, $"{Node}-40.wal");
+        Directory.CreateDirectory(WalDir);
+        File.WriteAllBytes(log, []);
+        try
+        {
+            // The older one is taken, and passed over for the room it lacks.
+            var first = await PassAsync(engine);
+            Assert.Equal((0, 2, false, "free space"), (first.Migrated, first.Waiting, first.PutOff, first.WaitsFor));
+
+            var held = await PassAsync(engine);
+            Assert.Equal((0, 2, true, "a block still to be written from its log"), (held.Migrated, held.Waiting, held.PutOff, held.WaitsFor));
+            Assert.Equal("a block still to be written from its log", engine.OldFormatMigration.WaitsFor);
+        }
+        finally { File.Delete(log); }
+    }
+
+    // ── What a pass waits for, besides the server's own shortages ────────────
+
+    /// <summary>
+    /// Until the scan has said what the disk holds a file's twin may not be in the catalog yet; and
+    /// after a scan that failed the catalog is a part of what the disk holds, for as long as the
+    /// process runs.
+    /// </summary>
+    [Fact]
+    public async Task No_pass_is_run_before_the_scan_has_ended_or_after_one_that_failed()
+    {
+        OldFormatSegmentFile.Write(SegDir, 7, Node, 5, Rows(0, 20));
+        var hold = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var engine = await StartAsync(scanHeldUntil: hold.Task);
+
+        var early = await PassAsync(engine);
+        Assert.Equal((0, true, "the start"), (early.Migrated, early.PutOff, early.WaitsFor));
+
+        engine._beforeCatalogScanForTest = static () => throw new IOException("the segments directory cannot be listed");
+        hold.SetResult();
+        await Assert.ThrowsAsync<IOException>(() => engine.CatalogLoaded.WaitAsync(Timeout));
+
+        var after = await PassAsync(engine);
+        Assert.Equal((0, true, "a start that did not read every file"), (after.Migrated, after.PutOff, after.WaitsFor));
+        Assert.Empty(engine.ListSegments());
+    }
+
+    /// <summary>
+    /// While the directory cannot be listed nothing says which segment is the twin of an old file:
+    /// every one is held as a twin, and no pass is run. Once it can be listed, both go on.
+    /// </summary>
+    [Fact]
+    public async Task While_the_old_files_cannot_be_listed_every_segment_is_held_as_a_twin_and_no_pass_is_run()
+    {
+        long sealedBucket = MergeBucketGrid.SealedBucketStart(LogLevel.Information) + 2 * TimeSpan.TicksPerHour;
+        bool fails = true;
+        StorageEngine.ListFailsForTest.Value = dir => fails && string.Equals(dir, SegDir, StringComparison.OrdinalIgnoreCase);
+        try
+        {
+            await using var engine = await StartAsync();
+            await TwoFlushesAsync(engine, sealedBucket);
+            var any = SegmentKey.Of(engine.ListSegments().First());
+
+            Assert.True(engine.HasOldFormatTwin(any));   // the ask that tried the listing
+            Assert.True(engine.HasOldFormatTwin(any));   // and the ones after it, which do not try it again at once
+            Assert.False(await engine.TryMergeSmallSegmentsOnceAsync(CancellationToken.None));
+            var held = await PassAsync(engine);
+            Assert.Equal((true, "the list of files"), (held.PutOff, held.WaitsFor));
+
+            fails = false;
+            Assert.False((await PassAsync(engine)).PutOff);
+            Assert.False(engine.HasOldFormatTwin(any));
+            Assert.True(await engine.TryMergeSmallSegmentsOnceAsync(CancellationToken.None));
+            Assert.Single(engine.ListSegments());
+        }
+        finally { StorageEngine.ListFailsForTest.Value = null; }
+    }
+
+    [Fact]
+    public async Task While_a_merge_manifest_of_the_release_before_cannot_be_read_no_file_is_written_or_put_away()
+    {
+        var (output, _, _, other, rows) = AnUnfinishedMerge();
+        await using var engine = await StartAsync();
+
+        var read = engine._readMergeManifest;
+        engine._readMergeManifest = static _ => throw new IOException("the manifest is held");
+        var held = await PassAsync(engine);
+        Assert.Equal((0, 0, 4, true, "a merge manifest"), (held.Migrated, held.Settled, held.Waiting, held.PutOff, held.WaitsFor));
+        Assert.Empty(engine.ListSegments());
+        Assert.Empty(Directory.GetFiles(SegDir, "*.migrated"));
+
+        engine._readMergeManifest = read;
+        await AllPassesAsync(engine);
+        Assert.Equal(new[] { output, other }.Order(StringComparer.Ordinal), engine.ListSegments().Select(static s => s.FilePath).Order(StringComparer.Ordinal));
+        Assert.Equal(rows.Select(Stored.Of), Served(engine));
+    }
+
+    [Fact]
+    public async Task A_file_waits_for_a_merge_that_has_the_turn()
+    {
+        long sealedBucket = MergeBucketGrid.SealedBucketStart(LogLevel.Information) + 2 * TimeSpan.TicksPerHour;
+        OldFormatSegmentFile.Write(SegDir, 7, Node, 5, Rows(0, 20));
+        await using var engine = await StartAsync();
+        await TwoFlushesAsync(engine, sealedBucket);
+
+        using var reading = new ManualResetEventSlim();
+        using var goOn    = new ManualResetEventSlim();
+        engine._beforeMergeStream = () => { reading.Set(); goOn.Wait(Timeout); };
+        var merge = Task.Run(() => engine.TryMergeSmallSegmentsOnceAsync(CancellationToken.None));
+        Assert.True(reading.Wait(Timeout), "the merge did not start");
+        try
+        {
+            engine.MigrationMergeWait = TimeSpan.FromMilliseconds(50);
+            var held = await PassAsync(engine);
+            Assert.Equal((0, 1, true, "a merge"), (held.Migrated, held.Waiting, held.PutOff, held.WaitsFor));
+        }
+        finally
+        {
+            engine._beforeMergeStream = null;
+            goOn.Set();
+            await merge;
+        }
+
+        engine.MigrationMergeWait = TimeSpan.FromSeconds(2);
+        Assert.Equal(1, (await PassAsync(engine)).Migrated);
+    }
+
+    /// <summary>The new file is written beside the old one: a file needs its own size free, and the room the server keeps free besides.</summary>
+    [Fact]
+    public async Task A_file_needs_its_own_size_free_and_the_room_the_server_keeps_besides()
+    {
+        string file = OldFormatSegmentFile.Write(SegDir, 7, Node, 5, Rows(0, 20));
+        long   size = new FileInfo(file).Length;
+
+        await using (var engine = await StartAsync())
+        {
+            engine.MigrationFreeFloorBytes = 4096;
+            engine._volumeAvailableBytes   = _ => size + 4095;
+            engine._volumeTotalBytes       = static _ => 1L << 40;
+            var pass = await PassAsync(engine);
+            Assert.Equal((0, 1, false, "free space"), (pass.Migrated, pass.Waiting, pass.PutOff, pass.WaitsFor));
+        }
+
+        await using var next = await StartAsync();
+        next.MigrationFreeFloorBytes = 4096;
+        next._volumeAvailableBytes   = _ => size + 4096;
+        next._volumeTotalBytes       = static _ => 1L << 40;
+        Assert.Equal(1, (await PassAsync(next)).Migrated);
+    }
+
+    // ── An old file whose events are served, found late ──────────────────────
+
+    /// <summary>
+    /// A peer's copy that arrives after the pass has judged the file is found under the turn: the
+    /// file is a copy of events already served, and is counted as one put away.
+    /// </summary>
+    [Fact]
+    public async Task A_segment_a_peer_sends_after_the_pass_judged_the_file_makes_it_a_copy_under_the_turn()
+    {
+        var rows = Rows(0, 40);
+        string peerDir = Path.Combine(_dir, "peer");
+        string sent    = Path.Combine(_dir, "sent.seg");
+        {
+            string theirs = OldFormatSegmentFile.Write(Path.Combine(peerDir, "segments"), 7, node: 7, id: 12, rows, replica: true);
+            await using var peer = await StartAsync(dir: peerDir);
+            Assert.Equal(1, (await PassAsync(peer)).Migrated);
+            File.Copy(theirs, sent);
+        }
+
+        string file = OldFormatSegmentFile.Write(SegDir, 7, node: 7, id: 12, rows, replica: true);
+        await using var engine = await StartAsync();
+
+        // The storage limit is asked about between the judging of the files and the turn: the copy arrives there.
+        bool arrived = false;
+        var pass = await PassAsync(engine, () =>
+        {
+            if (!arrived) Assert.Equal(SegmentImportOutcome.Registered, engine.ImportSegment(sent, file));
+            arrived = true;
+            return false;
+        });
+        Assert.True(arrived);
+        Assert.Equal((0, 1, 0), (pass.Migrated, pass.Settled, pass.Waiting));
+        Assert.Equal(rows.Select(Stored.Of), Served(engine));   // once
+        Assert.True(File.Exists(file + ".migrated"));
+        Assert.Equal(0, engine.OldFormatMigration.WaitingFiles);
+    }
+
+    /// <summary>
+    /// A copy of a merged file that waits as a file to write again — renamed back by hand, as a
+    /// return to the earlier release does — is still a copy: its events are in the output that is
+    /// served, or was. That the output was served is read off the catalog, and, of one that is
+    /// there no longer, off its own kept copy.
+    /// </summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData("gone")]      // the segment written from the output is gone since: its kept copy says it was served
+    [InlineData("unread")]    // the output's own old file waits again too, and cannot be read: the catalog says it is served
+    public async Task A_source_of_a_served_output_that_waits_again_is_put_away_and_not_written(string theOutput)
+    {
+        var (output, sources, manifest, other, rows) = AnUnfinishedMerge();
+        await using (var engine = await StartAsync())
+            await AllPassesAsync(engine);
+
+        File.Move(sources[0] + ".migrated", sources[0] + ".old");
+        if (theOutput == "gone") File.Delete(output);
+        if (theOutput == "unread")
+        {
+            byte[] bytes = File.ReadAllBytes(output + ".migrated");
+            bytes[38] = 99;   // its lowest level: none there is
+            File.WriteAllBytes(output + ".old", bytes);
+            File.Delete(output + ".migrated");
+        }
+
+        await using var next = await StartAsync();
+        var pass = await PassAsync(next);
+        Assert.Equal((0, theOutput == "unread" ? 2 : 1, 0), (pass.Migrated, pass.Settled, pass.Waiting));
+        Assert.True(File.Exists(sources[0] + ".migrated"));
+        Assert.False(File.Exists(sources[0] + ".old"));
+        Assert.NotEqual(0, new FileInfo(manifest).Length);   // nothing was ruled out
+        string[] served = theOutput == "gone" ? [other] : [output, other];
+        Assert.Equal(served.Order(StringComparer.Ordinal), next.ListSegments().Select(static s => s.FilePath).Order(StringComparer.Ordinal));
+        if (theOutput != "gone") Assert.Equal(rows.Select(Stored.Of), Served(next));   // each once
+    }
+
+    /// <summary>
+    /// The storage limit can take a segment whose old file is still beside it — the rename that puts
+    /// it away had failed. That old file is a copy of events that were served and then removed, not
+    /// a file to write: written again, it would bring back what the limit took.
+    /// </summary>
+    [Fact]
+    public async Task An_old_file_whose_segment_the_storage_limit_took_is_put_away_and_not_written_a_second_time()
+    {
+        string file = OldFormatSegmentFile.Write(SegDir, 7, Node, 5, Rows(0, 200));
+        await using var engine = await StartAsync();
+        var moved = engine._keepMigratedCopy;
+        engine._keepMigratedCopy = static (_, _) => throw new IOException("the old file is held");
+        var first = await PassAsync(engine);
+        Assert.Equal((1, 0), (first.Migrated, first.Settled));
+        Assert.True(File.Exists(file + ".old"));   // served, and its old file not put away
+
+        var now = DateTimeOffset.UtcNow.AddDays(2);   // past the day a limit never takes
+        var run = Assert.IsType<StorageLimitRun>(await engine.EnforceStorageLimitAsync(
+            new StorageLimitSettings(true, engine.MeasureLogDisk().Total - 1, 0), now, CancellationToken.None));
+        Assert.Equal(1, run.RemovedFiles);
+        Assert.Empty(engine.ListSegments());
+
+        engine._keepMigratedCopy = moved;
+        var next = await PassAsync(engine);
+        Assert.Equal((0, 1, 0), (next.Migrated, next.Settled, next.Waiting));
+        Assert.Empty(engine.ListSegments());
+        Assert.True(File.Exists(file + ".migrated"));
+    }
+
+    /// <summary>
+    /// The old files can be deleted by hand, with the server running. One that is gone holds its
+    /// segment under its key no longer: the next pass reads the directory again.
+    /// </summary>
+    [Fact]
+    public async Task An_old_file_deleted_by_hand_no_longer_keeps_its_segment_from_a_merge()
+    {
+        long   sealedBucket = MergeBucketGrid.SealedBucketStart(LogLevel.Information) + 2 * TimeSpan.TicksPerHour;
+        string file         = OldFormatSegmentFile.Write(SegDir, 7, Node, 5, Rows(0, 50, from: sealedBucket));
+
+        await using var engine = await StartAsync();
+        engine._keepMigratedCopy = static (_, _) => throw new IOException("the old file is held");
+        var first = await PassAsync(engine);
+        Assert.Equal((1, 0), (first.Migrated, first.Settled));
+        Assert.True(File.Exists(file + ".old"));   // served, and its old file not put away
+
+        await TwoFlushesAsync(engine, sealedBucket);
+        Assert.True(await engine.TryMergeSmallSegmentsOnceAsync(CancellationToken.None));   // the two flushes: the twin is left
+        Assert.Equal(2, engine.ListSegments().Count);
+        Assert.False(await engine.TryMergeSmallSegmentsOnceAsync(CancellationToken.None));
+
+        File.Delete(file + ".old");
+        var pass = await PassAsync(engine);
+        Assert.Equal((0, 0, 0), (pass.Migrated, pass.Settled, pass.Waiting));
+        Assert.True(await engine.TryMergeSmallSegmentsOnceAsync(CancellationToken.None));
+        Assert.Single(engine.ListSegments());
+        Assert.Equal(100, Served(engine).Count);
+    }
+
+    /// <summary>
+    /// A rewrite for a service's term gives the events it keeps a new file, under a new key. Of a
+    /// segment whose old file is not put away yet nothing would then say that the old file's events
+    /// are served: it is not written again for a term until the old file is with the copies.
+    /// </summary>
+    [Fact]
+    public async Task A_segment_whose_old_file_is_not_put_away_yet_is_not_written_again_for_a_service_s_term_and_is_once_it_is()
+    {
+        var    now  = DateTimeOffset.UtcNow;
+        var    rows = Rows(0, 60, static n => n % 2 == 0 ? "gateway" : "payments-api", from: now.AddDays(-12).UtcTicks);
+        string file = OldFormatSegmentFile.Write(SegDir, 7, Node, 5, rows);
+
+        var terms = new ServiceTermsStore(new ServerOptions { DataDirectory = _dir }, NullLogger<ServiceTermsStore>.Instance);
+        terms.Set([new ServiceTermsRow("gateway", InformationDays: 7)]);
+        await using var engine = await StartAsync(arm: e =>
+        {
+            e.ServiceTermsStore = terms;
+            e.ServiceTermPause  = TimeSpan.Zero;
+        });
+        var moved = engine._keepMigratedCopy;
+        engine._keepMigratedCopy = static (_, _) => throw new IOException("the old file is held");
+        Assert.Equal(1, (await PassAsync(engine)).Migrated);
+        Assert.True(File.Exists(file + ".old"));   // served, and its old file not put away
+
+        Assert.Equal(0, (await engine.EnforceServiceTermsAsync(now, CancellationToken.None)).RewrittenFiles);
+        Assert.Equal(60, Served(engine).Count);
+
+        engine._keepMigratedCopy = moved;
+        Assert.Equal(1, (await PassAsync(engine)).Settled);
+        var run = await engine.EnforceServiceTermsAsync(now, CancellationToken.None);
+        Assert.Equal((1, 30L), (run.RewrittenFiles, run.RemovedEvents));
+        Assert.All(Served(engine), static r => Assert.Equal("payments-api", r.Service));
+    }
+
+    // ── A block of this node whose events are not all in files yet ───────────
+
+    /// <summary>
+    /// A block that waits in a spill file is written into files under its own numbers, as one in a
+    /// log is: a file of an older format under one of them waits for it. And while such a block
+    /// waits the server has events of its own to write first: no other file is started either.
+    /// </summary>
+    [Theory]
+    [InlineData(45UL, "a block still to be written from its log")]   // a level of the block: 40 + 5
+    [InlineData(5UL, "events still to be written")]                   // of no block
+    public async Task While_a_block_waits_in_a_spill_file_no_file_is_started(ulong id, string waitsFor)
+    {
+        OldFormatSegmentFile.Write(SegDir, 7, Node, id, Rows(0, 20));
+        Directory.CreateDirectory(WalDir);
+        using (var spill = WriteAheadLog.Open(Path.Combine(WalDir, $"{Node}-40{StorageEngine.SpillExtension}"), new NodeId(Node), new SegmentId(40), 1 << 20))
+            spill.Append(_base, LogLevel.Information, 0, "spilled {n}", Props(1));
+
+        var hold = new TaskCompletionSource();
+        StorageEngine.HoldDespillForTest.Value = hold.Task;   // never let go: the block waits for as long as the engine runs
+        StorageEngine engine;
+        try { engine = await StartAsync(); }
+        finally { StorageEngine.HoldDespillForTest.Value = null; }
+        await using (engine)
+        {
+            Assert.Equal(1, engine.SpillFilesPending);
+            var held = await PassAsync(engine);
+            Assert.Equal((0, 1, true, waitsFor), (held.Migrated, held.Waiting, held.PutOff, held.WaitsFor));
+        }
+    }
+
+    /// <summary>
+    /// Which blocks have a log on disk is read off the directory. While it cannot be listed, a file
+    /// of this node waits — it may be a level of such a block — and a replica of another node, which
+    /// is no block's of this one, does not.
+    /// </summary>
+    [Fact]
+    public async Task While_the_logs_of_blocks_cannot_be_listed_this_node_s_files_wait_and_a_replica_does_not()
+    {
+        OldFormatSegmentFile.Write(SegDir, 7, Node, 5, Rows(0, 20));
+        OldFormatSegmentFile.Write(SegDir, 7, node: 7, id: 12, Rows(100, 20), replica: true);   // the newer
+        bool fails = true;
+        StorageEngine.ListFailsForTest.Value = dir => fails && string.Equals(dir, WalDir, StringComparison.OrdinalIgnoreCase);
+        try
+        {
+            await using var engine = await StartAsync();
+
+            var first = await PassAsync(engine);
+            Assert.Equal((1, 1), (first.Migrated, first.Waiting));
+            Assert.Equal(7u, Assert.Single(engine.ListSegments()).NodeId.Value);
+
+            var held = await PassAsync(engine);
+            Assert.Equal((0, 1, true, "a block still to be written from its log"), (held.Migrated, held.Waiting, held.PutOff, held.WaitsFor));
+
+            fails = false;
+            Assert.Equal(1, (await PassAsync(engine)).Migrated);
+        }
+        finally { StorageEngine.ListFailsForTest.Value = null; }
+    }
+
+    // ── A file that is not this pass's to write over ─────────────────────────
+
+    /// <summary>
+    /// A file under the name the old one had, that the catalog does not serve, is somebody's on its
+    /// way in: it is not written over, and it holds only the old file of its name.
+    /// </summary>
+    [Fact]
+    public async Task A_file_under_the_name_of_an_old_one_that_nothing_serves_is_not_written_over_and_holds_no_other()
+    {
+        string newer = OldFormatSegmentFile.Write(SegDir, 7, Node, 5, Rows(100, 20));
+        string older = OldFormatSegmentFile.Write(SegDir, 7, Node, 6, Rows(0, 20));
+        await using var engine = await StartAsync();
+        File.WriteAllBytes(newer, [1, 2, 3]);
+
+        var first = await PassAsync(engine);
+        Assert.Equal((0, 2, false, "a file under its name"), (first.Migrated, first.Waiting, first.PutOff, first.WaitsFor));
+        Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(newer));
+        Assert.Empty(engine.ListSegments());
+        Assert.Empty(Directory.GetFiles(SegDir, "*.tmp"));
+
+        var second = await PassAsync(engine);
+        Assert.Equal((1, 1), (second.Migrated, second.Waiting));
+        Assert.Equal(older, Assert.Single(engine.ListSegments()).FilePath);
+
+        File.Delete(newer);
+        engine.MigrationRetryAfter = TimeSpan.Zero;
+        Assert.Equal(1, (await PassAsync(engine)).Migrated);
+        Assert.Equal(40, Served(engine).Count);
+    }
+
+    /// <summary>
+    /// The files a merge of the release before read go with the kept copies BEFORE its output is
+    /// served. Where one of them cannot be — the rename fails, or the look for it does not answer —
+    /// the output is not served, what was written of it is removed, and the other files go on.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]   // the rename fails
+    [InlineData(true)]    // the look for the file does not answer
+    public async Task An_output_one_of_whose_merged_files_cannot_be_put_away_is_not_served_and_holds_no_other_file(bool look)
+    {
+        var (output, sources, _, other, rows) = AnUnfinishedMerge();
+        await using var engine = await StartAsync();
+        var    moved = engine._keepMigratedCopy;
+        string stuck = sources[1] + ".old";
+        if (look) StorageEngine.LookFailsForTest.Value = p => p == stuck;
+        else
+            engine._keepMigratedCopy = (from, to) =>
+            {
+                if (from == stuck) throw new IOException("the file is held");
+                moved(from, to);
+            };
+        try
+        {
+            Assert.Equal(1, (await PassAsync(engine)).Migrated);   // the file of no merge: the newest
+
+            var pass = await PassAsync(engine);
+            Assert.Equal((0, false, "a file of its merge that cannot be moved"), (pass.Migrated, pass.PutOff, pass.WaitsFor));
+            Assert.Equal(other, Assert.Single(engine.ListSegments()).FilePath);
+            Assert.Empty(Directory.GetFiles(SegDir, "*.tmp"));
+            Assert.True(File.Exists(output + ".old"));
+            Assert.True(File.Exists(stuck));
+        }
+        finally
+        {
+            StorageEngine.LookFailsForTest.Value = null;
+            engine._keepMigratedCopy = moved;
+        }
+
+        engine.MigrationRetryAfter = TimeSpan.Zero;
+        await AllPassesAsync(engine);
+        Assert.Equal(new[] { output, other }.Order(StringComparer.Ordinal), engine.ListSegments().Select(static s => s.FilePath).Order(StringComparer.Ordinal));
+        Assert.Equal(rows.Select(Stored.Of), Served(engine));   // each once
+    }
+
+    // ── The record of deletions ──────────────────────────────────────────────
+
+    /// <summary>
+    /// While the deletions a stopped server left unfinished cannot be read, nothing says which
+    /// preview is about to become one: no file is written until they can be.
+    /// </summary>
+    [Fact]
+    public async Task While_the_deletions_a_stopped_server_left_cannot_be_read_no_file_is_written()
+    {
+        string file = OldFormatSegmentFile.Write(SegDir, 7, Node, 5, Rows(0, 20));
+        // A deletion that was running when the server stopped — of another time than the file's — and a row of its record that is no file's.
+        var before = new LogDeletionStore(new ServerOptions { DataDirectory = _dir });
+        before.Begin(
+            DateTimeOffset.UtcNow, "admin", "service:pay", _base - 2 * TimeSpan.TicksPerHour, _base - TimeSpan.TicksPerHour, false, 1,
+            [new HeldFile(new SegmentKey(new NodeId(Node), new SegmentId(99)), 1, 0, 1, 1, 1)]);
+        Sql("UPDATE log_deletion_files SET node = -node - 1");
+
+        await using var engine = await StartAsync(deletions: true, compiler: new Compiler());
+        Assert.True(engine.DeletionsUnread);
+        var held = await PassAsync(engine);
+        Assert.Equal((0, 1, true, "the record of deletions"), (held.Migrated, held.Waiting, held.PutOff, held.WaitsFor));
+        Assert.True(File.Exists(file + ".old"));
+        Assert.Empty(Directory.GetFiles(SegDir, "*.tmp"));
+
+        Sql("UPDATE log_deletion_files SET node = -node - 1");
+        engine._holdsRetryAt = 0;
+        Assert.Equal(1, (await PassAsync(engine)).Migrated);
+    }
+
+    /// <summary>The deletions are asked of every file as it is written. While their record cannot be read, no file is.</summary>
+    [Fact]
+    public async Task While_the_record_of_deletions_cannot_be_read_no_file_is_written()
+    {
+        var rows = Rows(0, 20);
+        OldFormatSegmentFile.Write(SegDir, 7, Node, 5, rows);
+        await using var engine = await StartAsync(deletions: true, compiler: new Compiler());
+        var done = engine.DeletionStore!.Begin(DateTimeOffset.UtcNow, "admin", "service:pay", rows[0].Ticks, rows[^1].Ticks, false, 0, []);
+        engine.DeletionStore.SetState(done.Id, LogDeletionState.Done, DateTimeOffset.UtcNow);
+        Assert.False(engine.DeletionsUnread);   // what a stopped server left is read: nothing
+
+        Sql("ALTER TABLE log_deletions RENAME COLUMN state TO state_was");
+        var held = await PassAsync(engine);
+        Assert.Equal((0, 1, true, "the record of deletions"), (held.Migrated, held.Waiting, held.PutOff, held.WaitsFor));
+        Assert.Empty(engine.ListSegments());
+        Assert.Empty(Directory.GetFiles(SegDir, "*.tmp"));
+
+        Sql("ALTER TABLE log_deletions RENAME COLUMN state_was TO state");
+        Assert.Equal(1, (await PassAsync(engine)).Migrated);
+    }
+
+    /// <summary>
+    /// A file waits for a preview because what it will hide is recorded nowhere yet. A deletion that
+    /// has begun is recorded: it is asked of the rows, and waited for by nothing.
+    /// </summary>
+    [Fact]
+    public async Task A_deletion_that_has_begun_is_no_preview_to_wait_for_and_is_asked_of_the_rows()
+    {
+        var rows = Rows(0, 40, static n => n % 2 == 0 ? "pay" : "cart");
+        OldFormatSegmentFile.Write(SegDir, 7, Node, 5, rows);
+        await using var engine = await StartAsync(deletions: true, compiler: new Compiler());
+
+        // A served file with an event of the service: what the preview holds, and the deletion begins with.
+        Assert.True(engine.TryWrite(new LogEventHeader
+        {
+            Id                       = new Ameto.Core.EventId(0u, 5000u).RawValue,
+            TimestampUtcTicks        = _base - TimeSpan.TicksPerMinute,
+            Level                    = LogLevel.Information,
+            MessageTemplatePoolIndex = engine.TemplatePool.Intern("evt {n}"),
+            ServiceNamePoolIndex     = engine.TemplatePool.Intern("pay"),
+        }, Props(5000)));
+        await engine.FlushHotTierAsync();
+
+        var (from, to) = (DateTimeOffset.MinValue, DateTimeOffset.MaxValue);
+        var preview = await engine.HoldForPreviewAsync(new OfService("pay", from.UtcTicks, to.UtcTicks), from, to);
+        Assert.NotNull(preview);
+        Assert.True(engine.NarrowPreview(preview.Value.Token, [.. preview.Value.Files.Select(static seg => HeldFile.Of(seg, 1))]));
+        engine.BeginDeletion(preview.Value.Token, "tester", "service:pay", from.UtcTicks, to.UtcTicks, allStored: false, 1, DateTimeOffset.UtcNow);
+
+        var pass = await PassAsync(engine);
+        Assert.Equal((1, 20L, 20L), (pass.Migrated, pass.Events, pass.LeftOut));
+    }
+
+    [Fact]
+    public async Task A_preview_whose_time_has_run_out_holds_no_file()
+    {
+        OldFormatSegmentFile.Write(SegDir, 7, Node, 5, Rows(0, 20));
+        await using var engine = await StartAsync(deletions: true, compiler: new Compiler());
+        engine.PreviewHoldTime = TimeSpan.FromSeconds(-1);   // let go before it is given
+        Assert.NotNull(await engine.HoldForPreviewAsync(new Nothing(), DateTimeOffset.MinValue, DateTimeOffset.MaxValue));
+
+        Assert.Equal(1, (await PassAsync(engine)).Migrated);
+    }
+
+    // ── The step that puts the new file in place ─────────────────────────────
+
+    /// <summary>
+    /// The move and the catalog's entry are one step for an import. A segment a peer sends between
+    /// the write and that step keeps the key and the name: what this pass wrote is removed, and the
+    /// old file is a copy of the peer's.
+    /// </summary>
+    [Fact]
+    public async Task A_segment_a_peer_sends_while_the_file_is_written_keeps_its_place_and_the_old_file_is_its_copy()
+    {
+        var rows = Rows(0, 40);
+        string peerDir = Path.Combine(_dir, "peer");
+        string sent    = Path.Combine(_dir, "sent.seg");
+        {
+            string theirs = OldFormatSegmentFile.Write(Path.Combine(peerDir, "segments"), 7, node: 7, id: 12, rows, replica: true);
+            await using var peer = await StartAsync(dir: peerDir);
+            Assert.Equal(1, (await PassAsync(peer)).Migrated);
+            File.Copy(theirs, sent);
+        }
+
+        string file = OldFormatSegmentFile.Write(SegDir, 7, node: 7, id: 12, rows, replica: true);
+        await using var engine = await StartAsync();
+        bool arrived = false;
+        engine._beforeMigrationCommit = _ =>
+        {
+            Assert.Equal(SegmentImportOutcome.Registered, engine.ImportSegment(sent, file));
+            arrived = true;
+        };
+
+        var pass = await PassAsync(engine);
+        Assert.True(arrived);
+        Assert.Equal((0, 1, 0, ""), (pass.Migrated, pass.Settled, pass.Waiting, pass.WaitsFor));
+        Assert.Equal(file, Assert.Single(engine.ListSegments()).FilePath);
+        Assert.Equal(rows.Select(Stored.Of), Served(engine));   // once: the peer's
+        Assert.True(File.Exists(file + ".migrated"));
+        Assert.False(File.Exists(file + ".old"));
+        Assert.Empty(Directory.GetFiles(SegDir, "*.tmp"));
+    }
+
+    /// <summary>A step that fails — a file stands under the name by then — leaves nothing of what was written, and the file is tried again.</summary>
+    [Fact]
+    public async Task A_new_file_that_cannot_be_put_in_place_is_removed_and_the_old_one_is_tried_again()
+    {
+        var    rows = Rows(0, 20);
+        string file = OldFormatSegmentFile.Write(SegDir, 7, Node, 5, rows);
+        await using var engine = await StartAsync();
+        engine.MigrationRetryAfter    = TimeSpan.Zero;
+        engine._beforeMigrationCommit = _ => File.WriteAllBytes(file, [1, 2, 3]);
+
+        var pass = await PassAsync(engine);
+        Assert.Equal((0, 1, 0, false, "a failure of the moment"), (pass.Migrated, pass.Waiting, pass.Left, pass.PutOff, pass.WaitsFor));
+        Assert.Empty(Directory.GetFiles(SegDir, "*.tmp"));
+        Assert.Equal(new byte[] { 1, 2, 3 }, File.ReadAllBytes(file));
+        Assert.True(File.Exists(file + ".old"));
+        Assert.Empty(engine.ListSegments());
+
+        engine._beforeMigrationCommit = null;
+        File.Delete(file);
+        Assert.Equal(1, (await PassAsync(engine)).Migrated);
+        Assert.Equal(rows.Select(Stored.Of), Served(engine));
+    }
+
+    /// <summary>A file that is gone between the listing and the write — retention's — is no failure: nothing is said of it, and nothing waits.</summary>
+    [Fact]
+    public async Task A_file_gone_since_the_pass_listed_it_is_no_failure()
+    {
+        OldFormatSegmentFile.Write(SegDir, 7, Node, 5, Rows(0, 20));
+        var log = new Entries();
+        await using var engine = await StartAsync(log, arm: static e => e._beforeMigrationWrite = static path => File.Delete(path));
+
+        var pass = await PassAsync(engine);
+        Assert.Equal((0, 0, 0, false, ""), (pass.Migrated, pass.Waiting, pass.Left, pass.PutOff, pass.WaitsFor));
+        Assert.Empty(Directory.GetFiles(SegDir, "*.tmp"));
+        Assert.Empty(engine.ListSegments());
+        Assert.DoesNotContain(log.Snapshot(), static e => e.Level >= MsLogLevel.Warning && e.Message.StartsWith("Log migration", StringComparison.Ordinal));
+
+        var next = await PassAsync(engine);
+        Assert.Equal((0, 0, 0, false), (next.Migrated, next.Waiting, next.Left, next.PutOff));
+    }
+
+    /// <summary>The ends of a deletion's range are its own: one that ends at a file's first event, or begins at its last, is asked of that event.</summary>
+    [Theory]
+    [InlineData(true)]    // ends at the file's first event
+    [InlineData(false)]   // begins at its last
+    public async Task A_deletion_that_meets_a_file_at_one_event_is_asked_of_that_event(bool first)
+    {
+        var rows = Rows(0, 20, service: static _ => "pay");
+        OldFormatSegmentFile.Write(SegDir, 7, Node, 5, rows);
+        await using var engine = await StartAsync(deletions: true, compiler: new Compiler());
+        long at   = first ? rows[0].Ticks : rows[^1].Ticks;
+        var  done = engine.DeletionStore!.Begin(
+            DateTimeOffset.UtcNow, "admin", "service:pay", first ? at - TimeSpan.TicksPerHour : at, first ? at : at + TimeSpan.TicksPerHour, false, 1, []);
+        engine.DeletionStore.SetState(done.Id, LogDeletionState.Done, DateTimeOffset.UtcNow);
+
+        var pass = await PassAsync(engine);
+        Assert.Equal((1, 19L, 1L), (pass.Migrated, pass.Events, pass.LeftOut));
+        Assert.Equal(rows.Where(r => r.Ticks != at).Select(Stored.Of), Served(engine));
+    }
+
     [Fact]
     public async Task The_service_writes_every_file_by_itself_and_then_only_looks()
     {
@@ -1304,7 +1992,8 @@ public sealed class OldFormatMigrationTests : IDisposable
     /// <summary>An engine over <paramref name="dir"/> whose maintenance stays out of the way, returned when its scan has ended.</summary>
     private async Task<StorageEngine> StartAsync(
         ILogger<StorageEngine>? log = null, bool enabled = true, int keepDays = 7, bool deletions = false,
-        IEventVeilCompiler? compiler = null, int maxTextBytes = 0, Action<StorageEngine>? arm = null, string? dir = null)
+        IEventVeilCompiler? compiler = null, int maxTextBytes = 0, Action<StorageEngine>? arm = null, string? dir = null,
+        Task? scanHeldUntil = null)
     {
         var opts = new ServerOptions
         {
@@ -1316,7 +2005,7 @@ public sealed class OldFormatMigrationTests : IDisposable
         };
         var engine = new StorageEngine(
             Options.Create(opts), new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
-            log ?? NullLogger<StorageEngine>.Instance, maintenanceStartDelay: TimeSpan.FromHours(1))
+            log ?? NullLogger<StorageEngine>.Instance, maintenanceStartDelay: TimeSpan.FromHours(1), bootScanHeldUntil: scanHeldUntil)
         {
             _allowIndexlessMerge    = true,                  // no index builder is wired here
             _migrationMemoryTight   = static () => false,    // the host's memory is not the test's
@@ -1326,8 +2015,26 @@ public sealed class OldFormatMigrationTests : IDisposable
             VeilCompiler            = compiler,
         };
         arm?.Invoke(engine);
-        await engine.CatalogLoaded.WaitAsync(Timeout);
+        if (scanHeldUntil is null) await engine.CatalogLoaded.WaitAsync(Timeout);   // a held scan is its test's to wait for
         return engine;
+    }
+
+    /// <summary>Two flushes of 25 events each, from <paramref name="from"/> on: two small files a merge takes together.</summary>
+    private static async Task TwoFlushesAsync(StorageEngine engine, long from)
+    {
+        for (int flush = 0; flush < 2; flush++)
+        {
+            for (int i = 0; i < 25; i++)
+                Assert.True(engine.TryWrite(new LogEventHeader
+                {
+                    Id                       = new Ameto.Core.EventId(0u, (uint)(1000 + flush * 25 + i)).RawValue,
+                    TimestampUtcTicks        = from + (100 + flush * 25 + i) * TimeSpan.TicksPerSecond,
+                    Level                    = LogLevel.Information,
+                    MessageTemplatePoolIndex = engine.TemplatePool.Intern("evt {n}"),
+                    ServiceNamePoolIndex     = engine.TemplatePool.Intern("checkout"),
+                }, Props(1000 + flush * 25 + i)));
+            await engine.FlushHotTierAsync();
+        }
     }
 
     private static Task<OldFormatMigrationPass> PassAsync(StorageEngine engine, Func<bool>? limitPassed = null) =>
@@ -1352,6 +2059,16 @@ public sealed class OldFormatMigrationTests : IDisposable
             if (pass.Migrated == 0 && pass.Settled == 0 && (pass.PutOff || pass.Waiting == 0)) return;
         }
         Assert.Fail("the passes did not come to an end");
+    }
+
+    /// <summary>Runs <paramref name="sql"/> on the database the record of deletions is kept in.</summary>
+    private void Sql(string sql)
+    {
+        using var conn = new SqliteConnection($"Data Source={Path.Combine(_dir, "Ameto.db")};Pooling=False");
+        conn.Open();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = sql;
+        cmd.ExecuteNonQuery();
     }
 
     /// <summary>Every event the catalog's segments hold, in order.</summary>

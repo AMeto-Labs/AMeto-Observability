@@ -404,6 +404,44 @@ public sealed partial class IngestWriteAndSpillTests : IDisposable
     }
 
     /// <summary>
+    /// While the engine spills, the disk and the flush slots are the events': a log file of an older
+    /// format is not started (the migration itself: <see cref="OldFormatMigrationTests"/>).
+    /// </summary>
+    [Fact]
+    public async Task While_the_engine_spills_no_file_of_an_older_format_is_started()
+    {
+        var opts = Options(NewDir());
+        // A replica of another node: no block of this one can be its.
+        OldFormatSegmentFile.Write(
+            Path.Combine(opts.DataDirectory, "segments"), 7, node: opts.NodeId.Value + 7, id: 5,
+            [new OldRow(1, DateTime.UtcNow.Ticks - TimeSpan.TicksPerHour, LogLevel.Information, "old {n}", "old.svc", Props(1))], replica: true);
+        var engine = OneSlotEngine(opts);
+        engine._allowIndexlessMerge  = true;                 // no index builder is wired here
+        engine._migrationMemoryTight = static () => false;   // the host's memory is not the test's
+        var gate = HoldFirstFlush(engine);
+        try
+        {
+            await engine.CatalogLoaded;
+            using (var tiers = Batch(engine, 0, 2 * TierEvents))
+                Assert.Equal(new LogBatchWriteResult(2 * TierEvents, 0, 0), await engine.WriteBatchAsync(tiers, HangGuard));
+            using (var more = Batch(engine, 2 * TierEvents, 20))   // every slot busy, the live tier full: spilled
+                Assert.Equal(new LogBatchWriteResult(20, 0, 0), await engine.WriteBatchAsync(more, HangGuard));
+            Assert.True(engine.IsSpilling, "setup: the engine is not spilling");
+            Assert.Equal(0, engine.SpillFilesPending);   // no block of it is closed yet: it is the spill itself that holds the file
+
+            // A pass that went on would wait for the one flush slot for as long as the flush is held.
+            using var guard = new CancellationTokenSource(ShortGuard);
+            var pass = await engine.MigrateOldFormatOnceAsync(null, guard.Token);
+            Assert.Equal((0, 1, true, "events still to be written"), (pass.Migrated, pass.Waiting, pass.PutOff, pass.WaitsFor));
+        }
+        finally
+        {
+            gate.Set();
+            await engine.DisposeAsync();
+        }
+    }
+
+    /// <summary>
     /// The ultra review's #6. A spill's close allocated its closure on CloseSpill's entry, before the shutdown check
     /// and outside every try: an out of memory there left the replaced target unclosed and unqueued — its events,
     /// acknowledged, unsearchable until a restart. The closure is made inside the try now, and a close that cannot be
