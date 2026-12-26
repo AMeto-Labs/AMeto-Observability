@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
+using Ameto.Columnar;
 using Ameto.Core;
 
 namespace Ameto.Indexing;
@@ -209,97 +210,31 @@ internal static class PageIndexFormat
     public const int MinGramLength = 4;
     public const int MaxGramLength = 8;
     public const int MaxGramWindow = 64;
-    public const int MaxProbes     = 16;
+    public const int MaxProbes     = FilterBits.MaxProbes;
 
     /// <summary>The bucket of a message template: no property is named by the empty key.</summary>
     public static ReadOnlySpan<byte> TemplateBucket => ""u8;
 
-    /// <summary>Bits set per entry in a filter of <paramref name="bitsPerEntry"/>: the count that leaves it least often wrong.</summary>
-    public static int Probes(int bitsPerEntry) =>
-        bitsPerEntry <= 0 ? 0 : Math.Clamp((int)Math.Round(bitsPerEntry * 0.6931471805599453), 1, MaxProbes);
-
-    /// <summary>The bytes of a filter for <paramref name="entries"/> entries: whole 64-bit words, none for none.</summary>
-    public static int FilterBytes(long entries, int bitsPerEntry)
-    {
-        if (entries <= 0 || bitsPerEntry <= 0) return 0;
-        long words = (entries * bitsPerEntry + 63) >> 6;
-        return checked((int)(Math.Max(1, words) * 8));
-    }
-
-    // ── A filter's bits ────────────────────────────────────────────────────────
+    // ── A filter's bits, and hashes ──────────────────────────────────────────────
     //
-    // The i-th of an entry's bits is at (a + i·b) mod m: a and b the two halves of its hash, each
-    // scaled into the filter's m bits by one multiply, and b made odd. Two independent hashes are
-    // as good as k for a Bloom filter (Kirsch and Mitzenmacher). The step is taken INSIDE the
-    // filter: a filter is whole 64-bit words, so m is a multiple of 64, and an odd step under
-    // sixteen probes never comes back to a bit it has set — every entry sets, and is asked
-    // through, as many different bits as it has probes. (Stepping the hash and scaling after
-    // gave an entry whose upper half is small all its bits in one place: one entry in m, and in
-    // a filter of a page with three terms that is one question in sixty-four answered by two
-    // bits.)
+    // Shared with the index of a trace's pages, and part of both formats (FilterBits).
+
+    /// <inheritdoc cref="FilterBits.Probes"/>
+    public static int Probes(int bitsPerEntry) => FilterBits.Probes(bitsPerEntry);
+
+    /// <inheritdoc cref="FilterBits.Bytes"/>
+    public static int FilterBytes(long entries, int bitsPerEntry) => FilterBits.Bytes(entries, bitsPerEntry);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static void Set(Span<byte> bits, ulong hash, int probes)
-    {
-        uint m  = (uint)bits.Length << 3;
-        uint at = (uint)(((ulong)(uint)hash * m) >> 32);
-        uint by = (uint)(((hash >> 32) * m) >> 32) | 1;
-        for (int i = 0; i < probes; i++)
-        {
-            bits[(int)(at >> 3)] |= (byte)(1 << (int)(at & 7));
-            at += by;
-            if (at >= m) at -= m;
-        }
-    }
+    public static void Set(Span<byte> bits, ulong hash, int probes) => FilterBits.Set(bits, hash, probes);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static bool MayHold(ReadOnlySpan<byte> bits, ulong hash, int probes)
-    {
-        if (bits.IsEmpty) return false;
-        uint m  = (uint)bits.Length << 3;
-        uint at = (uint)(((ulong)(uint)hash * m) >> 32);
-        uint by = (uint)(((hash >> 32) * m) >> 32) | 1;
-        for (int i = 0; i < probes; i++)
-        {
-            if ((bits[(int)(at >> 3)] & (1 << (int)(at & 7))) == 0) return false;
-            at += by;
-            if (at >= m) at -= m;
-        }
-        return true;
-    }
+    public static bool MayHold(ReadOnlySpan<byte> bits, ulong hash, int probes) => FilterBits.MayHold(bits, hash, probes);
 
-    // ── Hashes ─────────────────────────────────────────────────────────────────
-    //
-    // Part of the format: a builder and a reader of another release must get the same number
-    // for the same bytes, so none of this may be swapped for the runtime's own hashing.
+    private const ulong K1 = FilterBits.Odd, K2 = 0xBF58476D1CE4E5B9UL;
 
-    private const ulong K1 = 0x9E3779B97F4A7C15UL, K2 = 0xBF58476D1CE4E5B9UL, K3 = 0x94D049BB133111EBUL;
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private static ulong Mix(ulong x)
-    {
-        x ^= x >> 30; x *= K2;
-        x ^= x >> 27; x *= K3;
-        return x ^ (x >> 31);
-    }
-
-    /// <summary>A 64-bit hash of bytes, continued from <paramref name="seed"/>.</summary>
-    public static ulong Bytes(ReadOnlySpan<byte> s, ulong seed)
-    {
-        ulong h = seed ^ ((ulong)s.Length * K1);
-        while (s.Length >= 8)
-        {
-            h = Mix(h ^ BinaryPrimitives.ReadUInt64LittleEndian(s)) + K1;
-            s = s[8..];
-        }
-        if (!s.IsEmpty)
-        {
-            ulong tail = 0;
-            for (int i = 0; i < s.Length; i++) tail |= (ulong)s[i] << (i << 3);
-            h = Mix(h ^ tail) + K1;
-        }
-        return Mix(h);
-    }
+    /// <inheritdoc cref="FilterBits.Hash"/>
+    public static ulong Bytes(ReadOnlySpan<byte> s, ulong seed) => FilterBits.Hash(s, seed);
 
     /// <summary>
     /// <see cref="Bytes"/> of bytes that come a part at a time, their count known beforehand: the
@@ -324,13 +259,13 @@ internal static class PageIndexFormat
                     s = s[1..];
                 }
                 if (_held < 8) return;
-                _h    = Mix(_h ^ _word) + K1;
+                _h    = FilterBits.Mix(_h ^ _word) + K1;
                 _word = 0;
                 _held = 0;
             }
             while (s.Length >= 8)
             {
-                _h = Mix(_h ^ BinaryPrimitives.ReadUInt64LittleEndian(s)) + K1;
+                _h = FilterBits.Mix(_h ^ BinaryPrimitives.ReadUInt64LittleEndian(s)) + K1;
                 s  = s[8..];
             }
             for (int i = 0; i < s.Length; i++) _word |= (ulong)s[i] << (i << 3);
@@ -338,7 +273,7 @@ internal static class PageIndexFormat
         }
 
         /// <summary>The hash of everything appended, which must be as many bytes as were announced.</summary>
-        public readonly ulong Finish() => Mix(_held == 0 ? _h : Mix(_h ^ _word) + K1);
+        public readonly ulong Finish() => FilterBits.Mix(_held == 0 ? _h : FilterBits.Mix(_h ^ _word) + K1);
     }
 
     /// <summary>A bucket's name, as the UTF-8 the scan's decoded key encodes to.</summary>
@@ -364,12 +299,12 @@ internal static class PageIndexFormat
     /// bytes serves the term and the builder's memo of the text it has already cut into grams.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public static ulong Term(ulong bucket, ulong value) => Mix(bucket ^ (value * K1));
+    public static ulong Term(ulong bucket, ulong value) => FilterBits.Term(bucket, value);
 
     /// <summary>Three neighbouring folded characters.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static ulong Trigram(char c0, char c1, char c2) =>
-        Mix((c0 | ((ulong)c1 << 16) | ((ulong)c2 << 32)) + K1);
+        FilterBits.Mix((c0 | ((ulong)c1 << 16) | ((ulong)c2 << 32)) + K1);
 
     /// <summary>The folded characters of one gram, <paramref name="units"/> long.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -377,7 +312,7 @@ internal static class PageIndexFormat
     {
         ulong h = K1 ^ (ulong)units.Length;
         for (int i = 0; i < units.Length; i++) h = (h ^ units[i]) * K2;
-        return Mix(h);
+        return FilterBits.Mix(h);
     }
 
     // ── The text a filter was given, and the text it is asked about ──────────────

@@ -18,6 +18,8 @@
     <!-- A page's insides are nobody's API: the stores that keep pages are named here, and the tests
          and probes that build pages by hand. -->
     <InternalsVisibleTo Include="Ameto.Storage" />
+    <InternalsVisibleTo Include="Ameto.Indexing" />
+    <InternalsVisibleTo Include="Ameto.Tracing" />
     <InternalsVisibleTo Include="Ameto.Storage.Tests" />
     <InternalsVisibleTo Include="Ameto.Perf" />
   </ItemGroup>

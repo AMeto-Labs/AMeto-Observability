@@ -27,6 +27,11 @@ internal abstract class ColumnPage : IDisposable
     /// <summary>The chunks every page may have, whatever its rows are: those its properties are kept in, but for their columns.</summary>
     private const ulong PropertyKinds = 1UL << (int)ChunkKind.Schema | 1UL << (int)ChunkKind.Shapes | 1UL << (int)ChunkKind.RawProperties;
 
+    /// <summary>
+    /// A chunk of the page, or a column one of its groups holds (<see cref="ChunkKind.PropertyGroup"/>):
+    /// the meta of the latter lies in the list of the groups' columns, and its streams, already
+    /// unpacked, in its group.
+    /// </summary>
     [StructLayout(LayoutKind.Sequential)]
     private struct Chunk
     {
@@ -36,6 +41,7 @@ internal abstract class ColumnPage : IDisposable
         public int ValueCount;
         public int MetaOffset, MetaLength;
         public int FirstStream, StreamCount;
+        public int Group;           // 0: a chunk of the page; else the number of its group, plus 1
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -46,6 +52,15 @@ internal abstract class ColumnPage : IDisposable
         public int  StoredLength;
         public int  RawLength;      // 0: stored as it is
         public uint Crc;
+    }
+
+    /// <summary>The unpacked stream of one group of small columns.</summary>
+    private sealed class GroupStream : IDisposable
+    {
+        public bool Loaded;
+        public readonly PooledBytes Bytes = new();
+
+        public void Dispose() => Bytes.Dispose();
     }
 
     /// <summary>A column of texts or of other values kept as bytes, unpacked.</summary>
@@ -84,11 +99,14 @@ internal abstract class ColumnPage : IDisposable
             return Dictionary ? Codes[index] : index;
         }
 
-        public ReadOnlySpan<byte> Slot(int slot)
+        public ReadOnlySpan<byte> Slot(int slot) => SlotMemory(slot).Span;
+
+        /// <summary><see cref="Slot"/> as memory of the column: good while the page is open.</summary>
+        public ReadOnlyMemory<byte> SlotMemory(int slot)
         {
             if ((uint)slot >= (uint)Slots) throw NoSuchValue(slot, Slots);
             var offsets = Offsets.Span;
-            return Bytes.Written.Slice(offsets[slot], offsets[slot + 1] - offsets[slot]);
+            return Bytes.WrittenMemory.Slice(offsets[slot], offsets[slot + 1] - offsets[slot]);
         }
 
         public void Dispose()
@@ -148,11 +166,19 @@ internal abstract class ColumnPage : IDisposable
     private ReadOnlyMemory<byte> _page;
     private int _rowCount;
 
-    private readonly ulong             _kinds;
+    private readonly ulong             _kinds, _passedBy;
     private readonly Pooled<Chunk>     _chunks  = new();
     private readonly Pooled<StreamRef> _streams = new();
     private readonly int[]             _systemChunk;             // kind → chunk + 1
-    private readonly Pooled<int>       _propertyChunk = new();   // column → chunk + 1
+    private readonly Pooled<int>       _columnChunk = new();     // property column, or column of a table → chunk + 1
+
+    // The chunks and streams the page itself lists; those of the columns its groups hold come after.
+    private int _ownChunks, _ownStreams;
+
+    private bool _haveGrouped;
+    private readonly Pooled<int>       _groupChunk = new();      // group → chunk
+    private readonly List<GroupStream> _groups     = [];
+    private readonly PooledBytes       _grouped    = new();      // the list of the groups' columns, their metas in it
 
     private readonly Strings _rawProperties = new();
 
@@ -187,10 +213,16 @@ internal abstract class ColumnPage : IDisposable
     /// <param name="kinds">
     /// The kinds of chunk the deriving reader has columns for, a bit each at the number of its
     /// <see cref="ChunkKind"/>. A page with a chunk of another kind is not one this reader reads.
+    /// A reader of pages whose small columns are in groups names both kinds the groups are made of.
     /// </param>
-    protected ColumnPage(ulong kinds)
+    /// <param name="passedBy">
+    /// The kinds that say more about the rows than this reader hands out: a page has them or not,
+    /// and is read all the same.
+    /// </param>
+    protected ColumnPage(ulong kinds, ulong passedBy = 0)
     {
         _kinds       = kinds | PropertyKinds;
+        _passedBy    = passedBy & ~_kinds;
         _systemChunk = new int[64 - BitOperations.LeadingZeroCount(_kinds)];
     }
 
@@ -259,27 +291,42 @@ internal abstract class ColumnPage : IDisposable
                 _streams.Add(stream);
             }
 
-            if (chunk.Kind == ChunkKind.Property)
+            int kind = (int)chunk.Kind;
+            if (chunk.Kind == ChunkKind.Property) NoteColumn(chunk.Column, i + 1);
+            else if (kind < _systemChunk.Length && (_kinds >> kind & 1) != 0)
             {
-                if (chunk.Column >= _propertyChunk.Count)
+                if (chunk.Kind == ChunkKind.TableColumn) NoteColumn(chunk.Column, i + 1);
+                else if (chunk.Kind == ChunkKind.PropertyGroup)
                 {
-                    int had = _propertyChunk.Count;
-                    _propertyChunk.Resize(chunk.Column + 1).Slice(had).Clear();
+                    if (chunk.Column != _groupChunk.Count) throw new InvalidDataException("A page does not list its groups of columns in their order.");
+                    _groupChunk.Add(i);
                 }
-                if (_propertyChunk[chunk.Column] != 0) throw new InvalidDataException("A page lists one property column twice.");
-                _propertyChunk[chunk.Column] = i + 1;
+                else
+                {
+                    if (_systemChunk[kind] != 0) throw new InvalidDataException($"A page lists its chunk of kind {chunk.Kind} twice.");
+                    _systemChunk[kind] = i + 1;
+                }
             }
-            else
-            {
-                int kind = (int)chunk.Kind;
-                if (kind >= _systemChunk.Length || (_kinds >> kind & 1) == 0) throw new InvalidDataException($"A page holds a chunk of kind {kind}, which this version does not know.");
-                if (_systemChunk[kind] != 0) throw new InvalidDataException($"A page lists its chunk of kind {chunk.Kind} twice.");
-                _systemChunk[kind] = i + 1;
-            }
+            else if (kind >= 64 || (_passedBy >> kind & 1) == 0)
+                throw new InvalidDataException($"A page holds a chunk of kind {kind}, which this version does not know.");
             _chunks.Add(chunk);
         }
         if (!r.AtEnd) throw new InvalidDataException("A page's directory holds more than its chunks.");
-        PageLength = (int)offset;
+        _ownChunks  = _chunks.Count;
+        _ownStreams = _streams.Count;
+        PageLength  = (int)offset;
+    }
+
+    /// <summary>Notes that column <paramref name="column"/> of the properties, or of a table, is chunk <paramref name="chunk"/> - 1.</summary>
+    private void NoteColumn(int column, int chunk)
+    {
+        if (column >= _columnChunk.Count)
+        {
+            int had = _columnChunk.Count;
+            _columnChunk.Resize(column + 1).Slice(had).Clear();
+        }
+        if (_columnChunk[column] != 0) throw new InvalidDataException("A page lists one column twice.");
+        _columnChunk[column] = chunk;
     }
 
     /// <summary>The bytes the open page takes, from its header to the end of its last stream.</summary>
@@ -293,7 +340,12 @@ internal abstract class ColumnPage : IDisposable
         _chunks.Clear();
         _streams.Clear();
         Array.Clear(_systemChunk);
-        _propertyChunk.Clear();
+        _columnChunk.Clear();
+        _ownChunks = _ownStreams = 0;
+
+        _haveGrouped = false;
+        _groupChunk.Clear();
+        for (int i = 0; i < _groups.Count; i++) _groups[i].Loaded = false;
 
         _haveShapes = false;
         _rawProperties.Loaded = false;
@@ -319,7 +371,29 @@ internal abstract class ColumnPage : IDisposable
         return chunk;
     }
 
-    private ReadOnlySpan<byte> MetaOf(in Chunk chunk) => _page.Span.Slice(chunk.MetaOffset, chunk.MetaLength);
+    /// <summary>How many values the page's chunk of <paramref name="kind"/> holds; 0 when it has none.</summary>
+    protected int CountOf(ChunkKind kind) => TryFindSystem(kind, out var chunk) ? chunk.ValueCount : 0;
+
+    /// <summary>How many values column <paramref name="column"/> of a table holds; 0 when the table has no such column.</summary>
+    protected int CountOf(int column) => TryFindColumn(column, out var chunk) ? chunk.ValueCount : 0;
+
+    private bool TryFindColumn(int column, out Chunk chunk)
+    {
+        int at = (uint)column < (uint)_columnChunk.Count ? _columnChunk[column] : 0;
+        chunk = at == 0 ? default : _chunks[at - 1];
+        return at != 0;
+    }
+
+    private Chunk RequireColumn(int column, int valueCount)
+    {
+        if (!TryFindColumn(column, out var chunk)) throw new InvalidDataException($"A table has no column {column}.");
+        if (chunk.ValueCount != valueCount)
+            throw new InvalidDataException($"Column {column} of a table holds {chunk.ValueCount} values where {valueCount} belong.");
+        return chunk;
+    }
+
+    private ReadOnlySpan<byte> MetaOf(in Chunk chunk) =>
+        (chunk.Group == 0 ? _page.Span : _grouped.Written).Slice(chunk.MetaOffset, chunk.MetaLength);
 
     /// <summary>
     /// The raw bytes of a chunk's stream, unpacked into <paramref name="into"/> (which is emptied
@@ -334,6 +408,12 @@ internal abstract class ColumnPage : IDisposable
             ref StreamRef s = ref streams[i];
             if (s.Slot != slot) continue;
 
+            if (chunk.Group != 0)
+            {
+                into.Write(StreamOfGroup(chunk.Group - 1).Slice(s.Offset, s.StoredLength));
+                return into.Written;
+            }
+
             var stored = _page.Span.Slice(s.Offset, s.StoredLength);
             if (Crc32c.Append(0, stored) != s.Crc)
                 throw new InvalidDataException($"A stream of a page's chunk of kind {chunk.Kind} does not match its checksum.");
@@ -347,6 +427,77 @@ internal abstract class ColumnPage : IDisposable
     }
 
     /// <summary>
+    /// The columns the page's groups hold, noted as if each were a chunk of its own. Asked for when
+    /// a column is not among the page's chunks: a page whose reader wants none of them never
+    /// unpacks the list.
+    /// </summary>
+    private void EnsureGrouped()
+    {
+        if (_haveGrouped) return;
+        if ((_kinds >> (int)ChunkKind.GroupedColumns & 1) != 0 && TryFindSystem(ChunkKind.GroupedColumns, out var list)) ListGrouped(list);
+        else if (_groupChunk.Count > 0) throw new InvalidDataException("A page has groups of columns and no list of what they hold.");
+        _haveGrouped = true;
+    }
+
+    private void ListGrouped(in Chunk list)
+    {
+        RequireEncoding(list, ChunkEncoding.Opaque);
+        Unpack(list, 0, _grouped);
+        var r    = new ByteReader(_grouped.Written);
+        int left = list.ValueCount;
+        for (int g = 0; g < _groupChunk.Count; g++)
+        {
+            var group = _chunks[_groupChunk[g]];
+            RequireEncoding(group, ChunkEncoding.Opaque);
+            int length = 0, at = 0;
+            var streams = _streams.Span.Slice(group.FirstStream, group.StreamCount);
+            for (int s = 0; s < streams.Length; s++)
+                if (streams[s].Slot == 0) length = streams[s].RawLength == 0 ? streams[s].StoredLength : streams[s].RawLength;
+
+            left -= group.ValueCount;
+            if (left < 0) break;
+            for (int c = 0; c < group.ValueCount; c++)
+            {
+                var chunk = new Chunk
+                {
+                    Kind        = ChunkKind.Property,
+                    Column      = r.ReadCount(1 << 24),
+                    Encoding    = (ChunkEncoding)r.ReadByte(),
+                    ValueCount  = r.ReadCount(1 << 28),
+                    Group       = g + 1,
+                    FirstStream = _streams.Count,
+                    StreamCount = 2,
+                };
+                chunk.MetaLength = r.ReadCount(r.Remaining);
+                chunk.MetaOffset = r.Position;
+                r.ReadBytes(chunk.MetaLength);
+                for (byte slot = 0; slot < 2; slot++)
+                {
+                    int bytes = r.ReadCount(length - at);
+                    _streams.Add(new StreamRef { Slot = slot, Offset = at, StoredLength = bytes });
+                    at += bytes;
+                }
+                _chunks.Add(chunk);
+                NoteColumn(chunk.Column, _chunks.Count);
+            }
+            if (at != length) throw new InvalidDataException("A group's columns do not fill its stream.");
+        }
+        if (left != 0 || !r.AtEnd) throw new InvalidDataException("A page's list of grouped columns does not fit its groups.");
+    }
+
+    private ReadOnlySpan<byte> StreamOfGroup(int group)
+    {
+        while (_groups.Count <= group) _groups.Add(new GroupStream());
+        var stream = _groups[group];
+        if (!stream.Loaded)
+        {
+            Unpack(_chunks[_groupChunk[group]], 0, stream.Bytes);
+            stream.Loaded = true;
+        }
+        return stream.Bytes.Written;
+    }
+
+    /// <summary>
     /// Checks every stream of the open page against its checksum, those no column has asked for
     /// included. A page moved whole into another file is checked by this, since nothing of it is
     /// unpacked on the way: what is moved is then what its writer wrote.
@@ -354,7 +505,7 @@ internal abstract class ColumnPage : IDisposable
     public void CheckStreams()
     {
         var page    = _page.Span;
-        var streams = _streams.Span;
+        var streams = _streams.Span.Slice(0, _ownStreams);
         for (int i = 0; i < streams.Length; i++)
         {
             ref StreamRef s = ref streams[i];
@@ -365,19 +516,27 @@ internal abstract class ColumnPage : IDisposable
 
     // ── Columns, unpacked ──────────────────────────────────────────────────────
 
+    // Each comes in two forms: the page's one chunk of a kind, and a column of a table by its number.
+
     /// <summary>A column of <paramref name="count"/> integers.</summary>
     protected void LoadInts(ChunkKind kind, int count, Pooled<long> into) => LoadInts(RequireSystem(kind, count), into);
 
+    protected void LoadInts(int column, int count, Pooled<long> into) => LoadInts(RequireColumn(column, count), into);
+
     /// <summary>A column of <paramref name="count"/> small numbers, each under <paramref name="limit"/>.</summary>
-    protected void LoadCodes(ChunkKind kind, int count, int limit, Pooled<int> into)
-    {
-        var chunk = RequireSystem(kind, count);
-        RequireEncoding(chunk, ChunkEncoding.Codes);
-        ColumnCodec.DecodeCodes(MetaOf(chunk), Unpack(chunk, 0, _scratchA), into.Resize(count), limit);
-    }
+    protected void LoadCodes(ChunkKind kind, int count, int limit, Pooled<int> into) => LoadCodes(RequireSystem(kind, count), limit, into);
+
+    protected void LoadCodes(int column, int count, int limit, Pooled<int> into) => LoadCodes(RequireColumn(column, count), limit, into);
 
     /// <summary>A column of <paramref name="count"/> texts, or of other values kept as bytes.</summary>
     protected void LoadStrings(ChunkKind kind, int count, Strings into) => LoadStrings(RequireSystem(kind, count), into);
+
+    protected void LoadStrings(int column, int count, Strings into) => LoadStrings(RequireColumn(column, count), into);
+
+    /// <summary>A column of <paramref name="count"/> values of <paramref name="width"/> bytes each, one after another.</summary>
+    protected void LoadFixed(ChunkKind kind, int count, int width, PooledBytes into) => LoadFixed(RequireSystem(kind, count), width, into);
+
+    protected void LoadFixed(int column, int count, int width, PooledBytes into) => LoadFixed(RequireColumn(column, count), width, into);
 
     private static void RequireEncoding(in Chunk chunk, ChunkEncoding encoding)
     {
@@ -391,13 +550,17 @@ internal abstract class ColumnPage : IDisposable
         ColumnCodec.DecodeInts(MetaOf(chunk), Unpack(chunk, 0, _scratchA), into.Resize(chunk.ValueCount));
     }
 
-    /// <summary>A column of <paramref name="count"/> values of <paramref name="width"/> bytes each, one after another.</summary>
-    protected void LoadFixed(ChunkKind kind, int count, int width, PooledBytes into)
+    private void LoadCodes(in Chunk chunk, int limit, Pooled<int> into)
     {
-        var chunk = RequireSystem(kind, count);
+        RequireEncoding(chunk, ChunkEncoding.Codes);
+        ColumnCodec.DecodeCodes(MetaOf(chunk), Unpack(chunk, 0, _scratchA), into.Resize(chunk.ValueCount), limit);
+    }
+
+    private void LoadFixed(in Chunk chunk, int width, PooledBytes into)
+    {
         RequireEncoding(chunk, ChunkEncoding.Opaque);
-        if (Unpack(chunk, 0, into).Length != (long)count * width)
-            throw new InvalidDataException($"A page's chunk of kind {kind} does not hold {count} values of {width} bytes.");
+        if (Unpack(chunk, 0, into).Length != (long)chunk.ValueCount * width)
+            throw new InvalidDataException($"A page's chunk of kind {chunk.Kind} does not hold {chunk.ValueCount} values of {width} bytes.");
     }
 
     /// <summary>A flag a row. False when the page has no such chunk: no row carries the value.</summary>
@@ -681,11 +844,24 @@ internal abstract class ColumnPage : IDisposable
     /// Appends the row's properties to <paramref name="dst"/>, the bytes the row was stored with.
     /// A row costs what it holds and the rows between it and the row read before it, in either direction.
     /// </summary>
-    public void WriteProperties(int row, PooledBytes dst)
+    public void WriteProperties(int row, PooledBytes dst) => WriteProperties(row, 0, default, dst);
+
+    /// <summary>
+    /// <see cref="WriteProperties(int, PooledBytes)"/> with <paramref name="before"/> pairs more in
+    /// front of the row's own, <paramref name="pairs"/>, as one map. For a page that keeps what many
+    /// rows' maps begin with apart from the rest.
+    /// </summary>
+    protected void WriteProperties(int row, int before, ReadOnlySpan<byte> pairs, PooledBytes dst)
     {
         MoveTo(row);
         int code = _shapeCodes[row];
-        if (code == PageFormat.ShapeNone) return;
+        if (code == PageFormat.ShapeNone)
+        {
+            if (before == 0) return;
+            MsgPackCanon.WriteMapHeader(dst, before);
+            dst.Write(pairs);
+            return;
+        }
 
         if (code == PageFormat.ShapeRaw)
         {
@@ -694,7 +870,17 @@ internal abstract class ColumnPage : IDisposable
                 if (!TryFindSystem(ChunkKind.RawProperties, out var raw)) throw new InvalidDataException("A page has rows kept whole and no chunk that holds them.");
                 LoadStrings(raw, _rawProperties);
             }
-            dst.Write(_rawProperties.Get(_seen[PageFormat.ShapeRaw]));
+            var whole = _rawProperties.Get(_seen[PageFormat.ShapeRaw]);
+            if (before > 0)
+            {
+                int own = 0;
+                if (!MsgPackCanon.TryReadMapHeader(whole, ref own, out int count))
+                    throw new InvalidDataException("A row kept whole beside pairs of its own is not a map.");
+                MsgPackCanon.WriteMapHeader(dst, checked(before + count));
+                dst.Write(pairs);
+                whole = whole.Slice(own);
+            }
+            dst.Write(whole);
             return;
         }
 
@@ -702,20 +888,22 @@ internal abstract class ColumnPage : IDisposable
         var tokens = _shapeTokens.Span.Slice(_shapeStart[shape], _shapeStart[shape + 1] - _shapeStart[shape]);
         _stamp++;
         int at = 0;
-        WriteMap(tokens, ref at, dst);
+        MsgPackCanon.WriteMapHeader(dst, checked(before + tokens[0]));
+        dst.Write(pairs);
+        WriteEntries(tokens, ref at, dst);
     }
 
-    private void WriteMap(ReadOnlySpan<int> tokens, ref int at, PooledBytes dst)
+    private void WriteEntries(ReadOnlySpan<int> tokens, ref int at, PooledBytes dst)
     {
         int entries = tokens[at++];
-        MsgPackCanon.WriteMapHeader(dst, entries);
         for (int i = 0; i < entries; i++)
         {
             int token = tokens[at++];
             if ((token & 1) != 0)
             {
                 MsgPackCanon.WriteString(dst, KeyOf(_pathKey[token >> 1]));
-                WriteMap(tokens, ref at, dst);
+                MsgPackCanon.WriteMapHeader(dst, tokens[at]);
+                WriteEntries(tokens, ref at, dst);
                 continue;
             }
 
@@ -770,9 +958,11 @@ internal abstract class ColumnPage : IDisposable
 
     private void LoadProperty(int column, PropertyType type, PropertyValues into)
     {
-        int at = column < _propertyChunk.Count ? _propertyChunk[column] : 0;
-        if (at == 0) throw new InvalidDataException("A page's shape names a column that has no values.");
-        var chunk = _chunks[at - 1];
+        if (!TryFindColumn(column, out var chunk))
+        {
+            EnsureGrouped();
+            if (!TryFindColumn(column, out chunk)) throw new InvalidDataException("A page's shape names a column that has no values.");
+        }
         into.Count = chunk.ValueCount;
 
         switch (type)
@@ -885,6 +1075,9 @@ internal abstract class ColumnPage : IDisposable
 
     /// <summary>The text at <paramref name="slot"/> of <paramref name="column"/>, UTF-8 as the row had it.</summary>
     public ReadOnlySpan<byte> Text(int column, int slot) => TextOf(column).Slot(slot);
+
+    /// <summary><see cref="Text"/> as memory of the page: good while it is open.</summary>
+    public ReadOnlyMemory<byte> TextMemory(int column, int slot) => TextOf(column).SlotMemory(slot);
 
     /// <summary>The slot value <paramref name="index"/> of <paramref name="column"/> is kept at.</summary>
     public int TextSlotOf(int column, int index) => TextOf(column).SlotOf(index);
@@ -1083,7 +1276,7 @@ internal abstract class ColumnPage : IDisposable
     public void AddSizes(Span<long> byKind)
     {
         long streams = 0;
-        var chunks = _chunks.Span;
+        var chunks = _chunks.Span.Slice(0, _ownChunks);
         for (int i = 0; i < chunks.Length; i++)
         {
             var refs = _streams.Span.Slice(chunks[i].FirstStream, chunks[i].StreamCount);
@@ -1095,11 +1288,11 @@ internal abstract class ColumnPage : IDisposable
         byKind[0] += PageLength - streams;
     }
 
-    /// <summary>Adds the stored bytes of each property column to the slot of its <see cref="PropertyType"/>.</summary>
+    /// <summary>Adds the stored bytes of each property column with streams of its own to the slot of its <see cref="PropertyType"/>.</summary>
     public void AddPropertySizes(Span<long> byType)
     {
         EnsureShapes();
-        var chunks = _chunks.Span;
+        var chunks = _chunks.Span.Slice(0, _ownChunks);
         for (int i = 0; i < chunks.Length; i++)
         {
             if (chunks[i].Kind != ChunkKind.Property) continue;
@@ -1124,7 +1317,10 @@ internal abstract class ColumnPage : IDisposable
         _lengths.Dispose();
         _chunks.Dispose();
         _streams.Dispose();
-        _propertyChunk.Dispose();
+        _columnChunk.Dispose();
+        _groupChunk.Dispose();
+        _grouped.Dispose();
+        foreach (var group in _groups) group.Dispose();
         _rawProperties.Dispose();
         _keyBytes.Dispose();
         _keyOffsets.Dispose();
