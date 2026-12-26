@@ -50,19 +50,22 @@
    severity/hover tints so it wins at equal specificity. */
 :host.selected .ev-main,
 :host.ev-anchor .ev-main { background: var(--row-selected); }
-/* Its stripe is the accent's; a warning's and an error's stay their own. */
+/* Its stripe is the accent's; a warning's and an error's stay their own, their badges too. */
 :host.selected:not(.ev-warning, .ev-error, .ev-fatal),
-:host.ev-anchor:not(.ev-warning, .ev-error, .ev-fatal) { --lc: var(--accent); }
+:host.ev-anchor:not(.ev-warning, .ev-error, .ev-fatal) { --lc: var(--accent); --lc-text: var(--txt-muted); }
+/* Red letters on a red badge on that ground are too faint: white ones there. */
+:host.selected.ev-error,
+:host.ev-anchor.ev-error { --lc-text: var(--txt); }
 /* On that ground the quiet tones are too quiet: a step up each. */
 :host.selected,
 :host.ev-anchor {
   --row-ts-date: var(--txt-muted);
   --row-ts-time: var(--txt);
   --row-svc: var(--txt-muted);
-  --msg-punct: #A7B7BD;
-  --msg-null: #A7B7BD;
-  --msg-key: #8AD6CE;
-  --msg-val: var(--txt-muted);
+  --msg-punct: var(--txt-muted);
+  --msg-null: var(--txt-muted);
+  --msg-key: var(--txt-muted);
+  --msg-val: var(--msg-str);
   --msg-val-num: var(--msg-num);
 }
 
@@ -190,7 +193,7 @@
 }
 
 /* Service name is a single fixed, neutral colour — deliberately not the per-service hash used
-   elsewhere, and not a hue at all: in this row a hue means a level or a value's kind. */
+   elsewhere, and not a hue at all: in this row a hue means a level or a value. */
 /* One width for the column, the SERVICE header's: sized to its own name it was a different
    width on every row, and the message after it started somewhere else on each. The Events page
    sets --svc-col from its longest service name, up to 140px; a longer name ends in an ellipsis
@@ -216,7 +219,7 @@
 }
 
 /* The message's own words are the brightest text of the row; its values stand out of them by
-   hue, one hue a role (.msg-* in _base.scss). */
+   hue, one for all of them (.msg-* in _base.scss). */
 .ev-msg {
   flex: 1;
   overflow: hidden;

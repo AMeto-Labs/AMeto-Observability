@@ -510,7 +510,7 @@
                       <div class="trace-svc-chips">
                         @for (svc of traceServicesLabel(trace); track svc) {
                           <span class="trace-svc-chip"
-                                [style.background]="svcColor(svc) + '18'"
+                                [style.background]="'color-mix(in srgb, ' + svcColor(svc) + ' 9%, var(--bg-main))'"
                                 [style.color]="svcColor(svc)"
                                 [style.border-color]="svcColor(svc) + '44'">
                             {{ svc }}
@@ -849,7 +849,7 @@
                 <span class="di-v svc-chips">
                   @for (svc of uniqueServices(); track svc) {
                     <span class="svc-chip"
-                          [style.background]="svcColor(svc) + '22'"
+                          [style.background]="'color-mix(in srgb, ' + svcColor(svc) + ' 9%, var(--bg-main))'"
                           [style.color]="svcColor(svc)"
                           [style.border-color]="svcColor(svc) + '55'">
                       {{ svc }}

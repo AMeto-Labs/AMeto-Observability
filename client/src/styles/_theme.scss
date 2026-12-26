@@ -1,73 +1,74 @@
 :root {
   color-scheme: dark;
 
-  /* The palette (design canvas, page "logs-calm", 2026-12). One ground hue, a green-blue, and no
-     violet anywhere: every hue here lies between 140 and 235 (OKLCH), the warm ones apart. Those
-     belong to trouble alone — amber is a warning and red an error, so a button, a link or a
-     selected row is never amber (the accent used to be the very colour of WRN). */
-  --primary: #376B80;
-  --accent: #73CBF0;
-  --brand-gradient: linear-gradient(135deg, #376B80 0%, #73CBF0 100%);
+  /* The palette (design canvas, page "logs-fresh", 2026-12): graphite, a neutral grey lighter than
+     black, and ONE colour on it, aqua — what can be pressed, what is chosen, and a value in a log
+     line. Everything else is a grey. No violet anywhere. The warm hues belong to trouble alone:
+     amber is a warning and red an error, so a button, a link or a selected row is never amber. */
+  --primary: #267B73;
+  --accent: #70E1D5;
+  --brand-gradient: linear-gradient(135deg, #267B73 0%, #70E1D5 100%);
 
-  --bg-main: #0B1113;
-  --bg-secondary: #121B1E;
-  --bg-card: #192427;
-  --bg-elevated: #243338;
+  --bg-main: #212526;
+  --bg-secondary: #2A2F30;
+  --bg-card: #323839;
+  --bg-elevated: #41484A;
   --bg-hover: var(--bg-elevated);
 
-  --text-primary: #E9EEF0;
-  --text-secondary: #BDCACE;
-  --text-muted: #89989E;   /* 6.4:1 on the page ground. Secondary text recedes by weight and size,
+  --text-primary: #F1F4F5;
+  --text-secondary: #D0D5D7;
+  --text-muted: #AFB6B8;   /* 7.5:1 on the page ground, 4.5:1 on the raised one. Secondary text recedes by weight and size,
                               never below 4.5:1 there (design canvas, "Шкала"). */
   --text-on-primary: #FFFFFF;
-  --text-on-accent: #0B1113;
+  --text-on-accent: #101616;
 
-  /* A value's colour is its kind's, the same in a log row, in a filter and in a query. */
-  --param-string: #8ED6F6;
-  --param-integer: #9DDDA6;
-  --param-bool: #9DDDA6;
-  --param-null: #78868B;
-  /* Words of the filter and query languages: a keyword, a function. */
-  --syn-keyword: #6CBFB7;
+  /* A value is aqua whatever its kind, the same in a log row, in a filter and in a query. */
+  --param-string: #83E6DA;
+  --param-integer: #83E6DA;
+  --param-bool: #83E6DA;
+  --param-null: #9BA1A3;
+  /* Words of the filter and query languages: a keyword, a function. A query is read word by word,
+     so it keeps two colours more than a log line does. */
+  --syn-keyword: #9DCCE5;
   --syn-function: #D9CBA0;
   /* The kind of a document in a value: JSON, XML. */
   --fmt-json: var(--syn-function);
-  --fmt-xml: #5EEAD4;
+  --fmt-xml: var(--syn-keyword);
 
   /* ── The log message: colour means a ROLE, the same in every row (clef-renderer) ─────────
-     A key is teal and italic, a text sky, a number or a true/false green, a null grey. What an
-     embedded object holds is a step quieter than a value the message itself names. Colour used
-     to follow the property's NAME, a hash into six pastels, which said nothing and made each
-     row look unlike the next. Lightness is one per rank, so no role shouts over another. */
-  --msg-tmpl:  #DEE4E6;  /* the message's own words                        */
-  --msg-str:   #8ED6F6;  /* a text the message names                       */
-  --msg-num:   #9DDDA6;  /* a number, true, false the message names        */
-  --msg-key:   #6CBFB7;  /* a property's name — italic as well             */
-  --msg-val:   #A6BFCB;  /* a text inside an object                        */
-  --msg-val-num: #95C69B;  /* a number, true, false inside an object       */
-  --msg-punct: #78868B;  /* JSON structure, a leading rule of dashes       */
-  --msg-null:  #78868B;  /* an absent value — italic as well               */
+     One colour in a line, and it lies on the values: they are what tells one row from the next.
+     A key is grey and italic, a null grey. What an embedded object holds is a step quieter than
+     a value the message itself names. A text and a number look the same here; the roles stay
+     apart in the renderer, so a palette may tell them apart again. */
+  --msg-tmpl:  #E8ECED;  /* the message's own words                        */
+  --msg-str:   #83E6DA;  /* a text the message names                       */
+  --msg-num:   #83E6DA;  /* a number, true, false the message names        */
+  --msg-key:   #A7AEAF;  /* a property's name — italic as well             */
+  --msg-val:   #93CEC7;  /* a text inside an object                        */
+  --msg-val-num: #93CEC7;  /* a number, true, false inside an object       */
+  --msg-punct: #9BA1A3;  /* JSON structure, a leading rule of dashes       */
+  --msg-null:  #9BA1A3;  /* an absent value — italic as well               */
 
   /* Details JSON viewer (Overview properties + JSON tab): the same key. */
   --json-key:  var(--msg-key);
 
   /* Live-tail arrival wash: the selected row's hue, never a level's. */
-  --ev-new-flash: #73CBF0;
+  --ev-new-flash: #70E1D5;
 
-  --row-ts-date: #89989E;  /* time and date recede: the message is what is read */
-  --row-ts-time: #89989E;
-  --row-svc:     #B2C1C6;  /* service name — a step above the time            */
-  --row-hover:    rgba(100, 196, 238, .06);
-  --row-selected: #153644;
+  --row-ts-date: #AFB6B8;  /* time and date recede: the message is what is read */
+  --row-ts-time: #AFB6B8;
+  --row-svc:     #C2C9CA;  /* service name — a step above the time            */
+  --row-hover:    rgba(255, 255, 255, .045);
+  --row-selected: #2D4A46;
 
-  --border: #273439;
-  --border-soft: #1C262A;
+  --border: #454C4D;
+  --border-soft: #373D3E;
 
-  --success: #22C55E;
-  --warning: #F2B04A;
-  --error: #F0605A;
-  --info: #73CBF0;
-  --neutral: #69777C;
+  --success: #3ED478;
+  --warning: #FFBE4D;
+  --error: #FF766C;
+  --info: #70E1D5;
+  --neutral: #7A8284;
 
   --primary-soft: color-mix(in srgb, var(--primary) 22%, transparent);
   --accent-soft: color-mix(in srgb, var(--accent) 16%, transparent);
@@ -166,25 +167,33 @@
   /* Levels. --lvl-x is the mark (a stripe, a dot, a bar); -bg and -text are the badge. Only what
      needs a look is warm: WRN amber, ERR red, FTL a solid red badge with white letters. The rest
      are quiet, INF least of all to be noticed — it is nearly every row. */
-  --lvl-v: #89989E;
-  --lvl-d: #84BED8;
-  --lvl-i: #8AC3A9;
-  --lvl-w: #F2B04A;
-  --lvl-e: #F0605A;
-  --lvl-f: #CF3A35;
-  --lvl-v-bg: rgba(137, 152, 158, .1);
-  --lvl-d-bg: rgba(132, 190, 216, .1);
-  --lvl-i-bg: rgba(100, 205, 165, .1);
-  --lvl-w-bg: rgba(242, 176, 74, .15);
-  --lvl-e-bg: rgba(240, 96, 90, .2);
-  --lvl-f-bg: #CF3A35;
-  --lvl-w-text: #F5BC62;
-  --lvl-e-text: #FF8F87;
+  --lvl-v: #9FA6A8;
+  --lvl-d: #96AFBD;
+  --lvl-i: #A0BBB7;
+  --lvl-w: #FFBE4D;
+  --lvl-e: #FF766C;
+  --lvl-f: #D23A33;
+  --lvl-v-bg: color-mix(in srgb, var(--lvl-v) 12%, transparent);
+  --lvl-d-bg: color-mix(in srgb, var(--lvl-d) 12%, transparent);
+  --lvl-i-bg: color-mix(in srgb, var(--lvl-i) 12%, transparent);
+  --lvl-w-bg: color-mix(in srgb, var(--lvl-w) 16%, transparent);
+  --lvl-e-bg: color-mix(in srgb, var(--lvl-e) 22%, transparent);
+  --lvl-f-bg: var(--lvl-f);
+  --lvl-w-text: #FFC766;
+  --lvl-e-text: #FFA39B;
   --lvl-f-text: #FFFFFF;
-  --lvl-w-row: rgba(242, 176, 74, .055);  /* a whole row's tint */
-  --lvl-e-row: rgba(240, 96, 90, .1);
-  --lvl-i-bar: #3A685C;  /* INF in a chart: a wall of it, so that WRN and ERR stand out of it */
+  --lvl-w-row: color-mix(in srgb, var(--lvl-w) 6.5%, transparent);  /* a whole row's tint */
+  --lvl-e-row: color-mix(in srgb, var(--lvl-e) 12%, transparent);
+  --lvl-i-bar: #59807B;  /* INF in a chart: a wall of it, so that WRN and ERR stand out of it */
   --svc-color: var(--row-svc);
+
+  /* What takes up the disk, in every legend of it. One set: each card used to have its own, and in
+     one of them two parts of five were the same colour as another two. */
+  --store-logs:    var(--accent);
+  --store-metrics: var(--success);
+  --store-traces:  var(--syn-function);
+  --store-db:      var(--lvl-i-bar);
+  --store-other:   var(--text-muted);
 
   --c-str: var(--param-string);
   --c-num: var(--param-integer);

@@ -96,8 +96,8 @@
   cursor: pointer;
 }
 .gr-row.fixed { cursor: default; }
-.gr-row.open { background: var(--surface-hover); }
-@media (hover: hover) { .gr-row:hover { background: var(--surface-hover); } }
+.gr-row.open { background: var(--row-hover); }
+@media (hover: hover) { .gr-row:hover { background: var(--row-hover); } }
 .gr-row:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
 
 .gr-stripe { width: 3px; align-self: stretch; margin-right: 8px; flex-shrink: 0; background: var(--lc); opacity: .9; }

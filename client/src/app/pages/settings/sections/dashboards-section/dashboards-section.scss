@@ -83,11 +83,11 @@
 .sb-seg { color: var(--text-muted); margin-right: 6px; }
 .sb-dot {
   width: 8px; height: 8px; border-radius: 2px; flex-shrink: 0;
-  &.logs    { background: var(--info); }
-  &.metrics { background: var(--success); }
-  &.traces  { background: var(--syn-function); }
-  &.db      { background: var(--warning); }
-  &.other   { background: var(--text-muted); }
+  &.logs    { background: var(--store-logs); }
+  &.metrics { background: var(--store-metrics); }
+  &.traces  { background: var(--store-traces); }
+  &.db      { background: var(--store-db); }
+  &.other   { background: var(--store-other); }
 }
 
 /* Phone: the name sits over its value instead of beside it. */

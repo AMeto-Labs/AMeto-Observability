@@ -365,7 +365,7 @@ $m-key-least: $m-key-rest + 14px * 1.25;                   // 134.5 px: with one
   }
 
   .m-pill.ok   { color: var(--success); }
-  .m-pill.err  { color: var(--error); }
+  .m-pill.err  { color: var(--lvl-e-text); }
   .m-pill.warn,
   .m-pill.acc  { color: var(--accent); }
 
@@ -410,7 +410,7 @@ $m-key-least: $m-key-rest + 14px * 1.25;                   // 134.5 px: with one
     padding: 0 3px;
     border-radius: 3px;
     background: var(--error-soft);
-    color: var(--error);
+    color: var(--lvl-e-text);
   }
 
   .m-par { color: var(--info); }

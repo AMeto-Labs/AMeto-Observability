@@ -376,7 +376,7 @@ interface AlignedRow {
       &:last-child { border-bottom: none; }
       &:hover { background: var(--bg-elevated); }
       &.only-a { background: color-mix(in srgb, var(--info) 4%, transparent); }
-      &.only-b { background: color-mix(in srgb, var(--accent) 4%, transparent); }
+      &.only-b { background: color-mix(in srgb, var(--syn-function) 4%, transparent); }
     }
 
     .cmp-col-name {
@@ -452,7 +452,7 @@ interface AlignedRow {
       transition: width .2s;
     }
     .diff-bar--a { background: var(--info); opacity: .7; }
-    .diff-bar--b { background: var(--accent); opacity: .7; }
+    .diff-bar--b { background: var(--syn-function); opacity: .7; }
 
     .badge-missing {
       font-size: var(--fs-3xs);

@@ -83,7 +83,9 @@ export class HeatmapComponent implements OnDestroy {
 
     const ChartCtor = await loadChart();
     // The axes are canvas text: their size and colour come from the same tokens as the page.
-    const tick = rootToken('--text-muted', '#89989E');
+    const tick = rootToken('--text-muted', '#AFB6B8');
+    const tipBg = rootToken('--bg-secondary', '#2A2F30'), tipLine = rootToken('--border', '#454C4D');
+    const tipTitle = rootToken('--text-primary', '#F1F4F5'), tipBody = rootToken('--text-secondary', '#D0D5D7');
     if (seq !== this.renderSeq) return; // superseded by a newer render while loading
     this.chart = new ChartCtor(canvas, {
       type: 'matrix',
@@ -135,8 +137,8 @@ export class HeatmapComponent implements OnDestroy {
         plugins: {
           legend: { display: false },
           tooltip: {
-            backgroundColor: '#121B1E', borderColor: '#273439', borderWidth: 1,
-            titleColor: '#E9EEF0', bodyColor: '#BDCACE', padding: 8,
+            backgroundColor: tipBg, borderColor: tipLine, borderWidth: 1,
+            titleColor: tipTitle, bodyColor: tipBody, padding: 8,
             callbacks: {
               title: (items: any) => format(new Date(Number(items[0].raw.x)), 'HH:mm:ss'),
               label: (item: any) => `${bucketRange(d.bounds, item.raw.y, scale)}: ${item.raw.v}`,
@@ -181,11 +183,12 @@ function fmtNum(v: number): string {
   return v.toFixed(2);
 }
 
-/** 0..1 → near-bg → blue → teal → amber → red. sqrt lifts low counts. */
+/** 0..1 → one hue, aqua, from near the ground to near white: more is lighter, and no step of it is
+ *  the amber or the red that mean trouble elsewhere. sqrt lifts low counts. */
 function colorRamp(t: number): string {
   t = Math.max(0, Math.min(1, Math.sqrt(t)));
   const stops = [
-    [15, 23, 42], [30, 58, 138], [13, 148, 136], [217, 119, 6], [220, 38, 38],
+    [49, 68, 66], [49, 111, 105], [63, 158, 148], [88, 209, 197], [190, 249, 241],
   ];
   const seg = t * (stops.length - 1);
   const i = Math.min(stops.length - 2, Math.floor(seg));

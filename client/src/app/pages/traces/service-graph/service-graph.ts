@@ -78,10 +78,10 @@ const ZOOM_MAX = 3;
 
           <defs>
             <marker id="arrow-ok"   markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
-              <path d="M0,0 L0,6 L8,3 z" fill="#4C5D63"/>
+              <path d="M0,0 L0,6 L8,3 z" fill="var(--neutral)"/>
             </marker>
             <marker id="arrow-err"  markerWidth="8" markerHeight="8" refX="6" refY="3" orient="auto">
-              <path d="M0,0 L0,6 L8,3 z" fill="#ef4444"/>
+              <path d="M0,0 L0,6 L8,3 z" fill="var(--error)"/>
             </marker>
           </defs>
 
@@ -94,14 +94,14 @@ const ZOOM_MAX = 3;
               <line
                 [attr.x1]="edgeSrc(e).x" [attr.y1]="edgeSrc(e).y"
                 [attr.x2]="edgeDst(e).x" [attr.y2]="edgeDst(e).y"
-                [attr.stroke]="isErr ? '#ef4444' : '#4C5D63'"
+                [attr.stroke]="isErr ? 'var(--error)' : 'var(--neutral)'"
                 [attr.stroke-width]="edgeWidth(e)"
                 [attr.marker-end]="isErr ? 'url(#arrow-err)' : 'url(#arrow-ok)'"
                 stroke-opacity="0.7"
               />
               <text [attr.x]="mid.x" [attr.y]="mid.y - 4"
                     text-anchor="middle" class="sg-edge-label"
-                    [attr.fill]="isErr ? '#ef4444' : '#A7B7BD'">
+                    [attr.fill]="isErr ? 'var(--error)' : 'var(--txt-muted)'">
                 {{ fmtCount(e.callCount) }}{{ isErr ? ' ⚠' : '' }}
               </text>
             }
@@ -119,7 +119,7 @@ const ZOOM_MAX = 3;
                   [attr.stroke-width]="selected() === n ? 3 : 1.5"
                 />
                 <text y="4" text-anchor="middle" class="sg-node-label"
-                      [attr.fill]="n.errorRate > 0.1 ? '#fca5a5' : '#E9EEF0'">
+                      [attr.fill]="n.errorRate > 0.1 ? 'var(--lvl-e-text)' : 'var(--txt)'">
                   {{ n.label.length > 14 ? n.label.slice(0, 12) + '…' : n.label }}
                 </text>
                 @if (n.callCount > 0) {
@@ -172,7 +172,7 @@ const ZOOM_MAX = 3;
       flex-direction: column;
       flex: 1;
       min-height: 0;
-      background: var(--bg-elevated);
+      background: var(--bg-card);
       border-radius: 0 0 var(--radius-card) var(--radius-card);
     }
 
@@ -187,7 +187,7 @@ const ZOOM_MAX = 3;
     }
 
     .sg-stat { font-size: var(--fs-sm); color: var(--text-muted); white-space: nowrap; }
-    .sg-sep  { color: var(--border); }
+    .sg-sep  { color: var(--text-muted); }
 
     .sg-zoom { display: flex; gap: 4px; margin-left: auto; }
     .sg-zoom-btn {
@@ -266,7 +266,7 @@ const ZOOM_MAX = 3;
       bottom: 10px;
       width: 260px;
       padding: 8px 10px 10px;
-      background: var(--bg-card);
+      background: var(--bg-secondary);
       border: 1px solid var(--border);
       border-radius: var(--radius-card);
       box-shadow: var(--shadow);
@@ -585,13 +585,13 @@ export class ServiceGraphComponent implements OnChanges {
   nodeFill(n: LayoutNode): string {
     if (n.errorRate > 0.3) return '#7f1d1d';
     if (n.errorRate > 0.1) return '#451a03';
-    return '#1F2C30';
+    return 'var(--bg-elevated)';
   }
 
   nodeStroke(n: LayoutNode): string {
-    if (n.errorRate > 0.3) return '#ef4444';
-    if (n.errorRate > 0.1) return '#f97316';
-    return '#73CBF0';
+    if (n.errorRate > 0.3) return 'var(--error)';
+    if (n.errorRate > 0.1) return 'var(--warning)';
+    return 'var(--accent)';
   }
 
   // ── Interaction ───────────────────────────────────────────────────────────

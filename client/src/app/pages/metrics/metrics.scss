@@ -237,7 +237,7 @@
   cursor: pointer;
   input { accent-color: var(--accent); }
 }
-.ex-dot { width: 8px; height: 8px; border-radius: 50%; background: #f43f5e; border: 1px solid var(--bg-card); display: inline-block; }
+.ex-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-primary); border: 1px solid var(--bg-card); display: inline-block; }
 
 // ── Expression builder ───────────────────────────────────────────────────────
 .expr { display: flex; align-items: flex-start; gap: var(--gap); flex-wrap: wrap; }

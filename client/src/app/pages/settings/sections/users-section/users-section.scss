@@ -73,8 +73,8 @@
   text-transform: uppercase;
   letter-spacing: var(--ls-badge);
 
-  &[data-provider='google']    { border-color: #4285F4; color: #4285F4; }
-  &[data-provider='microsoft'] { border-color: #0078D4; color: #0078D4; }
+  &[data-provider='google']    { border-color: #4285F4; color: var(--text-secondary); }
+  &[data-provider='microsoft'] { border-color: #0078D4; color: var(--text-secondary); }
   &[data-provider='local']     { border-color: var(--accent); color: var(--accent); }
 }
 

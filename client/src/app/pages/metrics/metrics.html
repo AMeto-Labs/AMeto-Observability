@@ -47,7 +47,7 @@
       <div class="catalog-list">
         @for (m of filteredCatalog(); track m.name) {
           <button class="cat-row" [class.active]="mode() === 'query' && selected()?.name === m.name" (click)="selectMetric(m)">
-            <span class="cat-type" [style.background]="typeColor(m.type) + '22'" [style.color]="typeColor(m.type)">
+            <span class="cat-type" [style.background]="'color-mix(in srgb, ' + typeColor(m.type) + ' 14%, transparent)'" [style.color]="typeColor(m.type)">
               {{ typeShort(m.type) }}
             </span>
             <span class="cat-name">{{ m.name }}</span>
@@ -88,7 +88,7 @@
 
           @if (mode() === 'query') {
             <div class="b-title">
-              <span class="cat-type" [style.background]="typeColor(m.type) + '22'" [style.color]="typeColor(m.type)">
+              <span class="cat-type" [style.background]="'color-mix(in srgb, ' + typeColor(m.type) + ' 14%, transparent)'" [style.color]="typeColor(m.type)">
                 {{ m.type }}
               </span>
               <span class="b-name">{{ m.name }}</span>

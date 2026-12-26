@@ -158,8 +158,8 @@
 // ── Severity tags ───────────────────────────────────────────────────────────
 .sev-tag { font-size: var(--fs-2xs); font-weight: var(--fw-semibold); text-transform: uppercase; padding: 1px 6px; border-radius: 3px; }
 .sev-info     { background: color-mix(in srgb, var(--info) 15%, transparent);    color: var(--info); }
-.sev-warning  { background: color-mix(in srgb, var(--accent) 15%, transparent);  color: var(--accent); }
-.sev-critical { background: color-mix(in srgb, var(--error) 15%, transparent);   color: var(--error); }
+.sev-warning  { background: color-mix(in srgb, var(--warning) 15%, transparent); color: var(--lvl-w-text); }
+.sev-critical { background: color-mix(in srgb, var(--error) 15%, transparent);   color: var(--lvl-e-text); }
 
 // ── History ─────────────────────────────────────────────────────────────────
 .hist-row {
