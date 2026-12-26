@@ -402,48 +402,53 @@ public sealed partial class StorageEngine
         // no event goes with them. They count towards the same need, by the figures measured once
         // above: a disk asked again a moment after a file has gone may have given back a part of it
         // only, and the rest would be asked of the log files.
-        long fromCopies = FreeKeptCopies(copies, need, overFree, out long forFree);
-
+        long fromCopies = 0, removed = 0, forFree = 0;
+        int  files      = 0;
         bool onlyLastDay = usage.QuarantinedBytes == 0;
-        var  candidates  = OldestFirst(_segments.Values, oldFormat, now.UtcTicks - StorageLimitYoungest.Ticks, null, ref onlyLastDay);
-
-        int  files   = 0;
-        long removed = 0;
-        foreach (var c in candidates)
+        try
         {
-            if (fromCopies + removed >= need) break;
-            if (c.Segment is { } seg)
-            {
-                // Gone since the listing — retention's, from the endpoint — frees nothing here.
-                if (!_segments.TryGetValue(SegmentKey.Of(seg), out var current) || !ReferenceEquals(current, seg)) continue;
-                DeleteSegmentAsync(SegmentKey.Of(seg)).GetAwaiter().GetResult();   // completes where it is called
-            }
-            else
-            {
-                try { _deleteOldFormatFile(c.OldFormatPath!); }
-                catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { continue; }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    // Held, or not ours to delete: retention says so of these files. The limit goes on to the next.
-                    _logger.LogDebug(ex, "Storage limit: {File} could not be removed", c.OldFormatPath);
-                    onlyLastDay = false;
-                    continue;
-                }
-            }
-            files++;
-            if (fromCopies + removed < overFree) forFree += c.Bytes;   // gone while the free space was still short
-            removed += c.Bytes;
-            if ((uint)c.Level < (uint)cut.Length && c.MaxTicks > cut[c.Level]) cut[c.Level] = c.MaxTicks;
-        }
+            fromCopies = FreeKeptCopies(copies, need, overFree, out forFree);
 
-        // Removed here, a file is gone from the size at once; from the free space when the disk
-        // gives it back. Counted as freed from now, and owed by the disk until it is seen to rise.
-        if (forFree > 0)
-            lock (_unfreedLock)
+            var candidates = OldestFirst(_segments.Values, oldFormat, now.UtcTicks - StorageLimitYoungest.Ticks, null, ref onlyLastDay);
+            foreach (var c in candidates)
             {
-                _unfreedBytes = Math.Min(StorageLimitSettings.MaxBytes, _unfreedBytes + forFree);
-                _unfreedBase  = disk;
+                if (fromCopies + removed >= need) break;
+                if (c.Segment is { } seg)
+                {
+                    // Gone since the listing — retention's, from the endpoint — frees nothing here.
+                    if (!_segments.TryGetValue(SegmentKey.Of(seg), out var current) || !ReferenceEquals(current, seg)) continue;
+                    DeleteSegmentAsync(SegmentKey.Of(seg)).GetAwaiter().GetResult();   // completes where it is called
+                }
+                else
+                {
+                    try { _deleteOldFormatFile(c.OldFormatPath!); }
+                    catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { continue; }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        // Held, or not ours to delete: retention says so of these files. The limit goes on to the next.
+                        _logger.LogDebug(ex, "Storage limit: {File} could not be removed", c.OldFormatPath);
+                        onlyLastDay = false;
+                        continue;
+                    }
+                }
+                files++;
+                if (fromCopies + removed < overFree) forFree += c.Bytes;   // gone while the free space was still short
+                removed += c.Bytes;
+                if ((uint)c.Level < (uint)cut.Length && c.MaxTicks > cut[c.Level]) cut[c.Level] = c.MaxTicks;
             }
+        }
+        finally
+        {
+            // Removed here, a file is gone from the size at once; from the free space when the disk
+            // gives it back. Counted as freed from now, and owed by the disk until it is seen to rise —
+            // also of a pass that did not come to its end: the next would ask for the same space again.
+            if (forFree > 0)
+                lock (_unfreedLock)
+                {
+                    _unfreedBytes = Math.Min(StorageLimitSettings.MaxBytes, _unfreedBytes + forFree);
+                    _unfreedBase  = disk;
+                }
+        }
 
         // What the disk owed before this pass it owes still, whatever went now.
         long gone   = fromCopies + removed;
@@ -597,7 +602,8 @@ public sealed partial class StorageEngine
     /// <param name="copies">
     /// The copies kept of older-format files whose events are served again (<c>*.seg.migrated</c>),
     /// each with the moment that was — its last write. Counted with the files of an older format.
-    /// Null when the directory could not be listed to its end: which there are is then not known.
+    /// Null when the directory could not be listed to its end, or one of them does not answer for its
+    /// length: which there are is then not known.
     /// </param>
     private LogDiskUsage MeasureLogDisk(out List<OldFormatFile> oldFormat, out List<OldFormatFile>? copies)
     {
@@ -622,7 +628,7 @@ public sealed partial class StorageEngine
             ThrowIfListFailsForTest(_segDir);
             foreach (var file in segments.EnumerateFiles("*.seg" + MigratedMark))
             {
-                long length = LengthOf(file);
+                long length = LengthOf(file, orGone: true);
                 if (length < 0) continue;
                 old += length;
                 copies.Add(new OldFormatFile(file.FullName, length, file.LastWriteTimeUtc.Ticks, -1));
@@ -647,11 +653,17 @@ public sealed partial class StorageEngine
         Volatile.Write(ref _logBytesOutsideCatalog, usage.OutsideCatalog);
         return usage;
 
-        // A file gone since the listing has no length to add.
-        static long LengthOf(FileInfo file)
+        // A file gone since the listing has no length to add, nor has one that does not answer —
+        // unless only the first is asked for: the other is there still, and throws.
+        static long LengthOf(FileInfo file, bool orGone = false)
         {
-            try { return file.Length; }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return -1; }
+            try
+            {
+                ThrowIfListFailsForTest(file.FullName);
+                return file.Length;
+            }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return -1; }
+            catch (Exception ex) when (!orGone && (ex is IOException or UnauthorizedAccessException)) { return -1; }
         }
     }
 }

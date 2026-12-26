@@ -2064,9 +2064,48 @@ public sealed class OldFormatMigrationTests : IDisposable
         Assert.DoesNotContain(engine.ListSegments(), s => s.Id == oldest.Id);
     }
 
-    /// <summary>While the directory cannot be listed, which copies are kept is not known: the pass removes nothing and is left to the next look.</summary>
+    /// <summary>
+    /// A pass that does not come to its end leaves what it removed owed by the disk all the same:
+    /// where the disk has given nothing back, the next one does not ask for that space again.
+    /// </summary>
     [Fact]
-    public async Task While_the_kept_copies_cannot_be_listed_no_log_file_goes_for_the_limit()
+    public async Task What_a_pass_removed_before_it_failed_is_owed_by_the_disk()
+    {
+        for (uint id = 5; id < 7; id++) OldFormatSegmentFile.Write(SegDir, 7, Node, id, Rows((int)id * 300, 200));
+        await using var engine = await StartAsync();
+        await AllPassesAsync(engine);
+        long copies = Directory.GetFiles(SegDir, "*.migrated").Sum(static c => new FileInfo(c).Length);
+        engine._volumeAvailableBytes = static _ => 1_000_000;
+        engine._volumeTotalBytes     = static _ => 1L << 40;
+        var now = DateTimeOffset.UtcNow.AddDays(2);
+
+        int asked = 0;
+        engine._deleteOldFormatFile = path =>
+        {
+            if (asked++ > 0) throw new InvalidOperationException("the pass fails here");
+            File.Delete(path);
+        };
+        await Assert.ThrowsAsync<InvalidOperationException>(() => engine.EnforceStorageLimitAsync(
+            new StorageLimitSettings(true, StorageLimitSettings.MaxBytes, 1_000_000 + copies), now, CancellationToken.None));
+        engine._deleteOldFormatFile = File.Delete;
+        string left  = Assert.Single(Directory.GetFiles(SegDir, "*.migrated"));
+        long   freed = copies - new FileInfo(left).Length;
+
+        var run = Assert.IsType<StorageLimitRun>(await engine.EnforceStorageLimitAsync(
+            new StorageLimitSettings(true, StorageLimitSettings.MaxBytes, 1_000_000 + freed), now, CancellationToken.None));
+        Assert.Equal((0, freed), (run.RemovedFiles, run.UnfreedBytes));
+        Assert.True(File.Exists(left));
+        Assert.Equal(2, engine.ListSegments().Count);
+    }
+
+    /// <summary>
+    /// While the directory cannot be listed, or a copy in it does not answer for its length, which
+    /// copies are kept is not known: the pass removes nothing and is left to the next look.
+    /// </summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task While_the_kept_copies_cannot_be_listed_no_log_file_goes_for_the_limit(bool directory)
     {
         OldFormatSegmentFile.Write(SegDir, 7, Node, 5, Rows(0, 200));
         await using var engine = await StartAsync();
@@ -2076,7 +2115,7 @@ public sealed class OldFormatMigrationTests : IDisposable
         var limit = new StorageLimitSettings(true, StorageLimitSettings.MaxBytes, 1_000_001);
         var now   = DateTimeOffset.UtcNow.AddDays(2);
 
-        StorageEngine.ListFailsForTest.Value = dir => dir == SegDir;
+        StorageEngine.ListFailsForTest.Value = path => directory ? path == SegDir : path.EndsWith(".migrated", StringComparison.Ordinal);
         try
         {
             Assert.Null(await engine.EnforceStorageLimitAsync(limit, now, CancellationToken.None));
