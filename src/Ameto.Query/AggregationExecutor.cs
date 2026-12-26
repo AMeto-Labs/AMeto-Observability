@@ -515,7 +515,7 @@ public sealed class AggregationExecutor(
     /// <para>WHAT IS READ IS WHAT THE EVENT WOULD HAVE GIVEN. A key is the text
     /// <see cref="Stringify"/> makes of the value <see cref="FilterEvaluator.ReadProperty"/>
     /// returns for the built row, and a value is put to the aggregate as
-    /// <see cref="Accumulator.Add"/> puts it; <see cref="Source"/> says how each kind of value
+    /// <see cref="Accumulator.Add"/> puts it; <see cref="ColumnSource"/> says how each kind of value
     /// keeps to that. A row with a value the columns do not hand out as one — a list, a nested
     /// map, a name the event has twice, an event the page keeps whole — is LEFT, and reaches the
     /// stream as an event like any row no page vouched for. So the two ways of counting never
@@ -691,7 +691,7 @@ public sealed class AggregationExecutor(
         }
 
         private readonly long[]   _counts = new long[columns];
-        private readonly double[] _sums   = new double[columns];
+        private readonly RunningSum[] _sums = new RunningSum[columns];
         private readonly double[] _mins   = Filled(columns, double.MaxValue);
         private readonly double[] _maxs   = Filled(columns, double.MinValue);
 
@@ -727,7 +727,7 @@ public sealed class AggregationExecutor(
         public void Take(int i, double d)
         {
             _counts[i]++;
-            _sums[i] += d;
+            _sums[i].Add(d);
             if (d < _mins[i]) _mins[i] = d;
             if (d > _maxs[i]) _maxs[i] = d;
         }
@@ -742,10 +742,10 @@ public sealed class AggregationExecutor(
                 values[i] = aggs[i].Kind switch
                 {
                     AggregateKind.Count => _counts[i],
-                    AggregateKind.Sum   => _counts[i] > 0 ? _sums[i] : null,
+                    AggregateKind.Sum   => _counts[i] > 0 ? _sums[i].Value : null,
                     AggregateKind.Min   => _counts[i] > 0 ? _mins[i] : null,
                     AggregateKind.Max   => _counts[i] > 0 ? _maxs[i] : null,
-                    AggregateKind.Avg   => _counts[i] > 0 ? _sums[i] / _counts[i] : null,
+                    AggregateKind.Avg   => _counts[i] > 0 ? _sums[i].Value / _counts[i] : null,
                     _                   => null,
                 };
 

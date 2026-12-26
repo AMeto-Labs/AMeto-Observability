@@ -77,7 +77,7 @@ internal sealed class ColumnSource
 
     /// <summary>
     /// Null for a property the columns cannot be asked by: a position in a list, a path that can only
-    /// be walked, the version of the format an event came in.
+    /// be walked.
     /// </summary>
     public static ColumnSource? TryCreate(string property)
     {
@@ -107,7 +107,7 @@ internal sealed class ColumnSource
         };
     }
 
-    /// <summary>Whether a value is made of one row at a time, and is in no slot of a column.</summary>
+    /// <summary>Whether a value is made of one row at a time, and is in no slot of a column. Of these only an exception may not read.</summary>
     private bool IsOfRow => _origin >= Origin.Exception;
 
     public void Open(PageColumns page)
@@ -119,7 +119,7 @@ internal sealed class ColumnSource
             return;
         }
 
-        int rows = page.RowCount;
+        int rows = page.RowCount, before = _slots;
         if (_kinds.Length < rows)
         {
             _kinds  = new PageValueKind[Math.Max(rows, 4096)];
@@ -172,7 +172,7 @@ internal sealed class ColumnSource
         else
         {
             Array.Clear(_slotState, 0, _slots);
-            Array.Clear(_slotText, 0, _slots);
+            Array.Clear(_slotText, 0, Math.Max(_slots, before));     // the texts of the page before are let go, all of them
         }
     }
 
@@ -244,7 +244,7 @@ internal sealed class ColumnSource
     }
 
     /// <summary>False for a row whose value the columns do not hand out: it is the event's to read.</summary>
-    public bool Readable(int row) => KindOf(row) != PageValueKind.Other;
+    public bool Readable(int row) => _origin > Origin.Exception || KindOf(row) != PageValueKind.Other;
 
     /// <summary>Whether the event has a value here at all.</summary>
     public bool Has(int row) => KindOf(row) switch
@@ -391,12 +391,16 @@ internal sealed class ColumnSource
     }
 
     /// <summary>The value as a measure of a group ranks it: a flag as the number it is counted as, any other as one of the two above.</summary>
-    public SortKey MeasureOf(int row, bool ordered) => KindOf(row) switch
+    public SortKey MeasureOf(int row, bool ordered)
     {
-        PageValueKind.True  => SortKey.Of(1L),
-        PageValueKind.False => SortKey.Of(0L),
-        _                   => ordered ? SortKeyOf(row) : RankOf(row),
-    };
+        if (ordered && _origin == Origin.Timestamp) return SortKeyOf(row);     // no text is made of it
+        return KindOf(row) switch
+        {
+            PageValueKind.True  => SortKey.Of(1L),
+            PageValueKind.False => SortKey.Of(0L),
+            _                   => ordered ? SortKeyOf(row) : RankOf(row),
+        };
+    }
 }
 
 /// <summary>The sources of one query, each property once, however many of its columns read it.</summary>

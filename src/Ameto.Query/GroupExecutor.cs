@@ -495,7 +495,7 @@ public sealed class GroupExecutor(
     private struct Value
     {
         private long    _count;
-        private double  _sum;
+        private RunningSum _sum;
         private object? _value;
         private SortKey _key;
         private (long Ticks, ulong Id) _at;
@@ -528,6 +528,12 @@ public sealed class GroupExecutor(
                 }
 
                 case GroupValueKind.List:
+                    if (_list is { Count: MaxListed } && row.At.CompareTo(_list[^1].At) > 0)
+                    {
+                        // Past the last of them: that there is one more is all it says, and its value is not read.
+                        if (!state.ListIsCut && row.Has(i)) state.ListIsCut = true;
+                        return;
+                    }
                     if (row.Cell(i) is { } listed) Insert(row.At, listed, state);
                     return;
             }
@@ -539,7 +545,7 @@ public sealed class GroupExecutor(
                 case GroupValueKind.Sum or GroupValueKind.Avg:
                     if (!key.TryGetNumber(out double number) || !double.IsFinite(number)) return;
                     _count++;
-                    _sum += number;
+                    _sum.Add(number);
                     return;
 
                 case >= GroupValueKind.P50 and <= GroupValueKind.P99:
@@ -590,7 +596,6 @@ public sealed class GroupExecutor(
             if (_list.Count == MaxListed)
             {
                 state.ListIsCut = true;
-                if (i == MaxListed) return;
                 state.Bytes -= CellSize.Of(_list[^1].Value);
                 _list.RemoveAt(MaxListed - 1);
             }
@@ -604,8 +609,8 @@ public sealed class GroupExecutor(
             GroupValueKind.Count => _count,
             GroupValueKind.List  => _list?.ConvertAll(static v => (object?)v.Value).ToArray(),
             _ when _count == 0   => null,
-            GroupValueKind.Sum   => Finite(_sum),
-            GroupValueKind.Avg   => Finite(_sum / _count),
+            GroupValueKind.Sum   => Finite(_sum.Value),
+            GroupValueKind.Avg   => Finite(_sum.Value / _count),
             GroupValueKind.P50   => _percentiles!.At(0.50),
             GroupValueKind.P90   => _percentiles!.At(0.90),
             GroupValueKind.P95   => _percentiles!.At(0.95),

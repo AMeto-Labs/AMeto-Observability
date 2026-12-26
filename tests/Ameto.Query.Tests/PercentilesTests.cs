@@ -99,6 +99,26 @@ public sealed class PercentilesTests
         }
     }
 
+    /// <summary>Nor does a sum, to its last digit.</summary>
+    [Fact]
+    public void A_sum_does_not_depend_on_it_either()
+    {
+        static double Sum(IEnumerable<double> numbers)
+        {
+            var sum = new RunningSum();
+            foreach (double n in numbers) sum.Add(n);
+            return sum.Value;
+        }
+
+        Assert.Equal(0.6, Sum([0.1, 0.2, 0.3]));
+        Assert.Equal(0.6, Sum([0.3, 0.2, 0.1]));
+        Assert.Equal(2.0, Sum([1.0, 1e100, 1.0, -1e100]));
+        double[] numbers = Shape("both signs");
+        Assert.Equal(Sum(numbers), Sum(numbers.Reverse()));
+        Assert.Equal(Sum(numbers), Sum(numbers.Order()));
+        Assert.Equal(double.PositiveInfinity, Sum([double.MaxValue, double.MaxValue, 1]));
+    }
+
     [Fact]
     public void The_ends_are_exact()
     {

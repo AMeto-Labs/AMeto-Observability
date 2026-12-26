@@ -274,6 +274,68 @@ public sealed class GroupColumnsTests(AggregationColumnsTests.Store store) : ICl
         Assert.False(whole.Partial);
     }
 
+    /// <summary>
+    /// A read cut short has read some of the events, and shows the first of those: a row a page left for its event is shown even
+    /// where the budget is spent before the event comes, for others were counted and forgotten on the strength of it.
+    /// </summary>
+    [Theory]
+    [InlineData("select Row from events order by Row limit 40", 450)]
+    [InlineData("select Row from events order by Row limit 40", 340)]
+    [InlineData("select Row from events order by Row limit 40", 3000)]
+    [InlineData("select Row from events where Row < 6000 order by Row desc limit 25", 700)]
+    [InlineData("select Row from events where Row < 6000 order by RequestId limit 25", 200)]
+    [InlineData("select Row from events where Row < 6000 order by Missing limit 30", 31)]
+    public async Task ASortedTableCutShortHasTheFirstOfWhatWasRead(string text, int budget)
+    {
+        var query = AggregationParser.ParseStatement(text).Rows!;
+        var seen  = new Watched(store.Rows.Query);
+        var cut   = await new SelectExecutor(seen, scanBudget: budget).ExecuteAsync(query, null, null);
+        Assert.Contains("matched, and only that many were put in order", cut.PartialReason);
+        Assert.Equal(budget, cut.Scanned);
+
+        // The rows of storage are read a page at a time, in the order they lie in it; the ones in memory before all of them.
+        long[] read = [.. (text.Contains("where") ? [] : Enumerable.Range(Cold, Hot).Select(static r => (long)r)), .. seen.Rows];
+        var    all  = await new SelectExecutor(_events).ExecuteAsync(new SelectQuery
+        {
+            Columns = query.Columns, FilterText = query.FilterText, OrderBy = query.OrderBy, Limit = 10_000,
+        }, null, null);
+        var among = read.Take(budget).ToHashSet();
+        Assert.Equal(budget, among.Count);
+        Assert.Equal(all.Rows.Select(static r => (long)r[0]!).Where(among.Contains).Take(query.Limit), cut.Rows.Select(static r => (long)r[0]!));
+    }
+
+    /// <summary>The executor with an ear at what its pages offer: the numbers of the rows, page after page.</summary>
+    private sealed class Watched(IQueryExecutor inner) : IColumnScan
+    {
+        public List<long> Rows { get; } = [];
+
+        public bool OffersColumns => true;
+
+        public IAsyncEnumerable<LogEvent> ExecuteAsync(QueryRequest request, CancellationToken ct = default) => inner.ExecuteAsync(request, ct);
+
+        public IAsyncEnumerable<LogEvent> ExecuteAsync(QueryRequest request, PageRowSink? sink, CancellationToken ct = default) =>
+            ((IColumnScan)inner).ExecuteAsync(request, sink is null ? null : new Ear(this, sink), ct);
+
+        private sealed class Ear(Watched of, PageRowSink sink) : PageRowSink
+        {
+            private readonly ColumnSource _row = ColumnSource.TryCreate("Row")!;
+
+            public override bool Full    => sink.Full;
+            public override bool Pause() => sink.Pause();
+
+            public override void Take(PageColumns page, Span<ulong> rows)
+            {
+                _row.Open(page);
+                // A row the columns do not hand out comes as an event, after its page and before the next one; its second is its number.
+                foreach (bool readable in new[] { true, false })
+                    for (int r = 0; r < page.RowCount; r++)
+                        if ((rows[r >> 6] >> (r & 63) & 1) != 0 && _row.Readable(r) == readable)
+                            of.Rows.Add((page.Timestamps[r] - PageFilterTests.BaseTicks) / TimeSpan.TicksPerSecond);
+                sink.Take(page, rows);
+            }
+        }
+    }
+
     /// <summary>Where the rows take more than an answer may, they are the first ones by the order all the same.</summary>
     [Theory]
     [InlineData("select RequestId, pad from events order by RequestId desc limit 2000")]
