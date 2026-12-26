@@ -38,15 +38,13 @@ public static class TraceQueryEndpointMapper
         var group = app.MapGroup("").RequireAuthorization(ViewPolicies.Traces);
 
         // GET /api/traces/stats?from=&to=&buckets=&store=
-        // Sidecar-based: percentiles and the histogram from the .stats sidecars (three reads per
-        // segment in the window), volume/sparkline from the .tracesum volume headers. No span is
-        // deserialized, so a quarter costs its segment count, not its span count.
+        // From the figures each file keeps of its pages: only the pages an edge of the window cuts
+        // have their spans counted, so a quarter costs its files, not its spans.
         //   buckets — sparkline columns (default 20, the Traces page's tiles; the Statistics page
         //             asks for the grid its other charts use, so the three line up). The columns
         //             are EQUAL slices of [from, to], not aligned to any clock: a caller that wants
         //             them on a grid sends the grid's own bounds, as the Statistics page does.
-        //   store   — `true` adds the store's counters (ITraceStoreStats: one pass over the segment
-        //             catalogue, a file stat for any segment the catalogue has no length for). Off
+        //   store   — `true` adds the store's counters (ITraceStoreStats). Off
         //             by default, so the Traces page's 30-second poll pays nothing for a figure it
         //             does not show.
         // The answer also carries the merged duration histogram, for the Statistics page.
@@ -80,8 +78,8 @@ public static class TraceQueryEndpointMapper
             TraceStoreDto? storeDto = null;
             if (store is not null)
             {
-                // The services the store knows: the cold headers' names, plus those the window's
-                // aggregate saw (the hot tier has no header to list them in).
+                // The services the store knows: those the files have, plus those the window's
+                // figures have of spans that are in no file yet.
                 var names = new HashSet<string>(store.Services, StringComparer.OrdinalIgnoreCase);
                 foreach (var svc in perService) names.Add(svc.ServiceName);
                 storeDto = new TraceStoreDto
@@ -120,7 +118,6 @@ public static class TraceQueryEndpointMapper
         });
 
         // GET /api/traces?from=&to=&service=&name=&status=&limit=&minDurationMs=&maxDurationMs=&httpStatus=
-        // Served from .tracesum bodies (pre-aggregated per-trace rows) — no span deserialization.
         group.MapGet("/api/traces", async (HttpContext ctx) =>
         {
             var summaryProvider = ctx.RequestServices.GetRequiredService<ITraceSummaryProvider>();
@@ -134,14 +131,14 @@ public static class TraceQueryEndpointMapper
             }
 
             var page = await FetchTracePageAsync(
-                summaryProvider, filter, from, to, limit, ctx.RequestAborted);
+                summaryProvider, filter, from, to, limit, soon: default, ctx.RequestAborted);
             if (TraceStoreGate.RefuseIfClosed(ctx, summaryProvider) is { } closed) { await closed; return; }
 
             await ctx.Response.WriteAsJsonAsync(page.Rows);
         });
 
         // GET /api/traces/latency?from=&to=&service=
-        // Returns per-service duration histograms + p50/p95/p99/p999 from .stats sidecars.
+        // Returns per-service duration histograms + p50/p95/p99/p999.
         group.MapGet("/api/traces/latency", async (HttpContext ctx) =>
         {
             var statsProvider = ctx.RequestServices.GetRequiredService<ITraceStatsProvider>();
@@ -325,7 +322,7 @@ public static class TraceQueryEndpointMapper
                 }
 
                 var end = await StreamTracePagesAsync(ctx, sse, max, FilterStreamPageSize, from, to,
-                    (pageTo, size, ct) => FetchTracePageAsync(summaryProvider, filter, from, pageTo, size, ct));
+                    (pageTo, size, soon, ct) => FetchTracePageAsync(summaryProvider, filter, from, pageTo, size, soon, ct));
 
                 await FinishStreamAsync(sse, end, ctx);
             }
@@ -342,20 +339,6 @@ public static class TraceQueryEndpointMapper
         group.MapGet("/api/traces/{traceId}/flamegraph",
             static (HttpContext ctx, string traceId) =>
                 TraceStoreGate.RefuseIfClosed<ITraceProvider>(ctx) ?? WriteFlamegraphAsync(ctx, traceId));
-
-        // GET /api/traces/index — what the trace-id index is doing, and whether it is finished.
-        //
-        // The numbers nobody had. A trace lookup used to consult every cold segment and inflate
-        // every segment's trace index to do it, and that went unnoticed for as long as it did
-        // because the segment count and the weight of those indexes were invisible from outside.
-        // Cheap enough to poll: it reads the snapshot and stats the run files, nothing else.
-        group.MapGet("/api/traces/index", (HttpContext ctx) =>
-        {
-            var engine = ctx.RequestServices.GetService<Storage.TraceStorageEngine>();
-            return engine is null
-                ? Results.NotFound()
-                : Results.Json(engine.DescribeIndex());
-        });
 
         // GET /api/traces/{traceId}
         group.MapGet("/api/traces/{traceId}",
@@ -543,7 +526,7 @@ public static class TraceQueryEndpointMapper
 
     /// <summary>
     /// How long one stream may run before it gives up and says so. A window can be arbitrarily
-    /// wide over arbitrarily many cold segments, and neither the page loop nor the scans under
+    /// wide over arbitrarily many files, and neither the page loop nor the scans under
     /// it were otherwise bounded by anything but the client hanging up — a pathological request
     /// could hold a handler and a connection for as long as the process lived.
     ///
@@ -571,34 +554,29 @@ public static class TraceQueryEndpointMapper
     /// </summary>
     internal static TimeSpan StreamKeepalive { get; set; } = TimeSpan.FromSeconds(15);
 
-    /// <summary>One bounded page of trace rows, newest-first, over <c>[from, pageTo]</c>.</summary>
+    /// <summary>One bounded page of trace rows, newest-first, over <c>[from, pageTo]</c>; cut short, with a floor, when <paramref name="soon"/> is cancelled.</summary>
     private delegate Task<TracePage> TracePageFetcher(
-        DateTimeOffset pageTo, int pageSize, CancellationToken ct);
+        DateTimeOffset pageTo, int pageSize, CancellationToken soon, CancellationToken ct);
 
     /// <summary>
-    /// A page of rows plus the two bits the paging loop cannot infer for itself: whether the
-    /// fetch behind it stopped for want of ROOM or for want of DATA, and how deep into the
-    /// window it actually looked.
+    /// A page of rows plus what the paging loop cannot infer from them: how deep into the window the
+    /// fetch behind it looked, and whether some of it is lost.
     /// </summary>
     /// <param name="ScanFloorNano">
-    /// THE HEIGHT ABOVE WHICH THIS FETCH SETTLED ITS WINDOW: every match STRICTLY ABOVE it was
-    /// emitted or deliberately filtered out, and nothing at or below it was necessarily looked
+    /// THE HEIGHT ABOVE WHICH THIS FETCH SETTLED ITS WINDOW: every match STRICTLY ABOVE it is in the
+    /// page, and nothing at or below it was necessarily looked
     /// at. <c>long.MinValue</c> means the fetch read the window out to its floor.
-    ///
-    /// Floors compose by MAXIMUM, never by minimum. Each one names a height above which some
-    /// part of the work is settled, so only the highest is a claim all the others sit under.
-    ///
-    /// IT IS NOT THE CURSOR. See <see cref="StreamTracePagesAsync"/> for what it is instead.
+    /// </param>
+    /// <param name="StopFloorNano">
+    /// Where the fetch itself ended, below what it could not read just then
+    /// (<see cref="TraceListPage.StopFloorNano"/>).
     /// </param>
     /// <param name="Unreadable">
-    /// True when the fetch met a segment inside its window it COULD NOT READ, rather than one it
-    /// had no room left to open. Carried separately from the floor because the engine heals a
-    /// vanished segment out of its snapshot on the page that discovers it — see
-    /// <see cref="TraceListPage.Unreadable"/>. The paging loop makes it STICKY for the life of the
-    /// stream, which is the only thing that stops a later page reporting the window exhausted.
+    /// Spans of the window are missing, and no later read will have them
+    /// (<see cref="TraceListPage.Unreadable"/>).
     /// </param>
     private readonly record struct TracePage(
-        List<TraceRowDto> Rows, long ScanFloorNano, bool Unreadable)
+        List<TraceRowDto> Rows, long ScanFloorNano, long StopFloorNano, bool Unreadable)
     {
         /// <summary>
         /// Derived rather than passed, so the contradictory pair cannot be constructed: capped
@@ -622,16 +600,15 @@ public static class TraceQueryEndpointMapper
         /// </summary>
         RegionSkipped,
         /// <summary>
-        /// A page met a segment it COULD NOT READ. Separate from <see cref="RegionSkipped"/>
-        /// because the advice is the opposite: a budget skip comes back with a narrower window,
-        /// a file that will not open does not — see <see cref="FinishStreamAsync"/>.
+        /// Spans of the window are LOST. Separate from <see cref="RegionSkipped"/>
+        /// because the advice is the opposite: what a page went past can be asked for again,
+        /// and what is damaged or gone cannot — see <see cref="FinishStreamAsync"/>.
         /// </summary>
         RegionUnreadable,
         /// <summary>The cursor could not move off a millisecond — results are truncated.</summary>
         TimestampCollision,
         /// <summary>
-        /// A page produced neither a row to page from nor a floor below the cursor — a segment
-        /// that would not open, or a scan that got no further than the window's own ceiling.
+        /// A page produced neither a row to page from nor a floor below the cursor: it came no way down.
         /// Results are truncated, and NOT for a reason that has anything to do with milliseconds.
         /// </summary>
         NoProgress,
@@ -642,81 +619,31 @@ public static class TraceQueryEndpointMapper
     }
 
     /// <summary>
-    /// Streams up to <paramref name="max"/> rows by driving the existing BOUNDED page
-    /// computation backwards through the window — the very loop the Angular client ran across
-    /// HTTP round trips, minus the round trips.
+    /// How long a page of the filter list's stream may look for its rows before it hands over what it
+    /// has: with a filter that hardly a trace passes, a page's worth of rows can take the whole window.
+    /// A page after one without a row has twice the time of that one: every page begins with what the
+    /// files say of the traces that lie in several of them, and where they are many no page would
+    /// ever get further than that. After one with rows it is half as much again, down to this.
+    /// Settable for a test alone, as <see cref="StreamDeadline"/> is.
+    /// </summary>
+    internal static TimeSpan StreamPageTime { get; set; } = TimeSpan.FromMilliseconds(250);
+
+    /// <summary>What the page after one that had so long may take.</summary>
+    internal static TimeSpan PageTimeAfter(TimeSpan time, bool hadRows) =>
+        !hadRows                     ? time < StreamDeadline ? time * 2 : time
+        : time / 2 > StreamPageTime ? time / 2
+                                    : StreamPageTime;
+
+    /// <summary>
+    /// Streams up to <paramref name="max"/> rows of the filter list by reading page after page down the
+    /// window — the loop the Angular client ran across HTTP round trips, minus the round trips. (A
+    /// TraceQL query's stream is <see cref="StreamTraceQLAsync"/>, which keeps a cursor of its own.)
     ///
-    /// <para>THE FILTER LIST'S STREAM ALONE since Д5: a TraceQL query's is <see cref="StreamTraceQLAsync"/>,
-    /// which keeps its own cursor. What is said below of the TraceQL fetch was measured when both came
-    /// through here, and is true of the scans that stream makes.</para>
-    ///
-    /// <para>The source cannot stream: GetTraceListAsync returns a finished list. Rewriting it into a
-    /// streaming group-by is not the answer — the spans of one trace are spread in time, so a row
-    /// emitted before its scan window closes can be emitted incomplete.</para>
-    ///
-    /// <para>WHAT THE PAGING COSTS, honestly. Each page re-enters the fetch over a narrower
-    /// window, and what the narrower window saves differs by where the rows live:</para>
-    /// <list type="bullet">
-    ///   <item>cold segments ENTIRELY newer than the cursor fail the segment-level range check
-    ///   and are never opened again. This is the saving, and it is real;</item>
-    ///   <item>a segment that STRADDLES the cursor is reopened, its body decompressed and its
-    ///   rows re-parsed, on every page it straddles — and <c>SelectCompactionBatch</c> groups
-    ///   sources within a 24-hour window, so a compacted segment can straddle a whole day of
-    ///   pagination. The <c>[from, to]</c> bound now pushed into
-    ///   <c>TraceSummarySidecar.TryReadSummaries</c> cuts the per-row allocation but not the
-    ///   decompression: the body is one LZ4 blob with no index;</item>
-    ///   <item>the HOT TIER is read through its START INDEX (#94): every tier list carries the
-    ///   bounds of each 128-span block of it, in arrival order (<c>SpanStartIndex</c>), and both
-    ///   fetchers read the unflushed spans after the engine's read lock is released. The TraceQL
-    ///   fetch (<c>SearchSpansAsync</c>) visits blocks newest-first and stops once nothing it has
-    ///   not read could make the cut, so — when spans arrive roughly in start order — a page reads
-    ///   about the spans it returns and a block more, wherever in the window it is. The list fetch
-    ///   CANNOT stop early — every in-window trace is merged, because its filters run after the
-    ///   merge and the cold walk's scan cap counts the merge — but it opens no block wholly outside
-    ///   its window, and it makes rows (a summary, a service array, the root's HTTP method and
-    ///   path) only for the <c>limit</c> it returns. Measured (Release, a 49 000-span hot tier
-    ///   arriving in order, ten spans a trace, pages 0-5 walking down the window; tiered compilation
-    ///   off, so no measured call runs code the JIT has not optimised yet — with it on, a short probe
-    ///   times tier-0 code and reads several times these; old and new runs interleaved, two a side):
-    ///   the filter list's 500-row pages 3.0, 2.7, 2.5, 2.2, 1.9, 1.4 MB and 4.4, 4.5, 4.2, 3.7, 2.6,
-    ///   2.5 ms before, 1.2, 1.2, 1.1, 1.0, 0.9, 0.6 MB and 1.6, 1.3, 1.3, 1.1, 1.1, 0.8 ms after; the
-    ///   TraceQL page's engine call (2 000 spans) 638 KB and 4.5-6.4 ms — all of it inside the read
-    ///   lock — before, 275 KB and 0.33-0.37 ms, none of it inside the lock, after.
-    ///   <para>AND WHEN THEY DO NOT (#127). A block's bounds used to cover all of its spans, so one
-    ///   span from a clock running ahead kept its whole block in every TraceQL page, and one long span
-    ///   reported late kept its block in every list page reaching back over its duration: at one span
-    ///   in a hundred 30 s ahead a TraceQL page read most of the tier again (#122 review L1). The index
-    ///   now lists a span more than a second outside its block's range instead of widening the range,
-    ///   and both fetchers read each listed span on its own. On <c>TraceStreamPageProbe</c>'s
-    ///   disordered tier (one span in a hundred 30 s ahead, one in fifty 10 s late) the TraceQL page's
-    ///   engine call reads 2 032-2 168 of the 49 000 spans, against 31 720-41 960 before, in
-    ///   0.39-0.48 ms against 1.8-2.0; a list page reads its window and the late spans that start in
-    ///   it — page 2 of that stream reads 39 239 spans for the 38 911 in its window, against 49 000. A
-    ///   skew under the second, a skewed producer's run of four or more, and anything past the list's
-    ///   4 096 still widen their blocks, as before. The walk's pooled buffers stay under the
-    ///   large-object threshold at any number of outliers: the blocks' at 24 bytes and the tier's block
-    ///   count, the window's outliers apart at 16 bytes each, 64 KB at a list's cap.</para></item>
-    /// </list>
-    /// <para>NOT MEMOISED, and a memo keyed on the tier generation cannot be made to serve this —
-    /// the question was put by the plan (issue #83, TS "SSE hot-tier re-walk") and the answer is
-    /// recorded here so it is not asked again. What a page computes is a function of its WINDOW:
-    /// <c>MergeSpanInto</c> only merges spans inside <c>[from, pageTo]</c>, so a trace straddling
-    /// the ceiling contributes a different summary on every page, and every page of a stream has a
-    /// different ceiling. A memo keyed on (window, filters, cold array, unflushed generation, hot
-    /// count) — the key <c>TraceStorageEngine</c> already uses for its aggregate memo — is exact
-    /// and would never hit here: the window moves every page, and on a live server the hot count
-    /// moves between any two pages as well. A memo keyed on the tier alone would have to hold
-    /// every trace's spans to re-derive a window's summary from them, which is the walk again with
-    /// a copy of the tier on top. What cut the cost was inside the engine (#94): an index of the
-    /// unflushed spans by start time, extended per append and replaced per generation, so a page
-    /// visits only the blocks of its own window, and a TraceQL hot pass bounded like the cold one.
-    /// The list's hot merge stays unbounded for the reason given above; it is the rows it no longer
-    /// makes, and the blocks it no longer opens, that it saves.</para>
-    /// <para>So the cost is bounded by the number of pages, not independent of it, and the
-    /// per-page scan budget (<c>max(limit*5, 500)</c> merged summaries) is a budget on the MERGE,
-    /// not on the reading: <c>MaxSpansPerPass</c> lets one compacted segment hold 200 000 spans,
-    /// which is tens of thousands of summary rows read to fill 2 500 slots. <c>visitedAny</c>
-    /// makes reading the first relevant segment unconditional on top of that.</para>
+    /// <para>PAGES, because the first rows are to be on the screen while the rest is looked for, and
+    /// because a list has to be cut somewhere: a row is of a whole trace, so nothing can be sent before
+    /// the page it is in is settled. A page ends at <paramref name="pageSize"/> rows or after
+    /// <see cref="StreamPageTime"/>, and the next one starts where it ended: what a page costs is
+    /// what it reads below its own top, and the spans that are in no file yet.</para>
     /// </summary>
     private static async Task<StreamOutcome> StreamTracePagesAsync(
         HttpContext       ctx,
@@ -749,52 +676,33 @@ public static class TraceQueryEndpointMapper
         long startedAt = System.Diagnostics.Stopwatch.GetTimestamp();
 
         // THE CURSOR IS A NANOSECOND, and the millisecond it rounds up to is only how the fetch
-        // is ASKED. The providers take a millisecond-resolution ceiling — GetTraceListAsync and
-        // SearchSpansAsync both open with `to.ToUnixTimeMilliseconds() * 1_000_000` — and
+        // is ASKED. The provider takes a millisecond-resolution ceiling, and
         // rounding a nanosecond cursor DOWN to reach one opens a hole that no later page can
         // close, so the ask is rounded UP and the boundary millisecond deliberately OVERLAPS.
         //
-        // Doing the ARITHMETIC in that rounded millisecond as well is what put rows out of order.
-        // A row inside the overlap band that the previous page did not return — because a segment
-        // was budget-skipped — arrived on the next page AFTER rows older than it, and the dedupe
-        // set cannot help: it stops the SAME trace recurring, not a DIFFERENT one. Found by a
-        // 40-shape property fuzz, minimised to 0.5 ms, and it is exactly the invariant
-        // AssertNewestFirstAcrossPages claims. Below, `cursorNano` is the real boundary: the
+        // Doing the ARITHMETIC in that rounded millisecond as well is what put rows out of order:
+        // a row inside the overlap band that the previous page could not read
+        // arrived on the next page AFTER rows older than it, and the dedupe
+        // set cannot help: it stops the SAME trace recurring, not a DIFFERENT one. Below,
+        // `cursorNano` is the real boundary: the
         // fetch is still asked for the enclosing millisecond, and the rows that come back above
         // the cursor are the overlap — duplicates, or rows in a band this stream has already
         // reported it jumped.
-        long fromNano   = from.ToUnixTimeMilliseconds() * 1_000_000L;
-        long cursorNano = to.ToUnixTimeMilliseconds()   * 1_000_000L;
+        long fromNano   = SpanScan.NanosOf(from);
+        long cursorNano = SpanScan.NanosOf(to);
 
-        // STICKY, and it is the whole honesty story of this loop. Set the moment a page's cursor
-        // lands BELOW the height that page settled its window down to: the band between them was
+        // STICKY, and it is the whole honesty story of this loop. Set the moment the cursor
+        // lands BELOW the height a page settled its window down to: the band between them was
         // examined by nobody, and every later ceiling is lower still, so nobody ever will. Once
         // set it can never be unset — a later page reading ITS window out says nothing about the
         // band an earlier one jumped, and treating it as if it did is exactly the false `done`
         // this endpoint exists to stop.
         bool skippedRegion = false;
 
-        // STICKY FOR A SECOND, STRONGER REASON. A page that could not READ a segment does not
-        // merely leave a band for a later page: the engine REMOVES a vanished segment from its
-        // snapshot on the page that discovers it, so no later page can find it, fail on it, or
-        // report its floor. The fault is therefore recorded exactly once, and if the cursor never
-        // had to descend past that one floor the flag above never fired either — every later page
-        // saw a clean window and the stream ended `done {"complete":true}` over half of it.
-        // Measured through this route: two segments of 40 traces, the OLDER one unlinked, 40 rows
-        // delivered and a positive claim of completeness. Note the shape of the bug — the SAME
-        // fault with the segment NEWER, or with the file corrupt but still PRESENT, was reported
-        // correctly, because those two keep re-arriving on later pages. This flag is what a
-        // healed snapshot costs.
-        //
-        // THIS FLAG IS NOT THE MEMORY, and it must not be mistaken for one. It is a LOCAL: it
-        // dies with the stream, while the removal it compensates for is process-wide and
-        // permanent. On its own it therefore only ever moved the bug one request along — the
-        // stream that discovered the fault reported it and the IDENTICAL request behind it, which
-        // in the product is the refresh button next to the banner, got a clean `done`. The record
-        // that survives a request lives in the engine (VanishedRegionLog), reaches this loop as
-        // `page.Unreadable` like any other, and is why a page can arrive here NOT capped and still
-        // carrying the bit. What this flag does is keep it once it has arrived.
+        // STICKY AS WELL: spans that are lost are lost, whatever a later page finds below them.
         bool unreadableRegion = false;
+
+        var pageTime = StreamPageTime;
 
         while (true)
         {
@@ -814,22 +722,15 @@ public static class TraceQueryEndpointMapper
             try
             {
                 // OFF THE HANDLER THREAD, DELIBERATELY. The keepalive below can only fire while
-                // this await is pending, and nothing in the fetch chain ever pends: SpanReader
-                // contains no await tokens at all, the .tracesum sidecar path is a blocking
-                // FileStream + LZ4 + parse, and the async iterators over them hand back
-                // synchronously-completed ValueTasks. Passing `fetchPage(...)` straight in as an
-                // ARGUMENT was worse still — arguments are evaluated before the callee is
-                // entered, so the whole scan ran to completion before the keepalive helper had
-                // begun. Either way `work.IsCompleted` was true on entry, the keepalive loop
-                // never ran a single iteration, and the stream was silent for the entire first
-                // page — the exact stretch on a month-wide scan that outlives nginx's 60 s
-                // proxy_read_timeout, which is what the keepalive was added to prevent.
-                //
-                // Task.Run is therefore the fix and not a workaround: the scan is blocking work,
-                // and blocking work belongs on the pool while the handler stays free to write.
-                var pageCursor = pageTo;
+                // this await is pending, and nothing in the fetch ever pends: it reads files and
+                // unpacks them on the thread that calls it. Called here it would run to completion
+                // before the keepalive helper had begun, and the stream would be silent for the
+                // whole of a long page — on a slow disk longer than a proxy waits for a byte
+                // (nginx's proxy_read_timeout is 60 s).
+                using var soon = new CancellationTokenSource(pageTime);
+                var (pageCursor, pageSoon) = (pageTo, soon.Token);
                 page = await AwaitWithKeepaliveAsync(
-                    Task.Run(() => fetchPage(pageCursor, pageSize, scanCt), scanCt),
+                    Task.Run(() => fetchPage(pageCursor, pageSize, pageSoon, scanCt), scanCt),
                     sse, StreamKeepalive, ct);
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
@@ -838,10 +739,8 @@ public static class TraceQueryEndpointMapper
                 return new StreamOutcome(StreamEnd.Deadline, skippedRegion, unreadableRegion);
             }
 
-            // Once true, always true: nothing later makes a file that would not open readable,
-            // and the engine has already dropped a vanished one from the snapshot so no later
-            // page will even try.
             unreadableRegion |= page.Unreadable;
+            pageTime = PageTimeAfter(pageTime, hadRows: page.Rows.Count > 0);
 
             // Data frames are written HERE and keepalives only inside the await above, so the two
             // can never interleave: one thread of control, and the helper has returned before the
@@ -849,10 +748,7 @@ public static class TraceQueryEndpointMapper
             //
             // The oldest row the page RETURNED, which is not the oldest it EMITTED: a row an
             // earlier page already sent still bounds where this fetch looked, and it is the
-            // bound, not the novelty, that the cursor is made of. Taken as a minimum rather than
-            // as `Rows[^1]` because "the fetch sorts newest-first" is a property of two separate
-            // implementations and a cursor that silently depends on it is a cursor waiting to be
-            // wrong.
+            // bound, not the novelty, that the cursor is made of.
             long oldestReturned = long.MaxValue;
             long oldestEmitted  = long.MaxValue;   // how deep this stream has actually delivered
             foreach (var row in page.Rows)
@@ -864,14 +760,13 @@ public static class TraceQueryEndpointMapper
                 // allows. A row in that sliver is one of two things:
                 //   * one an earlier page already sent — the ordinary case, and the reason the
                 //     rounding is safe at all;
-                //   * one no page has sent, because the segment holding it was skipped. Emitting
+                //   * one no page has sent: ingested between two pages, or in data that could not
+                //     be read a page ago. Emitting
                 //     THAT is the sub-millisecond inversion: a row newer than one the client has
                 //     already appended, in a list it renders in arrival order and never re-sorts.
                 // Neither may be emitted here. The second is a row this stream will never deliver
                 // — every later ceiling is lower — so it is reported, exactly as any other jumped
-                // band is. In practice the floor test below has already set the flag whenever a
-                // skipped segment is the cause; what this catches on its own is a row INGESTED
-                // between two pages, which no floor knows about.
+                // band is.
                 if (row.StartTimeUnixNano > cursorNano)
                 {
                     if (!seen.Contains(row.TraceId)) skippedRegion = true;
@@ -889,19 +784,14 @@ public static class TraceQueryEndpointMapper
                 // carries `complete: false`, so it makes no positive claim to withdraw, and
                 // turning the ordinary "I asked for 100 rows and got them" ending into an error
                 // frame would be a regression for every well-behaved query. What it must NOT do
-                // is stay SILENT about the skip, which is what returning a bare MaxRows did: the
-                // same lost segment reached the user as `done {"reason":"max-rows"}` at one row
-                // ceiling and as a red truncation banner at another, purely because of which
-                // test the loop reached first. The outcome carries both facts and the terminal
+                // is stay SILENT about the skip: the outcome carries both facts and the terminal
                 // frame prints both.
                 //
                 // AND THE SKIP IS TESTED HERE TOO, not only where the cursor moves. `max` can be
                 // reached on the FIRST page, before the cursor has moved at all, so `skippedRegion`
                 // may still be false while this page's own floor sits ABOVE everything the stream
                 // has delivered — which is exactly a band of unsettled window sitting among the
-                // rows the client is looking at. Measured on the M1 fixture: at max=1000 the
-                // unopened segment was reported, and at max=50 the identical skip came back as a
-                // bare `done {"reason":"max-rows"}` because the loop never reached the cursor test.
+                // rows the client is looking at.
                 if (++emitted >= max)
                     return new StreamOutcome(
                         StreamEnd.MaxRows,
@@ -909,105 +799,42 @@ public static class TraceQueryEndpointMapper
                         unreadableRegion);
             }
 
-            // A SHORT PAGE IS NOT AN ENDING, and `page.Rows.Count < pageSize` must never be
-            // reinstated as one. The fetch does not return pageSize rows whenever pageSize rows
-            // exist — it over-fetches a fixed amount and POST-FILTERS what comes back:
-            //   * the filter list has no httpStatus parameter at all, so the endpoint fetches
-            //     the newest min(1000, limit*3) traces and filters them here. At a 2% error
-            //     rate ?httpStatus=5xx&max=2000 fills ~20 rows of a 500-row page;
-            //   * GetTraceListAsync merges summaries UNFILTERED up to its own scan cap and only
-            //     then applies status/service/duration, so ?status=Error does the same.
-            // Ending there sent `done` — a positive assertion that the list is complete — after
-            // 20 of the 2000 error traces the user asked for, which is the exact complaint this
-            // feature exists to answer. The honest signal is Capped: the fetch itself says
-            // whether it stopped for want of room or for want of data.
+            // A SHORT PAGE IS NOT AN ENDING, NOR IS AN EMPTY ONE, and `page.Rows.Count < pageSize`
+            // must never be made one: a page may have run out of its time. Whether the window was read
+            // out the fetch itself says.
             if (!page.Capped) return EndOfWindow(skippedRegion, unreadableRegion);
 
-            // AN EMPTY PAGE IS NOT AN ENDING EITHER — zero is just the limiting case of short,
-            // and it arrives for exactly the reasons the essay above lists. `?httpStatus=5xx`
-            // over a month whose only 5xx traces are the OLDEST: the provider merges unfiltered,
-            // truncates to the newest 1000 and reports Capped, and the post-filter here then
-            // matches NOTHING among them. Ending on `page.Rows.Count == 0` sent `done` with zero
-            // rows over a window full of matches, and the page rendered "No traces found" for an
-            // incident three weeks back.
+            // ── THE NEXT PAGE STARTS WHERE THIS ONE ENDED ─────────────────────────────────
             //
-            // ── THE CURSOR IS THE OLDEST ROW THE PAGE RETURNED ────────────────────────────
+            // At its oldest row, or further down when the page settled more than its rows show: it
+            // looked below them and found nothing. INCLUSIVE, because the floor is an
+            // exclusive lower bound on what was settled — a row sitting exactly on it was not
+            // necessarily returned.
             //
-            // It is the only candidate that does the two things a cursor must do. It DESCENDS
-            // STRICTLY, so the loop progresses; and the next page's ceiling is a row already
-            // sent, so nothing can arrive NEWER than something the client has already appended —
-            // which matters because the client appends and re-emits, it does not re-sort, so an
-            // out-of-order row renders at the top of a list the UI labels newest-first.
-            //
-            // The SCAN FLOOR is not the cursor, and the version that made it one failed in three
-            // independent ways, all of them measured:
-            //   * NO FORWARD PROGRESS. The floor is an unvisited segment's ceiling. A wide
-            //     segment holding more than the scan budget BELOW that ceiling refills the budget
-            //     on every page, breaks on the same nested segment, reports the same floor, and
-            //     the cursor lands where it already was — for ever, over a shape as ordinary as
-            //     a compacted week-wide segment with an hour-long one inside it;
-            //   * ROWS OUT OF ORDER ACROSS PAGES. A floor ABOVE the page's own oldest row makes
-            //     the next page's ceiling higher than a row already sent, so that page emits
-            //     newer rows behind older ones;
-            //   * the floor is clamped to the window ceiling, which is already millisecond
-            //     aligned, so an unread segment reaching above `to` collapsed the floor onto the
-            //     cursor and stalled the FIRST page — with a message about milliseconds.
-            //
-            // What the floor is good for is everything below.
-            //
-            // ALL OF IT IN NANOSECONDS. It used to run on `TryCeilToMillisecond` of both sides,
-            // which quietly changed the answers in BOTH directions: a floor 0.1 ms above the
-            // cursor rounded to the same millisecond and the skip went unreported, and a floor
-            // 0.1 ms below one rounded apart and a skip was reported that had not happened. The
-            // rounding belongs on the ASK — `pageTo`, above — and nowhere else.
-            long nextNano = oldestReturned;
-            bool haveNext = page.Rows.Count > 0 && nextNano < cursorNano;
+            // NEVER ABOVE THE OLDEST ROW, though the floor may lie there — data that could not be
+            // read just then ends what the page vouches for, and it goes on below it. A page from
+            // up there would send newer rows behind older ones, to a client that appends and does
+            // not sort. The band between the two is read by no page, and the stream says so.
+            long nextNano = Math.Min(oldestReturned, page.ScanFloorNano);
 
-            if (!haveNext)
-            {
-                // FLOOR JOB ONE: THE PAGE WITH NO ROW TO PAGE FROM. Either it came back empty, or
-                // every row in it was one an earlier page already sent (or sat in the overlap
-                // band above the cursor) — the same situation, and the old "the page was entirely
-                // duplicates" guard is this branch, not a separate one. The floor is sound HERE
-                // and only here: everything above it was examined by this very page, so moving
-                // the ceiling down to it skips nothing. INCLUSIVE, because the floor is an
-                // exclusive lower bound on what was settled — a row sitting exactly on it was not
-                // necessarily returned.
-                if (page.ScanFloorNano >= cursorNano)
-                    // Two different failures, and they used to share one message about
-                    // milliseconds. With rows in hand it really is the timestamp: the page could
-                    // not be advanced off the instant it started from. With no rows it is the scan
-                    // that could not be advanced — a segment that would not open, or a floor
-                    // clamped to the window's own ceiling — and telling that user to narrow their
-                    // window is advice about the wrong thing.
-                    return new StreamOutcome(
-                        page.Rows.Count > 0 ? StreamEnd.TimestampCollision : StreamEnd.NoProgress,
-                        skippedRegion, unreadableRegion);
-                nextNano = page.ScanFloorNano;
-            }
-            else if (nextNano < page.ScanFloorNano)
-            {
-                // FLOOR JOB TWO: HONESTY. The cursor is about to move BELOW the height this page
-                // settled down to, so the band between them is read by no page: this one did not
-                // reach it, and every later ceiling is lower.
-                //
-                // THIS IS A REAL AND ACCEPTED LOSS, not a theoretical one. It is what the fixture
-                // in TraceStreamPagingFloorTests measures: a hundred matches in a cold segment
-                // that a single late-arriving hot span pages the stream straight past. The cure
-                // is not a cleverer cursor — the alternatives are the three failures listed above
-                // — it is provider work: a scan budget one segment cannot monopolise, plus range
-                // pushdown deep enough that a straddling segment costs what it contributes.
-                // Deliberately not attempted here. What IS done here is refusing to hide it: the
-                // stream can no longer end with `done {"complete":true}` after jumping a gap.
-                skippedRegion = true;
-            }
+            // Data that cannot be read just then may lie at the cursor itself, with no row below it on
+            // this page: none is left, or it is further down than the page had time for. It is gone
+            // past, as it is where there are rows below it, and the stream says so all the same.
+            if (nextNano >= cursorNano) nextNano = Math.Min(nextNano, page.StopFloorNano);
+            if (nextNano >= cursorNano)
+                // Two different failures. With rows in hand it is the timestamp: more traces start
+                // at the instant of the cursor than a page holds. With none it is a page that came
+                // no way down at all: the list ends rather than ask for the same for ever.
+                return new StreamOutcome(
+                    page.Rows.Count > 0 ? StreamEnd.TimestampCollision : StreamEnd.NoProgress,
+                    skippedRegion, unreadableRegion);
+            skippedRegion |= nextNano < page.ScanFloorNano;
 
-            // Walked back to the floor of the window; there is nothing older to ask for. Tested
-            // AFTER the stall above, because the two overlap — both hold once the cursor reaches
-            // the window's own floor millisecond, which a zero-width window (ParseFromTo
-            // validates nothing) reaches on its first page — and a stall reported as `done` is a
-            // positive claim of completeness over rows demonstrably still unread.
-            if (nextNano <= fromNano) return EndOfWindow(skippedRegion, unreadableRegion);
+            // Below the floor of the window there is nothing to ask for. AT it there may be: a page's
+            // floor is exclusive, so of the rows that start at that very instant some may not have
+            // fitted in. One more page then, of that instant alone, which either has the rest or is the
+            // stall above; `done` in its place would be a claim of completeness over rows still unread.
+            if (nextNano < fromNano) return EndOfWindow(skippedRegion, unreadableRegion);
 
             cursorNano = nextNano;
         }
@@ -1019,7 +846,7 @@ public static class TraceQueryEndpointMapper
     /// <para>Not <see cref="StreamTracePagesAsync"/>, whose care is a cursor made of its rows in a window asked for in
     /// milliseconds: this pager keeps its own cursor, in nanoseconds, and never moves it below what a page settled. So
     /// nothing here is skipped by the paging, and a row is of the whole trace; what can be missing is what the pages say
-    /// — a segment that did not open, or an instant of more spans than a scan keeps.</para>
+    /// — a file that could not be read just then, or an instant of more spans than a scan keeps.</para>
     /// </summary>
     private static async Task<StreamOutcome> StreamTraceQLAsync(HttpContext ctx, SseJsonWriter sse, int max, TraceQLPager pager)
     {
@@ -1030,7 +857,7 @@ public static class TraceQueryEndpointMapper
 
         int  emitted    = 0;
         bool skipped    = false;
-        bool unreadable = false;   // sticky: the engine drops a vanished segment on the page that meets it
+        bool unreadable = false;   // both sticky: a later page says nothing of what an earlier one missed
         long startedAt  = System.Diagnostics.Stopwatch.GetTimestamp();
 
         while (true)
@@ -1051,7 +878,7 @@ public static class TraceQueryEndpointMapper
                 return await StoppedShortAsync(StreamEnd.Deadline);   // ours, not the client's
             }
             unreadable |= page.Unreadable;
-            skipped    |= page.RetryAboveNano is not null;   // a segment that did not open: its traces are on no page
+            skipped    |= page.RetryAboveNano is not null;   // what could not be read just then: its traces are on no page
 
             if (await WriteRowsAsync(page.Rows)) return new StreamOutcome(StreamEnd.MaxRows, skipped, unreadable);
 
@@ -1081,9 +908,8 @@ public static class TraceQueryEndpointMapper
     }
 
     /// <summary>
-    /// The three ways a stream can reach the bottom of its window, in the order of what they withdraw. An unreadable
-    /// segment is the strongest: it is the only one narrowing the window does not fix, so it must not be reported as if
-    /// it were the budget.
+    /// The three ways a stream can reach the bottom of its window, in the order of what they withdraw. What is lost is
+    /// the strongest: it is the only one that asking again does not mend.
     /// </summary>
     private static StreamOutcome EndOfWindow(bool skipped, bool unreadable) => new(
         unreadable ? StreamEnd.RegionUnreadable
@@ -1092,8 +918,8 @@ public static class TraceQueryEndpointMapper
         skipped, unreadable);
 
     /// <summary>
-    /// The most rows the pages of one list go through by id. It has no deadline as the stream has, and in a store
-    /// without a trace-id index each of its fifty pages may go through <see cref="TraceQLPager.MaxReadRows"/>.
+    /// The most rows the pages of one list go through by id. It has no deadline as the stream has, and
+    /// each of its fifty pages may go through <see cref="TraceQLPager.MaxReadRows"/>.
     /// </summary>
     private const long MaxListRows = 5_000_000;
 
@@ -1244,33 +1070,19 @@ public static class TraceQueryEndpointMapper
         StreamEnd.MaxRows  => sse.WriteDoneAsync(complete: false, "max-rows",  o.TruncatedBy,  ctx.RequestAborted),
 
         // The two skip causes are deliberately different sentences, because the ADVICE is
-        // opposite. A segment the walk had no budget left to open comes back when the window is
-        // narrower; a segment that will not open does not come back for any window — it comes back
+        // opposite. What a page could not read just then may be read when the list is asked for
+        // again; a file that will not open does not come back for any window — it comes back
         // by itself if a background retry reads it (a file held at startup), or not at all — and
-        // telling that user to narrow their window sends them round a loop that cannot help them.
-        StreamEnd.RegionSkipped => SafeErrorAsync(sse,
-            "Results are truncated: part of this window sits inside a storage segment the search "
-          + "ran out of room to open before it had to move on, so the traces it holds are missing "
-          + "from this list. Narrow the time window to bring them back into reach.", ctx, o.TruncatedBy),
-
+        // telling that user to refresh sends them round a loop that cannot help them.
+        StreamEnd.RegionSkipped    => SafeErrorAsync(sse, UnreadSegmentSentence, ctx, o.TruncatedBy),
         StreamEnd.RegionUnreadable => SafeErrorAsync(sse, UnreadableSegmentSentence, ctx, o.TruncatedBy),
 
-        // EVERY OTHER ENDING ASKS ABOUT THE LOSS FIRST, and that ordering is the fix, not a
-        // flourish. These four used to read o.End alone, so they dropped Skipped and Unreadable
-        // entirely — while StreamOutcome's own docstring promised the terminal frame prints both.
+        // EVERY OTHER ENDING ASKS ABOUT THE LOSS FIRST, and that ordering is no flourish: an ending
+        // that reads o.End alone drops Skipped and Unreadable, and tells the user of a damaged file
+        // to narrow the time window — the one piece of advice that state exists to avoid giving.
         //
-        // It was not a corner. A CORRUPT segment is deliberately kept in the snapshot so it fails
-        // again on every page, which means it supplies its ceiling to every page too — and that
-        // value lands exactly ON the page ceiling as soon as the cursor descends to it, so the
-        // no-progress test fires BEFORE the end-of-window test can apply its unreadable-over-
-        // skipped-over-complete priority. RegionUnreadable was therefore reachable only for a
-        // VANISHED segment, which is removed from the snapshot and so contributes its bit without
-        // a ceiling. The user of a damaged file got "narrow the time window" — the one piece of
-        // advice that state exists to avoid giving.
-        // The cause travels with the sentence. Both terminal roads now carry it, so a page can give
-        // one fault one treatment instead of deciding from English prose which fault it was —
-        // decided, before this, by nothing more principled than how many rows happened to fit above
-        // the loss.
+        // The cause travels with the sentence. Both terminal roads carry it, so a page can give
+        // one fault one treatment instead of deciding from English prose which fault it was.
         _ => SafeErrorAsync(sse, LossAwareSentence(o), ctx, o.TruncatedBy),
     };
 
@@ -1292,6 +1104,15 @@ public static class TraceQueryEndpointMapper
       + "bring them back; the server log names the file and the cause.";
 
     /// <summary>
+    /// The sentence for <c>unread-segment</c>: a file was held, or did not hand over what was asked of it, while this
+    /// list was read. The next list asks it again. It has the same copies in the client as
+    /// <see cref="UnreadableSegmentSentence"/> (in the spec it is <c>TRUNCATION</c>), and the same tests hold them together.
+    /// </summary>
+    internal const string UnreadSegmentSentence =
+        "Results are truncated: a storage file in this window did not open this time, so the traces "
+      + "it holds are missing from this list. Refresh to read it again.";
+
+    /// <summary>
     /// The sentence for an ending that is not a <c>done</c>. A loss outranks the mechanics: which
     /// of the pager's stopping conditions tripped is interesting, but "a segment could not be read"
     /// is what the reader has to act on, and its advice is the opposite of the mechanical one.
@@ -1299,11 +1120,7 @@ public static class TraceQueryEndpointMapper
     private static string LossAwareSentence(StreamOutcome o)
     {
         if (o.Unreadable) return UnreadableSegmentSentence;
-
-        if (o.Skipped)
-            return "Results are truncated: part of this window sits inside a storage segment the search "
-                 + "ran out of room to open before it had to move on, so the traces it holds are missing "
-                 + "from this list. Narrow the time window to bring them back into reach.";
+        if (o.Skipped)    return UnreadSegmentSentence;
 
         return o.End switch
         {
@@ -1406,14 +1223,7 @@ public static class TraceQueryEndpointMapper
         SpanStatusCode? Status,
         long?           MinDurationNanos,
         long?           MaxDurationNanos,
-        HttpStatuses?   HttpStatus);
-
-    /// <summary>The HTTP statuses a list is asked for, both ends included: one, or a class of them.</summary>
-    private readonly record struct HttpStatuses(int From, int To)
-    {
-        /// <summary>A trace whose root carries no HTTP status (0) is in no range.</summary>
-        internal bool Holds(int code) => code >= From && code <= To;
-    }
+        HttpStatusRange? HttpStatus);
 
     /// <summary>
     /// The list filters of <c>GET /api/traces</c> and its stream, read off the query string — or
@@ -1446,7 +1256,7 @@ public static class TraceQueryEndpointMapper
             }
         }
 
-        if (!TryReadHttpStatus(query["httpStatus"].ToString().Trim(), out HttpStatuses? httpStatus, out refusal))
+        if (!TryReadHttpStatus(query["httpStatus"].ToString().Trim(), out HttpStatusRange? httpStatus, out refusal))
             return false;
 
         if (!TryReadDurationBound(query, "minDurationMs", out string? minText, out long minAtLeast, out long minAtMost, out refusal)
@@ -1483,7 +1293,7 @@ public static class TraceQueryEndpointMapper
     /// digits, 100 to 599 — absent when empty, refused otherwise.
     /// </summary>
     private static bool TryReadHttpStatus(
-        string text, out HttpStatuses? range, [NotNullWhen(false)] out string? refusal)
+        string text, out HttpStatusRange? range, [NotNullWhen(false)] out string? refusal)
     {
         range = null;
         refusal = null;
@@ -1494,13 +1304,13 @@ public static class TraceQueryEndpointMapper
             int hundreds = (text[0] - '0') * 100;
             if (text[1] is 'x' or 'X' && text[2] is 'x' or 'X')
             {
-                range = new HttpStatuses(hundreds, hundreds + 99);
+                range = new HttpStatusRange(hundreds, hundreds + 99);
                 return true;
             }
             if (char.IsAsciiDigit(text[1]) && char.IsAsciiDigit(text[2]))
             {
                 int code = hundreds + (text[1] - '0') * 10 + (text[2] - '0');
-                range = new HttpStatuses(code, code);
+                range = new HttpStatusRange(code, code);
                 return true;
             }
         }
@@ -1543,11 +1353,6 @@ public static class TraceQueryEndpointMapper
     /// One page of the trace list: newest-first, at most <paramref name="limit"/> rows. Shared
     /// by GET /api/traces and its SSE twin so the two cannot drift into returning different
     /// rows for the same filters.
-    ///
-    /// <para>The page reports itself CAPPED when the provider's scan was cut short OR when this
-    /// method's own httpStatus post-filter stopped at the limit with summaries still unread.
-    /// Over-reporting is safe — it costs one more fetch — while under-reporting silently ends
-    /// a stream in the middle of the window.</para>
     /// </summary>
     private static async Task<TracePage> FetchTracePageAsync(
         ITraceSummaryProvider provider,
@@ -1555,27 +1360,15 @@ public static class TraceQueryEndpointMapper
         DateTimeOffset        from,
         DateTimeOffset        to,
         int                   limit,
+        CancellationToken     soon,
         CancellationToken     ct)
     {
-        // Over-fetch when a post-filter (httpStatus) is active so the page still fills.
-        int fetch = filter.HttpStatus is null ? limit : Math.Min(1000, limit * 3);
-
         var page = await provider.GetTraceListAsync(
             from, to, filter.Service, filter.SpanName, filter.Status,
-            filter.MinDurationNanos, filter.MaxDurationNanos, fetch, ct);
+            filter.MinDurationNanos, filter.MaxDurationNanos, limit, filter.HttpStatus, soon, ct);
 
-        var summaries = page.Rows;
-
-        // The post-filter's OWN stopping point, tracked separately from the provider's. The two
-        // are different facts and the raise below depends on which one happened.
-        bool postFilterStoppedEarly = false;
-
-        var traces = new List<TraceRowDto>(Math.Min(summaries.Count, limit));
-        foreach (var s in summaries)
-        {
-            int? httpSc = s.HttpStatusCode != 0 ? s.HttpStatusCode : null;
-            if (filter.HttpStatus is { } asked && !asked.Holds(s.HttpStatusCode)) continue;
-
+        var traces = new List<TraceRowDto>(page.Rows.Count);
+        foreach (var s in page.Rows)
             traces.Add(new TraceRowDto
             {
                 TraceId           = s.TraceId.ToString(),
@@ -1586,35 +1379,13 @@ public static class TraceQueryEndpointMapper
                 Status            = (s.HasError ? SpanStatusCode.Error : s.RootStatus).ToString(),
                 HttpMethod        = s.HttpMethod,
                 HttpPath          = s.HttpPath,
-                HttpStatusCode    = httpSc,
+                HttpStatusCode    = s.HttpStatusCode != 0 ? s.HttpStatusCode : null,
                 StartTimeUnixNano = s.RootStartNano,
                 DurationNanos     = s.DurationNanos,
                 SpanCount         = (int)s.SpanCount,
                 HasRoot           = s.HasRoot,
             });
-            // Stopped with summaries still unexamined — whatever is in them is behind this page.
-            if (traces.Count >= limit) { postFilterStoppedEarly = true; break; }
-        }
-
-        // The provider's floor, RAISED to the last row this method emitted — but ONLY when this
-        // method's own post-filter is what stopped early. That is the condition the raise has
-        // always been justified by, and it was not the condition it fired on: `capped` was
-        // seeded from the provider's own answer, so the raise ALSO fired when the PROVIDER hit
-        // its cap while the post-filter here ran clean to the end of the summaries. It then
-        // discarded the provider's deeper, honest floor in favour of a shallower one derived
-        // from rows, and threw away real matches doing it: 3 000 traces one per millisecond with
-        // an httpStatus match on the first and the 2 501st, asked for at ?max=100, had the floor
-        // pushed from trace 2 000 up to trace 2 500 — page two then found only the match it had
-        // already sent, and the one at the bottom of the window was never delivered at all.
-        //
-        // When the post-filter DID break early, the raise is right and necessary: summaries below
-        // the break were never shown to the httpStatus filter, so this page decided nothing about
-        // them. Floors compose by maximum.
-        long scanFloor = page.ScanFloorNano;
-        if (postFilterStoppedEarly && traces.Count > 0)
-            scanFloor = Math.Max(scanFloor, traces[^1].StartTimeUnixNano);
-
-        return new TracePage(traces, scanFloor, page.Unreadable);
+        return new TracePage(traces, page.ScanFloorNano, page.StopFloorNano, page.Unreadable);
     }
 
     /// <summary><see cref="HistogramBuckets.Bounds"/> in milliseconds, computed once: the bounds every histogram answer carries.</summary>
@@ -2333,16 +2104,13 @@ public sealed class SpanReadDto
     public long  OutsideAtMost { get; init; }
     /// <summary>
     /// The earliest and the latest a counted span may have started, in ms — the window itself, or
-    /// wider where a segment or a block was counted whole across an edge; null where the provider
+    /// wider where the provider cannot place a span by its own start; null where it
     /// cannot bound it.
     /// </summary>
     public long? CoveredFromMs { get; init; }
     public long? CoveredToMs   { get; init; }
     /// <summary>
-    /// Part of the window could not be read: spans there are missing from the counts, not estimated —
-    /// except a block an edge cuts whose spans would not read, or read and are not the ones its
-    /// sidecar describes (the segment changed since its sidecar was written), which is counted whole
-    /// from its sidecar and is in <see cref="OutsideAtMost"/>.
+    /// Part of the window could not be read: spans there are missing from the counts, not estimated.
     /// </summary>
     public bool  Unreadable    { get; init; }
 

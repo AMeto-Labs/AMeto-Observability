@@ -1,5 +1,6 @@
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
+using Ameto.Tracing.Storage.Segments;
 using MessagePack;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -8,7 +9,7 @@ namespace Ameto.Storage.Tests;
 /// <summary>
 /// Span write-ahead log: append/replay fidelity, the post-flush watermark, torn tails,
 /// growth past the initial mapping — and the behaviour the log exists to enable, namely
-/// that a trickle of spans no longer costs a .trc segment (plus .stats sidecar) per tick.
+/// that a trickle of spans does not cost a segment file per tick.
 /// </summary>
 public sealed class SpanWalTests : IDisposable
 {
@@ -301,47 +302,47 @@ public sealed class SpanWalTests : IDisposable
     }
 
     [Fact]
-    public void Existing_segments_survive_the_upgrade_and_stay_queryable()
+    public void A_log_begun_beside_files_that_are_there_neither_hides_nor_touches_them()
     {
-        // The deploy case: a data directory already holding segments written by the old
-        // build, opened for the first time by an engine that now keeps a WAL beside them.
-        long oldNano = DateTimeOffset.UtcNow.AddMinutes(-30).ToUnixTimeMilliseconds() * 1_000_000L;
-        var legacy = new List<SpanRecord>();
-        for (int i = 0; i < 6; i++)                          // the old 30-second flush shape
-            legacy.Add(new SpanRecord
-            {
-                TraceId           = new TraceId(0xAAAA_0000_0000_0001UL, (ulong)(i + 1)),
-                SpanId            = new SpanId((ulong)(500 + i)),
-                StartTimeUnixNano = oldNano + i * 1_000_000L,
-                DurationNanos     = 2_000_000L,
-                Name              = "legacy op",
-                ServiceName       = "MintRoute.API",
-                Kind              = SpanKind.Server,
-                Status            = SpanStatusCode.Unset,
-            });
-        var pre = SpanWriter.Write(_dir, legacy);
-        Assert.Equal(1, TrcCount(_dir));
+        // A directory of files and no log: one put back from a copy, or one whose log was deleted.
+        long before = DateTimeOffset.UtcNow.AddMinutes(-30).ToUnixTimeMilliseconds() * 1_000_000L;
+        WriteFile([.. Enumerable.Range(0, 6).Select(i => new SpanRecord
+        {
+            TraceId           = new TraceId(0xAAAA_0000_0000_0001UL, (ulong)(i + 1)),
+            SpanId            = new SpanId((ulong)(500 + i)),
+            StartTimeUnixNano = before + i * 1_000_000L,
+            DurationNanos     = 2_000_000L,
+            Name              = "there before",
+            ServiceName       = "MintRoute.API",
+            Kind              = SpanKind.Server,
+            Status            = SpanStatusCode.Unset,
+        })]);
+        string file = Assert.Single(Directory.GetFiles(_dir, "*.trc"));
+        byte[] was  = File.ReadAllBytes(file);
 
         using var engine = new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance);
-        engine.LoadColdSegments();                           // what TraceCompactionWorker does at startup
+        engine.LoadColdSegments();
+        Assert.Equal("there before", Assert.Single(engine.GetTraceAsync(new TraceId(0xAAAA_0000_0000_0001UL, 3)).ToBlockingEnumerable()).Name);
 
-        // Opening a WAL in the same directory neither deletes nor hides the old segment.
-        Assert.True(File.Exists(pre.FilePath));
-        Assert.Equal(1, TrcCount(_dir));
-
-        var old = engine.GetTraceAsync(new TraceId(0xAAAA_0000_0000_0001UL, 3)).ToBlockingEnumerable().ToList();
-        Assert.Single(old);
-        Assert.Equal("legacy op", old[0].Name);
-
-        // New spans land in the WAL + hot tier and coexist with the cold data.
-        long freshNano = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L;
-        engine.WriteSpan(Item(1, freshNano));
-        var fresh = engine.GetTraceAsync(Item(1, 0).TraceId).ToBlockingEnumerable().ToList();
-        Assert.Single(fresh);
-        Assert.Equal(1, TrcCount(_dir));                     // still just the pre-existing file
+        // New spans go to the log and are there beside those of the file.
+        engine.WriteSpan(Item(1, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L));
+        Assert.Single(engine.GetTraceAsync(Item(1, 0).TraceId).ToBlockingEnumerable());
+        Assert.Equal(file, Assert.Single(Directory.GetFiles(_dir, "*.trc")));
+        using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var now = new byte[stream.Length];
+        stream.ReadExactly(now);
+        Assert.Equal(was, now);
     }
 
     // ── De-duplication on read ────────────────────────────────────────────────
+
+    /// <summary>The spans as the one file of the directory: what a flush of the run before left there.</summary>
+    private void WriteFile(params SpanRecord[] spans)
+    {
+        using var store = new SpanSegmentStore(_dir, pools: null, new UnreadableRegionLog(), NullLogger.Instance);
+        store.Load();
+        store.Add(store.Write(spans));
+    }
 
     /// <summary>
     /// The crash window this design admits: the segment reached disk, the generation bump
@@ -355,15 +356,12 @@ public sealed class SpanWalTests : IDisposable
         var traceId   = new TraceId(0xBBBB_0000_0000_0002UL, 42);
 
         // The segment written just before the crash.
-        SpanWriter.Write(_dir,
-        [
-            new SpanRecord
-            {
-                TraceId = traceId, SpanId = new SpanId(900), StartTimeUnixNano = baseNano,
-                DurationNanos = 1_000_000L, Name = "dup", ServiceName = "MintRoute.API",
-                Kind = SpanKind.Server, Status = SpanStatusCode.Unset,
-            },
-        ]);
+        WriteFile(new SpanRecord
+        {
+            TraceId = traceId, SpanId = new SpanId(900), StartTimeUnixNano = baseNano,
+            DurationNanos = 1_000_000L, Name = "dup", ServiceName = "MintRoute.API",
+            Kind = SpanKind.Server, Status = SpanStatusCode.Unset,
+        });
 
         using var engine = new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance);
         engine.LoadColdSegments();

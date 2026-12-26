@@ -439,7 +439,7 @@ public sealed class SpanRingRawTests : IDisposable
         var pools = new SpanStringPools();
         using var ring   = new SpanRingBuffer(capacity: 1_024, maxBytes: 8 * 1024 * 1024, pools);
         using var engine = new TraceStorageEngine(Dir("trim"), NullLogger<TraceStorageEngine>.Instance,
-                                                  false, true, null, pools);
+                                                  null, pools);
 
         string wide = new('x', 39_000);                                    // one span per chunk
         for (int i = 0; i < 64; i++)
@@ -871,7 +871,7 @@ public sealed class SpanRingRawTests : IDisposable
         var pools = new SpanStringPools();
         using var ring   = new SpanRingBuffer(capacity: 256, maxBytes: 4 * 1024 * 1024, pools);
         using var engine = new TraceStorageEngine(Dir("raw"), NullLogger<TraceStorageEngine>.Instance,
-                                                  false, true, null, pools);
+                                                  null, pools);
         var sink    = new SpanIngestionEndpoint(ring, NullLogger<SpanIngestionEndpoint>.Instance);
         var drainer = new SpanDrainer(ring, engine, NullLogger<SpanDrainer>.Instance, startLoop: false);
 
@@ -921,7 +921,7 @@ public sealed class SpanRingRawTests : IDisposable
         var pools = new SpanStringPools(maxNames: 2, maxServices: 1);
         using var ring   = new SpanRingBuffer(capacity: 256, maxBytes: 4 * 1024 * 1024, pools);
         using var engine = new TraceStorageEngine(Dir("rawsat"), NullLogger<TraceStorageEngine>.Instance,
-                                                  false, true, null, pools);
+                                                  null, pools);
         var sink    = new SpanIngestionEndpoint(ring, NullLogger<SpanIngestionEndpoint>.Instance);
         var drainer = new SpanDrainer(ring, engine, NullLogger<SpanDrainer>.Instance, startLoop: false);
 
@@ -964,7 +964,7 @@ public sealed class SpanRingRawTests : IDisposable
         var pools = new SpanStringPools();
         using var ring   = new SpanRingBuffer(capacity: 1_024, maxBytes: 4 * 1024 * 1024, pools);
         using var engine = new TraceStorageEngine(Dir("arena"), NullLogger<TraceStorageEngine>.Instance,
-                                                  false, true, null, pools);
+                                                  null, pools);
         var sink = new SpanIngestionEndpoint(ring, NullLogger<SpanIngestionEndpoint>.Instance);
 
         // Wave A: a root per trace carrying (GET, /a/NNNN), and a child.

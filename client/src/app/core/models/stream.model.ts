@@ -14,8 +14,8 @@ export interface StreamEndDto {
   /** Machine-readable ending: `exhausted` (read out) or `max-rows` (the row ceiling stopped it). */
   reason?:      string;
   /**
-   * What ELSE went wrong on the way to that ending — `unread-segment` (a storage segment the
-   * search had no room left to open) or `unreadable-segment` (one that would not open at all).
+   * What ELSE went wrong on the way to that ending — `unread-segment` (a storage file that did
+   * not open this time) or `unreadable-segment` (one that would not open at all).
    * Omitted when nothing did, which is a positive claim: the stated `reason` is the ONLY reason
    * the list is short.
    */

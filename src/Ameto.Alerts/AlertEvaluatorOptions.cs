@@ -12,9 +12,8 @@ public sealed class AlertEvaluatorOptions
     /// load everything on disk; a metric store stays partial until a restart, and so does a log store
     /// unless all it waits for is an interrupted merge's output, which its maintenance decides once it
     /// can read it — commits it whole, or sets it aside torn — or finds it gone; a trace store until its
-    /// background retries have read or settled what the scan could not (or, if the scan failed as a
-    /// whole, until a restart), #183 — the window of a file it settled is read in part from then on,
-    /// and said so — is skipped exactly like
+    /// background retries have read or settled what the scan could not (#183) — the window of a file it
+    /// settled is read in part from then on, and said so — is skipped exactly like
     /// a rule over a store still loading: its state, last value and evaluation time are left as they
     /// are, nothing is sent, and a warning says so once a minute. <b>True:</b> such rules are
     /// evaluated on what the store has, as every rule

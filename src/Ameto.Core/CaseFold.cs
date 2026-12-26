@@ -6,8 +6,8 @@ namespace Ameto.Core;
 /// <summary>
 /// THE CANONICAL CASE FOLD — one character out for every character in, from a table COMPILED INTO
 /// THE BINARY rather than asked of the host. Every index that answers for a case-insensitive
-/// comparison keys on it: the span attribute blooms (<c>SpanBloom</c>, issue #86) and the log
-/// segment's page index (<c>PageIndexFormat</c>, whose sections record <see cref="Fingerprint"/>).
+/// comparison keys on it: the page index of the span files (<c>SpanPageIndex</c>) and of the log
+/// segments (<c>PageIndexFormat</c>), both of which record <see cref="Fingerprint"/>.
 ///
 /// <para>WHAT AN INDEX NEEDS FROM A FOLD. An index keyed on <c>fold(text)</c> may answer "not here"
 /// for a literal only if every text the scan would accept for it folds the same. The scan has two
@@ -19,7 +19,7 @@ namespace Ameto.Core;
 /// <c>в д о с т ъ ѣ ꙋ</c> — 44 BMP pairs the comparer calls equal and a lowercase index called
 /// different, so a row the hot tier returned for <c>Place = 'ΟΔΟΣ'</c> was dropped unread once it
 /// was flushed. Upper-of-lower is constant on both: equal lowercases have equal upper-of-lowers, and
-/// the comparer's pairs are merged by it, which <c>SpanBloomCanonicalTests</c> and
+/// the comparer's pairs are merged by it, which
 /// <c>CaseFoldTests</c> prove over every code point rather than over a list of letters.</para>
 ///
 /// <para>WHY A TABLE. <c>ToUpperInvariant(ToLowerInvariant(c))</c> asked at run time depends on
@@ -37,7 +37,7 @@ namespace Ameto.Core;
 /// <c>OrdinalIgnoreCase</c> refuses to fold and so folds to itself. Stored as runs
 /// <c>(first, last, delta, stride)</c>: every <c>c</c> from <c>first</c> to <c>last</c> in steps of
 /// <c>stride</c> folds to <c>c + delta</c>; anything not listed folds to itself. 1 198 scalars in
-/// 197 runs. <c>SpanBloomCanonicalTests.The_embedded_fold_is_the_runtimes_invariant_fold</c>
+/// 197 runs. <c>CaseFoldTests.The_embedded_fold_is_the_runtimes_invariant_fold</c>
 /// regenerates it in memory under invariant globalization (CI runs it so, on Linux) and fails on any
 /// difference — which is the day to regenerate this table, and the <see cref="Fingerprint"/> moves
 /// with it.</para>
@@ -69,9 +69,9 @@ internal static class CaseFold
     /// <para>ONE THING NO TABLE AND NO RULE MAY CHANGE: ASCII folds to upper case (a-z to A-Z,
     /// nothing else moves). A reader that meets a section folded by another fingerprint trusts it
     /// for ASCII literals by folding them with ITS OWN table — sound only while every table agrees
-    /// on ASCII. A rule that folds ASCII any other way needs a new section marker (the log page
-    /// index's format version, the span bloom index's <c>RDB3</c>), not just
-    /// a new fingerprint, or a build rolled back from it would probe its ASCII wrongly.</para>
+    /// on ASCII. A rule that folds ASCII any other way needs a new version of each index (the log page
+    /// index's format version, <c>SpanPageIndex.Version</c>), not just a new fingerprint, or a build
+    /// rolled back from it would probe its ASCII wrongly.</para>
     /// </summary>
     private const ulong RuleVersion = 1;
 
@@ -354,7 +354,7 @@ internal static class CaseFold
 
     /// <summary>
     /// 64-bit FNV-1a over <see cref="RuleVersion"/> and all 65 536 entries, written into every section
-    /// folded by this table — a span segment's canonical bloom index, a log index group's page
+    /// folded by this table — the index of a span page, a log segment's page
     /// index. A reader whose fingerprint differs was built with another fold, and trusts
     /// such a section for all-ASCII literals only: ASCII folds the same under every table there has
     /// been.

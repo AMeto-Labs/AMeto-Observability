@@ -15,7 +15,7 @@ namespace Ameto.Storage.Tests;
 /// the msgpack blob gives the same answer as reading it out of a dictionary.
 ///
 /// <para>The query is the repro's own: <c>{ .db.system = "mssql" &amp;&amp; duration &gt; 1s }</c>
-/// over one 50 000-span segment for 200 rows. At main it allocated 43,6 MB — 913 B per span
+/// over one 50 000-span segment for 200 rows. It once allocated 43,6 MB — 913 B per span
 /// scanned — to evaluate a predicate that reads ONE key, because every span the scalar filter
 /// admitted was inflated into a <c>Dictionary</c> with eight key strings and eight boxes first.
 /// A page is not allowed to cost a megabyte per row.</para>
@@ -66,14 +66,10 @@ public sealed class TraceQlScanProbe : IClassFixture<ColdSpanSegmentFixture>, ID
 
         await TraceQLExecutor.ExecuteAsync(engine, pred, from, to, 200, CancellationToken.None); // warm
 
-        // PROCESS-WIDE ON PURPOSE, unlike the per-row gate below: this page reaches cold segments
-        // through async reads, and a read that yields could bill the rest of the page to another
-        // thread. None did when measured (#198): other threads added 0 B in every quiet run, and
-        // beside threads allocating flat out this thread's own count was still the whole page,
-        // 18.7 MB.
-        // The window does not rest on that. The other-thread noise it therefore admits is xUnit's
-        // output drain — 6 288 B a printed line, and even the whole suite's backlog (~24 lines ≈
-        // 150 kB) is ~3 B per span scanned against a 700 B gate.
+        // PROCESS-WIDE ON PURPOSE, unlike the per-row gate below: a page is handed over through async
+        // iterators, and one that yields could bill the rest of the page to another thread. The
+        // other-thread noise this admits is xUnit's output drain — 6 288 B a printed line, and even the
+        // whole suite's backlog (~24 lines ≈ 150 kB) is ~3 B per span scanned against a 100 B gate.
         long a0   = GC.GetTotalAllocatedBytes(precise: true);
         long loh0 = GC.GetGCMemoryInfo().GenerationInfo[^1].SizeAfterBytes;
         var  sw   = Stopwatch.StartNew();
@@ -94,20 +90,11 @@ public sealed class TraceQlScanProbe : IClassFixture<ColdSpanSegmentFixture>, ID
 
         Assert.NotEmpty(page.Rows);
 
-        // THE GATE. main allocated 913 B per span scanned; the dictionary was ~1,5 KB of it and
-        // the scan's own SpanRecord and blob copy are the rest. A predicate that reads one key out
-        // of the bytes cannot come near the old figure.
-        //
-        // NO SAME-RUN CONTROL HERE, AND THE DENOMINATOR IS WHY. The row-building term the gate
-        // below has to subtract — a trace id and a span id per RETURNED ROW, 144 B or 216 B
-        // depending on whether the runtime is running an optimised body of
-        // DefaultInterpolatedStringHandler.AppendFormatted<ulong> — arrives on this figure divided
-        // by the 50 000 spans SCANNED for 200 rows: 0,29 B per span of swing, next to xUnit's
-        // ~3 B/span of output drain and a 320 B margin. Measured 380 and 381 B/span scanned with
-        // and without DOTNET_ReadyToRun=0.
-        Assert.True(allocated / scanned < 700,
-            $"a TraceQL page allocated {allocated / scanned:N0} B per span scanned — the attribute "
-            + "dictionary is being built for spans the predicate only reads one key from");
+        // THE GATE. A filter reads its columns, and only the spans the page groups into rows are made: at first
+        // 913 B a span scanned, 380 when the filter read its key from the bytes of a map, and now 39.
+        Assert.True(allocated / scanned < 100,
+            $"a TraceQL page allocated {allocated / scanned:N0} B per span scanned: spans are being "
+            + "made that the filter does not select");
     }
 
     // ── The parity theory ─────────────────────────────────────────────────────
@@ -297,8 +284,7 @@ public sealed class TraceQlScanProbe : IClassFixture<ColdSpanSegmentFixture>, ID
         // THE PRECONDITION THE FIGURE RESTS ON, asserted and not assumed: the page must complete
         // SYNCHRONOUSLY, because only then is every byte it allocated this thread's. It holds here
         // by construction — the directory is fresh and 1 000 spans is far under the 50 000-span
-        // flush threshold, so there are no cold segments and ExecuteAsync never reaches its
-        // `await foreach` over SpanReader.SearchAsync — and IsCompleted, read before the await, is
+        // flush threshold, so there is no file to read — and IsCompleted, read before the await, is
         // what says so. Thread identity was the old check and it asks the wrong question twice
         // over: a page that yields can resume on the very thread it left, passing the check with
         // half its work billed elsewhere, and its failure message blames threads for what is
@@ -452,13 +438,17 @@ public sealed class TraceQlScanProbe : IClassFixture<ColdSpanSegmentFixture>, ID
         // Release, so the 176 B of an ordinary one-service set — the object, a 3-bucket int[] and a
         // 3-entry array — is the whole of the move. The baseline HAD to follow it down: left at 963
         // the gate would sit at 1 015 and pass the params-array defect, now 892, without a word.
-        // At 788 the gate is 840, under both defects: the key arrays read 892 and the per-row set
+        // At 788 the gate was 840, under both defects: the key arrays read 892 and the per-row set
         // 964.
+        //
+        // AND FROM 788 TO 707 WITH THE COLUMNS: a scan keeps what it has found in one array and makes
+        // no list for each instant. Followed down for the same reason: the key arrays read 811 now, and the
+        // gate is 759.
         _out.WriteLine($"              a row's two id strings weigh {idsPerRow:N0} B/row around the pass read "
                      + $"({(idsPerRow >= 200 ? "boxed: the handler is running unoptimised" : "unboxed")})");
         Assert.InRange(idsPerRow, 144, 400);   // 144 is the two strings themselves; anything less is a mis-measurement
 
-        const double Baseline = 788;   // the Debug figure less the id strings, rounded up to the byte
+        const double Baseline = 707;   // the Debug figure less the id strings, rounded up to the byte
         double gate   = Baseline + defectPerRow / 2;
 
         Assert.True(perRow < gate,
@@ -476,8 +466,8 @@ public sealed class TraceQlScanProbe : IClassFixture<ColdSpanSegmentFixture>, ID
     /// string and a box per attribute — ~987 B against the blob's 375 B for an ordinary
     /// eight-attribute span — and MEMOISES it on the record. The records belong to the TIER, not
     /// to the page, so the page's dictionaries outlive it and the tier stays that much heavier
-    /// until it flushes. This is the very thing <c>TraceStorageEngine.SetHttpAttrs</c> was
-    /// rewritten to stop doing for the trace list (<c>TraceHotTierProbe.A_trace_list_page_does_
+    /// until it flushes. This is the very thing <c>HttpSemconvKeys.Resolve</c> was
+    /// written to stop doing for the trace list (<c>TraceHotTierProbe.A_trace_list_page_does_
     /// not_inflate_the_hot_tier_it_walks</c>) — over the same records of the same tier, so every
     /// TraceQL page put straight back what that item had taken away.</para>
     ///
@@ -627,7 +617,7 @@ public sealed class TraceQlScanProbe : IClassFixture<ColdSpanSegmentFixture>, ID
 
     /// <summary>
     /// ONE TRACE, TWO READERS, ONE ANSWER. The trace list reaches a root span's HTTP path through
-    /// <c>TraceStorageEngine.MergeSpanInto</c> and a TraceQL row reaches the same span's through
+    /// <c>HttpSemconvKeys.Resolve</c> and a TraceQL row reaches the same span's through
     /// <c>TraceQLExecutor.BuildRow</c>, and each used to carry its own copy of the semconv key
     /// list. The copies had drifted: the engine looked under five path keys and the executor under
     /// three, so a span whose path arrived as <c>url.full</c> or <c>http.url</c> — which is what an
@@ -683,20 +673,10 @@ public sealed class TraceQlScanProbe : IClassFixture<ColdSpanSegmentFixture>, ID
     }
 
     /// <summary>
-    /// THE SAME TRACE, BEFORE AND AFTER ITS TIER FLUSHED. The sibling above holds the two HOT
-    /// readers together; this one holds the COLD one. A flushed trace no longer answers out of
-    /// <c>MergeSpanInto</c> at all: <c>SpanWriter.Write</c> calls <c>TraceSummarySidecar.Write</c>,
-    /// which resolves the method and path ONCE at flush time into <c>TraceSummary.RootMethod</c>
-    /// and <c>RootPath</c>, and every later page reads those strings back through
-    /// <c>TraceStorageEngine.MergeSummaryInto</c>. The sidecar kept a THIRD private copy of the
-    /// semconv key lists, so a client span whose path arrived as <c>url.full</c> or <c>http.url</c>
-    /// had a path in the trace list while its tier was hot and an empty one from the flush onward —
-    /// the same row, on the same screen, changing its mind on a background timer.
-    ///
-    /// <para>Give <c>TraceSummarySidecar</c> its own three-key path list back and the second assert
-    /// fails with an empty string against the URL. The <c>.tracesum</c> precondition is what keeps
-    /// that honest: with no sidecar the cold read falls back to scanning spans through
-    /// <c>MergeSpanInto</c>, which shares the lists already and would pass either way.</para>
+    /// THE SAME TRACE, BEFORE AND AFTER ITS TIER FLUSHED. The sibling above holds the readers of the unflushed
+    /// spans together; this one holds the reader of the files, which takes the path from the columns of its keys
+    /// and has to go by the same list of them. With a list of its own a row changed its mind on a background timer:
+    /// a path while its tier was unflushed, none from the flush onward.
     /// </summary>
     [Theory]
     [InlineData("url.full", "https://api.example.com/v1/payments?id=7")]
@@ -733,11 +713,9 @@ public sealed class TraceQlScanProbe : IClassFixture<ColdSpanSegmentFixture>, ID
         var    hotList = await engine.GetTraceListAsync(from, to, null, null, null, null, null, 10);
         string hot     = Assert.Single(hotList.Rows).HttpPath;
 
-        engine.FlushHotTier();   // the segment and its .tracesum, written on this thread
-
-        // THE PRECONDITION, ASSERTED AND NOT ASSUMED: a segment with no sidecar is read span by
-        // span through MergeSpanInto, which is the hot reader again and would prove nothing here.
-        Assert.NotEmpty(Directory.GetFiles(dir, "*.tracesum", SearchOption.AllDirectories));
+        engine.FlushHotTier();
+        Assert.Empty(engine.HotSpansForTest);
+        Assert.Equal(1, engine.ColdSegmentCountForTest);
 
         var    coldList = await engine.GetTraceListAsync(from, to, null, null, null, null, null, 10);
         string cold     = Assert.Single(coldList.Rows).HttpPath;

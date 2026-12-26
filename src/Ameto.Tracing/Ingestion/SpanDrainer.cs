@@ -20,10 +20,10 @@ internal sealed class SpanDrainer : IAsyncDisposable
     private const int BatchSize = 512;
 
     /// <summary>
-    /// How often the engine is asked whether the hot tier has earned a cold segment.
+    /// How often the engine is asked whether the hot tier has earned a file.
     /// This is a CHECK interval, not a flush interval: durability is the write-ahead log's
-    /// job now, so a tick with only a handful of spans buffered correctly does nothing
-    /// rather than writing a segment (plus its .stats sidecar) for them.
+    /// job, so a tick with only a handful of spans buffered correctly does nothing
+    /// rather than writing a file for them.
     /// </summary>
     private static readonly TimeSpan FlushCheckInterval = TimeSpan.FromSeconds(30);
 

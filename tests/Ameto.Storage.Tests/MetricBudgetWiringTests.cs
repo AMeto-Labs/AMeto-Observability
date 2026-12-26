@@ -295,7 +295,7 @@ public sealed class MetricBudgetWiringTests
                        + MemoryBudgets.IngestBufferFraction
                        + MemoryBudgets.MetricHotTierFraction
                        + MemoryBudgets.TraceHotTierFraction
-                       + MemoryBudgets.TraceMergeFraction
+                       + MemoryBudgets.RewriteFraction
                        + MemoryBudgets.LogOwnTextFraction;
 
         _out.WriteLine($"managed shares total {managed:P0} of the heap limit, leaving {1 - managed:P0}");
@@ -306,7 +306,7 @@ public sealed class MetricBudgetWiringTests
         [
             nameof(MemoryBudgets.ManagedBuildFraction),  nameof(MemoryBudgets.RegexCacheFraction),
             nameof(MemoryBudgets.IngestBufferFraction),  nameof(MemoryBudgets.MetricHotTierFraction),
-            nameof(MemoryBudgets.TraceHotTierFraction),  nameof(MemoryBudgets.TraceMergeFraction),
+            nameof(MemoryBudgets.TraceHotTierFraction),  nameof(MemoryBudgets.RewriteFraction),
             nameof(MemoryBudgets.LogOwnTextFraction),
         ];
         string[] physical = [nameof(MemoryBudgets.NativeTierFraction)];
@@ -331,77 +331,59 @@ public sealed class MetricBudgetWiringTests
     }
 
     /// <summary>
-    /// The traces fractions exist here, and only here, because this file gets one owner per
-    /// round. WP8 consumes them; if they are lost in a rebase that package has nothing to spend.
+    /// The traces fraction exists here, and only here, because this file gets one owner per
+    /// round. The trace engine consumes it; if it is lost in a rebase that has nothing to spend.
     /// </summary>
     [Fact]
-    public void The_traces_budgets_are_derived_for_the_package_that_will_spend_them()
+    public void The_traces_budget_is_derived_for_the_engine_that_spends_it()
     {
         Assert.Equal((long)(384 * MB * MemoryBudgets.TraceHotTierFraction), Stand.TraceHotTierBytes);
-        Assert.Equal((long)(384 * MB * MemoryBudgets.TraceMergeFraction),   Stand.TraceMergeBytes);
         Assert.Equal(MemoryBudgets.TraceHotTierCapBytes, Large.TraceHotTierBytes);
-        Assert.Equal(MemoryBudgets.TraceMergeCapBytes,   Large.TraceMergeBytes);
     }
 
     /// <summary>
-    /// A METRIC REWRITE CHUNK SPENDS THE TRACE MERGE PASS'S SHARE, IN TURN WITH IT (#125) — not a
-    /// share of its own: the managed shares stay at the sum the test above holds, and the two
-    /// background rewrites take turns through <c>BackgroundRewriteGate</c>, so one figure bounds both.
+    /// A METRIC REWRITE CHUNK SPENDS THE SHARE OF ONE BACKGROUND REWRITE (#125), in turn with the merge
+    /// of trace files through <c>BackgroundRewriteGate</c>.
     /// An explicit value wins; 0 or less means derive it, as for every other byte knob.
     /// </summary>
     [Fact]
-    public void A_rewrite_chunk_spends_the_trace_merge_share_unless_one_is_set()
+    public void A_rewrite_chunk_spends_the_rewrite_share_unless_one_is_set()
     {
-        Assert.Equal(Stand.TraceMergeBytes, new MetricsOptions().RewriteBudgetBytesFor(Stand));
+        Assert.Equal(Stand.RewriteBytes, new MetricsOptions().RewriteBudgetBytesFor(Stand));
         Assert.Equal(24_159_191L,           new MetricsOptions().RewriteBudgetBytesFor(Stand));   // 6 % of 384 MiB
-        Assert.Equal(MemoryBudgets.TraceMergeCapBytes, new MetricsOptions().RewriteBudgetBytesFor(Large));
+        Assert.Equal(MemoryBudgets.RewriteCapBytes, new MetricsOptions().RewriteBudgetBytesFor(Large));
 
         Assert.Equal(1_234_567L,            new MetricsOptions { RewriteBudgetBytes = 1_234_567 }.RewriteBudgetBytesFor(Stand));
-        Assert.Equal(Stand.TraceMergeBytes, new MetricsOptions { RewriteBudgetBytes = 0 }.RewriteBudgetBytesFor(Stand));
-        Assert.Equal(Stand.TraceMergeBytes, new MetricsOptions { RewriteBudgetBytes = -1 }.RewriteBudgetBytesFor(Stand));
+        Assert.Equal(Stand.RewriteBytes, new MetricsOptions { RewriteBudgetBytes = 0 }.RewriteBudgetBytesFor(Stand));
+        Assert.Equal(Stand.RewriteBytes, new MetricsOptions { RewriteBudgetBytes = -1 }.RewriteBudgetBytesFor(Stand));
     }
 
     /// <summary>
-    /// A TRACE CEILING IS A SPAN COUNT TIMES A SPAN'S WEIGHT, AND THE WEIGHT MOVED UNDER IT.
+    /// THE TRACE TIER'S CEILING IS A SPAN COUNT TIMES A SPAN'S WEIGHT, AND THE WEIGHT MOVED UNDER IT.
     ///
-    /// <para>64 MB and 128 MB were cut against 1 117 B a span in the hot tier and 1 740 B a span
-    /// read back out of a segment — both of which were almost entirely the attribute
-    /// <c>Dictionary</c>. WP2 removed it in this same wave and neither ceiling followed, so a
-    /// large host would have flushed at 124 000 spans where every trace test says 50 000, and
-    /// admitted a merge pass 1.8x the one <c>MaxSpansPerPass</c> builds. A cap that no longer
-    /// buys the cadence it was written for is not a cap, it is a number.</para>
+    /// <para>64 MB was cut against 1 117 B a span in the hot tier, almost entirely the attribute
+    /// <c>Dictionary</c>. That went, the ceiling did not follow, and a large host would have flushed at
+    /// 124 000 spans where every trace test says 50 000. A cap that no longer buys the cadence it was
+    /// written for is not a cap, it is a number.</para>
     ///
-    /// <para>The weights are <c>TraceHotTierProbe</c>'s and <c>TraceCompactionMemoryProbe</c>'s,
-    /// which print them and gate them at 700 B/span. Restated here as literals so this fact is
-    /// pure arithmetic over constants — it cannot fail because of the machine it runs on, only
-    /// because someone changed a weight or a ceiling without changing the other.</para>
+    /// <para>The weight is <c>TraceHotTierProbe</c>'s, which prints it and gates it at 700 B/span.
+    /// Restated here as a literal so this fact is pure arithmetic over constants — it cannot fail because
+    /// of the machine it runs on, only because someone changed the weight or the ceiling without the
+    /// other.</para>
     /// </summary>
     [Fact]
-    public void The_trace_ceilings_still_buy_the_span_counts_they_were_cut_for()
+    public void The_trace_tiers_ceiling_still_buys_the_span_count_it_was_cut_for()
     {
-        // TraceHotTierProbe: an eight-attribute span, RETAINED in the tier.
-        const int HotTierBytesPerSpan = 540;
-        // TraceCompactionMemoryProbe: a span SpanReader.ReadAll materialises, RETAINED.
-        const int MergeBytesPerSpan = 607;
-        // TraceStorageEngine.HotFlushThreshold and MaxSpansPerPass, the cadences being bought.
-        const int HotFlushThreshold = 50_000;
-        const int MaxSpansPerPass   = 120_000;
+        const int BytesPerSpan      = 540;      // TraceHotTierProbe: an eight-attribute span, RETAINED in the tier
+        const int HotFlushThreshold = 50_000;   // TraceStorageEngine.HotFlushThreshold, the cadence being bought
 
-        double tierSpans  = MemoryBudgets.TraceHotTierCapBytes / (double)HotTierBytesPerSpan;
-        double mergeSpans = MemoryBudgets.TraceMergeCapBytes   / (double)MergeBytesPerSpan;
+        double spans = MemoryBudgets.TraceHotTierCapBytes / (double)BytesPerSpan;
+        _out.WriteLine($"hot tier cap {MemoryBudgets.TraceHotTierCapBytes / 1048576.0:N1} MB = {spans:N0} spans at {BytesPerSpan} B");
 
-        _out.WriteLine($"hot tier cap {MemoryBudgets.TraceHotTierCapBytes / 1048576.0:N1} MB = "
-                     + $"{tierSpans:N0} spans at {HotTierBytesPerSpan} B; merge cap "
-                     + $"{MemoryBudgets.TraceMergeCapBytes / 1048576.0:N1} MB = {mergeSpans:N0} spans "
-                     + $"at {MergeBytesPerSpan} B");
-
-        Assert.InRange(tierSpans,  HotFlushThreshold * 0.9, HotFlushThreshold * 1.1);
-        Assert.InRange(mergeSpans, MaxSpansPerPass   * 0.9, MaxSpansPerPass   * 1.1);
-
+        Assert.InRange(spans, HotFlushThreshold * 0.9, HotFlushThreshold * 1.1);
         // Rounded UP and never down: a host large enough for the cap must afford the WHOLE
         // cadence, not 98 % of it and a flush that arrives early for no stated reason.
-        Assert.True(MemoryBudgets.TraceHotTierCapBytes >= (long)HotFlushThreshold * HotTierBytesPerSpan);
-        Assert.True(MemoryBudgets.TraceMergeCapBytes   >= (long)MaxSpansPerPass   * MergeBytesPerSpan);
+        Assert.True(MemoryBudgets.TraceHotTierCapBytes >= (long)HotFlushThreshold * BytesPerSpan);
     }
 
     /// <summary>

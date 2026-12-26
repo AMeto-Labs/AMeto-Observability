@@ -127,10 +127,9 @@ export type ListEnding =
  * Part of the queried window is not in the answer, and never was — the `truncatedBy` vocabulary.
  *
  * <p>The two differ in ONE thing that matters to the reader, and it is not severity: it is
- * whether asking again differently can help. A segment the search ran out of room to open comes
- * back when the window is narrower; a segment that will not open comes back for no window the user
- * can pick — by itself, if the server's background retry reads it (a file held at startup), or not
- * at all.</p>
+ * whether asking again can help. A file that did not open this time is read again by the next
+ * list; one that will not open comes back for no window the user can pick — by itself, if the
+ * server's background retry reads it (a file held at startup), or not at all.</p>
  */
 export type SegmentLoss = 'unread-segment' | 'unreadable-segment';
 
@@ -148,7 +147,7 @@ export type SegmentLoss = 'unread-segment' | 'unreadable-segment';
  * the operator sees is decided by which segment vanished and not by how many rows happened to
  * fit above it. The copy is the cost: a re-worded sentence on the server drifts from this one
  * until someone copies it across — and the server's tests fail until they do
- * (`TraceStreamPagingFloorTests` reads the 'unreadable-segment' entry here and the spec's copy).
+ * (`TraceStreamPagingFloorTests` reads both entries here and the spec's copies).
  * That is a wording drift, not a treatment drift — the loud
  * screen is raised by the `truncatedBy` code either way — and the only thing that would remove
  * it is a machine-readable cause on the `query-error` frame, which is server work.</p>
@@ -162,9 +161,8 @@ const LOSS_SENTENCE: Readonly<Record<SegmentLoss, string>> = {
     + 'damaged, or written by a newer version of the server. Narrowing the time window will not '
     + 'bring them back; the server log names the file and the cause.',
   'unread-segment':
-    'Results are truncated: part of this window sits inside a storage segment the search ran out '
-    + 'of room to open before it had to move on, so the traces it holds are missing from this '
-    + 'list. Narrow the time window to bring them back into reach.',
+    'Results are truncated: a storage file in this window did not open this time, so the traces '
+    + 'it holds are missing from this list. Refresh to read it again.',
 };
 
 @Component({
@@ -391,9 +389,9 @@ export class TracesComponent implements OnInit, OnDestroy {
    * whole window out).
    *
    * <p>The two losses keep different ADVICE, which is the whole reason `truncatedBy` is carried
-   * this far: a segment the search ran out of room to open comes back when the window is
-   * narrower, and a segment that will not open does not come back at all — telling the second
-   * user to narrow their window sends them round a loop that cannot help them. That advice now
+   * this far: a file that did not open this time is read again when the list is, and one that
+   * will not open does not come back at all — telling the second user to refresh sends them
+   * round a loop that cannot help them. That advice now
    * leads with {@link listBanner}, where it is a sentence rather than a tooltip, and the suffix
    * echoes it in its `title`. The suffix itself says only what every road to it can support.</p>
    */
@@ -439,9 +437,8 @@ export class TracesComponent implements OnInit, OnDestroy {
               ? 'Part of this window sits in a storage segment that would not open — the traces '
               + 'it held are missing from the list entirely, and narrowing the time window will '
               + 'NOT bring them back. The message above the filter bar says so in full.'
-              : 'Part of this window sits in a storage segment the search ran out of room to '
-              + 'open before it had to move on — the traces it holds are missing from the list '
-              + 'entirely. Narrow the time window to bring them back into reach.')
+              : 'A storage file in this window did not open this time — the traces it holds are '
+              + 'missing from the list entirely. Refresh to read it again.')
           : 'The rows below are a prefix of the answer. The message above the filter bar is the '
           + 'server\'s own account of why it is short.',
       };
@@ -489,8 +486,8 @@ export class TracesComponent implements OnInit, OnDestroy {
    *  the life of the page with nothing on screen saying so, because the staleness hint is itself
    *  suppressed while held and the failure counter cannot grow behind an early return. It bit
    *  hardest where it mattered least: `unread-segment` is not even permanent — the server's own
-   *  sentence for it is that the search ran out of room before it had to move on, which the very
-   *  next refresh may well get past.
+   *  sentence for it is that a file did not open this time, which the very next refresh may well
+   *  get past.
    *
    *  Nothing is lost by letting the list stay live. A permanent hole is re-reported by the server
    *  on every request — that is exactly what the engine-level memory of vanished segments

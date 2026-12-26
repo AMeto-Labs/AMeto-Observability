@@ -4,8 +4,8 @@ namespace Ameto.Tracing.Storage;
 
 /// <summary>
 /// ONE SPAN SCAN AS IT RUNS (Д1): the window, what the filter can select, the counters, and the heap of
-/// the newest selected spans — shared by the engine's pass over the unflushed spans and the reader's
-/// pass over a segment (<see cref="SpanReader.ScanSegment"/>). One per scan, on the scan's own flow.
+/// the newest selected spans — shared by the engine's pass over the unflushed spans and the pass over
+/// the pages of the files (<see cref="Segments.PageScan"/>). One per scan, on the scan's own flow.
 ///
 /// <para><b>An instant is kept whole</b> — up to a bound. The heap holds the newest <see cref="Limit"/>
 /// selected spans and, beyond them, the other spans that start at the same nanosecond as the oldest it
@@ -27,7 +27,6 @@ internal class SpanScanRun
     public readonly long   ToNano;
     public readonly int    Limit;
     public readonly int    Budget;
-    public readonly bool   WithAttributes;
     public readonly SpanAttributeKeys?      AttributesRead;
     public readonly SpanServiceScope        Services;
     public readonly SearchHints             Hints;
@@ -37,33 +36,25 @@ internal class SpanScanRun
 
     /// <summary>
     /// The spans the filter was asked about: in the window, of a service it can select, past its scalar
-    /// hints (<see cref="PassesHints"/>) — what the budget counts (<see cref="SpanScanFloor.Examined"/>).
+    /// hints (<see cref="PassesHints"/>, and <c>PageRows.KeepAsked</c> for a page of a file) — what the budget
+    /// counts (<see cref="SpanScanFloor.Examined"/>).
     /// </summary>
     public long Examined;
 
     /// <summary>The unflushed spans read, in the window or not — what the hot pass's test seam reports.</summary>
     public int HotRead;
 
-    /// <summary>Test seam: the index of every cold block this scan decodes — a sorted segment's newest first.</summary>
-    public Action<uint>? BlockDecoded;
-
     /// <summary>Test seam: a page of a file is opened — its number in the file.</summary>
     public Action<int>? PageRead;
 
     /// <summary>
     /// The budget ran out, in the instant <see cref="SpentAt"/>: the scan reads on only what may still hold a
-    /// span of that instant — a sorted block down to it, a block read whole whose top is at it or above.
+    /// span of that instant.
     /// </summary>
     public bool Spent;
 
-    /// <summary>The instant the budget ran out in (<see cref="Spent"/>): a row's start, or the top of what was read whole.</summary>
+    /// <summary>The instant the budget ran out in (<see cref="Spent"/>): the top of what was being read.</summary>
     public long SpentAt = long.MinValue;
-
-    /// <summary>The one record every row of a segment is read into before the filter is asked (<see cref="SpanRecord.Redraft"/>).</summary>
-    public readonly SpanRecord Draft = new();
-
-    /// <summary>The names and services of the rows read, one string each (<see cref="ScanNames"/>).</summary>
-    public readonly ScanNames Names = new();
 
     private readonly PriorityQueue<SpanRecord, long>  _top     = new();
     private readonly List<SpanRecord>                  _ties    = [];
@@ -78,17 +69,13 @@ internal class SpanScanRun
         ToNano         = scan.ToNano;
         Limit          = scan.Limit;
         Budget         = budget;
-        WithAttributes = scan.WithAttributes;
-        AttributesRead = scan.WithAttributes ? scan.AttributesRead : SpanAttributeKeys.None;
+        AttributesRead = scan.AttributesRead;
         Services       = services;
         Hints          = hints;
         Evaluator      = evaluator;
         Stop           = scan.Stop;
         Ct             = ct;
     }
-
-    /// <summary>The budget is spent: the scan asks its filter about no new instant.</summary>
-    public bool BudgetSpent => Examined >= Budget;
 
     /// <summary>Marks the budget spent in the instant <paramref name="at"/> the first time it is.</summary>
     public void NoteSpent(long at)
@@ -208,8 +195,8 @@ internal class SpanScanRun
     /// <summary>Whether a span of <paramref name="trace"/> is asked for at all: a scan asks for every trace's, a read by id for its own.</summary>
     public virtual bool Wants(TraceId trace) => true;
 
-    /// <summary>Whether a span about to be kept is copied out with its attributes.</summary>
-    public virtual bool WantsAttributes(TraceId trace, SpanId parent, long start) => WithAttributes;
+    /// <summary>Whether a span about to be kept is copied out with the attributes that are read (<see cref="AttributesRead"/>), or with none.</summary>
+    public virtual bool WantsAttributes(TraceId trace, SpanId parent, long start) => true;
 
     /// <summary>
     /// The scalar hints of the filter — necessary conditions, cheaper than the filter — on a span's own
@@ -227,40 +214,5 @@ internal class SpanScanRun
         if (h.MinDurationNanos is { } min && duration < min)                                  return false;
         if (h.MaxDurationNanos is { } max && duration > max)                                  return false;
         return true;
-    }
-}
-
-/// <summary>
-/// A scan's strings: each name and service a row holds, as one string for the whole scan — so the rows
-/// the filter turns away cost none. Looked up by the row's own UTF-8, decoded on the stack; at most
-/// <see cref="MaxEntries"/> of them, past which a new text is a new string, as it always was.
-/// </summary>
-internal sealed class ScanNames
-{
-    /// <summary>The most strings a scan keeps.</summary>
-    public const int MaxEntries = 4_096;
-
-    /// <summary>The longest text looked up; a longer one is decoded into a string of its own.</summary>
-    public const int MaxChars = 256;
-
-    private readonly HashSet<string> _set = new(StringComparer.Ordinal);
-    private readonly HashSet<string>.AlternateLookup<ReadOnlySpan<char>> _lookup;
-
-    public ScanNames() => _lookup = _set.GetAlternateLookup<ReadOnlySpan<char>>();
-
-    /// <summary>The string of <paramref name="utf8"/>: one met before, or a new one — kept while there is room.</summary>
-    public string Of(ReadOnlySpan<byte> utf8)
-    {
-        if (utf8.IsEmpty) return string.Empty;
-        if (utf8.Length > MaxChars * 3) return System.Text.Encoding.UTF8.GetString(utf8);
-
-        Span<char> chars = stackalloc char[MaxChars * 3];
-        int n = System.Text.Encoding.UTF8.GetChars(utf8, chars);
-        var text = chars[..n];
-        if (n <= MaxChars && _lookup.TryGetValue(text, out var known)) return known;
-
-        var made = new string(text);
-        if (n <= MaxChars && _set.Count < MaxEntries) _set.Add(made);
-        return made;
     }
 }

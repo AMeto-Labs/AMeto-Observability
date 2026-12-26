@@ -461,8 +461,8 @@ public sealed class TraceStreamEndpointTests : IClassFixture<AmetoWebAppFactory>
     {
         // THE FINDING: the keepalive could never fire on a real fetch. It was handed
         // `fetchPage(...)` as an ARGUMENT — evaluated to completion before the helper was even
-        // entered — and the whole chain behind it is synchronous anyway (SpanReader has no await
-        // tokens; the .tracesum path is a blocking FileStream + LZ4 + parse). `work.IsCompleted`
+        // entered — and the whole chain behind it is synchronous anyway: files are read and
+        // unpacked on the thread that asks. `work.IsCompleted`
         // was therefore true on entry every single time and the loop body never ran once, so the
         // stream stayed silent for the entire first page. On a month-wide scan that is exactly
         // the stretch that outlives nginx's 60 s proxy_read_timeout, and the user then gets an

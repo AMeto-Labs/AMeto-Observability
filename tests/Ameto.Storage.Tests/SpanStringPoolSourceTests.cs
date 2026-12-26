@@ -32,7 +32,7 @@ public sealed class SpanStringPoolSourceTests : IDisposable
         Directory.CreateDirectory(_root);
         _pools   = new SpanStringPools(clock: _clock);
         _ring    = new SpanRingBuffer(capacity: 1_024, maxBytes: 4 * 1024 * 1024, _pools);
-        _engine  = new TraceStorageEngine(_root, NullLogger<TraceStorageEngine>.Instance, false, true, null, _pools);
+        _engine  = new TraceStorageEngine(_root, NullLogger<TraceStorageEngine>.Instance, null, _pools);
         _sink    = new SpanIngestionEndpoint(_ring, NullLogger<SpanIngestionEndpoint>.Instance);
         _drainer = new SpanDrainer(_ring, _engine, NullLogger<SpanDrainer>.Instance, startLoop: false);
     }

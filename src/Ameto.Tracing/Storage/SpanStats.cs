@@ -124,7 +124,7 @@ public static class HistogramBuckets
     }
 }
 
-/// <summary>Per-service aggregate stats for a single segment, used by the stats endpoint.</summary>
+/// <summary>What the spans of one service in a window come to.</summary>
 public sealed class ServiceSegmentStats
 {
     public string ServiceName       { get; init; } = string.Empty;
@@ -137,15 +137,14 @@ public sealed class ServiceSegmentStats
     public uint[] Buckets           { get; init; } = new uint[HistogramBuckets.Count];
 
     /// <summary>
-    /// How many of <see cref="SpanCount"/> may have started outside the window asked for — spans of a
-    /// segment or block counted whole across a window edge. 0 when each was placed by its own start.
+    /// How many of <see cref="SpanCount"/> may have started outside the window asked for: 0 when each
+    /// was placed by its own start, as the trace engine places them.
     /// </summary>
     public uint   OutsideAtMost     { get; init; }
 
     /// <summary>
-    /// The sum of the durations counted, in nanoseconds; null when part of the count came from a
-    /// sidecar that carries no sums (written before they existed). 128-bit: a million spans of the
-    /// longest duration a span can carry do not fit in 64.
+    /// The sum of the durations counted, in nanoseconds; null when the store has none. 128-bit: a
+    /// million spans of the longest duration a span can carry do not fit in 64.
     /// </summary>
     public Int128? DurationSumNanos { get; init; }
 }

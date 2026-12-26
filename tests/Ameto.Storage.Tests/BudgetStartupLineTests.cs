@@ -47,7 +47,7 @@ public sealed class BudgetStartupLineTests : IDisposable
         var log = new Lines<TraceDiagnostics>();
         var pools = new SpanStringPools();
         using var engine = new TraceStorageEngine(Path.Combine(_dir, "traces"), NullLogger<TraceStorageEngine>.Instance,
-                                                  false, true, new TracesOptions { HotTierMaxBytes = 9_876_543 }, pools);
+                                                  new TracesOptions { HotTierMaxBytes = 9_876_543 }, pools);
         using var ring = new SpanRingBuffer(capacity: 2_048, maxBytes: 777_777, pools);
 
         TraceDiagnostics.LogBudgets(log, engine, ring);
@@ -55,7 +55,6 @@ public sealed class BudgetStartupLineTests : IDisposable
         string line = Assert.Single(log.Messages);
         Assert.StartsWith("Trace budgets:", line, StringComparison.Ordinal);
         Assert.Contains("hot tier 9876543 B", line);
-        Assert.Contains($"compaction pass {engine.MergeBudgetBytesForTest} B", line);
         Assert.Contains("ingest ring 2048 slots holding at most 777777 B", line);
     }
 

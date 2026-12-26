@@ -488,47 +488,10 @@ public sealed class LiveTailOptions
 /// <summary>Distributed-tracing settings that an operator may want to touch.</summary>
 public sealed class TracesOptions
 {
-    /// <summary>
-    /// What to do about segments written before the trace-id index existed:
-    /// <c>Off</c>, <c>Idle</c> (default) or <c>Eager</c>.
-    ///
-    /// <para>A string rather than the enum itself so the YAML stays readable and an unknown value
-    /// degrades to the default instead of failing to bind — this is a performance switch, and a
-    /// typo in it must not stop the server from starting.</para>
-    /// </summary>
-    public string IndexBackfill { get; init; } = "Idle";
-
-    /// <summary>
-    /// Write the v4 segment format, which omits the per-segment trace index and is ~40% smaller.
-    ///
-    /// <para>A ONE-WAY DOOR, and off by default for that reason. Reading v4 costs nothing and is
-    /// always on. Writing it means any binary older than this one, meeting those files, deletes
-    /// them — it reads an unknown version as corruption. Turn this on only when every node that
-    /// might read this data runs this build or newer, and only when you would not roll back.</para>
-    /// </summary>
-    public bool SegmentFormatV4 { get; init; }
-
-    /// <summary>
-    /// The off switch for the trace-id index itself, as opposed to <see cref="IndexBackfill"/>,
-    /// which only decides whether OLD segments are migrated into it.
-    ///
-    /// <para>THE ROLLBACK HAS TO BE REACHABLE BY THE PERSON WHO NEEDS IT. The design's safety
-    /// argument is that coverage can be dropped to empty at any moment and the engine goes back to
-    /// scanning, which is how it behaved before this feature — but that was only true from a test
-    /// seam, so an operator watching a trace return too few spans at three in the morning had no
-    /// way to take it. Setting this to false and restarting withdraws every claim in one generation
-    /// and closes every run.</para>
-    ///
-    /// <para>It costs speed and nothing else. No span is rewritten, no <c>.trc</c> is touched, and
-    /// the <c>.tix</c> files are left where they are — turning it back on re-covers what the
-    /// backfill re-indexes, at whatever pace <see cref="IndexBackfill"/> allows.</para>
-    /// </summary>
-    public bool IndexEnabled { get; init; } = true;
-
     // ── Memory ────────────────────────────────────────────────────────────────
     //
     // THE SPAN COUNTS THESE REPLACE were the same numbers on a 512 MB container and a 64 GB host:
-    // a 50 000-span hot tier, a 120 000-span compaction pass and a 65 536-slot ring, whatever a
+    // a 50 000-span hot tier and a 65 536-slot ring, whatever a
     // span weighed. An ordinary eight-attribute span is ~540 B in the tier; one carrying a SQL
     // statement or a stack is 5-10 KB, so the same 50 000 was 27 MB or 500 MB. Every default
     // below is min(what it has always been, a share of what this process may use), so a host with
@@ -543,15 +506,6 @@ public sealed class TracesOptions
     /// flushes on the cadence it always did.
     /// </summary>
     public long? HotTierMaxBytes { get; init; }
-
-    /// <summary>
-    /// Bytes one compaction pass may materialise — the spans of every segment it merges, read
-    /// back. The planner admits segments against it, and the pass stops loading once it is
-    /// spent. A segment is a compaction candidate below half of it, so the largest two
-    /// candidates always fit one pass. Unset: <see cref="MemoryBudgets.TraceMergeBytes"/>, capped
-    /// at the 73 MB that is the 120 000 spans a pass always held.
-    /// </summary>
-    public long? MergeBudgetBytes { get; init; }
 
     /// <summary>
     /// Slots in the span ingest ring. Rounded up to a power of two and clamped to
@@ -608,45 +562,11 @@ public sealed class TracesOptions
     public long HotTierMaxBytesFor(in MemoryBudgets budgets) =>
         HotTierMaxBytes is { } explicitBytes && explicitBytes > 0 ? explicitBytes : budgets.TraceHotTierBytes;
 
-    /// <inheritdoc cref="MergeBudgetBytes"/>
-    public long EffectiveMergeBudgetBytes => MergeBudgetBytesFor(MemoryBudgets.Current());
-
-    /// <inheritdoc cref="MergeBudgetBytes"/>
-    public long MergeBudgetBytesFor(in MemoryBudgets budgets) =>
-        MergeBudgetBytes is { } explicitBytes && explicitBytes > 0 ? explicitBytes : budgets.TraceMergeBytes;
-
     /// <inheritdoc cref="RingCapacity"/>
     public int EffectiveRingCapacity =>
         (int)System.Numerics.BitOperations.RoundUpToPowerOf2(
             (uint)Math.Clamp(RingCapacity is { } slots && slots > 0 ? slots : DefaultRingCapacity,
                              MinRingCapacity, MaxRingCapacity));
-
-    // ── Compaction ────────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// Whether cold segments are merged by STREAMING them — a k-way merge that holds a block per
-    /// source rather than every span of every source. On by default. With it, what a merge holds no
-    /// longer grows with what it merges, so <see cref="MergeBudgetBytes"/> bounds the merge's side
-    /// state and its read side instead of the merged spans, and full flushes merge on a small host
-    /// too. <c>false</c> is the rollback: every merge then materialises its spans as it always did,
-    /// and full flushes stay unmerged wherever the budget cannot hold two of them.
-    /// </summary>
-    public bool StreamingCompaction { get; init; } = true;
-
-    /// <summary>
-    /// How old a cold segment's newest span must be before a streaming merge takes it. Unset:
-    /// <see cref="DefaultCompactionMinAge"/>; <c>00:00:00</c> merges as soon as there is something to
-    /// merge.
-    ///
-    /// <para><b>WHY THERE IS AN AGE AT ALL.</b> It was the span statistics: per-service latency, the
-    /// error rate and every trace alert rule counted each segment's <c>.stats</c> sidecar WHOLE, so a
-    /// window touching a merged segment counted the hour it covers. They no longer do — a window's
-    /// edges cut a segment block by block (the sidecar's format 2) — and what is left is the service
-    /// graph, whose edges still come from each segment's <c>.svcgraph</c> whole. Leaving the newest
-    /// hour as flushes keeps a recent window's graph as close as it was; the age can go once the graph
-    /// is cut at the edges too.</para>
-    /// </summary>
-    public TimeSpan? CompactionMinAge { get; init; }
 
     /// <summary>
     /// How long the trace hot tier accumulates before the periodic check writes it to a segment.
@@ -657,8 +577,8 @@ public sealed class TracesOptions
     ///
     /// <para><b>WHY.</b> At a hundred spans a second the old cadence wrote a ~3 000-span segment
     /// every 30 seconds — 120 an hour — and the tier never came near its budget. Each segment is a
-    /// sort, an LZ4-HC pass, four sidecars, an index run and an fsync, and one more file for every
-    /// wide query, the index and compaction. Five minutes is ~30 000 spans of the same traffic.</para>
+    /// sort, a compression pass and an fsync, and one more file for every
+    /// wide query and every merge. Five minutes is ~30 000 spans of the same traffic.</para>
     /// </summary>
     public TimeSpan? HotTierFlushAge { get; init; }
 
@@ -668,13 +588,6 @@ public sealed class TracesOptions
     /// <inheritdoc cref="HotTierFlushAge"/>
     public TimeSpan EffectiveHotTierFlushAge =>
         HotTierFlushAge is { } age && age >= TimeSpan.Zero ? age : DefaultHotTierFlushAge;
-
-    /// <summary>What <see cref="CompactionMinAge"/> is when nothing is configured: one hour.</summary>
-    public static readonly TimeSpan DefaultCompactionMinAge = TimeSpan.FromHours(1);
-
-    /// <inheritdoc cref="CompactionMinAge"/>
-    public TimeSpan EffectiveCompactionMinAge =>
-        CompactionMinAge is { } age && age >= TimeSpan.Zero ? age : DefaultCompactionMinAge;
 }
 
 /// <summary>
@@ -736,9 +649,10 @@ public sealed class MetricsOptions
     /// <summary>
     /// What one chunk of a metric rewrite — a compaction, a same-granularity merge, a rollup — may
     /// hold in memory: the points it decodes, their bucket arrays, and the section it writes them back
-    /// as. Unset: <see cref="MemoryBudgets.TraceMergeBytes"/>, the trace compaction pass's share
-    /// (24.2 MB in a 512 MB container, 73 MB with room, never below 16 MiB), taken IN TURN with the trace pass through
-    /// <see cref="BackgroundRewriteGate"/> rather than beside it, so at most one background rewrite
+    /// as. Unset: <see cref="MemoryBudgets.RewriteBytes"/>
+    /// (24.2 MB in a 512 MB container, 73 MB with room, never below 16 MiB), taken IN TURN with the merges of
+    /// trace files through
+    /// <see cref="BackgroundRewriteGate"/> rather than beside them, so at most one background rewrite
     /// holds its working set at a time (#125).
     ///
     /// <para>A chunk used to be bounded by series count alone (512), so its weight was whatever those
@@ -878,7 +792,7 @@ public sealed class MetricsOptions
 
     /// <inheritdoc cref="RewriteBudgetBytes"/>
     public long RewriteBudgetBytesFor(in MemoryBudgets budgets) =>
-        RewriteBudgetBytes is { } explicitBytes && explicitBytes > 0 ? explicitBytes : budgets.TraceMergeBytes;
+        RewriteBudgetBytes is { } explicitBytes && explicitBytes > 0 ? explicitBytes : budgets.RewriteBytes;
 
     /// <inheritdoc cref="ExemplarsPerMetric"/>
     public int EffectiveExemplarsPerMetric => ExemplarsPerMetricFor(MemoryBudgets.Current());

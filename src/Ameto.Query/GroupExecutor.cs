@@ -67,6 +67,7 @@ public sealed class GroupExecutor(
             ToUtc     = toUtc,
             Count     = scanBudget + 1,      // one more, to see that there was more (see AggregationExecutor)
             Direction = QueryDirection.Backward,
+            PropertiesRead = QueryReads.By(query),
         };
         try
         {

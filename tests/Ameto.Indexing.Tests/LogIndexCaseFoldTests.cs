@@ -1,5 +1,4 @@
 using System.Buffers;
-using System.Buffers.Binary;
 using System.Text;
 using Ameto.Core;
 using Ameto.Indexing;
@@ -15,18 +14,13 @@ namespace Ameto.Indexing.Tests;
 ///
 /// <para>The scan has two equivalences: <see cref="StringComparison.OrdinalIgnoreCase"/> for
 /// <c>=</c>, <c>in</c>, free text and the <c>ci</c> functions, and lowercase char by char for LIKE.
-/// A bloom filter and a page's filters may only answer "not here" where every text either one
+/// A page's filters may only answer "not here" where every text either one
 /// would accept was stored under the key asked. What is proved here, over every code point
 /// rather than a list of letters:</para>
 /// <list type="bullet">
 ///   <item>the canonical fold (<see cref="CaseFold"/>) gives every pair either relation calls equal
 ///     ONE key, so a section this build writes is exact for every literal;</item>
-///   <item>a bloom an older build wrote — lowercased by its host — is never trusted for a literal
-///     whose lowercase could differ from what it stored, and still prunes ASCII ones;</item>
-///   <item>a section folded by another build's table, and a host that compares a character
-///     differently from the table, cost pruning and never rows;</item>
-///   <item>an older build reading a bloom this build wrote finds one that never says no —
-///     slower, and complete;</item>
+///   <item>a host that compares a character differently from the table costs pruning and never rows;</item>
 ///   <item>the fold itself: one unit per scalar, the same from UTF-16 and from UTF-8, ASCII upper.</item>
 /// </list>
 /// </summary>
@@ -39,13 +33,12 @@ public sealed class LogIndexCaseFoldTests
     // ── The fold ──────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Moving the table from the span code into <see cref="CaseFold"/> must not move the fingerprint
-    /// every span segment written since #86 carries — a different one would make this build read
-    /// all of them as folded by another table. This is the value <c>SpanBloomFold.Fingerprint</c>
-    /// had before the move; it changes only with the table, deliberately.
+    /// Every segment of logs and of spans carries the fingerprint of the table that folded its index.
+    /// Another one makes this build read all of them as folded by another table: it changes only
+    /// with the table, deliberately.
     /// </summary>
     [Fact]
-    public void The_fingerprint_is_the_one_span_segments_already_carry() =>
+    public void The_fingerprint_is_the_one_segments_already_carry() =>
         Assert.Equal(0xE8EC90FE163C9514UL, CaseFold.Fingerprint);
 
     [Fact]
@@ -185,7 +178,7 @@ public sealed class LogIndexCaseFoldTests
     /// and lose no row: that set is computed AGAINST the table, so a wrong table marks its own
     /// mistakes and an excuse here would hide every one of them. A host newer than the table fails
     /// here by name — the day to regenerate it, exactly as
-    /// <c>SpanBloomCanonicalTests.The_embedded_fold_is_the_runtimes_invariant_fold</c> says.</para>
+    /// <c>CaseFoldTests.The_embedded_fold_is_the_runtimes_invariant_fold</c> says.</para>
     /// </summary>
     [Fact]
     public void Every_pair_the_scan_calls_equal_folds_to_one_key()
@@ -209,208 +202,6 @@ public sealed class LogIndexCaseFoldTests
         Assert.Empty(failures);
 
         static bool Disagrees(string s) => s.Length == 1 && CaseFold.HostDisagrees(s[0]);
-    }
-
-    // ── The bloom ─────────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// A canonical bloom holding one side of every pair the comparer calls equal answers "might"
-    /// for the other — the equality gate's half of the core claim, through the real filter.
-    /// </summary>
-    [Fact]
-    public void A_canonical_bloom_answers_for_every_spelling_the_comparer_accepts()
-    {
-        var pairs = ScanPairs().Where(static p => p.Ordinal).ToList();
-        using var written = SegmentBloomFilter.Create(4 * pairs.Count);
-        foreach (var (a, _, _) in pairs) written.Add("v" + a);
-        using var read = SegmentBloomFilter.Deserialise(written.Serialise());
-
-        Assert.Equal(SegmentBloomFilter.TextFold.Canonical, read.Fold);
-        Assert.Equal(CaseFold.Fingerprint, read.FoldFingerprint);
-        foreach (var (a, b, _) in pairs)
-            Assert.True(read.MightContain("V" + b), $"value U+{char.ConvertToUtf32(a, 0):X4}, literal U+{char.ConvertToUtf32(b, 0):X4}");
-    }
-
-    /// <summary>
-    /// A bloom as every build before the canonical fold wrote it — each value lowercased by the
-    /// writer, the folded marker set — never says "no" for a literal the comparer matches with a
-    /// value it holds. The previous reader probed the literal's lowercase and its raw spelling, and
-    /// neither is the stored one for ς against Σ, µ against μ and Μ, ᲀ against В and в, … — the
-    /// counter below, so the test shows it is looking.
-    /// </summary>
-    [Fact]
-    public void A_lowercase_bloom_never_proves_absence_for_a_value_the_comparer_matches()
-    {
-        var pairs = ScanPairs().Where(static p => p.Ordinal).ToList();
-        int oldReaderMissed = 0;
-        foreach (var (a, b, _) in pairs)
-        foreach (var (value, literal) in new[] { (a, b), (b, a) })
-        {
-            // A filter holding just this value: nothing else can answer for the literal.
-            using var read = SegmentBloomFilter.Deserialise(LowercaseBloom([value]));
-            Assert.Equal(SegmentBloomFilter.TextFold.LowerInvariant, read.Fold);
-            Assert.True(read.MightContain(literal), $"value U+{char.ConvertToUtf32(value, 0):X4}, literal U+{char.ConvertToUtf32(literal, 0):X4}");
-
-            string stored = value.ToLowerInvariant();
-            if (literal.ToLowerInvariant() != stored && literal != stored) oldReaderMissed++;
-        }
-        _out.WriteLine($"{oldReaderMissed} directed pairs the old reader's lowercase probe did not reproduce");
-        Assert.True(oldReaderMissed > 0, "lowercase agrees with the comparer everywhere — then this test is not looking");
-    }
-
-    /// <summary>An ASCII literal keeps its pruning in a lowercase bloom, and only an ASCII one does.</summary>
-    [Fact]
-    public void A_lowercase_bloom_still_prunes_ascii_literals_and_only_those()
-    {
-        using var read = SegmentBloomFilter.Deserialise(LowercaseBloom(["Connection refused", "Error", "οδος", "Ошибка"]));
-
-        Assert.True(read.MightContain("connection REFUSED"));
-        Assert.True(read.MightContain("ERROR"));
-        Assert.False(read.MightContain("Warning"));
-        Assert.False(read.MightContain("nothing here"));
-
-        // Present, and absent: neither can be proved from these bits.
-        Assert.True(read.MightContain("ΟΔΟΣ"));
-        Assert.True(read.MightContain("ОШИБКА"));
-        Assert.True(read.MightContain("ΑΘΗΝΑ"));
-        Assert.True(read.MightContain("платёж"));
-    }
-
-    /// <summary>
-    /// A canonical bloom folded by ANOTHER build's table — the day the table is regenerated — is
-    /// probed by value only for ASCII literals, which every table folds alike.
-    /// </summary>
-    [Fact]
-    public void A_bloom_another_table_folded_is_trusted_for_ascii_literals_only()
-    {
-        var table = CaseFold.CopyOfTable();
-        table['ω'] = 'ω';                                   // a table that no longer folds ω
-        byte[] section;
-        using (CaseFold.UseTableForTest(table))
-        {
-            using var written = SegmentBloomFilter.Create(64);
-            written.Add("Error");
-            written.Add("ωμέγα");
-            section = written.Serialise();
-        }
-
-        using var read = SegmentBloomFilter.Deserialise(section);
-        Assert.Equal(SegmentBloomFilter.TextFold.Canonical, read.Fold);
-        Assert.NotEqual(CaseFold.Fingerprint, read.FoldFingerprint);
-
-        Assert.True(read.MightContain("error"));
-        Assert.False(read.MightContain("Warning"));
-        Assert.True(read.MightContain("ΩΜΈΓΑ"));            // folded differently there: not provable here
-        Assert.True(read.MightContain("ΑΘΗΝΑ"));
-    }
-
-    /// <summary>
-    /// A host whose comparer treats a character differently from the table — newer casing than the
-    /// build's — gets "might" for a literal holding it, and full pruning for every other.
-    /// </summary>
-    [Fact]
-    public void A_host_that_compares_a_character_differently_cannot_prune_a_literal_holding_it()
-    {
-        using var written = SegmentBloomFilter.Create(64);
-        written.Add("αθηνα");
-        using var read = SegmentBloomFilter.Deserialise(written.Serialise());
-
-        Assert.False(read.MightContain("ΟΔΟΣ"));
-        using (CaseFold.UseHostDriftForTest("Σσς"))
-        {
-            Assert.True(read.MightContain("ΟΔΟΣ"));
-            Assert.False(read.MightContain("ΚΑΛΗ"));
-        }
-        Assert.False(read.MightContain("ΟΔΟΣ"));
-    }
-
-    /// <summary>
-    /// A host whose comparer equates a non-ASCII character with an ASCII one breaks every ASCII
-    /// premise the readers rely on: nothing is pruned, in any kind of section.
-    /// </summary>
-    [Fact]
-    public void A_host_that_folds_into_ascii_prunes_nothing()
-    {
-        using var canonical = SegmentBloomFilter.Deserialise(SerialiseNew("Error"));
-        using var lowercase = SegmentBloomFilter.Deserialise(LowercaseBloom(["Error"]));
-        using (CaseFold.UseHostDriftForTest("sſ"))
-        {
-            Assert.True(CaseFold.HostDisagreesOnAscii);
-            Assert.True(canonical.MightContain("Warning"));
-            Assert.True(lowercase.MightContain("Warning"));
-            Assert.Null(Left(PagesOf(["a timeout upstream"]), 1, text: "nothing like it"));      // asked nothing: the page is read
-        }
-        Assert.False(canonical.MightContain("Warning"));
-    }
-
-    /// <summary>
-    /// ROLLBACK. An older build reads a bloom section as <c>[bitCount][capacity][bits]</c> and takes
-    /// the first <c>bitCount / 8</c> bytes after the header; it probes the lowercase and the raw
-    /// spelling of a literal. In a section this build wrote, that is one block with every bit set —
-    /// a filter that answers "might" to any probe — so the older build reads such a group through
-    /// its inverted index and its rows, never past them.
-    /// </summary>
-    [Fact]
-    public void An_older_build_reads_a_canonical_bloom_as_one_that_never_says_no()
-    {
-        byte[] section = SerialiseNew("Error", "οδος");
-
-        // bc182d60's Deserialise: bitCount, a capacity word whose bit 31 says "lowercased", and
-        // bitCount / 8 bytes of bits after the header, once the section is at least that long.
-        uint bitCount = BinaryPrimitives.ReadUInt32LittleEndian(section);
-        uint capacity = BinaryPrimitives.ReadUInt32LittleEndian(section.AsSpan(4));
-        Assert.Equal(512u, bitCount);                                          // one block
-        Assert.True(section.Length >= 8 + bitCount / 8);                      // its length check passes
-        Assert.Equal(0u, capacity & 0x8000_0000u);                            // a filter it does not trust for cased text either
-        Assert.All(section.AsSpan(8, (int)(bitCount / 8)).ToArray(), static b => Assert.Equal(0xFF, b));
-        // Its probe picks a block (there is one) and tests two of its bits: with every bit set,
-        // every probe — lowercase, raw, any value — answers "might".
-    }
-
-    /// <summary>
-    /// The trace-id index's filter holds eight-byte ids: it keeps the legacy layout, byte for byte —
-    /// the folded marker included — and refuses text, which it could only store under a header that
-    /// says something else.
-    /// </summary>
-    [Fact]
-    public void A_binary_keyed_filter_keeps_the_legacy_layout_and_takes_no_text()
-    {
-        byte[] key = [1, 2, 3, 4, 5, 6, 7, 8];
-        using var binary = SegmentBloomFilter.CreateForBinaryKeys(64);
-        binary.Add((ReadOnlySpan<byte>)key);
-        byte[] section = binary.Serialise();
-
-        Assert.Equal(8 + binary.RetainedBytes, section.Length);
-        Assert.Equal((uint)(binary.RetainedBytes * 8), BinaryPrimitives.ReadUInt32LittleEndian(section));
-        Assert.Equal(0x8000_0000u | (uint)binary.Capacity, BinaryPrimitives.ReadUInt32LittleEndian(section.AsSpan(4)));
-        Assert.Throws<InvalidOperationException>(() => binary.Add("text"));
-        Assert.Throws<InvalidOperationException>(() => binary.AddUtf8("text"u8));
-
-        using var read = SegmentBloomFilter.Deserialise(section);
-        Assert.True(read.MightContain((ReadOnlySpan<byte>)key));
-        Assert.Throws<InvalidOperationException>(() => read.Add("text"));      // a section read back is not canonical
-    }
-
-    /// <summary>A section that carries the marker and not what the marker promises is refused —
-    /// never read as the all-ones block in front of it.</summary>
-    [Fact]
-    public void A_torn_canonical_bloom_is_refused()
-    {
-        byte[] section = SerialiseNew("Error");
-        Assert.Throws<InvalidDataException>(() => SegmentBloomFilter.Deserialise(section.AsSpan(0, 80)));
-        Assert.Throws<InvalidDataException>(() => SegmentBloomFilter.Deserialise(section.AsSpan(0, section.Length - 1)));
-    }
-
-    [Fact]
-    public void WriteTo_writes_what_Serialise_returns()
-    {
-        using var filter = SegmentBloomFilter.Create(1_000);
-        filter.Add("ΟΔΟΣ");
-        filter.AddUtf8("µs"u8);
-        var ms = new MemoryStream();
-        filter.WriteTo(ms);
-        Assert.Equal(filter.Serialise(), ms.ToArray());
-        Assert.Equal(filter.SerialisedLength, ms.Length);
     }
 
     // ── The page index ────────────────────────────────────────────────────────
@@ -504,25 +295,6 @@ public sealed class LogIndexCaseFoldTests
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
-
-    private static byte[] SerialiseNew(params string[] values)
-    {
-        using var filter = SegmentBloomFilter.Create(64);
-        foreach (var v in values) filter.Add(v);
-        return filter.Serialise();
-    }
-
-    /// <summary>
-    /// A bloom section as every build from folding up to the canonical fold wrote it: each value's
-    /// <c>ToLowerInvariant</c>, encoded UTF-8, in the legacy layout with the folded marker — which is
-    /// what a binary-keyed filter still writes.
-    /// </summary>
-    internal static byte[] LowercaseBloom(IReadOnlyCollection<string> values)
-    {
-        using var filter = SegmentBloomFilter.CreateForBinaryKeys(Math.Max(64, values.Count * 4));
-        foreach (var v in values) filter.Add(Encoding.UTF8.GetBytes(v.ToLowerInvariant()));
-        return filter.Serialise();
-    }
 
     /// <summary>A page-index section of one page a text: each the <c>Note</c> of its page's one row.</summary>
     private static byte[] PagesOf(IReadOnlyList<string> notes)

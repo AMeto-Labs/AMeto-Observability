@@ -13,13 +13,11 @@ namespace Ameto.Tracing.Storage;
 /// Mirrors <c>Ameto.Storage.WriteAheadLog</c> (logs tier) in structure and intent.
 ///
 /// <para>Why it exists: durability for the hot tier used to be provided by writing a
-/// <c>.trc</c> segment every 30 seconds regardless of how few spans had arrived. On a
-/// low-traffic instance that produced a full segment — sort, LZ4-HC of the blocks and the
-/// trace index, four index structures, plus a <c>.stats</c> sidecar — for a handful of
-/// spans, roughly 5 800 files a day, which the hourly compaction then rewrote over and
-/// over because a merged file stays under the compaction threshold for hours. Appending
-/// to this log is a single span copy into an mmap page, so the segment write is now free
-/// to wait until a batch is actually worth a file.</para>
+/// <c>.trc</c> file every 30 seconds regardless of how few spans had arrived: on a
+/// low-traffic instance roughly 5 800 files a day of a handful of spans each, all to be
+/// merged afterwards. Appending
+/// to this log is a single span copy into an mmap page, so the file is free
+/// to wait until a batch is actually worth one.</para>
 ///
 /// Format (v3):
 /// <code>

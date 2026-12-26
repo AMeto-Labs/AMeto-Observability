@@ -46,7 +46,7 @@ internal static class MetricReader
     /// the collector could not hand that back as fast as the next chunk asked for it, and the rewrite
     /// failed with an OutOfMemoryException with its own chunk well inside the budget. With one scratch
     /// the rewrite holds the largest source's two buffers for its whole length — a fixed cost, outside
-    /// the chunk budget as a trace pass's read buffers are outside its own — and churns nothing.
+    /// the chunk budget — and churns nothing.
     /// Never pooled, never shared between rewrites; grown, never shrunk; dropped with the rewrite.
     /// </summary>
     internal sealed class ReadScratch

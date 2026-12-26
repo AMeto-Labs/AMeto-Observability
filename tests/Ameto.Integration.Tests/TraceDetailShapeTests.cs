@@ -50,9 +50,9 @@ namespace Ameto.Integration.Tests;
 /// </list>
 ///
 /// <para>Both tiers, because they reach the endpoint through different code: the hot tier hands
-/// over the blob the ingest path stored, the cold tier the one <c>SpanReader</c> copies out of a
-/// block — after <c>SpanWriter</c> re-encoded every blob it could not copy through verbatim. The
-/// bodies are identical, and asserting that is part of the pin.</para>
+/// over the map the ingest path stored, a file one put together again of what a page keeps in
+/// columns, or kept whole where it could not take it apart. The bodies are identical, and asserting
+/// that is part of the pin.</para>
 ///
 /// <para>The flame graph's shape is its own set of rules and all of them are pinned: the root is
 /// the FIRST span, in start order, with no parent; children in start order, and after the root's own

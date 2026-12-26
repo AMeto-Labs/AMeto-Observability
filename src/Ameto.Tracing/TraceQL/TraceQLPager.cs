@@ -42,10 +42,9 @@ public sealed class TraceQLPager
     internal const int MinScanSpans = 2_000;
 
     /// <summary>
-    /// The most spans a page goes through for its traces in segments the trace-id index does not answer for — a store
-    /// without one, a producer of 64-bit ids, all of whose traces share one key: a fifth of a second. Its rows then
-    /// say they may be of more (<see cref="TraceReadGaps.Limit"/>); the spans nearest below the page are read first,
-    /// and a trace's lie, as a rule, among them.
+    /// The most spans of its traces a page goes through, whichever its filter selects. Its rows then
+    /// say they may be of more (<see cref="TraceReadGaps.Limit"/>); the newest files are read first,
+    /// and a trace's spans lie, as a rule, in one or two.
     /// </summary>
     internal const int MaxReadRows = 1_000_000;
 

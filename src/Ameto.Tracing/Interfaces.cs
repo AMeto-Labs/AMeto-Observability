@@ -107,12 +107,14 @@ public sealed class SpanIngestItem
     public short          HttpStatusCode      { get; init; }
 }
 
-/// <summary>
-/// Returns a service dependency graph for a time window.
-/// Built from .svcgraph sidecar files — no span deserialisation.
-/// </summary>
+/// <summary>Says which service called which in a window of time.</summary>
 public interface IServiceGraphProvider : Ameto.Core.IQueryAvailability
 {
+    /// <summary>
+    /// A call is a span whose parent is a span of another service. It is in the graph when IT started in
+    /// <c>[from, to]</c>, whenever its parent did. The nodes are the services that call or are called, each
+    /// with the figures of its own spans that started in the window.
+    /// </summary>
     Task<ServiceGraphDto> GetServiceGraphAsync(
         DateTimeOffset from, DateTimeOffset to, CancellationToken ct = default);
 }
@@ -145,17 +147,13 @@ public sealed class ServiceGraphDto
 }
 
 /// <summary>
-/// Returns pre-aggregated per-service stats (from .stats sidecar files — no span scan).
+/// The figures of each service in a window of time: how many spans, how many failed, how long they took.
 /// </summary>
 public interface ITraceStatsProvider : Ameto.Core.IQueryAvailability
 {
     /// <summary>
-    /// Merges per-service histograms for all segments in [from, to].
-    /// Returns one entry per service name across all matching segments + hot tier.
-    ///
-    /// <para>The services of <see cref="GetWindowStatsAsync"/>, without what it says about them:
-    /// a segment an edge cuts may be counted whole here, and nothing says so. A caller that has to
-    /// know asks <see cref="GetWindowStatsAsync"/>.</para>
+    /// The services of <see cref="GetWindowStatsAsync"/>, one entry each, without what it says about them:
+    /// a caller that has to know what they vouch for asks <see cref="GetWindowStatsAsync"/>.
     /// </summary>
     Task<IReadOnlyList<Ameto.Tracing.Storage.ServiceSegmentStats>> GetAggregateStatsAsync(
         DateTimeOffset from, DateTimeOffset to, CancellationToken ct = default);
@@ -166,9 +164,9 @@ public interface ITraceStatsProvider : Ameto.Core.IQueryAvailability
     /// started outside the window, and parts of the window it could not read. See
     /// <see cref="TraceStatsRead"/>.
     ///
-    /// <para>The default is for a provider that only has whole-segment totals: everything it
+    /// <para>The default is for a provider that only has totals of some wider time: everything it
     /// counted is said to be possibly outside, and the window covered is unbounded — an answer
-    /// that is never exact, and never claims to be.</para>
+    /// that is never exact, and never claims to be. The store places every span by its own start.</para>
     /// </summary>
     async Task<TraceStatsRead> GetWindowStatsAsync(
         DateTimeOffset from, DateTimeOffset to, CancellationToken ct = default)
@@ -186,31 +184,14 @@ public interface ITraceStatsProvider : Ameto.Core.IQueryAvailability
 /// (<see cref="Ameto.Tracing.Storage.ServiceSegmentStats.OutsideAtMost"/>) and its duration sum
 /// when every span counted came with one.</param>
 /// <param name="CoveredFromNano">The earliest a counted span may have started: the window's start,
-/// or earlier where a segment or block was counted whole across it.</param>
+/// or earlier when the provider cannot place a span by its own.</param>
 /// <param name="CoveredToNano">The latest a counted span may have started — the window's end or later.</param>
 /// <param name="OutsideAtMost">How many of the counted spans may have started outside the window: 0
-/// when every span was placed by its own start. An upper bound, not a count — most of them are usually
-/// inside. What is counted whole across an edge: a segment whose sidecar has no block section (an older
-/// release's) or whose spans this build does not walk by block (a v2 segment's), and a block an edge
-/// cuts that the read did not count from its spans — past its budget
-/// (<c>StatsSidecar.MaxCutBlocksPerRead</c>), because its spans would not read, or because they read
-/// and are not the ones its sidecar's entries describe (the segment changed since its sidecar was
-/// written).</param>
-/// <param name="Unreadable">Part of the window could not be read — a segment lost or unreadable; a
-/// sidecar missing, held shut by another program, or whose body does not read; the cold tier not yet
-/// loaded after a start, or not wholly scanned; a segment retired under the read twice in a row. Spans there are missing from the
-/// counts, not estimated. A missing or damaged sidecar is queued for a rebuild from its segment's
-/// spans, which the trace index worker makes on a later tick — a read after that has it, not the next
-/// read as such; a fault of the machine's is tried again, but a segment whose own spans do not read
-/// stays unreadable until it is merged or expires, and a v2 segment is left to compaction. Counted
-/// rather than missing: a block an edge cuts whose spans would not read from its segment, or read and
-/// are not the ones its sidecar describes — counted whole from its sidecar, its spans in
-/// <paramref name="OutsideAtMost"/>. The second is a segment changed since its sidecar was written
-/// (damaged, most likely): it is not rebuilt, and a window whose edge cuts that block stays unreadable
-/// until the segment is merged or expires — at a read that decompresses the block: past the read's
-/// budget (<c>StatsSidecar.MaxCutBlocksPerRead</c>) a cut block is counted whole without being
-/// decompressed, and the window is not called unreadable for it; one over the whole segment is answered from its sidecar's
-/// body, exact.</param>
+/// when every span was placed by its own start, as the store places them. An upper bound, not a count —
+/// most of them are usually inside.</param>
+/// <param name="Unreadable">Part of the window could not be read: a file that is damaged, gone, of a later
+/// version or held shut by another program; or the files are not found yet after a start. Spans there are
+/// missing from the counts, not estimated.</param>
 public sealed record TraceStatsRead(
     IReadOnlyList<Ameto.Tracing.Storage.ServiceSegmentStats> Services,
     long CoveredFromNano,
@@ -222,8 +203,8 @@ public sealed record TraceStatsRead(
     public bool Exact => OutsideAtMost == 0 && !Unreadable;
 
     /// <summary>
-    /// Whole-segment totals, vouched for as nothing more: every span possibly outside, the window
-    /// unbounded, duration sums unknown. The answer of a provider that cannot cut a segment.
+    /// Totals of some wider time, vouched for as nothing more: every span possibly outside, the window
+    /// unbounded, duration sums unknown. The answer of a provider that cannot cut them at the window.
     /// </summary>
     public static TraceStatsRead CountedWhole(IReadOnlyList<Ameto.Tracing.Storage.ServiceSegmentStats> whole)
     {
@@ -256,24 +237,26 @@ public readonly record struct HttpStatusRange(int From, int To)
     public bool Holds(int code) => code != 0 && code >= From && code <= To;
 }
 
-/// <summary>
-/// Pre-aggregated trace-level views built from <c>.tracesum</c> sidecars — the list rows
-/// and the volume sparkline are served without deserialising any spans.
-/// </summary>
+/// <summary>Whole traces: a list of them, and how many there were at what time.</summary>
 public interface ITraceSummaryProvider : Ameto.Core.IQueryAvailability
 {
     /// <summary>
-    /// Newest-first, filtered trace summaries for the list view. Merges the hot tier with
-    /// cold <c>.tracesum</c> bodies (deduped by trace id), applies the cheap filters, and
-    /// returns at most <paramref name="limit"/> rows.
+    /// The newest traces of the window that have what is asked for, newest first: at most
+    /// <paramref name="limit"/> of them. A trace has the time of its root, or of its earliest span
+    /// when it has no root, and every row is of the WHOLE trace, wherever its other spans are.
     ///
-    /// <para>The result also says whether the scan was CAPPED — see
-    /// <see cref="TraceListPage.Capped"/>. A caller paging backwards through a window cannot
-    /// infer that from the row count, because the filters are applied AFTER the scan cap
-    /// bites: a page of twelve rows can mean "twelve matched in the whole window" or "twelve
-    /// matched among the first few thousand traces I was allowed to look at", and those two
-    /// answers end a stream very differently.</para>
+    /// <para>The page also says how far down it speaks — see <see cref="TraceListPage.Capped"/>. A
+    /// caller paging backwards through a window cannot infer that from the row count: twelve rows
+    /// can mean "twelve matched in the whole window" or "twelve matched as far as I got", and those
+    /// two answers end a stream very differently.</para>
     /// </summary>
+    /// <param name="httpStatus">Of the root.</param>
+    /// <param name="soon">
+    /// Cancelled, the read stops where it is and answers what it has settled, with a floor — for a caller
+    /// that would rather ask again than wait for a window in which hardly a trace matches. The floor is a
+    /// millisecond at least below <paramref name="to"/>: asked again from there, by the millisecond as the
+    /// window is, the read always gets further.
+    /// </param>
     Task<TraceListPage> GetTraceListAsync(
         DateTimeOffset   from,
         DateTimeOffset   to,
@@ -283,12 +266,11 @@ public interface ITraceSummaryProvider : Ameto.Core.IQueryAvailability
         long?            minDurationNanos,
         long?            maxDurationNanos,
         int              limit,
-        CancellationToken ct = default);
+        HttpStatusRange?  httpStatus = null,
+        CancellationToken soon       = default,
+        CancellationToken ct         = default);
 
-    /// <summary>
-    /// Trace volume (total/error counts + time-bucketed sparkline) over [from, to],
-    /// read from the tiny <c>.tracesum</c> volume headers + hot tier.
-    /// </summary>
+    /// <summary>How many traces there were in <c>[from, to]</c> and how many of them failed, in all and by <paramref name="buckets"/> equal parts of it.</summary>
     Task<TraceVolume> GetTraceVolumeAsync(
         DateTimeOffset from, DateTimeOffset to, int buckets, CancellationToken ct = default);
 }
@@ -298,18 +280,17 @@ public interface ITraceSummaryProvider : Ameto.Core.IQueryAvailability
 /// </summary>
 /// <param name="Rows">Newest-first, at most the requested limit.</param>
 /// <param name="Capped">
-/// True when the scan stopped because it ran out of ROOM rather than out of DATA — it hit the
-/// internal scan cap, met a segment it could not read, or more traces survived the filters than
-/// the limit allowed through. False is the strong statement: every trace in <c>[from, to]</c>
-/// that STILL EXISTS was examined and these are all the ones that matched.
+/// True when the read stopped short of its window: more traces matched than the limit allowed
+/// through, its time was up, or it met data that it could not read RIGHT NOW. False is the strong
+/// statement: every trace in <c>[from, to]</c> that can be read was examined and these are all the
+/// ones that matched.
 ///
 /// <para>Read that qualifier with <see cref="Unreadable"/> beside it, because the two CAN both be
-/// set and the interesting case is when only the second is. A page whose window overlaps a segment
-/// that vanished on some EARLIER request opened every file that exists and finished all of them,
-/// so it is not capped by anything: there is no height a narrower page could settle that this one
-/// did not. It is still missing rows, permanently, and <see cref="Unreadable"/> is the field that
-/// says so. Capped means "ask me again, lower down"; Unreadable means "there is nothing left to
-/// ask".</para>
+/// set and the interesting case is when only the second is. A page over a damaged file read all
+/// there is to read, so it is not capped by anything: there is no height a narrower page could
+/// settle that this one did not. It is still missing rows, permanently, and <see cref="Unreadable"/>
+/// is the field that says so. Capped means "ask me again, lower down"; Unreadable means "there is
+/// nothing left to ask".</para>
 /// </param>
 /// <param name="ScanFloorNano">
 /// THE HEIGHT ABOVE WHICH THIS PAGE SETTLED ITS WINDOW, as an EXCLUSIVE lower bound: every trace
@@ -318,83 +299,43 @@ public interface ITraceSummaryProvider : Ameto.Core.IQueryAvailability
 /// settled band is the whole of <c>[from, to]</c> — which is exactly when <see cref="Capped"/>
 /// is false.
 ///
-/// <para>NOT a minimum over the rows that were merged, and NOT the cursor. The hot tier is
-/// merged over the whole window with no cap, so ONE late-arriving span drags such a minimum an
-/// hour below anything the cold walk reached; and cold segments overlap, so a WIDE segment
-/// tripping the cap drags it below a NARROWER segment nested inside its range that was never
-/// opened.</para>
+/// <para>WHERE IT LIES. Of a page that stopped at its limit, at the last row, which may have others at
+/// the same instant; of one whose time was up, below its last row, by as much as it had read and found
+/// nothing in; and right above the height of data that could not be read right now, for a row that starts
+/// there may be half of its trace. That may lie ABOVE rows that are in the page: the read goes on below it.</para>
 ///
-/// <para>IT IS NOT THE CURSOR EITHER, and that is the harder half. A pager that moves its
-/// ceiling to this height jumps over rows it has not sent yet whenever the floor sits ABOVE the
-/// oldest row of the page — which emits them on a later page, after older rows, in a list the
-/// client renders in arrival order. The cursor is the oldest row the page returned; this floor
-/// has exactly two jobs beside it:</para>
-/// <list type="number">
-///   <item>THE PAGE WITH NO USABLE ROW. Filters run after the merge, so a page can come back
-///   empty (or holding only rows an earlier page already sent) while a thousand traces were read
-///   and rejected. There is no row to page from, and this is the only cursor that case has —
-///   sound precisely because everything above it was settled, so moving the ceiling down to it
-///   skips nothing.</item>
-///   <item>HONESTY. When the cursor DOES land below this height, the band between them was never
-///   examined and never will be: every later ceiling is lower still. The stream reports that as
-///   truncation instead of claiming the window was read out.</item>
-/// </list>
-/// </param>
-/// <param name="Unreadable">
-/// True when this page met a segment inside its window that it COULD NOT READ — a file that
-/// vanished, or one a power cut left truncated — as opposed to one it merely ran out of budget
-/// to open. <see cref="ScanFloorNano"/> covers both, and for a pager that is the same fact; for
-/// the STREAM above it, it is not.
-///
-/// <para>WHY IT HAS TO BE ITS OWN BIT. A budget skip is self-correcting: the segment stays in the
-/// snapshot, the next page's narrower window reaches it, and the floor stops being reported.
-/// A FAULT is not, because the engine HEALS the snapshot on the very page that discovers it —
-/// <c>RemoveColdSegment</c> drops a vanished file so later reads do not keep failing on it — and
-/// after that no later page can find the segment, meet the fault, or record the floor. If the
-/// cursor never had to descend past that one floor, every later page then reported a window it
-/// had read out, and the stream ended <c>done {"complete":true}</c> having delivered half of it.
-/// Measured: two segments of 40 traces each, the OLDER one unlinked, 40 of 80 rows and a positive
-/// claim of completeness.</para>
-///
-/// <para>So the removal keeps its job and this bit carries the memory of it. It is deliberately
-/// COARSE — a bool for the whole window, not a height — because the one thing a consumer may
-/// never do with it is decide the fault has been made good by a later page. It has not; nothing
-/// re-reads a file that is gone.</para>
-///
-/// <para>WHICH IS ALSO WHAT KEEPS IT OFF THE FAULTS A LATER PAGE DOES MAKE GOOD, and that boundary
-/// had to be drawn explicitly because three different events arrive through one catch block.
-/// <c>TraceStorageEngine.ColdReadFault</c> names them, and only two of the four set this bit: a
-/// segment genuinely LOST, and one that is present and CORRUPT — both permanent, both invisible to
-/// every later page. The other two set <see cref="ScanFloorNano"/> and nothing else. A compaction
-/// HANDOVER means this walk held the pre-swap snapshot and the rows are in the replacement, which
-/// the next page reads; a TRANSIENT fault means the data directory could not be reached at all,
-/// which the next request retries. Measured before the split: 1 in 60 requests racing a compaction
-/// pass on an undamaged server came back with this bit set and nothing recorded in
-/// <c>VanishedRegionLog</c> — the memory right, the request wrong — and a single mount blip set it
-/// permanently over the whole cold tier. Both produced the red "deleted or damaged" banner and a
-/// frozen list on a server with nothing wrong with it.</para>
-///
-/// <para>AND THE MEMORY IS THE ENGINE'S, NOT THE REQUEST'S. Scoping it to one stream is the same
-/// forbidden decision made one level up: the removal is PROCESS-WIDE and PERMANENT, so a bit that
-/// dies with the stream leaves the fault recordable exactly once, by whichever request happened to
-/// discover it. Measured through <c>/api/traces/stream</c> with the SAME request issued twice —
-/// <c>query-error</c> and 50 rows, then <c>done {"complete":true}</c> and the same 50 of 100. In
-/// the product that second request is a REFRESH, the control beside the banner, so one click
-/// converted "half your traces are gone" into a list labelled complete. <c>VanishedRegionLog</c>
-/// keeps the ranges instead, bounded in size and pruned by retention, and this bit is set for any
-/// window overlapping one — which is why a page can carry it with <see cref="Capped"/> false.</para>
+/// <para>FOR A PAGER: everything above it was settled, so to go on from it skips nothing — and to go on
+/// from the oldest row when that lies lower loses the band between them, which no later page examines:
+/// a stream that does so has to say that it is not complete.</para>
 /// </param>
 /// <param name="StopFloorNano">
 /// Where the read itself ended, at its limit or when its time was up; <c>long.MinValue</c> when it has been
-/// all the way down. It lies below <see cref="ScanFloorNano"/> when data higher up could not be read right
-/// now. The lists of the span segments say it (<see cref="Ameto.Tracing.Storage.Segments"/>), and nobody asks yet.
+/// all the way down. It is <see cref="ScanFloorNano"/> of a page that could read all it came to, and lies
+/// below that when data higher up could not be read right now.
+///
+/// <para>FOR A PAGER whose own height is that of such data, so that <see cref="ScanFloorNano"/> gets it no
+/// further: it goes on from here, and says that something is missing.</para>
+/// </param>
+/// <param name="Unreadable">
+/// True when spans of this window are missing AND NO LATER READ WILL HAVE THEM: a file that is damaged,
+/// gone, or of a later version. What merely did not open right now is <see cref="ScanFloorNano"/>'s to say
+/// and not this one's: a server with nothing wrong with it would otherwise be called damaged for a
+/// moment's trouble with its disk.
+///
+/// <para>It is a bit for the whole window, not a height, for one thing a consumer may never decide: that
+/// a later page has made the fault good.</para>
+///
+/// <para>THE MEMORY IS THE STORE'S, NOT THE REQUEST'S. A fault that only the request that met it speaks of is
+/// gone with the next click on "refresh", and half a list is then labelled complete. The store keeps the
+/// times of what it cannot read, and every window that overlaps one has this bit — also with
+/// <see cref="Capped"/> false.</para>
 /// </param>
 public readonly record struct TraceListPage(
     IReadOnlyList<Ameto.Tracing.Storage.TraceSummary> Rows,
     bool Capped,
     long ScanFloorNano,
-    bool Unreadable = false,
-    long StopFloorNano = long.MinValue);
+    long StopFloorNano,
+    bool Unreadable = false);
 
 /// <summary>
 /// Where a bounded span scan actually stopped, filled in by
@@ -421,8 +362,7 @@ public sealed class SpanScanFloor
     /// <summary>
     /// EXCLUSIVE lower bound of the region the scan speaks for: every MATCHING span whose start
     /// is STRICTLY GREATER than this was yielded. <c>long.MinValue</c> — the window was read out.
-    /// The highest of <see cref="StopFloorNano"/> and <see cref="RetryAboveNano"/>, and of a
-    /// <see cref="StoppedAboveUnreadable"/> of the search that predates them.
+    /// The higher of <see cref="StopFloorNano"/> and <see cref="RetryAboveNano"/>.
     /// </summary>
     public long FloorNano { get; private set; } = long.MinValue;
 
@@ -475,9 +415,9 @@ public sealed class SpanScanFloor
 
     /// <summary>
     /// The top of the highest place in the window the store cannot read at all — a damaged segment,
-    /// one that is gone, a range startup could not load — once <see cref="Unreadable"/> has a height.
-    /// It holds no floor: there is nothing below it a later read would make good, and a pager that
-    /// stopped at it would stand still. Null when no such place has a height of its own.
+    /// one that is gone, a range startup could not load. It holds no floor: there is nothing below it
+    /// a later read would make good, and a pager that stopped at it would stand still. Null when the
+    /// window has no such place.
     /// </summary>
     public long? UnreadableAboveNano { get; private set; }
 
@@ -492,8 +432,8 @@ public sealed class SpanScanFloor
     /// The spans the scan asked its filter about (<see cref="SpanScan.Budget"/> counts these): in the window,
     /// of a service the filter can select, and let through by its scalar hints — status, HTTP status code,
     /// duration, a root where only roots match. A span of a service the filter rules out is not counted, nor
-    /// is one the hints turned away: the filter was not asked about it. Each copy of a span met twice is
-    /// counted.
+    /// is one the hints turned away, nor any of a page whose index rules it out: the filter was not asked about
+    /// them. Each copy of a span met twice is counted.
     /// </summary>
     public long Examined { get; private set; }
 
@@ -530,39 +470,22 @@ public sealed class SpanScanFloor
             StopFloorNano = nano;
             StopCause     = cause;
         }
-        Raise(nano, cause);
-    }
-
-    /// <summary>
-    /// The same, for a segment that could not be READ — the search's call (<see cref="ITraceProvider.SearchSpansAsync"/>),
-    /// which holds its floor at a damaged segment. Sets <see cref="Unreadable"/> and
-    /// <see cref="UnreadableAboveNano"/>, and raises <see cref="FloorNano"/> by itself, as a
-    /// <see cref="SpanScanStop.Fault"/>: not <see cref="RetryAboveNano"/> — asking again changes nothing.
-    /// A span scan calls <see cref="MetUnreadable"/> instead and holds no floor.
-    ///
-    /// <para>CALL IT ONLY FOR A PERMANENT FAULT. Because it sets both at once it is the wrong
-    /// call for a segment the NEXT request will read perfectly well — a compaction handover or a
-    /// data directory that blipped — and being the unconditional call for every abandoned segment
-    /// is exactly how those came to be reported as data loss. Those get
-    /// <see cref="StoppedAbove(long, SpanScanStop)"/> with <see cref="SpanScanStop.Fault"/>: they owe the
-    /// caller a height and nothing more. See <see cref="TraceListPage.Unreadable"/> for the full split.</para>
-    /// </summary>
-    public void StoppedAboveUnreadable(long nano)
-    {
-        MetUnreadable(nano);
-        if (nano != long.MinValue) Raise(nano, SpanScanStop.Fault);
+        if (nano <= FloorNano) return;
+        FloorNano = nano;
+        StoppedBy = cause;
     }
 
     /// <summary>
     /// A PERMANENT FAULT, WITH ITS HEIGHT AND WITHOUT A FLOOR (Д1): a segment that will not parse or is
     /// gone, met at <paramref name="aboveNano"/>. Sets <see cref="Unreadable"/> and raises
     /// <see cref="UnreadableAboveNano"/>; the scan goes on below it, and every page over that height and
-    /// under it says so — none stands still on it.
+    /// under it says so — none stands still on it. For what the NEXT request may read perfectly well it is
+    /// the wrong call: that owes the caller a floor (<see cref="StoppedAbove(long, SpanScanStop)"/> with
+    /// <see cref="SpanScanStop.Fault"/>), and is no loss. See <see cref="TraceListPage.Unreadable"/>.
     /// </summary>
     public void MetUnreadable(long aboveNano)
     {
         Unreadable = true;
-        if (aboveNano == long.MinValue) return;
         if (UnreadableAboveNano is not { } above || aboveNano > above) UnreadableAboveNano = aboveNano;
     }
 
@@ -576,27 +499,6 @@ public sealed class SpanScanFloor
     /// <summary>The scan hands over part of the instant at its floor (<see cref="InstantCut"/>).</summary>
     internal void CutInstant() => InstantCut = true;
 
-    private void Raise(long nano, SpanScanStop cause)
-    {
-        if (nano <= FloorNano) return;
-        FloorNano = nano;
-        StoppedBy = cause;
-    }
-
-    /// <summary>
-    /// THE FAULT WITHOUT A HEIGHT: this window overlaps a range the storage has already lost —
-    /// a segment that vanished on some earlier request and was dropped from the snapshot then, so
-    /// this scan cannot meet it, cannot fail on it, and would otherwise report a window it read
-    /// out in full.
-    ///
-    /// <para>Deliberately does NOT move <see cref="FloorNano"/>, and that is the difference from
-    /// <see cref="StoppedAboveUnreadable"/> rather than an oversight. A floor is an invitation to
-    /// come back with a narrower window and get the rest; there is no rest. This scan abandoned
-    /// nothing part-read — it opened every file that still exists — so no height names work left
-    /// undone, and a floor here would page a stream down through empty bands to a "could not be
-    /// advanced" ending whose advice (narrow the window) is advice about the wrong thing.</para>
-    /// </summary>
-    public void MetUnreadableRegion() => Unreadable = true;
 }
 
 /// <summary>Why a span scan stopped short of its window (<see cref="SpanScanFloor"/>).</summary>
@@ -674,7 +576,8 @@ public sealed class SpanScan
     /// a duration out of its bounds, a child where only roots match — is not asked about and not counted, so
     /// under a filter its hints express whole the budget counts only what the filter selects, as the search
     /// before the scan counted it; what it bounds is the filter's own work on the rest — an attribute, an
-    /// <c>||</c>. The instant the budget runs out in is read to its end all the same.
+    /// <c>||</c>. A page of a file is asked about whole, so the scan may ask about the rest of one more than
+    /// its budget.
     /// </summary>
     public int Budget { get; init; } = DefaultBudget;
 
@@ -684,9 +587,6 @@ public sealed class SpanScan
     /// Cancelled before the scan starts, it answers nothing, its floor the top of the window.
     /// </summary>
     public CancellationToken Stop { get; init; }
-
-    /// <summary>Whether the spans handed over carry their attributes; a caller that reads none passes false and none are copied.</summary>
-    public bool WithAttributes { get; init; } = true;
 
     /// <summary>
     /// The attributes the caller looks at of the spans handed over, which may come without the others: null, any of
@@ -700,8 +600,17 @@ public sealed class SpanScan
     /// </summary>
     internal TraceQL.SpanPredicateEvaluator? Evaluator { get; init; }
 
-    /// <summary>The nanosecond a window bound in milliseconds starts at — how every reader turns a <see cref="DateTimeOffset"/> into a scan's bound.</summary>
-    public static long NanosOf(DateTimeOffset t) => t.ToUnixTimeMilliseconds() * 1_000_000L;
+    /// <summary>
+    /// The nanosecond a window bound in milliseconds starts at — how every reader turns a <see cref="DateTimeOffset"/> into a
+    /// scan's bound. Held at the ends of <c>long</c> past them (before 1677 and after 2262), where the product
+    /// would wrap to the other side of 1970.
+    /// </summary>
+    public static long NanosOf(DateTimeOffset t) => t.ToUnixTimeMilliseconds() switch
+    {
+        > long.MaxValue / 1_000_000 => long.MaxValue,
+        < long.MinValue / 1_000_000 => long.MinValue,
+        var ms                      => ms * 1_000_000,
+    };
 }
 
 /// <summary>
@@ -722,11 +631,10 @@ public sealed class TraceVolume
 }
 
 /// <summary>
-/// A necessary attribute condition extracted from a TraceQL AND-chain, used to
-/// skip storage blocks via their attribute blooms. <see cref="LowerValue"/> is the
+/// A necessary attribute condition extracted from a TraceQL AND-chain, for a provider that can
+/// skip data by it. <see cref="LowerValue"/> is the
 /// lowercased (<c>ToLowerInvariant</c>) string value for equality predicates, or null for
-/// key-presence-only (any other operator still requires the key to exist on the span). The bloom
-/// probe folds it further — see <c>SpanBloom</c>.
+/// key-presence-only (any other operator still requires the key to exist on the span).
 /// </summary>
 public readonly record struct AttrHint(string Key, string? LowerValue);
 
@@ -757,9 +665,9 @@ public interface ITraceProvider : Ameto.Core.IQueryAvailability
     /// <paramref name="report"/>, once the enumeration ends, which of the traces were not read whole, and why.
     ///
     /// <para>For a caller that met traces by some of their spans and needs all of them — a page of TraceQL rows. The
-    /// store finds the traces' blocks in its trace-id index and reads each block once, however many of the traces
-    /// have spans in it. The spans are handed over as they are read and none is kept: what the read holds is an id
-    /// for each, up to its limits.</para>
+    /// store finds the traces' pages in the directories of its files and reads each page once, however many of the
+    /// traces have spans in it. The spans are handed over as they are read and none is kept: what the read holds is an
+    /// id for each, up to its limits.</para>
     /// </summary>
     IAsyncEnumerable<SpanRecord> ReadTracesAsync(TraceRead read, TraceReadReport report, CancellationToken ct = default) =>
         TraceReadsOverGetTrace.ReadAsync(this, read, report, ct);
@@ -771,11 +679,10 @@ public interface ITraceProvider : Ameto.Core.IQueryAvailability
     /// cannot match, and callers must still post-filter.
     /// </summary>
     /// <param name="scanFloor">
-    /// Optional, and the ONLY way to learn that the scan stopped short of the window. The result
-    /// is bounded at <paramref name="limit"/> spans and each tier keeps only its own newest
-    /// <paramref name="limit"/>, so a caller paging backwards cannot read the returned spans as
-    /// "everything down to the oldest of them" — see <see cref="SpanScanFloor"/>. An
-    /// implementation that leaves it untouched is asserting it read the window out.
+    /// Optional, and the ONLY way to learn that the scan stopped short of the window: the result
+    /// is bounded at <paramref name="limit"/> spans, and at the oldest instant of them there may be
+    /// more — see <see cref="SpanScanFloor"/>. An implementation that leaves it untouched is
+    /// asserting it read the window out.
     /// </param>
     /// <param name="rootOnly">
     /// Only root spans — no parent id — are handed over, and only they count to
@@ -804,8 +711,8 @@ public interface ITraceProvider : Ameto.Core.IQueryAvailability
     /// many spans it asked the filter about. Every selected span above <see cref="SpanScanFloor.FloorNano"/>
     /// is handed over.
     ///
-    /// <para>The store reads what the filter can select and no more: a service the filter rules out is
-    /// not read, a sorted segment is read from its newest blocks down to where nothing older can make
+    /// <para>The store reads what the filter can select and no more: a page that by its index has no span
+    /// for the filter is not read, and the newest pages are read first, down to where nothing older can make
     /// the cut. The default, for a provider with nothing better, asks <see cref="SearchSpansAsync"/> with
     /// the filter's hints and its limit, and the filter after — the search's own floors carried as they
     /// are.</para>
@@ -816,10 +723,7 @@ public interface ITraceProvider : Ameto.Core.IQueryAvailability
         TraceQL.SpanScanOverSearch.ScanAsync(this, scan, floor, ct);
 }
 
-/// <summary>
-/// The trace store as a whole, for the Statistics page: counts from the segment catalogue and the
-/// hot tier, with no file opened but to learn a size the catalogue did not record.
-/// </summary>
+/// <summary>The trace store as a whole, for the Statistics page: counts of the segment files and of the hot tier.</summary>
 public interface ITraceStoreStats
 {
     /// <summary>The store's figures as of now; zeros and no bounds from a closed engine.</summary>
@@ -834,9 +738,9 @@ public sealed class TraceStoreStats
     /// <summary>Spans not yet flushed — the hot tier and a flush in progress.</summary>
     public int   HotSpans        { get; init; }
     public int   Segments        { get; init; }
-    /// <summary>The segment files' lengths on disk; sidecars and the WAL are not counted.</summary>
+    /// <summary>The segment files' lengths on disk; the WAL and files of an earlier version are not counted.</summary>
     public long  FileBytes       { get; init; }
-    /// <summary>Distinct service names across the cold segments' headers.</summary>
+    /// <summary>The names of the services whose spans the cold segments have.</summary>
     public IReadOnlyCollection<string> Services { get; init; } = [];
     public long? OldestStartNano { get; init; }
     public long? NewestStartNano { get; init; }

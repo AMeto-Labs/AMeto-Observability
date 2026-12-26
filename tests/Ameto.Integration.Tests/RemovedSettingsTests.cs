@@ -9,9 +9,9 @@ namespace Ameto.Integration.Tests;
 
 /// <summary>
 /// A SETTING THE SERVER NO LONGER READS IS STILL IN SOMEBODY'S FILE. <c>Query:IndexCacheBytes</c>
-/// and <c>Query:IndexCacheIdleEvict</c> went with the index whose cache they configured, and
-/// docs/CONFIGURATION.md tells an operator that a configuration which still sets
-/// them "starts as before: the keys are ignored". That holds only while the options are bound
+/// and <c>Query:IndexCacheIdleEvict</c> went with the index whose cache they configured, the
+/// settings of the earlier trace files with those files, and docs/CONFIGURATION.md tells an
+/// operator that a configuration which still sets them "starts as before: the keys are ignored". That holds only while the options are bound
 /// leniently — <c>Program.cs</c> binds the whole <c>Ameto</c> section in one call, and a binder
 /// told to refuse unknown keys would stop every such install at its first start after the upgrade.
 /// </summary>
@@ -21,6 +21,12 @@ public sealed class RemovedSettingsTests : IClassFixture<RemovedSettingsTests.Fa
     [
         new("Ameto:Query:IndexCacheBytes",     "50331648"),
         new("Ameto:Query:IndexCacheIdleEvict", "00:10:00"),
+        new("Ameto:Traces:IndexEnabled",        "true"),
+        new("Ameto:Traces:IndexBackfill",       "true"),
+        new("Ameto:Traces:SegmentFormatV4",     "true"),
+        new("Ameto:Traces:StreamingCompaction", "true"),
+        new("Ameto:Traces:MergeBudgetBytes",    "33554432"),
+        new("Ameto:Traces:CompactionMinAge",    "01:00:00"),
     ];
 
     public sealed class Factory : AmetoWebAppFactory
@@ -55,6 +61,7 @@ public sealed class RemovedSettingsTests : IClassFixture<RemovedSettingsTests.Fa
             [
                 new("Ameto:Query:Timeout",                    "00:00:42"),
                 new("Ameto:Query:RegexCacheBytes",            "12345678"),
+                new("Ameto:Traces:HotTierMaxBytes",           "23456789"),
             ])
             .Build();
 
@@ -63,6 +70,7 @@ public sealed class RemovedSettingsTests : IClassFixture<RemovedSettingsTests.Fa
         Assert.NotNull(options);
         Assert.Equal(TimeSpan.FromSeconds(42), options.Query.Timeout);
         Assert.Equal(12_345_678, options.Query.RegexCacheBytes);
+        Assert.Equal(23_456_789, options.Traces.HotTierMaxBytes);
     }
 
     /// <summary>

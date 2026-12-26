@@ -36,7 +36,7 @@ public sealed class SpanDrainerFinalDrainTests : IDisposable
     {
         var pools = new SpanStringPools();
         using var ring   = new SpanRingBuffer(capacity: 1_024, maxBytes: 8 * 1024 * 1024, pools);
-        using var engine = new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance, false, true, null, pools);
+        using var engine = new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance, null, pools);
         var trace = new TraceId(0xD2A1, 7);
 
         int parks = 0;
@@ -100,7 +100,7 @@ public sealed class SpanDrainerFinalDrainTests : IDisposable
     {
         var pools = new SpanStringPools();
         using var ring   = new SpanRingBuffer(capacity: 1_024, maxBytes: 8 * 1024 * 1024, pools);
-        using var engine = new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance, false, true, null, pools);
+        using var engine = new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance, null, pools);
         var trace = new TraceId(0xD2A2, 9);
 
         var inFinalDrain = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -180,7 +180,7 @@ public sealed class SpanDrainerFinalDrainTests : IDisposable
     {
         var pools = new SpanStringPools();
         using var ring   = new SpanRingBuffer(capacity: 1_024, maxBytes: 8 * 1024 * 1024, pools);
-        using var engine = new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance, false, true, null, pools);
+        using var engine = new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance, null, pools);
         var trace  = new TraceId(0xD2A3, 11);
         var logger = new CapturingLogger();
 
@@ -243,7 +243,7 @@ public sealed class SpanDrainerFinalDrainTests : IDisposable
         const int Published = 3 * 512;
         var pools = new SpanStringPools();
         using var ring   = new SpanRingBuffer(capacity: 4_096, maxBytes: 8 * 1024 * 1024, pools);
-        using var engine = new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance, false, true, null, pools);
+        using var engine = new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance, null, pools);
         var logger = new CapturingLogger();
 
         int holds = 0;
@@ -280,7 +280,7 @@ public sealed class SpanDrainerFinalDrainTests : IDisposable
         await drainer.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30));
 
         long written = 0;
-        foreach (var s in engine.ColdSegmentsForTest) written += s.SpanCount;
+        foreach (var s in engine.ColdSegmentsForTest) written += s.Facts.Spans;
         Assert.Equal(0, ring.ApproximateCount);                              // nothing left behind
         Assert.Equal(Published, written);                                     // the bad batch's kept tail included (#138)
         Assert.Contains(logger.Entries, e => e.Level == Microsoft.Extensions.Logging.LogLevel.Error

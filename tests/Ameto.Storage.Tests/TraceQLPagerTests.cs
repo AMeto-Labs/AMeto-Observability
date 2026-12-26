@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
+using Ameto.Tracing.Storage.Segments;
 using Ameto.Tracing.TraceQL;
 using Xunit.Abstractions;
 using static Ameto.Storage.Tests.TraceReadStore;
@@ -282,14 +283,17 @@ public sealed class TraceQLPagerTests(ITestOutputHelper output) : IDisposable
     // ── What it says ────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// A file with a trace's earlier spans that will not open: the row says it is not of the whole trace, and why; the
-    /// rows of the traces with nothing in it say nothing. The page of a scan that reached the file says it of the window.
+    /// A page with a trace's earlier spans that does not read: the row says it is not of the whole trace, and why; the
+    /// rows of the traces with nothing in it say nothing. Of a file that gives nothing at all, not even which traces it
+    /// has, every row says so. The page of a scan that reached the file says it of the window.
     /// </summary>
     [Theory]
-    [InlineData(false, "retry")]
-    [InlineData(true,  "unreadable")]
-    public async Task A_row_of_a_trace_with_an_unreadable_part_says_so(bool damaged, string word)
+    [InlineData("a damaged page", "unreadable")]
+    [InlineData("a page",         "retry")]
+    [InlineData("the file",       "retry")]
+    public async Task A_row_of_a_trace_with_an_unreadable_part_says_so(string what, string word)
     {
+        bool damaged = word == "unreadable";
         var e = _store.Engine();
         Write(e, Trace(9_000), 9_001, BaseNano);
         Write(e, Trace(9_001), 9_002, BaseNano + Ms);
@@ -297,14 +301,13 @@ public sealed class TraceQLPagerTests(ITestOutputHelper output) : IDisposable
         for (int i = 0; i < 2_500; i++) Write(e, Trace(i), (ulong)(i + 1), BaseNano + (1_000 + i) * Ms);
         Write(e, Trace(9_000), 9_003, BaseNano + 3_600 * Ms, parent: 9_001);
         Flush(e);
-        if (damaged) Damage(Files(e)[0]);
-        using var held = damaged ? null : Hold(Files(e)[0]);
+        using var held = Lose(Files(e)[0], what);
 
         var pager = new TraceQLPager(e, TruePredicate.Instance, BaseNano, BaseNano + 10_000 * Ms);
         var first = await pager.NextAsync(200, default, default);
 
         Assert.Equal((Trace(9_000).ToString(), word, 1), (first.Rows[0].TraceId, first.Rows[0].Partial, first.Rows[0].SpanCount));
-        Assert.All(first.Rows.Skip(1), r => Assert.Null(r.Partial));
+        Assert.All(first.Rows.Skip(1), r => Assert.Equal(what == "the file" ? word : null, r.Partial));
         Assert.Equal((false, null), (first.Unreadable, first.RetryAboveNano));
 
         bool unreadable = false, retry = false;
@@ -357,7 +360,7 @@ public sealed class TraceQLPagerTests(ITestOutputHelper output) : IDisposable
 
         var pager = new TraceQLPager(e, TruePredicate.Instance, BaseNano, BaseNano + 10_000 * Ms);
         var rows  = new List<TraceRowDto>();
-        using (Hold(Files(e)[0])) rows.AddRange((await pager.NextAsync(200, default, default)).Rows);
+        using (Refuse(Files(e)[0])) rows.AddRange((await pager.NextAsync(200, default, default)).Rows);
         while (!pager.AtEnd) rows.AddRange((await pager.NextAsync(200, default, default)).Rows);
 
         Assert.Equal(2_502, rows.Count);
@@ -367,9 +370,10 @@ public sealed class TraceQLPagerTests(ITestOutputHelper output) : IDisposable
 
     /// <summary>And when one scan is the whole window: what the file held is missing from the rows it did make.</summary>
     [Theory]
-    [InlineData(false, "retry")]
-    [InlineData(true,  "unreadable")]
-    public async Task A_window_of_one_scan_says_it_of_its_rows_too(bool damaged, string word)
+    [InlineData("a damaged page", "unreadable")]
+    [InlineData("a page",         "retry")]
+    [InlineData("the file",       "retry")]
+    public async Task A_window_of_one_scan_says_it_of_its_rows_too(string what, string word)
     {
         var e = _store.Engine();
         Write(e, Trace(1), 1, BaseNano);
@@ -377,12 +381,19 @@ public sealed class TraceQLPagerTests(ITestOutputHelper output) : IDisposable
         Write(e, Trace(1), 2, BaseNano + 1_000 * Ms, parent: 1);
         Write(e, Trace(2), 3, BaseNano + 1_001 * Ms);
         Flush(e);
-        if (damaged) Damage(Files(e)[0]);
-        using var held = damaged ? null : Hold(Files(e)[0]);
+        using var held = Lose(Files(e)[0], what);
 
         var (rows, _) = await All(e, "{}", limit: 200);
 
-        Assert.Equal([(Trace(2).ToString(), null), (Trace(1).ToString(), word)], rows.Select(r => (r.TraceId, r.Partial)));
+        Assert.Equal([(Trace(2).ToString(), what == "the file" ? word : null), (Trace(1).ToString(), word)], rows.Select(r => (r.TraceId, r.Partial)));
+    }
+
+    private static IDisposable? Lose(SpanSegment file, string what)
+    {
+        if (what == "the file") return Refuse(file);
+        if (what == "a page")   return Refuse(file, file.Pages[0].Offset);
+        Damage(file);
+        return null;
     }
 
     /// <summary>A store still loading may hold more of any trace: every row says so, of one scan or of many, until it has loaded.</summary>
@@ -427,29 +438,30 @@ public sealed class TraceQLPagerTests(ITestOutputHelper output) : IDisposable
     }
 
     /// <summary>
-    /// A page reads by id nothing above itself. In a store without an index that is every block above it, again on
-    /// every page — and past <see cref="TraceQLPager.MaxReadRows"/> of them the page would not come to its own traces.
+    /// A page of the list reads nothing above itself, by its scan or by id: the file is gone through once, whatever is
+    /// asked of it on the way down.
     /// </summary>
     [Fact]
     public async Task A_page_deep_in_the_window_does_not_read_again_what_is_above_it()
     {
-        var e = _store.Engine(index: false);
-        const int Spans = 5 * 4_096;
+        const int Rows = 3_000, Spans = 5 * Rows;
+        var e = _store.Engine(page: Rows);
         for (int i = 0; i < Spans; i++) Write(e, Trace(i / 3), (ulong)(i + 1), BaseNano + i * Ms, parent: i % 3 == 0 ? 0UL : 1UL);
         Flush(e);
-        var blocks = new List<uint>();
-        e._traceBlockDecodedForTest = blocks.Add;
+        Assert.Equal(Spans / Rows, Assert.Single(Files(e)).Pages.Length);
+        var pages = new List<int>();
+        e._pageReadForTest = pages.Add;
 
         var pager = new TraceQLPager(e, TruePredicate.Instance, BaseNano, BaseNano + Spans * Ms);
         int rows  = 0;
         while (!pager.AtEnd)
         {
-            blocks.Clear();
+            pages.Clear();
             // The page above may have left traces of its own to this one: up to its top, two thousand spans higher at the most.
             long above = (pager.CursorNano - BaseNano) / Ms + TraceQLPager.MinScanSpans;
             var  page  = await pager.NextAsync(200, default, default);
             Assert.All(page.Rows, r => Assert.True(r.SpanCount == 3 || r.TraceId == Trace((Spans - 1) / 3).ToString()));
-            Assert.All(blocks, b => Assert.True(b <= above / 4_096, $"block {b} read by a page that begins at span {above}"));
+            Assert.All(pages, p => Assert.True(p <= above / Rows, $"page {p} of the file read by a page of the list that begins at span {above}"));
             rows += page.Rows.Count;
         }
         Assert.Equal((Spans + 2) / 3, rows);
@@ -473,7 +485,7 @@ public sealed class TraceQLPagerTests(ITestOutputHelper output) : IDisposable
 
         var pager = new TraceQLPager(e, TruePredicate.Instance, BaseNano, BaseNano + 10_000 * Ms);
         var rows  = new List<TraceRowDto>();
-        using (damaged ? null : Hold(Files(e)[1])) rows.AddRange((await pager.NextAsync(200, default, default)).Rows);
+        using (damaged ? null : Refuse(Files(e)[1])) rows.AddRange((await pager.NextAsync(200, default, default)).Rows);
         while (!pager.AtEnd) rows.AddRange((await pager.NextAsync(200, default, default)).Rows);
 
         Assert.Equal(2_501, rows.Count);
@@ -540,11 +552,13 @@ public sealed class TraceQLPagerTests(ITestOutputHelper output) : IDisposable
         Flush(e);
         var pager = new TraceQLPager(e, TruePredicate.Instance, BaseNano, BaseNano + 10_000 * Ms);
         using var stop = new CancellationTokenSource();
-        if (inTheReadById) e._traceBlockDecodedForTest = _ => stop.Cancel();
+        // The store is looked at twice for a page: by its scan, and then by the read by id.
+        int looks = 0;
+        if (inTheReadById) e._searchSnapshotTakenForTest = () => { if (++looks == 2) stop.Cancel(); };
         else               stop.Cancel();
 
         var stopped = await pager.NextAsync(200, new SpanScanLimits(0, stop.Token), default);
-        e._traceBlockDecodedForTest = null;
+        e._searchSnapshotTakenForTest = null;
 
         Assert.Empty(stopped.Rows);
         Assert.Equal(SpanScanStop.Time, stopped.StopCause);
@@ -608,29 +622,29 @@ public sealed class TraceQLPagerTests(ITestOutputHelper output) : IDisposable
     }
 
     /// <summary>
-    /// The reads by id of one list are bounded together: a list has no deadline, and without an index each of its pages
-    /// may go through as many rows as a page may. What was read whole by then is on it.
+    /// The reads by id of one list are bounded together: a list has no deadline, and each of its pages may go through as
+    /// many rows as a page may. What was read whole by then is on it.
     /// </summary>
     [Fact]
     public async Task A_list_whose_reads_by_id_are_spent_ends_with_what_it_has()
     {
-        var e = _store.Engine(index: false);
+        var e = _store.Engine();
         for (int i = 0; i < 9_000; i++) Write(e, Trace(i % 3_000), (ulong)(i + 1), BaseNano + i * Ms, parent: i < 3_000 ? 0UL : (ulong)(i % 3_000 + 1));
         Flush(e);
-        int blocks = 0;
-        e._traceBlockDecodedForTest = _ => blocks++;
+        int looks = 0;
+        e._searchSnapshotTakenForTest = () => looks++;
 
         Task<List<TraceRowDto>> List(long maxRows) => TraceQueryEndpointMapper.NewestTracesAsync(
             e, TruePredicate.Instance, DateTimeOffset.FromUnixTimeMilliseconds(BaseNano / Ms),
             DateTimeOffset.FromUnixTimeMilliseconds(BaseNano / Ms + 10_000), 100, default, maxRows: maxRows);
 
         var one = await List(maxRows: 1);
-        Assert.Equal((100, 3), (one.Count, blocks));   // one page: every block of the segment, once
+        Assert.Equal((100, 2), (one.Count, looks));   // one page: its scan, and its read by id
         Assert.All(one, r => Assert.Equal(3, r.SpanCount));
 
-        blocks = 0;
+        looks = 0;
         var full = await List(maxRows: 1_000_000);
-        Assert.True(blocks > 3);
+        Assert.True(looks > 2);
         Assert.Equal(Enumerable.Range(0, 100).Select(k => Trace(2_999 - k).ToString()), full.Select(r => r.TraceId));
     }
 

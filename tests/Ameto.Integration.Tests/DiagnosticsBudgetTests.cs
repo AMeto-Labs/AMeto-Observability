@@ -98,8 +98,7 @@ public sealed class DiagnosticsBudgetTests : IClassFixture<DiagnosticsBudgetTest
         Assert.Equal(RingMaxBytes,                      Long(json, "tracesRingMaxBytes"));
         Assert.Equal(TracesOptions.DefaultRingCapacity, json.GetProperty("tracesRingCapacity").GetInt32());
         Assert.Equal(traces.HotTierBudgetBytes,         Long(json, "tracesHotTierBudgetBytes"));
-        Assert.Equal(traces.MergeBudgetBytes,           Long(json, "tracesMergeBudgetBytes"));
-        Assert.True(traces.HotTierBudgetBytes > 0 && traces.MergeBudgetBytes > 0);
+        Assert.True(traces.HotTierBudgetBytes > 0);
 
         foreach (string counter in new[]
                  {

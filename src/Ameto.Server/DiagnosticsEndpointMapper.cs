@@ -273,8 +273,8 @@ public static class DiagnosticsEndpointMapper
                 metricsWalInitialBytes          = metrics?.WalInitialBytes,
                 metricsExemplarsPerMetric       = metrics?.ExemplarsPerMetric,
                 metricsMaxExemplarMetrics       = metrics?.MaxExemplarMetrics,
-                // What one chunk of a metric rewrite may hold (#125) — by default the trace merge
-                // pass's share, taken in turn with it.
+                // What one chunk of a metric rewrite may hold (#125): a share of its own, held in
+                // turn with the merge of trace files.
                 metricsRewriteBudgetBytes       = metrics?.RewriteBudgetBytes,
                 // Exemplars dropped because MaxExemplarMetrics names already own a ring. A hint,
                 // never data — this counter is the only place the refusal shows.
@@ -294,7 +294,6 @@ public static class DiagnosticsEndpointMapper
                 // RefusedNoArena a payload mix the 64 KiB chunks pack badly (32–64 KB spans take a
                 // chunk each). Null when tracing is disabled.
                 tracesHotTierBudgetBytes        = traces?.HotTierBudgetBytes,
-                tracesMergeBudgetBytes          = traces?.MergeBudgetBytes,
                 tracesRingCapacity              = traces?.RingCapacity,
                 tracesRingMaxBytes              = traces?.RingMaxBytes,
                 tracesRingBytesInFlight         = traces?.RingBytesInFlight,

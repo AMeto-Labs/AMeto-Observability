@@ -99,11 +99,8 @@ public sealed class SpanSearchHotTierBoundTests : IDisposable
         // against them, and the property the change was made FOR (the tier is not ordered inside
         // the read lock that every ingested span needs the write side of) goes unguarded.
         //
-        // Measured as ALLOCATION rather than as live bytes, which is where this departs from
-        // SpanSearchBoundTests. That suite can use GC.GetTotalMemory because its buffer is still
-        // ROOTED at the moment it measures: the iterator is suspended inside the segment loop and
-        // whatever the loop accumulated cannot have been collected. Here the ordering buffer dies
-        // at `.ToList()`, before any point a test can observe, so a live-bytes probe reads the
+        // Measured as ALLOCATION rather than as live bytes: the ordering buffer dies at
+        // `.ToList()`, before any point a test can observe, so a live-bytes probe reads the
         // same number for both implementations and cannot fail. Cumulative allocation sees the
         // transient. The precondition is the same one — [assembly: CollectionBehavior
         // (DisableTestParallelization = true)] in AssemblyInfo.cs — because the counter is

@@ -48,10 +48,10 @@ Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
   get(this: HTMLElement) { return this.classList.contains('trace-rows') ? 600 : 62; },
 });
 
-/** The server's sentence for a window it could not fully read — arrives as a query-error. */
+/** The server's RegionSkipped sentence, verbatim — arrives as a query-error, or the page writes it. */
 const TRUNCATION =
-  'Results are truncated: part of this window sits inside a storage segment the search ran out '
-  + 'of room to open before it had to move on, so the traces it holds are missing from this list.';
+  'Results are truncated: a storage file in this window did not open this time, so the traces '
+  + 'it holds are missing from this list. Refresh to read it again.';
 
 /**
  * The server's RegionUnreadable sentence, verbatim from
@@ -191,13 +191,15 @@ describe('the trace list header claims only what it was told', () => {
     expect(c.listEnding()).toEqual({ kind: 'capped' });      // the ceiling is its own axis
     expect(suffix(fixture)).toBe(`· newest ${c.streamMax()}, partial list — see the message above`);
     // The advice is the reason `truncatedBy` is carried this far, so it is asserted, not
-    // assumed: a segment the search ran out of room to open comes back when the window is
-    // narrower. It now leads with the banner and is echoed in the tooltip.
-    expect(bannerText(fixture)).toContain('Narrow the time window to bring them back into reach');
-    expect(suffixTitle(fixture)).toContain('Narrow the time window');
+    // assumed: a file that did not open this time is read again when the list is. It leads
+    // with the banner and is echoed in the tooltip.
+    expect(bannerText(fixture)).toBe(TRUNCATION);
+    expect(suffixTitle(fixture)).toBe(
+      'A storage file in this window did not open this time — the traces it holds are missing '
+      + 'from the list entirely. Refresh to read it again.');
   });
 
-  it('C3: a segment that will NOT open is not told to narrow the window', async () => {
+  it('C3: over a segment that will NOT open the user is not told to ask again', async () => {
     const fixture = await boot();
     const c = fixture.componentInstance as any;
 
@@ -206,11 +208,11 @@ describe('the trace list header claims only what it was told', () => {
     });
 
     // The two causes are deliberately different sentences because the advice is opposite —
-    // telling this user to narrow their window sends them round a loop that cannot help them.
+    // telling this user to refresh sends them round a loop that cannot help them.
     expect(c.listLoss()).toBe('unreadable-segment');
     expect(bannerText(fixture)).toContain('Narrowing the time window will not bring them back');
     expect(suffixTitle(fixture)).toContain('NOT bring them back');
-    expect(suffixTitle(fixture)).not.toContain('Narrow the time window to bring');
+    expect(bannerText(fixture) + suffixTitle(fixture)).not.toContain('Refresh');
   });
 
   it('C5: one vanished segment, one screen — whichever frame the server used to say it',
@@ -522,7 +524,7 @@ describe('the trace list header claims only what it was told', () => {
   // wrong for exactly one marker, and the difference is not a preference about loudness.
   //
   // A lost segment is not a claim a later read can test. Nothing re-reads a file that is gone —
-  // the server says so where it remembers them (VanishedRegionLog) — so the only ways it stops
+  // the server says so where it remembers them (UnreadableRegionLog) — so the only ways it stops
   // being re-reported are the two that prove nothing: the process restarts and forgets, or
   // retention walks past the range. Both leave the hole exactly where it was.
 

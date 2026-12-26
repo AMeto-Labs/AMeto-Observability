@@ -264,9 +264,9 @@ public sealed class AttributePredicate(string key, TraceQLOp op, TraceQLValue va
                                   queryText, StringComparison.OrdinalIgnoreCase);
 
         // THE INVARIANT TEXT, NOT THE AMBIENT CULTURE'S — issue #86. `{ .ratio = "0.375" }` has one
-        // answer whatever locale the server was started under, and it is the answer the block
-        // bloom promises (SpanBloom hashes exactly this text): under ru-KZ the culture's text was
-        // "0,375", so the evaluator and a bloom written on another box disagreed, and a server that
+        // answer whatever locale the server was started under, and it is the answer the index of a
+        // page is made by: under ru-KZ the culture's text was
+        // "0,375", so the evaluator and an index written on another box disagreed, and a server that
         // moved between locales answered the same query differently for fresh and flushed spans.
         // The same text the boxed path below produces, written into the stack instead of the heap.
         var inv = System.Globalization.CultureInfo.InvariantCulture;
@@ -287,7 +287,7 @@ public sealed class AttributePredicate(string key, TraceQLOp op, TraceQLValue va
     /// one whose blob would not decode.
     ///
     /// <para>ASKED AS A FLUSH WILL STORE IT, because the same span is asked the same question before
-    /// and after its flush. <c>SpanWriter.WriteAttributes</c> writes <c>int</c>/<c>short</c>/<c>byte</c>
+    /// and after its flush. <see cref="SpanAttributeBlob.Write"/> writes <c>int</c>/<c>short</c>/<c>byte</c>
     /// as a msgpack integer, <c>float</c> as a double, and every type msgpack has no encoding for
     /// (<c>sbyte</c>, <c>uint</c>, <c>ulong</c>, <c>decimal</c>, <c>DateTime</c>…) as its invariant text
     /// (<see cref="SpanAttributeBlob.InvariantText"/>); the reader then boxes back only long, double,

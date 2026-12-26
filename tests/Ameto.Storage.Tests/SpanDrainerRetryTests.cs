@@ -97,7 +97,7 @@ public sealed class SpanDrainerRetryTests : IDisposable
     {
         var pools = new SpanStringPools();
         using var ring   = new SpanRingBuffer(capacity: 1_024, maxBytes: 8 * 1024 * 1024, pools);
-        using var engine = new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance, false, true, null, pools);
+        using var engine = new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance, null, pools);
         engine._maxSpansPerWriteHold = 128;
 
         int holds = 0;
@@ -133,7 +133,7 @@ public sealed class SpanDrainerRetryTests : IDisposable
     {
         var pools = new SpanStringPools();
         using var ring   = new SpanRingBuffer(capacity: 1_024, maxBytes: 8 * 1024 * 1024, pools);
-        using var engine = new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance, false, true, null, pools);
+        using var engine = new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance, null, pools);
         engine._maxSpansPerWriteHold = 128;
         int faults = 0;
         engine.WalForTest._beforeBatchEntryForTest = index =>
@@ -162,7 +162,7 @@ public sealed class SpanDrainerRetryTests : IDisposable
     {
         var pools = new SpanStringPools();
         using var ring   = new SpanRingBuffer(capacity: 1_024, maxBytes: 8 * 1024 * 1024, pools);
-        using var engine = new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance, false, true, null, pools);
+        using var engine = new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance, null, pools);
         engine._maxSpansPerWriteHold = 128;
 
         int  holds    = 0;
@@ -198,7 +198,7 @@ public sealed class SpanDrainerRetryTests : IDisposable
     {
         var pools = new SpanStringPools();
         using var ring   = new SpanRingBuffer(capacity: 1_024, maxBytes: 8 * 1024 * 1024, pools);
-        using var engine = new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance, false, true, null, pools);
+        using var engine = new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance, null, pools);
         engine._maxSpansPerWriteHold = 128;
         int calls = 0;
         engine.WalForTest._beforeBatchEntryForTest = _ =>

@@ -441,7 +441,7 @@ public sealed class AggregationColumnsTests(AggregationColumnsTests.Store store)
     private sealed class ThreeSpans : ISpanSource
     {
         public async IAsyncEnumerable<SpanEvent> ScanAsync(
-            CompiledFilter filter, DateTimeOffset? fromUtc, DateTimeOffset? toUtc, int limit, SpanScanReport report,
+            CompiledFilter filter, IReadOnlyCollection<string>? reads, DateTimeOffset? fromUtc, DateTimeOffset? toUtc, int limit, SpanScanReport report,
             [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
         {
             await Task.CompletedTask;

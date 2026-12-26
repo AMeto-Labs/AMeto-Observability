@@ -131,7 +131,7 @@ public sealed class FilterScan : IColumnScan
     {
         if (_spans is null) throw new InvalidOperationException("The query reads spans, and nothing here has them.");
         if (request.Direction != QueryDirection.Backward) throw new NotSupportedException("Spans are read newest first.");
-        return _spans.ScanAsync(Filter, request.FromUtc, request.ToUtc, request.Count, _report, ct);
+        return _spans.ScanAsync(Filter, request.PropertiesRead, request.FromUtc, request.ToUtc, request.Count, _report, ct);
     }
 
     /// <summary>The rows of two scans that are each newest first, as one that is.</summary>
@@ -176,6 +176,7 @@ public sealed class FilterScan : IColumnScan
         AfterEventId        = request.AfterEventId,
         AfterTimestampTicks = request.AfterTimestampTicks,
         Levels              = request.Levels,
+        PropertiesRead      = request.PropertiesRead,
     };
 
     private static async IAsyncEnumerable<LogEvent> Nothing()
@@ -279,6 +280,7 @@ public sealed class FilterScan : IColumnScan
             {
                 FromUtc = fromUtc, ToUtc = toUtc, Direction = QueryDirection.Backward,
                 Count   = scanBudget + 1,    // one more, to see that there was more (see AggregationExecutor)
+                PropertiesRead = [subquery.Selected],
             };
             try
             {

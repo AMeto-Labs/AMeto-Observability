@@ -22,10 +22,9 @@ namespace Ameto.Tracing.TraceQL;
 /// thing that turns a short list into a wrong one.</para>
 /// </param>
 /// <param name="Unreadable">
-/// True when the scan met a segment it COULD NOT READ rather than one it had no room to open —
-/// the same bit, for the same reason, as <see cref="TraceListPage.Unreadable"/>: the engine heals
-/// a vanished segment out of its snapshot on the page that discovers it, so the floor is recorded
-/// once and a stream that treats it as an ordinary budget floor ends by calling a half-read
+/// True when the scan met what CANNOT BE READ, now or later, rather than what the next one may read —
+/// the same bit, for the same reason, as <see cref="TraceListPage.Unreadable"/>: there is nothing left
+/// to ask again, and a stream that treats it as an ordinary budget floor ends by calling a half-read
 /// window exhausted.
 /// </param>
 public readonly record struct TraceQueryPage(
@@ -211,11 +210,10 @@ public static partial class TraceQLExecutor
 
     private static void AddAttrHint(SearchHints h, AttributePredicate attr)
     {
-        // Equality on a string value → key+value probe. The bloom stores a case-folded,
-        // culture-invariant text of every value because TraceQL string comparison is
-        // OrdinalIgnoreCase over that text (SpanBloom, #86); the literal travels lowercased and
-        // the probe folds it the same way. Numeric equality matches across representations
-        // (long/double/numeric string), so only the key-presence probe is safe there.
+        // Equality on a string value → the key and the value: TraceQL compares texts
+        // OrdinalIgnoreCase, so the literal travels lowercased. Numeric equality matches across
+        // representations (long/double/numeric string), so only the presence of the key is
+        // necessary there.
         string? lower = attr.Op == TraceQLOp.Eq && !attr.Value.IsNumber
             ? attr.Value.StringVal?.ToLowerInvariant()
             : null;
@@ -536,7 +534,7 @@ public static partial class TraceQLExecutor
         // a key string and a box per attribute (~987 B against the blob's 375 B for an ordinary
         // eight-attribute span), MEMOISED on the record, so the tier stayed that much heavier
         // until it flushed. Every TraceQL page put back onto the live tier exactly what
-        // MergeSpanInto was rewritten to stop putting there.
+        // the trace list had been rewritten to stop putting there.
         HttpSemconvKeys.Resolve(root, out string httpMethod, out string httpPath);
 
         return new TraceRowDto
@@ -567,7 +565,7 @@ public static partial class TraceQLExecutor
     ///
     /// <para>They are <see cref="HttpSemconvKeys"/>' lists and not this file's own: the trace list
     /// reads the same two attributes of the same span through
-    /// <c>TraceStorageEngine.MergeSpanInto</c>, and a second copy here had already drifted two path
+    /// <c>TraceOutline</c>, and a second copy here had already drifted two path
     /// keys short of the engine's.</para>
     /// </summary>
     internal static readonly string[] MethodKeys = HttpSemconvKeys.MethodKeys;

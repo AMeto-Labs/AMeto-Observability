@@ -15,6 +15,10 @@ namespace Ameto.Perf;
 /// and beside them the values that never repeat — ids of orders and messages, paths with a number in
 /// them, client addresses and ports. Times are in steps of 100 ns, as .NET's clock gives them.</para>
 ///
+/// <para>A shop alone has a few dozen attribute keys. Asked for many services, three traces in five belong to
+/// twenty more of them, whose SQL carries its parameters as attributes: some four hundred keys, each on a
+/// few spans in a hundred — the other shape a store of columns has to take.</para>
+///
 /// <para>A seeded run gives the same bytes on any day but for the day itself.</para>
 /// </summary>
 internal sealed class SpanCorpus
@@ -69,6 +73,7 @@ internal sealed class SpanCorpus
     private readonly Random _random;
     private readonly Dictionary<string, Instance[]> _instances = [];
     private readonly List<Instance> _all = [];
+    private readonly Module[] _modules = [];
     private readonly PriorityQueue<Span, (long End, long Order)> _open = new();
     private readonly ProtoBuffer _attributes = new();
     private long _orders = 410_000, _order;
@@ -76,10 +81,11 @@ internal sealed class SpanCorpus
     private int _spansOfTrace;
     private string? _message;
 
-    private SpanCorpus(int seed)
+    private SpanCorpus(int seed, bool manyServices)
     {
         _random = new Random(seed);
-        foreach (var s in Services)
+        if (manyServices) _modules = Module.All();
+        foreach (var s in (IEnumerable<Service>)[.. Services, .. _modules.Select(static m => m.Service).Distinct().Select(static name => new Service(name, "1.0.0", 1))])
         {
             var of = new Instance[s.Instances];
             for (int i = 0; i < of.Length; i++)
@@ -105,9 +111,9 @@ internal sealed class SpanCorpus
     /// Writes requests of about <paramref name="spans"/> spans to <paramref name="path"/> as
     /// [spans][length][when it was sent, in unix nanoseconds][bytes]…, spread over the time before <paramref name="newest"/>.
     /// </summary>
-    public static Samples Write(string path, int spans, int seed, DateTimeOffset newest, TimeSpan over, TimeSpan exportEvery)
+    public static Samples Write(string path, int spans, int seed, DateTimeOffset newest, TimeSpan over, TimeSpan exportEvery, bool manyServices = false)
     {
-        var g = new SpanCorpus(seed);
+        var g = new SpanCorpus(seed, manyServices);
         using var file = new BinaryWriter(new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20));
         return g.Run(file, spans, newest.ToUnixTimeMilliseconds() * Ms, over.Ticks * 100, exportEvery.Ticks * 100);
     }
@@ -116,7 +122,7 @@ internal sealed class SpanCorpus
     {
         // The mix below makes about eight spans a trace; the gaps between traces are drawn so that
         // the corpus fills the time it is given, and the last trace is dropped rather than the end moved.
-        double gap  = over / (spans / MeanSpansPerTrace);
+        double gap  = over / (spans / (_modules.Length > 0 ? MeanSpansOfMany : MeanSpansPerTrace));
         long   from = newest - over, now = from, tick = from + exportEvery;
         int    written = 0, traces = 0, longest = 0;
         long   first = long.MaxValue, last = long.MinValue, middleOrder = 0;
@@ -149,12 +155,17 @@ internal sealed class SpanCorpus
         return new Samples(newestTrace, middleTrace, oldestTrace, longestTrace, longest, middleOrder, middleMessage, traces, written, first, last);
     }
 
-    private const double MeanSpansPerTrace = 8.3;
+    private const double MeanSpansPerTrace = 8.3, MeanSpansOfMany = 7.8;
 
     // ── The traces ───────────────────────────────────────────────────────────
 
     private void Trace(long at)
     {
+        if (_modules.Length > 0 && _random.Next(5) < 3)
+        {
+            Ask(0, at, _modules[(int)(_modules.Length * Math.Pow(_random.NextDouble(), 1.5))]);
+            return;
+        }
         int pick = _random.Next(1000);
         if      (pick < 380) Browse(at);
         else if (pick < 540) Search(at);
@@ -304,6 +315,81 @@ internal sealed class SpanCorpus
         });
     }
 
+    /// <summary>One request to one of the many: a few statements of its own, and in one case of three a call to another of them.</summary>
+    private long Ask(ulong parent, long at, Module module) =>
+        Request(module.Service, parent, at, module.Method, module.Route, module.Route, 200, (here, server, t) =>
+        {
+            for (int i = 1 + (int)(12 * Math.Pow(_random.NextDouble(), 2)); i > 0; i--)
+            {
+                var statement = module.Statements[_random.Next(module.Statements.Length)];
+                t = Sql(here, server, t, module.Table + "_db", (statement.Text, 1.6), _random.Next(30), statement.Parameters);
+            }
+            if (parent != 0 || _random.Next(3) != 0) return t;
+            var other = _modules[_random.Next(_modules.Length)];
+            return Call(here, server, t, other.Method, other.Service, other.Route, 200, (_, call, u) => Ask(call, u, other));
+        });
+
+    /// <summary>One endpoint of one of twenty services that differ in nothing but their words.</summary>
+    private sealed record Module(string Service, string Table, string Method, string Route, (string Text, string[] Parameters)[] Statements)
+    {
+        private static readonly string[] Tables =
+        [
+            "accounts", "addresses", "approvals", "assets", "audits", "batches", "calendars", "contracts", "deliveries", "discounts",
+            "documents", "exports", "limits", "partners", "plans", "prices", "reports", "returns", "schedules", "tariffs",
+        ];
+
+        private static readonly string[] Columns =
+        [
+            "id", "code", "state", "owner_id", "parent_id", "from_date", "to_date", "kind", "amount", "currency",
+            "comment", "created_at", "updated_at", "version", "page", "size", "region", "source", "external_id", "name",
+        ];
+
+        public static Module[] All()
+        {
+            var all = new List<Module>();
+            for (int t = 0; t < Tables.Length; t++)
+            {
+                string table = Tables[t];
+                int    next  = t;
+                string[] Take(int n) => [.. Enumerable.Range(0, n).Select(_ => Columns[next++ % Columns.Length]).Distinct()];
+                (string, string[]) Statement(string text, int n)
+                {
+                    string[] columns = Take(n);
+                    return (string.Format(CultureInfo.InvariantCulture, text, table, string.Join(" AND ", columns.Select(c => $"[{c}] = @{table}_{c}")),
+                                          string.Join(", ", columns), string.Join(", ", columns.Select(c => $"@{table}_{c}"))),
+                            [.. columns.Select(c => $"{table}_{c}")]);
+                }
+                void Add(string method, string route, params (string, string[])[] statements) => all.Add(new(table, table, method, route, statements));
+                Add("GET",    "/" + table,                Statement("SELECT * FROM [{0}] WHERE {1} ORDER BY [id]", 5), Statement("SELECT COUNT(*) FROM [{0}] WHERE {1}", 3));
+                Add("GET",    "/" + table + "/{id}",      Statement("SELECT TOP(1) * FROM [{0}] WHERE {1}", 1), Statement("SELECT * FROM [{0}_lines] WHERE {1}", 2));
+                Add("POST",   "/" + table,                Statement("INSERT INTO [{0}] ({2}) VALUES ({3})", 8), Statement("SELECT 1 FROM [{0}] WHERE {1}", 2));
+                Add("PUT",    "/" + table + "/{id}",      Statement("UPDATE [{0}] SET [state] = 1 WHERE {1}", 6), Statement("SELECT TOP(1) * FROM [{0}] WHERE {1}", 1));
+                Add("DELETE", "/" + table + "/{id}",      Statement("DELETE FROM [{0}] WHERE {1}", 2));
+                Add("POST",   "/" + table + "/search",    Statement("SELECT * FROM [{0}_view] WHERE {1}", 7), Statement("exec dbo.usp_Find_{0} {3}", 4));
+                Add("POST",   "/" + table + "/recount",   Statement("UPDATE [{0}_totals] SET [version] += 1 WHERE {1}", 3));
+            }
+            return [.. all];
+        }
+    }
+
+    /// <summary>What a parameter of that name holds: a number, a code out of a few, a date, an id that never repeats.</summary>
+    private void Parameter(ProtoBuffer a, string name)
+    {
+        string key = "db.query.parameter." + name, column = name[(name.IndexOf('_') + 1)..];
+        switch (column)
+        {
+            case "id" or "owner_id" or "parent_id": a.Attribute(9, key, _random.Next(200_000).ToString(CultureInfo.InvariantCulture)); break;
+            case "external_id":                     a.Attribute(9, key, NewGuid()); break;
+            case "amount":                          a.Attribute(9, key, (_random.Next(1_000_000) / 100.0).ToString(CultureInfo.InvariantCulture)); break;
+            case "version" or "page" or "size":     a.Attribute(9, key, _random.Next(50).ToString(CultureInfo.InvariantCulture)); break;
+            case "currency":                        a.Attribute(9, key, Currencies[_random.Next(Currencies.Length)]); break;
+            case "name" or "comment":               a.Attribute(9, key, Words[_random.Next(Words.Length)] + " " + Words[_random.Next(Words.Length)]); break;
+            case "from_date" or "to_date" or "created_at" or "updated_at":
+                a.Attribute(9, key, new DateTime(2026, 1, 1).AddMinutes(_random.Next(500_000)).ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)); break;
+            default:                                a.Attribute(9, key, column + "-" + _random.Next(12).ToString(CultureInfo.InvariantCulture)); break;
+        }
+    }
+
     // ── What a trace is put together of ──────────────────────────────────────
 
     private delegate long Inside(Instance here, ulong span, long at);
@@ -365,7 +451,7 @@ internal sealed class SpanCorpus
             if (status >= 400) a.Attribute(9, "error.type", status.ToString(CultureInfo.InvariantCulture));
         });
 
-    private long Sql(Instance here, ulong parent, long at, string database, (string Text, double Typical) statement, int rows)
+    private long Sql(Instance here, ulong parent, long at, string database, (string Text, double Typical) statement, int rows, string[]? parameters = null)
     {
         long end = at + Took(statement.Typical);
         bool failed = _random.Next(2_000) == 0;
@@ -376,6 +462,7 @@ internal sealed class SpanCorpus
             a.Attribute(9, "peer.service", "sql-01.internal");
             a.Attribute(9, "db.statement", statement.Text);
             a.Attribute(9, "db.rows", rows);
+            foreach (string name in parameters ?? []) Parameter(a, name);
             if (failed) a.Attribute(9, "error.type", "Microsoft.Data.SqlClient.SqlException");
         });
         return end + Took(0.1);

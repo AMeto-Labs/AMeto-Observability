@@ -80,6 +80,7 @@ public sealed class SelectExecutor(
             // (see AggregationExecutor, where the budget and the count once disagreed by one).
             Count     = (sorted ? scanBudget : query.Limit) + 1,
             Direction = direction,
+            PropertiesRead = QueryReads.By(query),
         };
 
         using var fields = new SelectFieldReader();

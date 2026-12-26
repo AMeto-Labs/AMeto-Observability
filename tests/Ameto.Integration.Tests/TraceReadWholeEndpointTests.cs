@@ -4,6 +4,7 @@ using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
+using Ameto.Tracing.Storage.Segments;
 
 namespace Ameto.Integration.Tests;
 
@@ -46,15 +47,13 @@ public sealed class TraceReadWholeEndpointTests : IClassFixture<AmetoWebAppFacto
         });
 
     /// <summary>Flushes what was written, and gives the file it went to.</summary>
-    private string Flush()
+    private SpanSegment Flush()
     {
-        var before = _traces.ColdSegmentsForTest.Select(s => s.FilePath).ToHashSet();
+        var before = _traces.ColdSegmentsForTest;
         _traces.FlushHotTier();
         _traces.WaitForFlushForTest();
-        return _traces.ColdSegmentsForTest.Single(s => !before.Contains(s.FilePath)).FilePath;
+        return _traces.ColdSegmentsForTest.Single(s => !before.Contains(s));
     }
-
-    private static FileStream Hold(string file) => new(file, FileMode.Open, FileAccess.Read, FileShare.None);
 
     private static string Window(long fromNano, long toNano) =>
         $"from={Uri.EscapeDataString(At(fromNano))}&to={Uri.EscapeDataString(At(toNano))}";
@@ -75,8 +74,9 @@ public sealed class TraceReadWholeEndpointTests : IClassFixture<AmetoWebAppFacto
     // ── The traces read by id ───────────────────────────────────────────────────
 
     /// <summary>
-    /// Trace A in two files, B in the first alone. The second held, then let go of, then cut in half: the three answers
-    /// say it of A, in the header, with the body of what was read; of B none says a word.
+    /// Trace A in two files, B in the first alone. The spans of the second held, then let go of, then damaged: the three
+    /// answers say it of A, in the header, with the body of what was read; of B, which that file says it has nothing of,
+    /// none says a word.
     /// </summary>
     [Fact]
     public async Task What_a_trace_lacks_is_in_the_header_of_every_answer_made_of_it()
@@ -88,10 +88,10 @@ public sealed class TraceReadWholeEndpointTests : IClassFixture<AmetoWebAppFacto
         Flush();
         Write(a, 2, at + 1_000 * Ms, "whole-id", parent: 1);
         Write(c, 21, at + 1_001 * Ms, "whole-id");
-        string second = Flush();
+        var second = Flush();
 
         await Says(null, 2);
-        using (Hold(second))
+        using (SpanFiles.Hold(second, page: 0))
         {
             await Says("retry", 1);
             // Of a trace that is all in that file nothing was read: "not found" is not all there is to say.
@@ -101,10 +101,10 @@ public sealed class TraceReadWholeEndpointTests : IClassFixture<AmetoWebAppFacto
             Assert.Equal((HttpStatusCode.OK, "retry", 0), (detail.Status, detail.Said, detail.Body.GetArrayLength()));
         }
         await Says(null, 2);
-        using (var fs = new FileStream(second, FileMode.Open, FileAccess.Write)) fs.SetLength(fs.Length / 2);
+        SpanFiles.Damage(second);
         await Says("unreadable", 1);
 
-        var gone = await Get($"/api/traces/{Id(1, 99)}/flamegraph");   // of no file: the index clears them all
+        var gone = await Get($"/api/traces/{Id(1, 99)}/flamegraph");   // of no file, and each says so
         Assert.Equal((HttpStatusCode.NotFound, null), (gone.Status, gone.Said));
 
         async Task Says(string? word, int spans)
@@ -155,7 +155,7 @@ public sealed class TraceReadWholeEndpointTests : IClassFixture<AmetoWebAppFacto
         Assert.All(got.Rows, r => Assert.False(r.TryGetProperty("placeNano", out _), "the list's own bookkeeping is on the wire"));
     }
 
-    /// <summary>A row of a trace whose earlier file does not open says so; the stream says what it says of the window.</summary>
+    /// <summary>A row of a trace that an earlier file has a part of, and does not hand over, says so; the stream says what it says of the window.</summary>
     [Fact]
     public async Task A_row_that_is_not_of_the_whole_trace_says_why()
     {
@@ -163,12 +163,12 @@ public sealed class TraceReadWholeEndpointTests : IClassFixture<AmetoWebAppFacto
         long at   = BaseOf(3);
         var  path = Id(3, 0);
         Write(path, 1, at, Service);
-        string first = Flush();
+        var first = Flush();
         Write(path, 2, at + 10_000 * Ms, Service, parent: 1);
         Write(Id(3, 1), 3, at + 10_001 * Ms, Service);
         Flush();
 
-        using var held = Hold(first);
+        using var held = SpanFiles.Hold(first, page: 0);
         var got = await TestHelpers.CaptureSseAsync(_client,
             $"/api/traces/query/stream?{Ql($"{{ service = \"{Service}\" }}")}&max=100&{Window(at, at + 20_000 * Ms)}");
 
