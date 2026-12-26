@@ -122,6 +122,7 @@ public sealed class AggregationExecutor(
         var aggs  = query.Aggregates;
         var tally = new Tally(query, scanBudget);
         var groups = tally.Groups;
+        bool apart = query.Apart is not null;
 
         var request = new QueryRequest
         {
@@ -152,7 +153,7 @@ public sealed class AggregationExecutor(
         // it hands over that way is not in the stream, and the stream is counted as before. Any
         // other executor — a test's, a decorator's — has only the stream, which is then all of it.
         var scan    = executor as IColumnScan;
-        var columns = scan is { OffersColumns: true } ? ColumnRows.TryCreate(tally) : null;
+        var columns = scan is { OffersColumns: true } ? ColumnRows.TryCreate(tally, apart) : null;
         var events  = columns is not null
             ? scan!.ExecuteAsync(request, columns, ct)
             : executor.ExecuteAsync(request, ct);
@@ -166,13 +167,13 @@ public sealed class AggregationExecutor(
             // The key is built before the lookup, and probed as a SPAN, so a group that already
             // exists — which is the overwhelmingly common case — costs one dictionary probe and
             // no allocation at all.
-            tally.Key.Begin();
+            groups.Key.Begin();
             for (int i = 0; i < keys.Count; i++)
             {
-                if (Stringify(FilterEvaluator.ReadProperty(ev, keys[i].Property)) is { } part) tally.Key.Part(part);
-                else tally.Key.Absent();
+                if (Stringify(FilterEvaluator.ReadProperty(ev, keys[i].Property)) is { } part) groups.Key.Part(part);
+                else groups.Key.Absent();
             }
-            if (tally.Group(tally.Apart is null ? null : ev.ServiceName) is not { } group) continue;
+            if (groups.Of(ofSpan: false, apart ? ev.ServiceName : null) is not { } group) continue;
             if (tally.KeepsNewest) group.Seen(ev.Timestamp.UtcTicks, ev.Id.RawValue);
             group.Add(ev, aggs, query.Admits);
         }
@@ -182,10 +183,10 @@ public sealed class AggregationExecutor(
         bool timedOut    = ct.IsCancellationRequested;
         long scanned     = tally.Scanned;
         bool hitScanCap  = tally.HitScanCap;
-        bool hitGroupCap = tally.HitGroupCap;
+        bool hitGroupCap = groups.HitCap;
 
         var rows = OrderAndLimit(
-            groups.Values.Select(a => (new AggregationRow { Key = a.Key, Values = a.Snapshot(aggs), Service = a.Service }, a.Newest)),
+            groups.Groups.Select(a => (new AggregationRow { Key = a.Key, Values = a.Snapshot(aggs), Service = a.Service }, a.Newest)),
             query.Limit, query.TiesByKey);
 
         string? reason =
@@ -447,32 +448,11 @@ public sealed class AggregationExecutor(
         public readonly IReadOnlyList<AggregateSpec> Aggregates;
         public readonly Func<AggregateSpec, object, bool>? Admits;
 
-        public readonly Dictionary<string, Accumulator> Groups = new(StringComparer.Ordinal);
-        public readonly GroupKeyBuilder Key;
+        public readonly GroupTable<Accumulator> Groups;
         public readonly int Budget;
 
-        private readonly Dictionary<string, Accumulator>.AlternateLookup<ReadOnlySpan<char>> _byComposite;
-
-        /// <summary>
-        /// What tells the keys apart beside their values (<see cref="AggregationQuery.Apart"/>), null where nothing does.
-        /// It is asked of a key and the service of its row, once for each two of them: <see cref="_byRow"/> has the group
-        /// they came to — null for one past the cap on groups — and a row after the first costs one probe, as in a table
-        /// whose keys nothing tells apart.
-        /// </summary>
-        public readonly Func<GroupKeySpec, string, string?, string?>? Apart;
-
-        private readonly Dictionary<string, Accumulator?> _byRow = new(StringComparer.Ordinal);
-        private readonly Dictionary<string, Accumulator?>.AlternateLookup<ReadOnlySpan<char>> _byRowKey;
-        private int _remembered;
-
-        /// <summary>Characters <see cref="_byRow"/> may take: a key may be a whole document. Of what is past it each row is asked again.</summary>
-        public const int MostRemembered = 2_000_000;
-
-        /// <summary>What an entry takes beside its text, in characters.</summary>
-        private const int EntryOverhead = 40;
-
         public long Scanned;
-        public bool HitScanCap, HitGroupCap;
+        public bool HitScanCap;
 
         /// <summary>Whether a group has to know its newest event: what puts rows alike in their first value in order.</summary>
         public readonly bool KeepsNewest;
@@ -483,18 +463,15 @@ public sealed class AggregationExecutor(
             Aggregates   = query.Aggregates;
             Admits       = query.Admits;
             Budget       = budget;
-            Apart        = query.Apart;
             KeepsNewest  = !query.TiesByKey && Keys.Count > 0;
-            Key          = new GroupKeyBuilder(Keys.Count);
-            _byComposite = Groups.GetAlternateLookup<ReadOnlySpan<char>>();
-            _byRowKey    = _byRow.GetAlternateLookup<ReadOnlySpan<char>>();
 
-            // A query with no `group by` asks one question and must get one answer, even when the
-            // answer is zero. Seeding the single group here rather than discovering it from the
-            // first event is the difference between "no errors" and "no result" — and the second
-            // reads as a broken query.
-            if (Keys.Count == 0)
-                Groups.Add("", new Accumulator([], Aggregates.Count));
+            // The service of a row has a say only where something tells the keys apart.
+            var apart = query.Apart;
+            Groups = new GroupTable<Accumulator>(
+                Keys.Count,
+                apart is null ? null : (i, part, _, service) => apart(Keys[i], part, service),
+                (key, _, service) => new Accumulator(key, Aggregates.Count, apart is null ? null : service));
+            if (Keys.Count == 0) Groups.Seed();
         }
 
         /// <summary>How many more events the budget has room for.</summary>
@@ -506,47 +483,6 @@ public sealed class AggregationExecutor(
             if (Scanned == Budget) { HitScanCap = true; return false; }
             Scanned++;
             return true;
-        }
-
-        /// <summary>
-        /// The group of the key <see cref="Key"/> holds, in a row of <paramref name="service"/>, made if
-        /// it is new. Null past the cap on distinct groups: the event was read, and is in no group.
-        /// </summary>
-        /// <param name="service">Has a say only where <see cref="Apart"/> does.</param>
-        public Accumulator? Group(string? service)
-        {
-            if (Apart is not null) return GroupInRowOf(service, Apart);
-            return _byComposite.TryGetValue(Key.Composite, out var acc) ? acc : New(null, null);
-        }
-
-        private Accumulator? GroupInRowOf(string? service, Func<GroupKeySpec, string, string?, string?> apart)
-        {
-            var row = Key.InRowOf(service);
-            if (_byRowKey.TryGetValue(row, out var known)) return known;
-
-            int     size = row.Length + EntryOverhead;
-            string? kept = size <= MostRemembered - _remembered ? new string(row) : null;     // before the key is written on
-
-            var parts = Key.TakeParts();
-            for (int i = 0; i < parts.Length; i++)
-                Key.Tell(parts[i] is { } part ? apart(Keys[i], part, service) ?? "" : "");
-            if (!_byComposite.TryGetValue(Key.Composite, out var acc)) acc = New(parts, service);
-
-            if (kept is not null)
-            {
-                _byRow.Add(kept, acc);
-                _remembered += size;
-            }
-            return acc;
-        }
-
-        private Accumulator? New(string?[]? parts, string? service)
-        {
-            if (Groups.Count >= AggregationParser.MaxGroups) { HitGroupCap = true; return null; }
-
-            var acc = new Accumulator(parts ?? Key.TakeParts(), Aggregates.Count, service);
-            Groups.Add(new string(Key.Composite), acc);
-            return acc;
         }
     }
 
@@ -592,79 +528,47 @@ public sealed class AggregationExecutor(
     /// </summary>
     private sealed class ColumnRows : PageRowSink
     {
-        private readonly Tally    _tally;
-        private readonly Source[] _sources;      // each property the aggregation reads, once
-        private readonly int[]    _keySource;    // for each key, its source
-        private readonly int[]    _valueSource;  // for each aggregate, its source; -1 for count(*)
-        private readonly Source?  _service;      // the service of a row, where it tells the keys apart
+        private readonly Tally           _tally;
+        private readonly ColumnSources   _sources;  // each property the aggregation reads, once
+        private readonly ColumnSource[]  _keys;
+        private readonly ColumnSource?[] _values;   // null for count(*)
+        private readonly ColumnSource?   _service;  // the service of a row, where it tells the keys apart
         private bool _full;
 
-        private ColumnRows(Tally tally, Source[] sources, int[] keySource, int[] valueSource, Source? service)
+        private ColumnRows(Tally tally, ColumnSources sources, ColumnSource[] keys, ColumnSource?[] values, ColumnSource? service)
         {
-            _tally       = tally;
-            _sources     = sources;
-            _keySource   = keySource;
-            _valueSource = valueSource;
-            _service     = service;
+            _tally   = tally;
+            _sources = sources;
+            _keys    = keys;
+            _values  = values;
+            _service = service;
         }
 
         /// <summary>
-        /// Null when a key or a value is something no column holds: the timestamp or an id as
-        /// text, a position in a list, a path that can only be walked. Such an aggregation reads
-        /// events, all of them.
+        /// Null when a key or a value is something no column holds (<see cref="ColumnSource.TryCreate"/>):
+        /// such an aggregation reads events, all of them.
         /// </summary>
-        public static ColumnRows? TryCreate(Tally tally)
+        public static ColumnRows? TryCreate(Tally tally, bool apart)
         {
-            var names   = new List<string>();
-            var sources = new List<Source>();
+            var sources = new ColumnSources();
 
-            var keySource = new int[tally.Keys.Count];
-            for (int i = 0; i < keySource.Length; i++)
-                if ((keySource[i] = Find(tally.Keys[i].Property)) < 0) return null;
-
-            var valueSource = new int[tally.Aggregates.Count];
-            for (int i = 0; i < valueSource.Length; i++)
+            var keys = new ColumnSource[tally.Keys.Count];
+            for (int i = 0; i < keys.Length; i++)
             {
-                valueSource[i] = -1;
-                if (tally.Aggregates[i].Property is { } property && (valueSource[i] = Find(property)) < 0) return null;
+                if (sources.Find(tally.Keys[i].Property) is not { } source) return null;
+                keys[i] = source;
             }
-            int service = tally.Apart is null ? -1 : Find(ClefFields.ServiceName);
-            return new ColumnRows(tally, sources.ToArray(), keySource, valueSource, service < 0 ? null : sources[service]);
 
-            int Find(string property)
+            var values = new ColumnSource?[tally.Aggregates.Count];
+            for (int i = 0; i < values.Length; i++)
             {
-                int known = names.IndexOf(property);
-                if (known >= 0) return known;
-
-                Source? source = null;
-                if (BuiltinFields.TryResolve(property, out var field))
-                {
-                    source = field switch
-                    {
-                        BuiltinField.Level           => new Source(Origin.Level, null, null),
-                        BuiltinField.ServiceName     => new Source(Origin.Service, null, null),
-                        BuiltinField.MessageTemplate => new Source(Origin.Template, null, null),
-
-                        BuiltinField.ExceptionType         => new Source(Origin.Exception, null, null, ExceptionInfo.Field.Type),
-                        BuiltinField.ExceptionMessage      => new Source(Origin.Exception, null, null, ExceptionInfo.Field.Message),
-                        BuiltinField.ExceptionStack        => new Source(Origin.Exception, null, null, ExceptionInfo.Field.StackTrace),
-                        BuiltinField.InnerExceptionType    => new Source(Origin.Exception, null, null, ExceptionInfo.Field.InnerType),
-                        BuiltinField.InnerExceptionMessage => new Source(Origin.Exception, null, null, ExceptionInfo.Field.InnerMessage),
-                        BuiltinField.ExceptionExists       => new Source(Origin.ExceptionPresence, null, null),
-
-                        _                            => null,
-                    };
-                }
-                else if (PageFilter.TryNameColumn(property, out byte[]? key, out byte[]? firstSegment))
-                {
-                    source = new Source(Origin.Property, key, firstSegment);
-                }
-                if (source is null) return -1;
-
-                names.Add(property);
-                sources.Add(source);
-                return sources.Count - 1;
+                if (tally.Aggregates[i].Property is not { } property) continue;
+                // The number an event's id is is none to add up, and the text it is read as here is one.
+                if (tally.Aggregates[i].Kind != AggregateKind.Count
+                    && BuiltinFields.TryResolve(property, out var field) && field == BuiltinField.EventId) return null;
+                if ((values[i] = sources.Find(property)) is null) return null;
             }
+            return new ColumnRows(tally, sources, keys, values, apart ? sources.Find(ClefFields.ServiceName) : null);
         }
 
         public override bool Full => _full;
@@ -674,7 +578,7 @@ public sealed class AggregationExecutor(
             if (_full) return;
 
             // Nothing to read: every row is one more for every count(*), up to the budget.
-            if (_sources.Length == 0)
+            if (_sources.Count == 0)
             {
                 long offered = 0;
                 for (int w = 0; w < rows.Length; w++) offered += BitOperations.PopCount(rows[w]);
@@ -683,9 +587,9 @@ public sealed class AggregationExecutor(
                 if (taken > 0)
                 {
                     _tally.Scanned += taken;
-                    _tally.Key.Begin();
-                    if (_tally.Group(null) is { } all)
-                        for (int i = 0; i < _valueSource.Length; i++) all.Count(i, taken);
+                    _tally.Groups.Key.Begin();
+                    if (_tally.Groups.Of(ofSpan: false, null) is { } all)
+                        for (int i = 0; i < _values.Length; i++) all.Count(i, taken);
                 }
                 if (taken < offered)
                 {
@@ -698,7 +602,7 @@ public sealed class AggregationExecutor(
                 return;
             }
 
-            for (int i = 0; i < _sources.Length; i++) _sources[i].Open(page);
+            _sources.Open(page);
             var ticks = _tally.KeepsNewest ? page.Timestamps : default;
             var ids   = _tally.KeepsNewest ? page.Ids : default;
 
@@ -714,9 +618,7 @@ public sealed class AggregationExecutor(
 
                     // A value the columns do not hand out, in any column asked: the row is left,
                     // before anything is counted for it.
-                    bool readable = true;
-                    for (int i = 0; i < _sources.Length && readable; i++) readable = _sources[i].Readable(row);
-                    if (!readable) continue;
+                    if (!_sources.Readable(row)) continue;
 
                     if (!_tally.TryCount())
                     {
@@ -725,286 +627,53 @@ public sealed class AggregationExecutor(
                     }
                     rows[w] &= ~bit;
 
-                    _tally.Key.Begin();
-                    for (int k = 0; k < _keySource.Length; k++) _sources[_keySource[k]].AppendKey(row, _tally.Key);
-                    if (_tally.Group(_service?.TextOf(row)) is not { } group) continue;      // past the cap on groups: read, and in none
+                    _tally.Groups.Key.Begin();
+                    foreach (var key in _keys) key.AppendKey(row, _tally.Groups.Key);
+                    if (_tally.Groups.Of(ofSpan: false, _service?.TextOf(row)) is not { } group) continue;      // past the cap on groups: read, and in none
                     if (_tally.KeepsNewest) group.Seen(ticks[row], (ulong)ids[row]);
 
-                    for (int i = 0; i < _valueSource.Length; i++)
+                    for (int i = 0; i < _values.Length; i++)
                     {
-                        if (_valueSource[i] < 0) group.Count(i);
-                        else _sources[_valueSource[i]].AddTo(group, i, aggregates[i], row, _tally.Admits);
+                        if (_values[i] is not { } value) { group.Count(i); continue; }
+                        if (!value.Has(row)) continue;
+                        if (aggregates[i].Kind == AggregateKind.Count) { group.Count(i); continue; }
+                        if (_tally.Admits is { } admits && !admits(aggregates[i], value.ValueOf(row)!)) continue;
+                        if (value.TryNumber(row, out double number)) group.Take(i, number);
                     }
                 }
             }
         }
     }
 
-    private enum Origin : byte { Level, Service, Template, Property, Exception, ExceptionPresence }
-
-    /// <summary>
-    /// One property an aggregation reads, as the open page holds it for every row: what kind of
-    /// value, and the value. Each member below gives what the event path gives for the same row.
-    ///
-    /// <list type="bullet">
-    ///   <item>The level is the name <c>ToSeqString</c> gives the level the row is built with; the
-    ///         message template is the row's string, empty or not; the service is the row's
-    ///         string, or NOTHING when the page holds none for it — a built row has null there.</item>
-    ///   <item>A property that is not there, or is nil, is nothing: no key part, no value.</item>
-    ///   <item>A text is decoded as the event's reader decodes it, once for each text of the page.</item>
-    ///   <item>A number as a KEY is the text <see cref="IndexValueForms.WritePlainText(long, Span{char})"/>
-    ///         writes, which is the invariant text <see cref="Stringify"/> makes of it; a bool is
-    ///         <c>true</c> or <c>false</c>.</item>
-    ///   <item>A VALUE is admitted by the same callback, handed the same object, and becomes a
-    ///         number by <see cref="Accumulator.TryNumber"/>'s rules.</item>
-    ///   <item>A field of the exception is the string <see cref="ExceptionInfo.ReadField"/> gives the
-    ///         event, read off the same bytes (<see cref="ExceptionInfo.TryReadFieldUtf8"/>): nothing
-    ///         for a row with no exception, and a row whose payload does not read is the event's.
-    ///         Whether there is an exception is the bool <see cref="LogEvent.HasException"/> is.</item>
-    /// </list>
-    /// </summary>
-    private sealed class Source(Origin origin, byte[]? key, byte[]? firstSegment, ExceptionInfo.Field field = default)
+    /// <summary>The number a value of <c>sum</c>, <c>min</c>, <c>max</c> or <c>avg</c> is; false for one that is none.</summary>
+    internal static bool TryNumber(object v, out double d)
     {
-        private const byte Decoded = 1, Parsed = 2, IsNumber = 4;
-        private const int  LevelSlots = 256;
-
-        private static readonly object BoxedTrue = true, BoxedFalse = false;
-
-        private PageValueKind[] _kinds  = [];
-        private long[]          _values = [];
-        private PageText        _text;
-
-        // One entry for each text of the page's column, filled as rows ask.
-        private string?[] _slotText   = [];
-        private double[]  _slotNumber = [];
-        private byte[]    _slotState  = [];
-        private int       _slots;
-
-        private readonly char[] _digits = new char[IndexValueForms.MaxNumberTextChars];
-
-        // A field of the exception is in no column. It is read off a row's payload when the row
-        // is asked about — a row the filter did not pass is never read — and kept, as the
-        // characters an event's string would have, until another row is asked about: a row is
-        // asked whether it reads, then for its key, then for its values.
-        private PageColumns?  _page;
-        private int           _row = -1;
-        private PageValueKind _rowKind;
-        private char[]        _chars = [];
-        private int           _charCount;
-
-        public void Open(PageColumns page)
+        switch (v)
         {
-            if (origin == Origin.Exception)
-            {
-                _page = page;
-                _row  = -1;
-                return;
-            }
-
-            int rows = page.RowCount;
-            if (_kinds.Length < rows)
-            {
-                _kinds  = new PageValueKind[Math.Max(rows, 4096)];
-                _values = new long[_kinds.Length];
-            }
-            var kinds  = _kinds.AsSpan(0, rows);
-            var values = _values.AsSpan(0, rows);
-
-            switch (origin)
-            {
-                case Origin.Level:
-                {
-                    // The level a row is built with is the column's number as the byte a level is.
-                    var levels = page.Levels;
-                    for (int r = 0; r < rows; r++) values[r] = (byte)(LogLevel)levels[r];
-                    kinds.Fill(PageValueKind.Text);
-                    _text  = default;
-                    _slots = LevelSlots;
-                    break;
-                }
-
-                case Origin.Service:
-                case Origin.Template:
-                    _text = origin == Origin.Service ? page.Services : page.Templates;
-                    for (int r = 0; r < rows; r++) values[r] = _text.SlotOf(r);
-                    kinds.Fill(PageValueKind.Text);
-                    _slots = _text.Slots;
-                    break;
-
-                case Origin.ExceptionPresence:
-                    for (int r = 0; r < rows; r++)
-                        kinds[r] = ExceptionInfo.IsPresent(page.ExceptionOf(r).Span) ? PageValueKind.True : PageValueKind.False;
-                    _text  = default;
-                    _slots = 0;
-                    break;
-
-                default:
-                    PageFilter.ReadColumn(page, key!, firstSegment, kinds, values, out _text);
-                    _slots = _text.Slots;
-                    break;
-            }
-
-            if (_slotState.Length < _slots)
-            {
-                int size = Math.Max(_slots, 256);
-                _slotText   = new string?[size];
-                _slotNumber = new double[size];
-                _slotState  = new byte[size];
-            }
-            else
-            {
-                Array.Clear(_slotState, 0, _slots);
-                Array.Clear(_slotText, 0, _slots);
-            }
+            // Every case BREAKS rather than returning, so all of them go through the finite
+            // check below. A `double` straight off the wire is the commonest way NaN gets
+            // in, so the arm that returned early was the one that mattered most.
+            case long l:    d = l; break;
+            case int i:     d = i; break;
+            case double x:  d = x; break;
+            case float f:   d = f; break;
+            case decimal m: d = (double)m; break;
+            case bool b:    d = b ? 1 : 0; break;
+            // TryParse accepts "NaN", "Infinity" and "-Infinity" — the likelier route in,
+            // since a CLEF producer writes whatever its serialiser will emit.
+            case string s:  if (!double.TryParse(s, NumberStyles.Any, CultureInfo.InvariantCulture, out d)) return false;
+                            break;
+            default:        d = 0; return false;
         }
 
-        /// <summary>What <paramref name="row"/> holds: off the column, or — a field of the exception — off the row's payload.</summary>
-        private PageValueKind KindOf(int row)
-        {
-            if (origin != Origin.Exception) return _kinds[row];
-            if (row != _row) ReadException(row);
-            return _rowKind;
-        }
-
-        /// <summary>
-        /// The field of the exception of <paramref name="row"/>: nothing where the row has no
-        /// exception or the field is not there, its characters where it reads, and
-        /// <see cref="PageValueKind.Other"/> — the event's to read — where the payload does not.
-        /// </summary>
-        private void ReadException(int row)
-        {
-            _row = row;
-            if (!ExceptionInfo.TryReadFieldUtf8(_page!.ExceptionOf(row), field, out var utf8, out bool isNull))
-            {
-                _rowKind = PageValueKind.Other;
-                return;
-            }
-            if (isNull)
-            {
-                _rowKind = PageValueKind.Absent;
-                return;
-            }
-
-            // The string a reader of the event decodes these bytes to; never more characters than bytes.
-            if (_chars.Length < utf8.Length) _chars = new char[Math.Max(utf8.Length, Math.Max(256, _chars.Length * 2))];
-            _charCount = Encoding.UTF8.GetChars(utf8, _chars);
-            _rowKind   = PageValueKind.Text;
-        }
-
-        /// <summary>False for a row whose value the columns do not hand out: it is the event's to read.</summary>
-        public bool Readable(int row) => KindOf(row) != PageValueKind.Other;
-
-        /// <summary>The text of a row of kind <see cref="PageValueKind.Text"/>; null where the event has none.</summary>
-        public string? TextOf(int row)
-        {
-            long slot = _values[row];
-            if ((ulong)slot >= (ulong)_slots) throw new InvalidDataException("A page's row names a text its column does not have.");
-
-            int s = (int)slot;
-            if ((_slotState[s] & Decoded) == 0)
-            {
-                string? text;
-                if (origin == Origin.Level) text = ((LogLevel)s).ToSeqString();
-                else
-                {
-                    var utf8 = _text.Utf8(s);
-                    text = origin == Origin.Service && utf8.IsEmpty ? null : Encoding.UTF8.GetString(utf8);
-                }
-                _slotText[s]   = text;
-                _slotState[s] |= Decoded;
-            }
-            return _slotText[s];
-        }
-
-        /// <summary>The row's value as the next part of a group key.</summary>
-        public void AppendKey(int row, GroupKeyBuilder to)
-        {
-            switch (KindOf(row))
-            {
-                case PageValueKind.Text:
-                    if (origin == Origin.Exception) to.Part(_chars.AsSpan(0, _charCount));
-                    else if (TextOf(row) is { } text) to.Part(text);
-                    else to.Absent();
-                    break;
-
-                case PageValueKind.Integer:
-                    to.Part(_digits.AsSpan(0, IndexValueForms.WritePlainText(_values[row], _digits)));
-                    break;
-
-                case PageValueKind.Double:
-                    to.Part(_digits.AsSpan(0, IndexValueForms.WritePlainText(BitConverter.Int64BitsToDouble(_values[row]), _digits)));
-                    break;
-
-                case PageValueKind.True:  to.Part("true");  break;
-                case PageValueKind.False: to.Part("false"); break;
-
-                default: to.Absent(); break;        // not there, or nil
-            }
-        }
-
-        /// <summary>The row's value put to aggregate <paramref name="i"/> of <paramref name="group"/>.</summary>
-        public void AddTo(Accumulator group, int i, AggregateSpec spec, int row, Func<AggregateSpec, object, bool>? admits)
-        {
-            var     kind = KindOf(row);
-            string? text = null;
-            bool    ofException = origin == Origin.Exception;
-            if (kind is PageValueKind.Absent or PageValueKind.Nil) return;
-            if (kind == PageValueKind.Text && !ofException && (text = TextOf(row)) is null) return;
-
-            if (spec.Kind == AggregateKind.Count) { group.Count(i); return; }
-
-            // A field of the exception that is more than counted — admitted, summed, compared —
-            // is asked about as the string the event gives: made here, for this one row.
-            if (ofException) text = new string(_chars, 0, _charCount);
-
-            if (admits is not null)
-            {
-                object raw = kind switch
-                {
-                    PageValueKind.Text    => text!,
-                    PageValueKind.Integer => _values[row],
-                    PageValueKind.Double  => BitConverter.Int64BitsToDouble(_values[row]),
-                    PageValueKind.True    => BoxedTrue,
-                    _                     => BoxedFalse,
-                };
-                if (!admits(spec, raw)) return;
-            }
-
-            double d;
-            switch (kind)
-            {
-                case PageValueKind.Integer: d = _values[row]; break;
-                case PageValueKind.True:    d = 1; break;
-                case PageValueKind.False:   d = 0; break;
-
-                case PageValueKind.Double:
-                    d = BitConverter.Int64BitsToDouble(_values[row]);
-                    if (!double.IsFinite(d)) return;
-                    break;
-
-                default:
-                {
-                    if (ofException)
-                    {
-                        if (!Accumulator.TryNumber(text!, out d)) return;
-                        break;
-                    }
-
-                    // A text that reads as a number, asked once for each text of the page.
-                    int s = (int)_values[row];
-                    if ((_slotState[s] & Parsed) == 0)
-                    {
-                        bool number = Accumulator.TryNumber(text!, out double parsed);
-                        _slotNumber[s] = parsed;
-                        _slotState[s] |= number ? (byte)(Parsed | IsNumber) : Parsed;
-                    }
-                    if ((_slotState[s] & IsNumber) == 0) return;
-                    d = _slotNumber[s];
-                    break;
-                }
-            }
-            group.Take(i, d);
-        }
+        // NOT A NUMBER IS NOT A VALUE. NaN compares false against everything, so it would
+        // slip past `d < _mins[i]` while still bumping the count — and Snapshot, which
+        // gates on the count, would hand back the double.MaxValue/MinValue seeds as if the
+        // data contained them, with min above max. Infinity is worse: it poisons the sum,
+        // and Utf8JsonWriter refuses to write it, from OUTSIDE the endpoint's try/catch
+        // (Results.Json only builds the result; serialisation happens after the handler
+        // returns), so the client would get an unlogged 500 with a half-written body.
+        return double.IsFinite(d);
     }
 
     /// <summary>Per-group running state. One array per aggregate, no boxing of the running values.</summary>
@@ -1086,36 +755,6 @@ public sealed class AggregationExecutor(
                 if (values[i] is { } v && !double.IsFinite(v)) values[i] = null;
             }
             return values;
-        }
-
-        public static bool TryNumber(object v, out double d)
-        {
-            switch (v)
-            {
-                // Every case BREAKS rather than returning, so all of them go through the finite
-                // check below. A `double` straight off the wire is the commonest way NaN gets
-                // in, so the arm that returned early was the one that mattered most.
-                case long l:    d = l; break;
-                case int i:     d = i; break;
-                case double x:  d = x; break;
-                case float f:   d = f; break;
-                case decimal m: d = (double)m; break;
-                case bool b:    d = b ? 1 : 0; break;
-                // TryParse accepts "NaN", "Infinity" and "-Infinity" — the likelier route in,
-                // since a CLEF producer writes whatever its serialiser will emit.
-                case string s:  if (!double.TryParse(s, NumberStyles.Any, CultureInfo.InvariantCulture, out d)) return false;
-                                break;
-                default:        d = 0; return false;
-            }
-
-            // NOT A NUMBER IS NOT A VALUE. NaN compares false against everything, so it would
-            // slip past `d < _mins[i]` while still bumping the count — and Snapshot, which
-            // gates on the count, would hand back the double.MaxValue/MinValue seeds as if the
-            // data contained them, with min above max. Infinity is worse: it poisons the sum,
-            // and Utf8JsonWriter refuses to write it, from OUTSIDE the endpoint's try/catch
-            // (Results.Json only builds the result; serialisation happens after the handler
-            // returns), so the client would get an unlogged 500 with a half-written body.
-            return double.IsFinite(d);
         }
     }
 }

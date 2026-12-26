@@ -83,6 +83,22 @@ public sealed class PercentilesTests
         }
     }
 
+    /// <summary>The same numbers in another order: rows read off the columns of a page do not come as events do.</summary>
+    [Theory]
+    [MemberData(nameof(Shapes))]
+    public void They_do_not_depend_on_the_order_the_numbers_come_in(string shape)
+    {
+        double[] numbers = Shape(shape), sorted = [.. numbers.Order()];
+        Percentiles met = Of(numbers), back = Of([.. numbers.Reverse()]), least = Of(sorted);
+        foreach (double part in new[] { 0.001, 0.05, 0.3, 0.5, 0.9, 0.95, 0.99, 0.999 })
+        {
+            Assert.Equal(met.At(part), back.At(part));
+            Assert.Equal(met.At(part), least.At(part));
+            // What is shown is not exceeded by at least so many of them.
+            Assert.True(met.At(part) >= sorted[(int)Math.Ceiling(part * sorted.Length - 1e-9) - 1], $"p{part}");
+        }
+    }
+
     [Fact]
     public void The_ends_are_exact()
     {

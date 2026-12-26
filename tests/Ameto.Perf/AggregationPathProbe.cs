@@ -171,6 +171,59 @@ public sealed class AggregationPathProbe
         }
     }
 
+    /// <summary>
+    /// What a table of groups that take values of their events costs, and one of events in an order of
+    /// their own, off the columns of the pages and from events.
+    /// </summary>
+    [Fact]
+    public void GroupsWithValuesAndSortedTablesAreReadOffColumns()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "ameto-aggvalues-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        var opts = new ServerOptions { DataDirectory = dir };
+        var engine = new StorageEngine(
+            Options.Create(opts),
+            new RetentionStore(opts, NullLogger<RetentionStore>.Instance),
+            NullLogger<StorageEngine>.Instance);
+        try
+        {
+            engine.IndexSinkFactory = static () => new PageIndexBuilder();
+            Fill(engine);
+            engine.FlushHotTierAsync().GetAwaiter().GetResult();
+
+            var query   = new QueryExecutor(engine, NullLogger<QueryExecutor>.Instance);
+            var columns = new StatementExecutor(query);
+            var events  = new StatementExecutor(new EventsOnly(query));
+            foreach (string text in new[]
+            {
+                "select @service, min(Elapsed), max(Elapsed), p95(Elapsed) from events group by @service",
+                "select @service, first(RequestPath), last(RequestPath), last(@t) from events group by @service",
+                "select @l, count(*), count(* where Elapsed > 250) from events group by @l",
+                "select RequestPath, Elapsed from events order by Elapsed desc limit 100",
+                "select RequestPath, Elapsed from events order by RequestPath limit 100",
+            })
+            {
+                var statement = AggregationParser.ParseStatement(text);
+                var table     = columns.ExecuteAsync(statement, null, null).GetAwaiter().GetResult();
+                Assert.Equal(Events, table.Scanned);
+                Assert.Equal(events.ExecuteAsync(statement, null, null).GetAwaiter().GetResult().Rows, table.Rows);
+
+                var (columnsMs, columnsBytes) = Measure(3, () => columns.ExecuteAsync(statement, null, null).GetAwaiter().GetResult());
+                var (eventsMs, eventsBytes)   = Measure(3, () => events.ExecuteAsync(statement, null, null).GetAwaiter().GetResult());
+                _out.WriteLine(text);
+                _out.WriteLine($"  columns: {columnsMs,8:F1} ms | {columnsBytes / (double)Events,6:F1} B/event");
+                _out.WriteLine($"  events : {eventsMs,8:F1} ms | {eventsBytes / (double)Events,6:F1} B/event");
+
+                Assert.True(columnsBytes * 2 < eventsBytes, $"{text}: off columns {columnsBytes} B, from events {eventsBytes} B");
+            }
+        }
+        finally
+        {
+            try { engine.DisposeAsync().AsTask().GetAwaiter().GetResult(); } catch { }
+            TestDataDirectory.Delete(dir);
+        }
+    }
+
     /// <summary>The executor as any other <see cref="IQueryExecutor"/>, which has a stream of events and no columns.</summary>
     private sealed class EventsOnly(IQueryExecutor inner) : IQueryExecutor
     {

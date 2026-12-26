@@ -442,6 +442,23 @@ public sealed class ExceptionOnColumnsTests(ExceptionOnColumnsTests.Store store)
         "select count(@x.message), sum(@x.message) where @x.type = 'N' group by @x.message",
     ];
 
+    /// <summary>The same store as tables of groups that take values of their events, and as events put in order.</summary>
+    [Theory]
+    [InlineData("select @x.type, first(@x.message), last(@x.message), min(@x.message), max(@x.stack), p90(@x.message) from events group by @x.type")]
+    [InlineData("select Kind, list(@x.inner.message), count(* where @x.exists = true), max(@x.exists), min(Row) from events group by Kind limit 1000")]
+    [InlineData("select first(@x), last(@x.inner.type where @x.type = 'T'), count(* where not has(@x.message)) from events group by @l")]
+    [InlineData("select Row, @x.type, @x.message from events order by @x.message limit 40")]
+    [InlineData("select Row, @x from events order by @x.exists desc, @x.type, Row limit 700")]
+    public async Task ATableOfGroupsOrOfEventsIsTheOneEventsGive(string text)
+    {
+        var statement = AggregationParser.ParseStatement(text);
+        var fromEvents = await new StatementExecutor(new AggregationColumnsTests.EventsOnly(store.Query)).ExecuteAsync(statement, null, null);
+        long offColumns = SegmentReader.RowsTakenOffColumns;
+        AggregationColumnsTests.AssertSame(fromEvents, await new StatementExecutor(store.Query).ExecuteAsync(statement, null, null));
+        Assert.True(SegmentReader.RowsTakenOffColumns > offColumns, "no row was taken off columns");
+        Assert.NotEmpty(fromEvents.Rows);
+    }
+
     public static TheoryData<string> AllQueries()
     {
         var data = new TheoryData<string>();

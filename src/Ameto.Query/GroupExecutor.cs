@@ -1,7 +1,9 @@
 using System.Globalization;
+using System.Numerics;
 using System.Text.Json;
 using Ameto.Core;
 using Ameto.Query.Filtering;
+using Ameto.Storage;
 
 namespace Ameto.Query;
 
@@ -29,6 +31,11 @@ public sealed class GroupResult
 ///
 /// <para>The earliest and the latest value are found by the events' own time and id, not by the order
 /// the scan delivers them in.</para>
+///
+/// <para>Over this server's own executor the rows a page of a cold segment can vouch for come as
+/// columns, and the keys and values are read off them with no event built (<see cref="ColumnRows"/>), as
+/// in an <see cref="AggregationExecutor"/>. Every other row arrives as an event, and both are put to
+/// the same groups by the same code (<see cref="GroupRow"/>).</para>
 /// </summary>
 /// <param name="scanBudget">Overrides <see cref="AggregationExecutor.MaxScanned"/>, so a test can reach it.</param>
 /// <param name="stateBudget">Overrides <see cref="MaxStateBytes"/>, for the same reason.</param>
@@ -49,16 +56,10 @@ public sealed class GroupExecutor(
     public async Task<GroupResult> ExecuteAsync(
         GroupQuery query, DateTimeOffset? fromUtc, DateTimeOffset? toUtc, CancellationToken ct = default)
     {
-        var groups  = new Dictionary<string, Group>(StringComparer.Ordinal);
-        var lookup  = groups.GetAlternateLookup<ReadOnlySpan<char>>();
         using var fields = new SelectFieldReader();
-        var key     = new KeyReader(query);
-        var state   = new State { Admits = query.Admits, KeptBy = Shared(query.Values) };
-        long scanned = 0;
-        bool hitScanCap = false, hitGroupCap = false, hitMemory = false, cancelled = false;
-
-        // One group, even of nothing, when the query has no key: "no such events" is an answer.
-        if (query.Keys.Count == 0) groups.Add("", new Group([], query.Values.Count));
+        var  state     = new State(query, scanBudget, stateBudget);
+        var  row       = new EventRow(query, fields);
+        bool cancelled = false;
 
         var request = new QueryRequest
         {
@@ -70,22 +71,18 @@ public sealed class GroupExecutor(
         };
         try
         {
-            await foreach (var ev in executor.ExecuteAsync(request, ct).ConfigureAwait(false))
-            {
-                if (scanned == scanBudget) { hitScanCap = true; break; }
-                scanned++;
+            var scan    = executor as IColumnScan;
+            var columns = scan is { OffersColumns: true } ? ColumnRows.TryCreate(query, state) : null;
+            var events  = columns is not null
+                ? scan!.ExecuteAsync(request, columns, ct)
+                : executor.ExecuteAsync(request, ct);
 
-                fields.MoveTo(ev);
-                key.Read(fields, ev);
-                if (!lookup.TryGetValue(key.Composite, out var group))
-                {
-                    if (groups.Count >= AggregationParser.MaxGroups) { hitGroupCap = true; continue; }
-                    group = new Group(key.TakeParts(), query.Values.Count, ev);
-                    groups.Add(new string(key.Composite), group);
-                    state.Bytes += 200 + 2L * 2 * key.Composite.Length + 96L * query.Values.Count;
-                }
-                group.Add(ev, fields, query.Values, state);
-                if (state.Bytes > stateBudget) { hitMemory = true; break; }
+            await foreach (var ev in events.ConfigureAwait(false))
+            {
+                if (!state.TryCount()) break;
+                row.MoveTo(ev);
+                state.Put(row);
+                if (state.HitMemory) break;
             }
         }
         catch (OperationCanceledException) { cancelled = true; }
@@ -93,17 +90,17 @@ public sealed class GroupExecutor(
 
         string? reason =
             cancelled       ? "the query ran out of time — narrow the window or the filter" :
-            hitScanCap      ? string.Create(CultureInfo.InvariantCulture, $"more than {scanBudget:N0} {QuerySources.NameOf(query.Source)} matched — narrow the window or the filter") :
-            hitMemory       ? string.Create(CultureInfo.InvariantCulture, $"the groups take more than {stateBudget / (1024 * 1024d):0.#} MB — select smaller values, or narrow the window or the filter") :
-            hitGroupCap     ? string.Create(CultureInfo.InvariantCulture, $"more than {AggregationParser.MaxGroups:N0} distinct groups — group by something coarser") :
+            state.HitScanCap ? string.Create(CultureInfo.InvariantCulture, $"more than {scanBudget:N0} {QuerySources.NameOf(query.Source)} matched — narrow the window or the filter") :
+            state.HitMemory ? string.Create(CultureInfo.InvariantCulture, $"the groups take more than {stateBudget / (1024 * 1024d):0.#} MB — select smaller values, or narrow the window or the filter") :
+            state.Groups.HitCap ? string.Create(CultureInfo.InvariantCulture, $"more than {AggregationParser.MaxGroups:N0} distinct groups — group by something coarser") :
             state.ListIsCut ? $"list() shows the first {MaxListed} values of a group, and a group here has more" :
             null;
 
         return new GroupResult
         {
-            Rows          = Table(query, groups.Values, state.KeptBy),
-            Scanned       = scanned,
-            GroupsFound   = groups.Count,
+            Rows          = Table(query, state.Groups.Groups, state.KeptBy),
+            Scanned       = state.Scanned,
+            GroupsFound   = state.Groups.Count,
             Partial       = reason is not null,
             PartialReason = reason,
         };
@@ -158,11 +155,13 @@ public sealed class GroupExecutor(
             }
             if (newestFirst)
             {
-                int order = b.Group.Newest.CompareTo(a.Group.Newest);
+                int order = b.Group.Newest.Ticks.CompareTo(a.Group.Newest.Ticks);
                 if (order != 0) return order;
             }
-            int byKey = query.TiesByKey ? string.CompareOrdinal(string.Concat(a.Group.Key), string.Concat(b.Group.Key)) : 0;
-            return byKey != 0 ? byKey : a.Met.CompareTo(b.Met);
+            if (query.TiesByKey && string.CompareOrdinal(string.Concat(a.Group.Key), string.Concat(b.Group.Key)) is var byKey && byKey != 0) return byKey;
+            // Not the order the groups were met in: rows taken off columns are not met newest first.
+            int byEvent = b.Group.Newest.CompareTo(a.Group.Newest);
+            return byEvent != 0 ? byEvent : a.Met.CompareTo(b.Met);
         });
         return [.. rows.Take(query.Limit).Select(static r => r.Cells)];
     }
@@ -178,37 +177,316 @@ public sealed class GroupExecutor(
         return SortKey.Of(cells[column]);
     }
 
-    /// <summary>What all the groups together have come to.</summary>
+    /// <summary>
+    /// What all the groups together have come to, against the budgets of the query. The stream of events
+    /// and the rows taken off columns are both put here, one after the other on the scan's own thread.
+    /// </summary>
     private sealed class State
     {
-        public long Bytes;
-        public bool ListIsCut;
-        public Func<GroupValue, object, bool>? Admits { get; init; }
-        public required int[] KeptBy { get; init; }
+        private readonly IReadOnlyList<GroupValue> _values;
+        private readonly int  _scanBudget;
+        private readonly long _stateBudget;
+
+        public long Scanned, Bytes;
+        public bool HitScanCap, HitMemory, ListIsCut;
+
+        public readonly GroupTable<Group> Groups;
+        public readonly Func<GroupValue, object, bool>? Admits;
+        public readonly int[] KeptBy;
+
+        public State(GroupQuery query, int scanBudget, long stateBudget)
+        {
+            _values      = query.Values;
+            _scanBudget  = scanBudget;
+            _stateBudget = stateBudget;
+            Admits       = query.Admits;
+            KeptBy       = Shared(query.Values);
+
+            var apart = query.Apart;
+            Groups = new GroupTable<Group>(
+                query.Keys.Count,
+                apart is null ? null : (i, text, ofSpan, service) => apart(query.Keys[i], text, ofSpan, service),
+                (key, ofSpan, service) => new Group(key, query.Values.Count, ofSpan, service));
+            if (query.Keys.Count == 0) Groups.Seed();
+        }
+
+        /// <summary>Counts one more row as read; false, and the cap noted, when a budget is spent.</summary>
+        public bool TryCount()
+        {
+            if (HitMemory) return false;
+            if (Scanned == _scanBudget) { HitScanCap = true; return false; }
+            Scanned++;
+            return true;
+        }
+
+        public void Put(GroupRow row)
+        {
+            Groups.Key.Begin();
+            row.ReadKey(Groups.Key);
+            int before = Groups.Count;
+            if (Groups.Of(row.OfSpan, row.Service) is not { } group) return;
+            if (Groups.Count > before) Bytes += 200 + 2L * 2 * Groups.Key.Composite.Length + 96L * _values.Count;
+
+            group.Add(row, _values, this);
+            if (Bytes > _stateBudget) HitMemory = true;
+        }
     }
 
-    private sealed class Group(string?[] key, int values, LogEvent? first = null)
+    private sealed class Group(string?[] key, int values, bool ofSpan, string? service)
     {
-        private readonly bool    _ofSpan  = first is SpanEvent;
-        private readonly string? _service = first?.ServiceName;
-
         public string?[] Key    { get; } = key;
         public Value[]   Values { get; } = new Value[values];
-        public long      Newest { get; private set; } = long.MinValue;
+
+        /// <summary>The time and the id of the newest of its events.</summary>
+        public (long Ticks, ulong Id) Newest { get; private set; } = (long.MinValue, 0);
 
         /// <summary>The cell of a key. With the row the group was made for, which stands for all of it (<see cref="GroupQuery.Apart"/>).</summary>
         public object? KeyCell(int index, GroupQuery query) =>
-            query.Keys[index].WithRow && Key[index] is { } text ? new FromRow(text, _ofSpan, _service) : Key[index];
+            query.Keys[index].WithRow && Key[index] is { } text ? new FromRow(text, ofSpan, service) : Key[index];
 
-        public void Add(LogEvent ev, SelectFieldReader fields, IReadOnlyList<GroupValue> columns, State state)
+        public void Add(GroupRow row, IReadOnlyList<GroupValue> columns, State state)
         {
-            Newest = Math.Max(Newest, ev.Timestamp.UtcTicks);
+            if (row.At.CompareTo(Newest) > 0) Newest = row.At;
             for (int i = 0; i < columns.Count; i++)
+                if (state.KeptBy[i] == i && row.IsAsked(i)) Values[i].Add(row, i, columns[i], state);
+        }
+    }
+
+    /// <summary>
+    /// The row at hand, as a group takes it: an event (<see cref="EventRow"/>), or a row of an open page
+    /// (<see cref="PageRow"/>). A column is named by its place among <see cref="GroupQuery.Values"/>.
+    /// </summary>
+    private abstract class GroupRow
+    {
+        /// <summary>When it was logged, and its id.</summary>
+        public (long Ticks, ulong Id) At { get; protected set; }
+
+        public bool    OfSpan  { get; protected set; }
+        public string? Service { get; protected set; }
+
+        public abstract void ReadKey(GroupKeyBuilder key);
+
+        /// <summary>Whether the column takes anything of this row (<see cref="GroupValue.Where"/>).</summary>
+        public abstract bool IsAsked(int column);
+
+        public abstract bool Has(int column);
+
+        /// <summary>The value alone, or null where there is none.</summary>
+        public abstract object? Value(int column);
+
+        /// <summary>The value as a cell shows it (<see cref="SelectFieldReader.Read"/>).</summary>
+        public abstract object? Cell(int column);
+
+        /// <summary>
+        /// The value as a number or a text to compare, a flag as 1 or 0. Where the least and the greatest are asked for
+        /// (<paramref name="ordered"/>), a level and a time are what they mean and not their text.
+        /// </summary>
+        public abstract SortKey Measure(int column, bool ordered);
+    }
+
+    private sealed class EventRow(GroupQuery query, SelectFieldReader fields) : GroupRow
+    {
+        private LogEvent _event = null!;
+        private object?  _cell;
+        private int      _read = -1;      // the column _cell is of
+
+        public void MoveTo(LogEvent ev)
+        {
+            fields.MoveTo(ev);
+            _event  = ev;
+            _read   = -1;
+            At      = (ev.Timestamp.UtcTicks, ev.Id.RawValue);
+            OfSpan  = ev is SpanEvent;
+            Service = ev.ServiceName;
+        }
+
+        public override void ReadKey(GroupKeyBuilder key)
+        {
+            foreach (var column in query.Keys)
             {
-                var column = columns[i];
-                if (state.KeptBy[i] != i) continue;
-                if (column.Where is { } where && !where.Matches(ev)) continue;
-                Values[i].Add(ev, fields, column, state);
+                object? value = fields.ReadValue(column);
+                string? text  = value is JsonElement json
+                    ? json.ValueKind == JsonValueKind.Number ? json.GetRawText() : null
+                    : FilterScan.TextOf(value);
+                if (text is not null) key.Part(text);
+                else key.Absent();
+            }
+        }
+
+        public override bool IsAsked(int column) => query.Values[column].Where is not { } where || where.Matches(_event);
+
+        public override bool Has(int column) => Cell(column) is not null;
+
+        public override object? Value(int column) => Cell(column) is FromRow row ? row.Value : _cell;
+
+        public override object? Cell(int column)
+        {
+            if (_read == column) return _cell;
+            _cell = fields.Read(query.Values[column].Field!);
+            _read = column;
+            return _cell;
+        }
+
+        public override SortKey Measure(int column, bool ordered) => Value(column) switch
+        {
+            bool flag => SortKey.Of(flag ? 1L : 0L),     // as an AggregationQuery counts them
+            var value => ordered && value is not null ? fields.ReadSortKey(query.Values[column].Field!) : SortKey.Of(value),
+        };
+    }
+
+    /// <summary>A row of an open page. What it gives is what the event built from it would (<see cref="ColumnSource"/>).</summary>
+    private sealed class PageRow(ColumnSource[] keys, ColumnSource?[] values, bool[] withRow, ColumnSource? service, Conditions conditions) : GroupRow
+    {
+        private int _row;
+
+        public void MoveTo(int row, long ticks, ulong id)
+        {
+            _row    = row;
+            At      = (ticks, id);
+            Service = service?.TextOf(row);
+        }
+
+        public override void ReadKey(GroupKeyBuilder key)
+        {
+            foreach (var source in keys) source.AppendKey(_row, key);
+        }
+
+        public override bool IsAsked(int column) => conditions.Hold(column, _row);
+        public override bool Has(int column) => values[column]!.Has(_row);
+        public override object? Value(int column) => values[column]!.ValueOf(_row);
+        public override object? Cell(int column) => Value(column) is { } value ? withRow[column] ? new FromRow(value, OfSpan: false, Service) : value : null;
+        public override SortKey Measure(int column, bool ordered) => values[column]!.MeasureOf(_row, ordered);
+    }
+
+    /// <summary>
+    /// The conditions of single columns (<c>count(* where …)</c>) as a page answers them. Of each it is
+    /// known which rows it holds of for certain; a row that any of them is not sure of is the event's.
+    /// </summary>
+    private sealed class Conditions
+    {
+        private readonly int[] _of;               // for each column its condition, -1 for none
+        private readonly PageFilter[] _filters;   // each condition once
+        private readonly ulong[][] _holds;
+        private ulong[] _left = [];
+
+        private Conditions(int[] of, PageFilter[] filters)
+        {
+            _of      = of;
+            _filters = filters;
+            _holds   = new ulong[filters.Length][];
+            Array.Fill(_holds, []);
+        }
+
+        /// <summary>Null when a condition is one no page can be sure of.</summary>
+        public static Conditions? TryCreate(IReadOnlyList<GroupValue> values)
+        {
+            var texts   = new List<string?>();
+            var filters = new List<PageFilter>();
+            var of      = new int[values.Count];
+            for (int i = 0; i < of.Length; i++)
+            {
+                of[i] = -1;
+                if (values[i].Where is not { } where) continue;
+                int known = where.Expression is null ? -1 : texts.IndexOf(where.Expression);
+                if (known < 0)
+                {
+                    if (where.PageVouch is not { } filter) return null;
+                    known = filters.Count;
+                    texts.Add(where.Expression);
+                    filters.Add(filter);
+                }
+                of[i] = known;
+            }
+            return new Conditions(of, [.. filters]);
+        }
+
+        /// <summary>Asks the page about the rows set in <paramref name="rows"/>, and clears from <paramref name="sure"/> those a condition is not sure of.</summary>
+        public void Ask(PageColumns page, ReadOnlySpan<ulong> rows, Span<ulong> sure)
+        {
+            if (_filters.Length == 0) return;
+            if (_left.Length < rows.Length) _left = new ulong[rows.Length];
+            var left = _left.AsSpan(0, rows.Length);
+            for (int f = 0; f < _filters.Length; f++)
+            {
+                if (_holds[f].Length < rows.Length) _holds[f] = new ulong[rows.Length];
+                var holds = _holds[f].AsSpan(0, rows.Length);
+                rows.CopyTo(left);
+                _filters[f].Judge(page, left, holds);
+                for (int w = 0; w < left.Length; w++) sure[w] &= holds[w] | ~left[w];
+            }
+        }
+
+        public bool Hold(int column, int row) => _of[column] < 0 || (_holds[_of[column]][row >> 6] >> (row & 63) & 1) != 0;
+    }
+
+    /// <summary>
+    /// The rows of a page that match the where-clause for certain, put to their groups without one of
+    /// them being built. A row with a value the columns do not hand out, or one a condition of a column
+    /// cannot be sure of, is LEFT and reaches the stream as an event.
+    /// </summary>
+    private sealed class ColumnRows(State state, ColumnSources sources, Conditions conditions, PageRow row) : PageRowSink
+    {
+        private ulong[] _sure = [];
+        private bool    _full;
+
+        /// <summary>
+        /// Null when the query asks for what no column holds — a place in a document, a position in a
+        /// list, a condition of plain words. Such a query reads events, all of them.
+        /// </summary>
+        public static ColumnRows? TryCreate(GroupQuery query, State state)
+        {
+            if (Conditions.TryCreate(query.Values) is not { } conditions) return null;
+
+            var sources = new ColumnSources();
+            var keys    = new ColumnSource[query.Keys.Count];
+            for (int i = 0; i < keys.Length; i++)
+            {
+                if (Of(query.Keys[i]) is not { } source) return null;
+                keys[i] = source;
+            }
+
+            var  values  = new ColumnSource?[query.Values.Count];
+            var  withRow = new bool[values.Length];
+            bool named   = query.Apart is not null || query.Keys.Any(static key => key.WithRow);
+            for (int i = 0; i < values.Length; i++)
+            {
+                if (query.Values[i].Field is not { } field) continue;
+                if ((values[i] = Of(field)) is null) return null;
+                named |= withRow[i] = field.WithRow;
+            }
+            var service = named ? sources.Find(ClefFields.ServiceName) : null;
+            return new ColumnRows(state, sources, conditions, new PageRow(keys, values, withRow, service, conditions));
+
+            ColumnSource? Of(SelectColumn column) => column.Kind == SelectColumnKind.Property ? sources.Find(column.Property) : null;
+        }
+
+        public override bool Full => _full;
+
+        public override void Take(PageColumns page, Span<ulong> rows)
+        {
+            if (_full) return;
+
+            if (_sure.Length < rows.Length) _sure = new ulong[rows.Length];
+            var sure = _sure.AsSpan(0, rows.Length);
+            rows.CopyTo(sure);
+            conditions.Ask(page, rows, sure);
+            sources.Open(page);
+            var ticks = page.Timestamps;
+            var ids   = page.Ids;
+
+            for (int w = 0; w < rows.Length; w++)
+            {
+                for (ulong bits = sure[w]; bits != 0; bits &= bits - 1)
+                {
+                    int at = (w << 6) + BitOperations.TrailingZeroCount(bits);
+                    if (!sources.Readable(at)) continue;
+                    if (!state.TryCount()) { _full = true; return; }
+
+                    rows[w] &= ~(1UL << (at & 63));
+                    row.MoveTo(at, ticks[at], (ulong)ids[at]);
+                    state.Put(row);
+                    if (state.HitMemory) { _full = true; return; }
+                }
             }
         }
     }
@@ -224,66 +502,73 @@ public sealed class GroupExecutor(
         private List<((long Ticks, ulong Id) At, object Value)>? _list;
         private Percentiles? _percentiles;
 
-        public void Add(LogEvent ev, SelectFieldReader fields, GroupValue column, State state)
+        /// <param name="i">The place of <paramref name="column"/> among the query's.</param>
+        public void Add(GroupRow row, int i, GroupValue column, State state)
         {
             if (column.Field is not { } field) { _count++; return; }   // count(*)
 
-            var at = (ev.Timestamp.UtcTicks, ev.Id.RawValue);
-            // Whether this event's value would be taken is asked before the value is read: reading it
-            // may mean parsing a document.
-            if (_count > 0 && column.Kind == GroupValueKind.First && at.CompareTo(_at) > 0) return;
-            if (_count > 0 && column.Kind == GroupValueKind.Last  && at.CompareTo(_at) < 0) return;
-
-            object? read = fields.Read(field);
-            if (read is null) return;     // an event without the field has nothing to say about it
-            object value  = read is FromRow row ? row.Value : read;
-            bool measures = column.IsMeasure;
-            if (measures && state.Admits is { } admits && !admits(column, value)) return;
-            bool flag = measures && value is bool;
-            if (flag) value = value is true ? 1L : 0L;     // as an AggregationQuery counts them
-
+            // An event without the field has nothing to say about it, in any of these.
             switch (column.Kind)
             {
                 case GroupValueKind.Count:
-                    _count++;
+                    if (row.Has(i)) _count++;
                     return;
 
+                case GroupValueKind.First or GroupValueKind.Last:
+                {
+                    // Whether this event's value would be taken is asked before the value is read:
+                    // reading it may mean parsing a document.
+                    int order = row.At.CompareTo(_at);
+                    if (_count > 0 && (column.Kind == GroupValueKind.First ? order > 0 : order < 0)) return;
+                    if (row.Cell(i) is not { } cell) return;
+                    Keep(cell, state);
+                    _at = row.At;
+                    _count++;
+                    return;
+                }
+
+                case GroupValueKind.List:
+                    if (row.Cell(i) is { } listed) Insert(row.At, listed, state);
+                    return;
+            }
+
+            if (state.Admits is { } admits && (row.Value(i) is not { } value || !admits(column, value))) return;
+            var key = row.Measure(i, ordered: column.Kind is GroupValueKind.Min or GroupValueKind.Max);
+            switch (column.Kind)
+            {
                 case GroupValueKind.Sum or GroupValueKind.Avg:
-                    if (!SortKey.Of(value).TryGetNumber(out double number) || !double.IsFinite(number)) return;
+                    if (!key.TryGetNumber(out double number) || !double.IsFinite(number)) return;
                     _count++;
                     _sum += number;
                     return;
 
                 case >= GroupValueKind.P50 and <= GroupValueKind.P99:
-                    if (!SortKey.Of(value).TryGetNumber(out double ranked) || !double.IsFinite(ranked)) return;
+                    if (!key.TryGetNumber(out double ranked) || !double.IsFinite(ranked)) return;
                     if (_percentiles is null) { _percentiles = new Percentiles(); state.Bytes += 200; }
                     state.Bytes += _percentiles.Add(ranked);
                     _count++;
-                    return;
-
-                case GroupValueKind.First or GroupValueKind.Last:
-                    Keep(read, state);
-                    _at = at;
-                    _count++;
-                    return;
-
-                case GroupValueKind.List:
-                    Insert(at, read, state);
                     return;
 
                 default:
                 {
                     // The least or the greatest number, or text where a group has none: "n/a" beside
                     // the durations is not the longest of them.
-                    var key = flag ? SortKey.Of(value) : fields.ReadSortKey(field);
                     if (!key.HasOrder) return;
                     if (_count > 0)
                     {
                         if (_key.IsNumber != key.IsNumber) { if (_key.IsNumber) return; }
-                        else if (SortKey.Compare(in key, in _key, descending: column.Kind == GroupValueKind.Max) >= 0) return;
+                        else
+                        {
+                            int order = SortKey.Compare(in key, in _key, descending: column.Kind == GroupValueKind.Max);
+                            // Of values alike the newest event's, where a cell says what row it is of.
+                            if (order > 0 || order == 0 && !(field.WithRow && row.At.CompareTo(_at) > 0)) return;
+                        }
                     }
-                    Keep(flag ? value : read, state);
+                    object kept = row.Cell(i)!;
+                    if ((kept is FromRow of ? of.Value : kept) is bool flag) kept = flag ? 1L : 0L;
+                    Keep(kept, state);
                     _key = key;
+                    _at  = row.At;
                     _count++;
                     return;
                 }
@@ -332,36 +617,5 @@ public sealed class GroupExecutor(
         };
 
         private static object? Finite(double value) => double.IsFinite(value) ? value : null;
-    }
-
-    /// <summary>
-    /// The group an event belongs to, in a key that allocates nothing for an event of a known group
-    /// beyond the texts of its parts (see <see cref="GroupKeyBuilder"/>).
-    /// </summary>
-    private sealed class KeyReader(GroupQuery query)
-    {
-        private readonly IReadOnlyList<SelectColumn> _keys = query.Keys;
-        private readonly string?[]       _parts = new string?[query.Keys.Count];
-        private readonly GroupKeyBuilder _key   = new(query.Keys.Count);
-
-        public ReadOnlySpan<char> Composite => _key.Composite;
-
-        public string?[] TakeParts() => [.. _parts];
-
-        public void Read(SelectFieldReader fields, LogEvent ev)
-        {
-            _key.Begin();
-            for (int i = 0; i < _parts.Length; i++)
-            {
-                object? value = fields.ReadValue(_keys[i]);
-                _parts[i] = value is JsonElement json
-                    ? json.ValueKind == JsonValueKind.Number ? json.GetRawText() : null
-                    : FilterScan.TextOf(value);
-                if (_parts[i] is { } part) _key.Part(part);
-                else _key.Absent();
-            }
-            if (query.Apart is not { } apart) return;
-            for (int i = 0; i < _parts.Length; i++) _key.Tell(_parts[i] is { } part ? apart(_keys[i], part, ev) : null);
-        }
     }
 }

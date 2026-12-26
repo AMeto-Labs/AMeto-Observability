@@ -167,7 +167,7 @@ internal static class QueryGuard
             return new Prepared(QueryStatement.Of(new GroupQuery
             {
                 Keys       = keys,
-                Apart      = forms is null ? null : (key, text, row) => shown.TryGetValue(key, out var form) ? form.In(row is SpanEvent, row.ServiceName, text) : null,
+                Apart      = forms is null ? null : (key, text, ofSpan, service) => shown.TryGetValue(key, out var form) ? form.In(ofSpan, service, text) : null,
                 Values     = values,
                 Columns    = groups.Columns,
                 FilterText = filter,

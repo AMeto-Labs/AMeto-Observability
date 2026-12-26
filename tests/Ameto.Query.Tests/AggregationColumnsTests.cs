@@ -119,10 +119,15 @@ public sealed class AggregationColumnsTests(AggregationColumnsTests.Store store)
         "select count(@x) group by @l",
         "select count(*) group by @x.type, @x.exists",
 
-        // ── A key or a value no column holds: read from events, all of it.
+        // ── The time and the ids, which are in columns of their own and texts in an event.
         "select count(*) group by @t limit 5",
+        "select count(@tr), count(@sp), count(@id), count(@t) group by @l",
+        "select count(*), sum(@tr), sum(@sp) group by @tr, @sp",
+        "select count(*), sum(@t) group by @id limit 20",
+
+        // ── A key or a value no column holds: read from events, all of it.
         "select count(*) group by Tags[0]",
-        "select count(@tr) group by @l",
+        "select count(*), sum(@id) group by @l",
         "select count(*) group by Elapsed.ms",
     ];
 
@@ -206,6 +211,9 @@ public sealed class AggregationColumnsTests(AggregationColumnsTests.Store store)
     [InlineData("select count(*) group by @service, @l")]
     [InlineData("select count(*), count(RequestId) group by @mt")]
     [InlineData("select count(*), sum(Row), count(Ok) group by Ok")]
+    [InlineData("select count(*) group by @t limit 5")]
+    [InlineData("select count(@tr), count(@sp), count(@id) group by @l")]
+    [InlineData("select count(*), max(@t), sum(@tr) group by @tr, @sp")]
     public async Task NoRowIsBuiltWhereTheColumnsHoldEverythingAsked(string text)
     {
         long made = SegmentReader.RowsMaterialised, offColumns = SegmentReader.RowsTakenOffColumns;
@@ -329,9 +337,8 @@ public sealed class AggregationColumnsTests(AggregationColumnsTests.Store store)
     /// <summary>What the columns cannot be asked by at all is read from events: nothing is taken off a column.</summary>
     [Theory]
     [InlineData("select count(*) where request group by Path")]
-    [InlineData("select count(*) group by @t limit 5")]
-    [InlineData("select count(@tr) group by @l")]
     [InlineData("select count(*) group by Tags[0]")]
+    [InlineData("select sum(@id) group by @l")]
     public async Task AQueryTheColumnsCannotAnswerReadsEvents(string text)
     {
         long offColumns = SegmentReader.RowsTakenOffColumns;
@@ -454,7 +461,7 @@ public sealed class AggregationColumnsTests(AggregationColumnsTests.Store store)
         }
     }
 
-    private static void AssertSame(QueryTable expected, QueryTable actual)
+    internal static void AssertSame(QueryTable expected, QueryTable actual)
     {
         Assert.Equal(expected.Columns, actual.Columns);
         Assert.Equal(expected.Scanned, actual.Scanned);
