@@ -160,7 +160,7 @@ public sealed class MaskedEvent
 /// its indexes and the UI are untouched, and a rule added now applies to events stored last
 /// year. The cost is per returned event, never per scanned one.</para>
 ///
-/// <para><b>The token</b> is the first six bytes of HMAC-SHA256(secret, value). Keyed, because
+/// <para><b>The token</b> is the first six bytes of HMAC-SHA256(secret, value) (<see cref="MaskToken"/>). Keyed, because
 /// the values worth hiding are the ones with little entropy: an unkeyed hash of a card number
 /// or a phone number is undone by hashing every candidate, which for a 16-digit number with a
 /// known prefix is minutes of work. Deterministic, because that is what makes a hidden value
@@ -684,8 +684,7 @@ public sealed partial class MaskingPolicy
     {
         Span<byte> mac = stackalloc byte[32];
         HMACSHA256.HashData(_secret, canonical, mac);
-        return ((ulong)mac[0] << 40) | ((ulong)mac[1] << 32) | ((ulong)mac[2] << 24)
-             | ((ulong)mac[3] << 16) | ((ulong)mac[4] << 8)  | mac[5];
+        return MaskToken.Of(mac);
     }
 
     /// <summary>

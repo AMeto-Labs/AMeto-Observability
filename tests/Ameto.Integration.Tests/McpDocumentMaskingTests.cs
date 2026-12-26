@@ -38,6 +38,38 @@ public sealed class McpDocumentMaskingTests
 
     private static string TokenOf(MaskingPolicy policy, object value) => Shown(policy, value, "Pin");
 
+    /// <summary>
+    /// The detectors look through a document after the rules have put their tokens in it. Of so many values the HMACs of some are
+    /// digits a detector takes for a number of its own: none of these tokens is hidden again, and each is the value's in a property of its own.
+    /// </summary>
+    [Fact]
+    public void ATokenInADocument_IsNoFindOfADetector()
+    {
+        var policy = Policy(Rule("Pin"));
+        for (int i = 0; i < 20_000; i++)
+        {
+            string value = "value " + i, token = TokenOf(policy, value);
+            var    stats = new MaskStats();
+            Assert.Equal($$"""{"Pin":"{{token}}"}""", policy.MaskGroupKey("Body", $$"""{"Pin":"{{value}}"}""", stats));
+            Assert.Equal($"<a><Pin>{token}</Pin></a>", policy.MaskGroupKey("Body", $"<a><Pin>{value}</Pin></a>", stats));
+            Assert.Equal((2, 0), (stats.Total, stats.Count(MaskReason.Detector)));
+        }
+    }
+
+    /// <summary>No eleven decimal digits in a row, and any other token as the HMAC has it.</summary>
+    [Theory]
+    [InlineData("123456789012", "h:12345e789012")]
+    [InlineData("a12345678901", "h:a1234f678901")]
+    [InlineData("12345678901f", "h:12345e78901f")]
+    [InlineData("000000000000", "h:00000a000000")]
+    [InlineData("999999999999", "h:99999b999999")]
+    [InlineData("1a3456789012", "h:1a3456789012")]
+    [InlineData("1234567890b2", "h:1234567890b2")]
+    [InlineData("12345c789012", "h:12345c789012")]
+    [InlineData("91c0e2aa5d17", "h:91c0e2aa5d17")]
+    public void ATokenHasNoElevenDecimalDigitsInARow(string hmac, string token) =>
+        Assert.Equal(token, MaskToken.Format(MaskToken.Of([.. Convert.FromHexString(hmac), 0xFF, 0xFF])));
+
     // ── JSON ──────────────────────────────────────────────────────────────────
 
     [Fact]

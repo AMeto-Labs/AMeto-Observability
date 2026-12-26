@@ -6,11 +6,30 @@ namespace Ameto.Mcp.Masking;
 /// The text form of a token: <c>h:</c> and twelve lowercase hex digits — the first six bytes of
 /// the value's HMAC. Six bytes because a token is read and typed back by a model: long enough
 /// that two values in one investigation do not share one, short enough to copy without loss.
+///
+/// <para>Of a few HMACs those digits are decimal ones, all or all but one, and a detector would take them for a phone number or
+/// an IIN: the detectors look through a document after the rules have put tokens in it, and such a token was hidden again, as
+/// another one that no filter found. So a token never has eleven decimal digits in a row, the fewest a detector takes where no
+/// plus is before them (<see cref="Of"/>).</para>
 /// </summary>
 public static class MaskToken
 {
     public const string Prefix = "h:";
     public const int    Length = 14;   // "h:" + 12 hex digits
+
+    /// <summary>
+    /// The token of a value by its HMAC. Where the ten digits in the middle are decimal, the sixth of the twelve is made a letter.
+    /// </summary>
+    internal static ulong Of(ReadOnlySpan<byte> mac)
+    {
+        ulong token = 0;
+        foreach (byte b in mac[..6]) token = token << 8 | b;
+
+        // A hex digit is a letter when its bit of eight is set, and that of four or of two.
+        const ulong Middle = 0x0888_8888_8880, Sixth = 0x0000_0A00_0000;
+        ulong letters = token & (token << 1 | token << 2) & Middle;
+        return letters == 0 ? token | Sixth : token;
+    }
 
     public static string Format(ulong token) =>
         string.Create(Length, token, static (span, value) =>
