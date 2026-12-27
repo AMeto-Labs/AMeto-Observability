@@ -306,7 +306,7 @@ public sealed class GroupQueryTests
                 Apart = (key, text, _, service) =>
                 {
                     asked.Add(key.Property + text);
-                    return key.Property == "G" && text == "a" && service == "two" ? "hidden" : null;
+                    return key.Property == "G" && text == "a" && service == "two" ? "apart" : null;
                 },
             }, null, null);
         Assert.Equal(["a@one|1|2", "a@two|1|1", "b@two|1|1", "null|1|2"],
