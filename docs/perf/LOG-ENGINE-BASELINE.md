@@ -1,8 +1,8 @@
 # Log engine baseline, before the storage rework
 
 Measured 2026-12-17 on `main` at `e96c2e7d` (segment format v7). This is what a new storage format is
-compared with; [the new format beside it](#the-columnar-format-v8-measured-2026-12-27) is further down. It is what ingest, flush and merge cost, what the files weigh, and what 24 fixed queries take
-and answer.
+compared with: what ingest, flush and merge cost, what the files weigh, and what 24 fixed queries take
+and answer. The format that came of it is measured [further down](#the-columnar-format-v8-measured-2026-12-27).
 
 ```
 dotnet run -c Release --project tests/Ameto.Perf -- baseline --events 1000000 --out result.json
