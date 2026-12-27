@@ -151,7 +151,7 @@ public sealed class GroupColumnsTests(AggregationColumnsTests.Store store) : ICl
     [Theory]
     [InlineData("select Row from events order by RequestId desc limit 10", 0)]        // the first ten are in the hot tier
     [InlineData("select Row from events order by RequestId limit 10", 300)]
-    [InlineData("select Row from events where Row < 6000 order by Row desc limit 10", 400)]   // a page has its first ones at its end; some rows hold their number where no column does
+    [InlineData("select Row from events where Row < 6000 order by Row desc limit 10", 60)]   // a page has its first ones at its end
     public async Task ASortedTableBuildsFewOfItsEvents(string text, int built)
     {
         long made = SegmentReader.RowsMaterialised;
@@ -160,7 +160,8 @@ public sealed class GroupColumnsTests(AggregationColumnsTests.Store store) : ICl
         Assert.True(table.More);
         // Read newest first, the rows of an ascending key are met from the last one on: each page has rows before all of the pages
         // read so far, and no more than ten of them are built.
-        Assert.InRange(SegmentReader.RowsMaterialised - made, 0, built);
+        long rows = SegmentReader.RowsMaterialised - made;
+        Assert.True(rows <= built, $"{rows} rows built, {built} at most");
     }
 
     /// <summary>What a caller tells apart, takes the row of, and lets a column have is asked of the same values and gives the same table.</summary>
@@ -274,14 +275,30 @@ public sealed class GroupColumnsTests(AggregationColumnsTests.Store store) : ICl
         Assert.Equal([("a", false, "s"), ("a", true, "s"), ("a", false, null), ("a", true, null)], asked);
     }
 
+    /// <summary>A list takes the memory of the values it has, however many were in it before them.</summary>
+    [Fact]
+    public async Task AValueThatLeavesAListGivesItsMemoryBack()
+    {
+        // Every row of the four files and of memory, met in an order that is not the one of time: thousands of values leave the list.
+        var query = AggregationParser.ParseStatement("select list(Row), count(*) from events").Groups!;
+        foreach (var executor in new[] { _events, _columns })
+        {
+            var table = await new GroupExecutor(executor, stateBudget: 20_000).ExecuteAsync(query, null, null);
+            Assert.DoesNotContain("the groups take more than", table.PartialReason);
+            Assert.Equal((long)All, table.Rows[0][1]);
+            Assert.Equal(100, Assert.IsType<object?[]>(table.Rows[0][0]).Length);
+        }
+    }
+
     /// <summary>A list that has room for the last value there is, is whole, however many events without one come after it.</summary>
     [Fact]
     public async Task AListIsCutOnlyByAnotherValue()
     {
         int whole = 0, cut = 0;
-        for (int below = 470; below < 620; below++)
+        for (int from = 0; from < 20; from++)
+        for (int below = from + 104; below < from + 116; below++)      // about a hundred that have one, of the pages read last
         {
-            string text = $"select list(Note), count(Note), count(*) from events where Row < {below}";
+            string text = $"select list(RequestId), count(RequestId), count(*) from events where Row >= {from} and Row < {below}";
             var table = await RunAsync(_columns, text);
             AggregationColumnsTests.AssertSame(await RunAsync(_events, text), table);
             bool more = (long)table.Rows[0][1]! > 100;

@@ -587,6 +587,9 @@ public sealed class GroupExecutor(
             _value = value;
         }
 
+        /// <summary>What a place in a list takes besides its value: taken off again with the value that leaves it.</summary>
+        private const int ListedBytes = 40;
+
         private void Insert((long, ulong) at, object value, State state)
         {
             _list ??= [];
@@ -596,11 +599,11 @@ public sealed class GroupExecutor(
             if (_list.Count == MaxListed)
             {
                 state.ListIsCut = true;
-                state.Bytes -= CellSize.Of(_list[^1].Value);
+                state.Bytes -= ListedBytes + CellSize.Of(_list[^1].Value);
                 _list.RemoveAt(MaxListed - 1);
             }
             _list.Insert(i, (at, value));
-            state.Bytes += 40 + CellSize.Of(value);
+            state.Bytes += ListedBytes + CellSize.Of(value);
         }
 
         /// <summary>The column's cell. A group with nothing to compute from has no sum and no least value, not a zero.</summary>
