@@ -125,7 +125,7 @@ public sealed partial class TraceStorageEngine
         _hotSearchPassForTest?.Invoke();
 
         var ordered = _coldSegments;
-        _searchSnapshotTakenForTest?.Invoke();
+        _searchSnapshotTakenForTest?.Invoke(ct);
 
         var hot     = new HotScan(runs.Flushing, runs.FlushingStarts, runs.Hot, runs.HotStarts, fromNano, toNano);
         var open    = new PriorityQueue<(SpanSegmentInfo Segment, SpanReader.ScanCursor Cursor), long>(NewestFirst);

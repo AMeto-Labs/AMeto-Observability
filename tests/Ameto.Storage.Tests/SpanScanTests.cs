@@ -580,7 +580,7 @@ public sealed class SpanScanTests : IDisposable
         long to = BaseNano + 1_000 * Ms;
 
         using var cts = new CancellationTokenSource();
-        e._searchSnapshotTakenForTest = cts.Cancel;
+        e._searchSnapshotTakenForTest = _ => cts.Cancel();
         var (stopped, floor) = await Scan(e, "{}", BaseNano, to, limit: 10, stop: cts.Token);
         e._searchSnapshotTakenForTest = null;
         Assert.Empty(stopped);
