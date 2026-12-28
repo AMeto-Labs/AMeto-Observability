@@ -710,4 +710,26 @@ public sealed class TraceFailedFlushTests : IDisposable
         for (int i = 0; i < 3; i++) Offer(engine, Spans(1 + i * 1_100, 1_100), out _);
         Assert.Equal(0, engine.ActiveReadersForTest);
     }
+
+    /// <summary>A flush needs memory for each span it writes: a small machine takes fewer of them into one, a large one as many as before.</summary>
+    [Theory]
+    [InlineData(1L,          20_000)]
+    [InlineData(8_388_608L,  20_971)]
+    [InlineData(20_132_659L, 50_000)]
+    [InlineData(27_000_000L, 50_000)]
+    public void The_count_a_flush_waits_for_follows_a_small_budget(long budget, int expected) =>
+        Assert.Equal(expected, TraceStorageEngine.FlushAtSpansFor(budget));
+
+    /// <summary>And it is that count the engine flushes at, though the bytes are far under the budget.</summary>
+    [Fact]
+    public void A_small_budget_flushes_at_its_count()
+    {
+        var engine = Start(new TracesOptions { HotTierMaxBytes = 8L << 20 });
+        engine.WriteSpans(Spans(1, 20_000));
+        engine.WaitForFlushForTest();
+        Assert.Equal(0, engine.ColdSegmentCountForTest);
+        engine.WriteSpans(Spans(20_001, 1_500));
+        engine.WaitForFlushForTest();
+        Assert.Equal(1, engine.ColdSegmentCountForTest);
+    }
 }

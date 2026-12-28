@@ -313,6 +313,18 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// </summary>
     private const int HotFlushThreshold    = 50_000;
 
+    /// <summary>
+    /// The count of a small machine. A flush needs working memory for every span it writes, whatever the span weighs in the tier: with the
+    /// count alone, a tier of rows of under 200 B took 50 000 of them into one flush, and a server in 256 MB was killed there. So the count
+    /// follows the budget below a budget of 20 MB (<see cref="FlushAtSpansFor"/>), and is never under <see cref="FewestSpansAFlushWaitsFor"/>.
+    /// </summary>
+    private const int BudgetBytesPerSpanOfAFlush = 400, FewestSpansAFlushWaitsFor = 20_000;
+
+    internal static int FlushAtSpansFor(long budgetBytes) =>
+        (int)Math.Clamp(budgetBytes / BudgetBytesPerSpanOfAFlush, FewestSpansAFlushWaitsFor, HotFlushThreshold);
+
+    private readonly int _flushAtSpans;
+
     // ── Memory budgets (TS#3) ────────────────────────────────────────────────
     //
     // A SPAN COUNT IS THE WRONG UNIT, and the comments below this block said so for most of the
@@ -422,6 +434,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     {
         options ??= new TracesOptions();
         _hotTierBudgetBytes = options.HotTierMaxBytesFor(MemoryBudgets.Current());
+        _flushAtSpans       = FlushAtSpansFor(_hotTierBudgetBytes);
         _mostUnflushedBytes = 3 * Math.Max(_hotTierBudgetBytes, MemoryBudgets.MinTraceHotTierBytes);
         _hotFlushAge        = options.EffectiveHotTierFlushAge;
         _rewriteGate        = rewriteGate ?? new BackgroundRewriteGate();
@@ -1005,7 +1018,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     private bool IsFlushToBeginLocked() =>
         _flushing is not null
             ? !_flushInProgress && IsPauseOver()
-            : _live.Count >= HotFlushThreshold || _live.Bytes + _pools.NameBytes >= _hotTierBudgetBytes;
+            : _live.Count >= _flushAtSpans || _live.Bytes + _pools.NameBytes >= _hotTierBudgetBytes;
 
     /// <summary>
     /// A flush that failed is not tried again at once: it takes as much work as one that does not, and the disk is seldom well again a
