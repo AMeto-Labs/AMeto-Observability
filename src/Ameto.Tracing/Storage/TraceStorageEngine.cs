@@ -285,6 +285,12 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// </summary>
     internal Action<CancellationToken>? _beforeTraceListScan;
 
+    /// <summary>
+    /// Test hook: called after <see cref="_beforeTraceListScan"/> with the token that says the page has had its time. A timer cancels it,
+    /// which on a busy machine is late by any amount, so a test that needs a page out of time waits for the token and not for the clock.
+    /// </summary>
+    internal Action<CancellationToken>? _traceListSoonForTest;
+
     /// <summary>Test hook: joins the in-flight background flush, if any.</summary>
     internal void WaitForFlushForTest()
     {

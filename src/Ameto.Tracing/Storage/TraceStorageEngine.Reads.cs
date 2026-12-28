@@ -221,6 +221,7 @@ public sealed partial class TraceStorageEngine
         try
         {
             _beforeTraceListScan?.Invoke(ct);
+            _traceListSoonForTest?.Invoke(soon);
             var ask = new TraceListAsk(SpanScan.NanosOf(from), SpanScan.NanosOf(to), serviceName, spanName, status,
                                        minDurationNanos, maxDurationNanos, limit, httpStatus);
             return Task.FromResult(ReadTraceList(ask, soon, ct));
