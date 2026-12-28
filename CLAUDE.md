@@ -6,7 +6,7 @@
 - Before writing or reviewing code in `client/`, load the `angular-developer` skill.
 
 ## Code style
-- Zero-allocation rules apply to hot paths only: Ameto.Ingestion, Ameto.Otel decoders, Ameto.Storage, Ameto.Indexing, Ameto.Query, SSE writers.
+- Zero-allocation rules apply to hot paths only: Ameto.Ingestion, Ameto.Otel decoders, Ameto.Storage, Ameto.Columnar, Ameto.Indexing, Ameto.Query, SSE writers.
 - Outside hot paths (alerts, auth, settings and admin endpoints) plain C# is fine, including LINQ and anonymous-type `Results.*` responses.
 - Hot or streaming JSON payloads use a source-generated `JsonSerializerContext`.
 
