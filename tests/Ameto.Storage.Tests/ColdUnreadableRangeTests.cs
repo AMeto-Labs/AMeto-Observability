@@ -450,7 +450,7 @@ public sealed class ColdUnreadableRangeTests : IDisposable
 
         holding = false;
         int joined = -1;
-        e._searchSnapshotTakenForTest = () => { if (joined < 0) joined = e.RetryDeferredColdSegmentsForTest(); };
+        e._searchSnapshotTakenForTest = _ => { if (joined < 0) joined = e.RetryDeferredColdSegmentsForTest(); };
 
         var search = await SearchAsync(e, _baseNano - Second, _baseNano + Second);
         _out.WriteLine($"retry joined {joined}; search spans={search.Spans} unreadable={search.Unreadable}");

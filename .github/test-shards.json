@@ -1,0 +1,65 @@
+{
+  "tests/Ameto.Storage.Tests": {
+    "storage-amplification": [
+      "SegmentBucketAdversarialProbe"
+    ],
+    "storage-segments": [
+      "IngestWriteAndSpillTests",
+      "DeferredColdSegmentRetryTests",
+      "SpanSegmentTests",
+      "SpanSegmentStoreTests",
+      "LetGoFileTests"
+    ],
+    "storage-spans": [
+      "SpanSegmentJoinTests",
+      "TraceWindowStatsTests",
+      "SegmentCountsEngineTests",
+      "SpanReadsTests",
+      "MetricRewriteUnderStandLimitsTests",
+      "SpanRingBytesProbe",
+      "TraceAggregateLockProbe",
+      "SpanMergeMemoryTests",
+      "StreamingMergeCrashSafetyTests",
+      "SpanColumnFilterTests",
+      "TraceHotTierWindowTests"
+    ]
+  },
+  "tests/Ameto.Integration.Tests": {
+    "integration-streams": [
+      "EventCountsStreamTests",
+      "McpTraceScanBudgetTests",
+      "EventGroupsEndpointTests",
+      "McpSilenceTests"
+    ],
+    "integration-traces": [
+      "McpGroupKeyTests",
+      "OtlpJsonFuzzTests",
+      "AlertTraceRuleTests",
+      "AlertTraceMetricApiTests",
+      "AlertSmartRuleTests",
+      "TraceReadWholeEndpointTests",
+      "McpSpanTableTests",
+      "TraceSpanSourceTests",
+      "McpStalledTraceStoreTests",
+      "StatsPageEndpointsTests",
+      "QueryDeadlineTests",
+      "McpTraceStoppedFilterOutOfTimeTests",
+      "IngestStoreBusyTests",
+      "ReceiverWaitOutTests",
+      "McpSpanQueryTests",
+      "TraceStreamEndpointTests"
+    ]
+  },
+  "tests/Ameto.Query.Tests": {
+    "query-groups": [
+      "GroupColumnsTests",
+      "PageFilterTests",
+      "PageIndexShallowQueryTests"
+    ]
+  },
+  "tests/Ameto.Perf": {
+    "perf-merge": [
+      "BuildStateProbe.WhatAMergeHolds"
+    ]
+  }
+}

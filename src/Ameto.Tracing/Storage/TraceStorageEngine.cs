@@ -2610,7 +2610,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         // where the array is built, so this no longer clones every segment on the box and re-sorts
         // it on every page of every stream.
         var ordered = _coldSegments;
-        _searchSnapshotTakenForTest?.Invoke();
+        _searchSnapshotTakenForTest?.Invoke(ct);
 
         bool Relevant(SpanSegmentInfo s) =>
             s.MaxStartNano >= fromNano && s.MinStartNano <= toNano &&
@@ -3878,7 +3878,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// range HERE is the race the search's early question to <see cref="_unreadable"/> exists for: the
     /// walk has no segment, and by its end the range is gone too. Null in production.
     /// </summary>
-    internal Action? _searchSnapshotTakenForTest;
+    internal Action<CancellationToken>? _searchSnapshotTakenForTest;
 
     /// <summary>
     /// The scan's verdict on a segment it could not open, for a reason that is not its bytes. See

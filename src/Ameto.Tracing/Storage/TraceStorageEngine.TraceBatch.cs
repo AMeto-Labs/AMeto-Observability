@@ -73,7 +73,7 @@ public sealed partial class TraceStorageEngine
 
         TakeUnflushed(run);
         var segments = _coldSegments;
-        _searchSnapshotTakenForTest?.Invoke();
+        _searchSnapshotTakenForTest?.Invoke(ct);
         foreach (var s in run.Taken) yield return s;
         run.Taken.Clear();
 

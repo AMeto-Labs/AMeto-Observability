@@ -216,7 +216,9 @@ public sealed class TraceReadWholeEndpointTests : IClassFixture<AmetoWebAppFacto
         var restore = TraceQueryEndpointMapper.StreamDeadline;
         TraceQueryEndpointMapper.StreamDeadline = TimeSpan.FromSeconds(3);
         int snapshots = 0;   // the first page's scan, its read by id, the second page's scan
-        _traces._searchSnapshotTakenForTest = () => { if (Interlocked.Increment(ref snapshots) == 3) Thread.Sleep(3_500); };
+        // Until the deadline has cut the reading, not for a time past it: its timer can fire late on a busy runner,
+        // and then the second page was read whole and its two hundred rows were on the wire as well.
+        _traces._searchSnapshotTakenForTest = ct => { if (Interlocked.Increment(ref snapshots) == 3) ct.WaitHandle.WaitOne(TimeSpan.FromSeconds(20)); };
         try
         {
             var got = await TestHelpers.CaptureSseAsync(_client,
