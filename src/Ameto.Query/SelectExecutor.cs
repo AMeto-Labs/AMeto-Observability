@@ -1,7 +1,9 @@
 using System.Globalization;
+using System.Numerics;
 using System.Text.Json;
 using Ameto.Core;
 using Ameto.Query.Filtering;
+using Ameto.Storage;
 
 namespace Ameto.Query;
 
@@ -40,6 +42,11 @@ public sealed class SelectResult
 /// <para>Ordered by time — the default — the scan already delivers the rows in order and stops at the
 /// limit. Ordered by anything else it has to read every match, and keeps the first rows it has seen
 /// so far, never more than the limit.</para>
+///
+/// <para>Over this server's own executor it need not build every match for that. The rows a page of a
+/// cold segment can vouch for are asked for their keys alone, off its columns
+/// (<see cref="KeysOffColumns"/>), and one that comes after as many others as the limit allows is
+/// counted and never built.</para>
 /// </summary>
 /// <param name="scanBudget">Overrides <see cref="AggregationExecutor.MaxScanned"/>, so a test can reach it.</param>
 /// <param name="answerBudget">Overrides <see cref="MaxAnswerBytes"/>, for the same reason.</param>
@@ -71,41 +78,54 @@ public sealed class SelectExecutor(
             sorted    = true;
             direction = QueryDirection.Backward;
         }
+        using var fields = new SelectFieldReader();
+        var rows = new RowSet(query, sorted, answerBudget);
+        var read = new Reading(sorted ? scanBudget : query.Limit);
+        var scan = sorted ? executor as IColumnScan : null;
+        var keys = scan is { OffersColumns: true } ? KeysOffColumns.TryCreate(query, rows, read) : null;
+
         var request = new QueryRequest
         {
             Filter    = query.FilterText,
             FromUtc   = fromUtc,
             ToUtc     = toUtc,
             // One more than is used, either way, so that the loop can SEE that there was more
-            // (see AggregationExecutor, where the budget and the count once disagreed by one).
-            Count     = (sorted ? scanBudget : query.Limit) + 1,
+            // (see AggregationExecutor, where the budget and the count once disagreed by one). Off columns
+            // the read goes on past the budget for the rows it has counted, and ends itself (KeysOffColumns.Full).
+            Count     = keys is not null ? int.MaxValue : (sorted ? scanBudget : query.Limit) + 1,
             Direction = direction,
         };
 
-        using var fields = new SelectFieldReader();
-        var  rows    = new RowSet(query, sorted, answerBudget);
-        long scanned = 0;
-        bool hitScanCap = false, more = false, cancelled = false;
+        bool cancelled = false;
 
         // Cancellation does not arrive uniformly: most of the scan stops quietly on an expired token
         // and part of it throws. Either way what was read so far is the answer, marked partial.
         try
         {
-            await foreach (var ev in executor.ExecuteAsync(request, ct).ConfigureAwait(false))
+            var events = keys is not null
+                ? scan!.ExecuteAsync(request, keys, ct)
+                : executor.ExecuteAsync(request, ct);
+
+            await foreach (var ev in events.ConfigureAwait(false))
             {
-                if (sorted ? scanned == scanBudget : scanned == query.Limit)
+                if (!read.TryCount(ev.Id.RawValue))
                 {
-                    hitScanCap = sorted;
-                    more       = true;
-                    break;
+                    if (read.IsOver) break;
+                    continue;
                 }
                 fields.MoveTo(ev);
-                if (!rows.Offer(ev, fields)) break;
-                scanned++;
+                if (!rows.Offer(ev, fields)) { read.Uncount(); break; }
+                if (read.IsOver) break;
             }
-            cancelled = !more && !rows.Full && ct.IsCancellationRequested;
+            cancelled = !read.IsOver && !rows.Full && ct.IsCancellationRequested;
         }
         catch (OperationCanceledException) { cancelled = true; }
+
+        // Out of time a read ends where it is, and rows a page left may not have come: those are not counted,
+        // though others were passed over for them. Such an answer is partial, and says so.
+        long scanned    = read.Rows - read.Awaited;
+        bool more       = read.HitCap;
+        bool hitScanCap = read.HitCap && sorted;
 
         string? reason =
             cancelled && sorted ? string.Create(CultureInfo.InvariantCulture, $"the query ran out of time, and only {scanned:N0} {QuerySources.NameOf(query.Source)} were put in order — narrow the window or the filter") :
@@ -140,6 +160,178 @@ public sealed class SelectExecutor(
             return false;
         if (!order[0].Descending) direction = QueryDirection.Forward;
         return true;
+    }
+
+    /// <summary>The rows read, against how many may be: the stream's, and those a page was asked for their keys alone.</summary>
+    private sealed class Reading(long budget)
+    {
+        // Rows a page left, which are counted and on their way as events. What a page took was judged against
+        // them: once the budget is spent the read does not end before the last of them has come.
+        private readonly HashSet<ulong> _awaited = [];
+
+        public long Rows { get; private set; }
+
+        public int Awaited => _awaited.Count;
+
+        /// <summary>There were more than the budget.</summary>
+        public bool HitCap { get; private set; }
+
+        /// <summary>There were more than the budget, and all that were counted are here.</summary>
+        public bool IsOver => HitCap && _awaited.Count == 0;
+
+        /// <summary>Counts a row; false, and it is not one of the rows read, when the budget is spent.</summary>
+        public bool TryCount()
+        {
+            if (HitCap || Rows == budget) return !(HitCap = true);
+            Rows++;
+            return true;
+        }
+
+        /// <summary>The row counted last is not shown, and the read ends with it.</summary>
+        public void Uncount() => Rows--;
+
+        /// <summary>The same of an event, which a page may have counted.</summary>
+        public bool TryCount(ulong id) => _awaited.Remove(id) || TryCount();
+
+        /// <summary>A row a page has counted comes as an event. Should two rows have one id, the second is counted when it comes.</summary>
+        public void Await(ulong id)
+        {
+            if (!_awaited.Add(id)) Rows--;
+        }
+    }
+
+    /// <summary>
+    /// The matching rows of a page, asked for what the query orders them by. A row that comes after as
+    /// many others as the query's limit cannot be one of its rows whatever is read later: it is TAKEN,
+    /// which is to say counted and forgotten. Any other is left, and reaches the stream as an event; so is
+    /// one with a key the columns do not hand out.
+    ///
+    /// <para>What comes first is judged by the same keys, compared the same way (<see cref="RowSet"/>). The
+    /// rows left are remembered here by their keys, for a page is asked before the rows it left are
+    /// read: without that nothing could be taken of the first pages at all. Of one page they are judged
+    /// twice, against those before them and then against all of it.</para>
+    ///
+    /// <para>Every row a page answers for is counted here, taken or left (<see cref="Reading"/>). When the
+    /// budget is spent the rest are taken uncounted, and the read ends with the rows left of the pages open then.</para>
+    /// </summary>
+    private sealed class KeysOffColumns(SelectQuery query, RowSet rows, Reading read, ColumnSources sources, ColumnSource[] keys) : PageRowSink
+    {
+        /// <summary>Characters the remembered keys may hold. A text past it is not worth it: the rows read so far are compared with all the same.</summary>
+        private const long MostRemembered = 1_000_000;
+
+        private readonly SortKey[] _keys = new SortKey[keys.Length];
+        private PriorityQueue<Place, Place>? _first = new(new LastFirst(query.OrderBy));
+        private long _remembered;
+
+        /// <summary>Null when the order asks for what no column holds: such a query reads events, all of them.</summary>
+        public static KeysOffColumns? TryCreate(SelectQuery query, RowSet rows, Reading read)
+        {
+            var sources = new ColumnSources();
+            var keys    = new ColumnSource[query.OrderBy.Count];
+            for (int i = 0; i < keys.Length; i++)
+            {
+                var column = query.OrderBy[i].Column;
+                if (column.Kind != SelectColumnKind.Property || sources.Find(column.Property) is not { } source) return null;
+                keys[i] = source;
+            }
+            return new KeysOffColumns(query, rows, read, sources, keys);
+        }
+
+        /// <summary>No page is opened past the budget; the rows left of those open now are still to come.</summary>
+        public override bool Full          => read.HitCap;
+        public override bool WantsRowsLeft => true;
+
+        public override void Take(PageColumns page, Span<ulong> matching)
+        {
+            sources.Open(page);
+            var ticks = page.Timestamps;
+            var ids   = page.Ids;
+            for (int w = 0; w < matching.Length; w++)
+            {
+                for (ulong bits = matching[w]; bits != 0; bits &= bits - 1)
+                {
+                    int row = (w << 6) + BitOperations.TrailingZeroCount(bits);
+                    if (!sources.Readable(row)) continue;
+
+                    ReadKeys(row);
+                    var at = (ticks[row], (ulong)ids[row]);
+                    if (!read.TryCount() || !MayBeFirst(at) || !rows.MayTake(_keys, at)) matching[w] &= ~(1UL << (row & 63));
+                }
+            }
+
+            for (int w = 0; w < matching.Length; w++)
+            {
+                for (ulong bits = matching[w]; bits != 0; bits &= bits - 1)
+                {
+                    int row = (w << 6) + BitOperations.TrailingZeroCount(bits);
+                    if (!sources.Readable(row)) continue;
+
+                    ReadKeys(row);
+                    if (IsFirst((ticks[row], (ulong)ids[row]))) read.Await((ulong)ids[row]);
+                    else matching[w] &= ~(1UL << (row & 63));
+                }
+            }
+        }
+
+        private void ReadKeys(int row)
+        {
+            for (int i = 0; i < _keys.Length; i++) _keys[i] = keys[i].SortKeyOf(row);
+        }
+
+        /// <summary>Whether the row at hand, remembered before, is among the first still.</summary>
+        private bool IsFirst((long, ulong) at) =>
+            _first is null || _first.Count < query.Limit || !Precedes(query.OrderBy, _first.Peek().Keys, _first.Peek().At, _keys, at);
+
+        /// <summary>Whether the row at hand is among the first of those seen here; remembers one that is.</summary>
+        private bool MayBeFirst((long, ulong) at)
+        {
+            if (_first is null) return true;
+            SortKey[] kept;
+            if (_first.Count == query.Limit)
+            {
+                var last = _first.Peek();
+                if (!Precedes(query.OrderBy, _keys, at, last.Keys, last.At)) return false;
+                _first.Dequeue();
+                kept = last.Keys;
+                foreach (ref readonly var key in kept.AsSpan()) _remembered -= key.Text?.Length ?? 0;
+            }
+            else kept = new SortKey[_keys.Length];
+
+            _keys.CopyTo(kept, 0);
+            foreach (ref readonly var key in kept.AsSpan()) _remembered += key.Text?.Length ?? 0;
+            if (_remembered > MostRemembered) { _first = null; return true; }
+            var place = new Place(kept, at);
+            _first.Enqueue(place, place);
+            return true;
+        }
+    }
+
+    /// <summary>Where a row stands in the query's order: its keys, and what settles a tie, the newer event first.</summary>
+    private readonly record struct Place(SortKey[] Keys, (long Ticks, ulong Id) At);
+
+    private static bool Precedes(
+        IReadOnlyList<OrderKeySpec> order, SortKey[] keys, (long, ulong) at, SortKey[] otherKeys, (long, ulong) otherAt)
+    {
+        for (int i = 0; i < keys.Length; i++)
+        {
+            int c = SortKey.Compare(in keys[i], in otherKeys[i], order[i].Descending);
+            if (c != 0) return c < 0;
+        }
+        return at.CompareTo(otherAt) > 0;
+    }
+
+    /// <summary>The query's order backwards: the row to let go first is at the head of the queue.</summary>
+    private sealed class LastFirst(IReadOnlyList<OrderKeySpec> order) : IComparer<Place>
+    {
+        public int Compare(Place a, Place b)
+        {
+            for (int i = 0; i < order.Count; i++)
+            {
+                int c = SortKey.Compare(in a.Keys[i], in b.Keys[i], order[i].Descending);
+                if (c != 0) return -c;
+            }
+            return a.At.CompareTo(b.At);
+        }
     }
 
     /// <summary>An event's values, taken off it: the event itself, and the block it was read from, are not kept.</summary>
@@ -186,7 +378,7 @@ public sealed class SelectExecutor(
 
         private readonly IReadOnlyList<SelectColumn> _columns = query.IsStar ? StarOf(query.Source).Columns : query.Columns;
         private readonly List<Row> _inOrder = [];
-        private readonly PriorityQueue<Row, Row> _heap = new(new LastFirst(query.OrderBy));
+        private readonly PriorityQueue<Row, Place> _heap = new(new LastFirst(query.OrderBy));
         private readonly SortKey[] _keys = new SortKey[query.OrderBy.Count];
         private Row? _letGo;
         private long _bytes;
@@ -209,15 +401,11 @@ public sealed class SelectExecutor(
             for (int i = 0; i < _keys.Length; i++) _keys[i] = fields.ReadSortKey(query.OrderBy[i].Column);
 
             // Judged by its keys alone, before the row is read: most events of a long scan end here.
-            if (_letGo is not null && !ComesBefore(ev, _letGo)) return true;
-            if (_heap.Count == query.Limit)
-            {
-                if (!ComesBefore(ev, _heap.Peek())) return true;
-                _bytes -= _heap.Dequeue().Bytes;
-            }
+            if (!MayTake(_keys, (ev.Timestamp.UtcTicks, ev.Id.RawValue))) return true;
+            if (_heap.Count == query.Limit) _bytes -= _heap.Dequeue().Bytes;
 
             var row = Read(ev, fields, [.. _keys]);
-            _heap.Enqueue(row, row);
+            _heap.Enqueue(row, new Place(row.Keys, row.At));
             _bytes += row.Bytes;
             while (_bytes > budget && _heap.Count > 1)
             {
@@ -228,16 +416,10 @@ public sealed class SelectExecutor(
             return true;
         }
 
-        /// <summary>Whether the event at hand precedes a row already read.</summary>
-        private bool ComesBefore(LogEvent ev, Row row)
-        {
-            for (int i = 0; i < _keys.Length; i++)
-            {
-                int order = SortKey.Compare(in _keys[i], in row.Keys[i], query.OrderBy[i].Descending);
-                if (order != 0) return order < 0;
-            }
-            return (ev.Timestamp.UtcTicks, ev.Id.RawValue).CompareTo(row.At) > 0;
-        }
+        /// <summary>Whether a row with these keys would be among the first of those read so far. One that is not now will not be later.</summary>
+        public bool MayTake(SortKey[] keys, (long, ulong) at) =>
+            (_letGo is null || Precedes(query.OrderBy, keys, at, _letGo.Keys, _letGo.At))
+            && (_heap.Count < query.Limit || Precedes(query.OrderBy, keys, at, _heap.Peek().Keys, _heap.Peek().At));
 
         private Row Read(LogEvent ev, SelectFieldReader fields, SortKey[] keys)
         {
@@ -310,20 +492,6 @@ public sealed class SelectExecutor(
                     if (columns.TryGetValue(name, out int at)) cells[at] = value;
             }
             return ([.. names], table, omitted.Count);
-        }
-
-        /// <summary>The query's order backwards: the row to let go first is at the head of the queue.</summary>
-        private sealed class LastFirst(IReadOnlyList<OrderKeySpec> order) : IComparer<Row>
-        {
-            public int Compare(Row? a, Row? b)
-            {
-                for (int i = 0; i < order.Count; i++)
-                {
-                    int c = SortKey.Compare(in a!.Keys[i], in b!.Keys[i], order[i].Descending);
-                    if (c != 0) return -c;
-                }
-                return a!.At.CompareTo(b!.At);
-            }
         }
     }
 }

@@ -97,9 +97,10 @@ public sealed class GroupQuery
 
     /// <summary>
     /// What else a row has to agree in, beside the value of a key, to be of one group with another; null for nothing. For a
-    /// caller that shows one value in more than one way, by the row it is of: rows shown differently are different groups.
+    /// caller that shows one value in more than one way, by the row it is of — whether that is a span, and its service: rows
+    /// shown differently are different groups. Asked once for each key and kind of row.
     /// </summary>
-    internal Func<SelectColumn, string, Ameto.Core.LogEvent, string?>? Apart { get; init; }
+    internal Func<SelectColumn, string, bool, string?, string?>? Apart { get; init; }
 
     /// <summary>See <see cref="AggregationQuery.TiesByKey"/>.</summary>
     public bool TiesByKey { get; init; } = true;

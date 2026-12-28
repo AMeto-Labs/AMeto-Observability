@@ -305,21 +305,28 @@ public sealed class McpSilenceTests(McpEndpointTests.Host host) : IClassFixture<
             };
         }
 
-        /// <summary>A query of numbers from plain properties, which storage answers off its columns.</summary>
+        /// <summary>A query of plain properties, which storage answers off its columns: groups of any values, or events in an order of their own.</summary>
         public string PlainQuery()
         {
             string[] shown = ["N", "Shown", "Url", "Customer.Name", "@l", "@mt", "@service", "SpanPin"];
             string[] other = ["CardNumber", "Customer.Iin", "Pan", "Buyer.Name", "Buyer.Age", "Rest", "['CardNumber']", "LogPin", "LogTwin", "Body", "Cards"];
             string Any() => Once(2) ? Of(shown) : Of(other);
 
+            string where = random.Next(3) switch { 0 => "", 1 => $" where {Compared(Any())}", _ => $" where {Compared(Any())} and {Compared(Any())}" };
+            if (Once(4))
+            {
+                string[] fields = [.. Enumerable.Range(0, random.Next(1, 4)).Select(_ => Any())];
+                return $"select {string.Join(", ", fields)} from events{where} order by {Of("N", "N", "Shown", "Url", Any())}{Of("", " desc")} limit {random.Next(1, 30)}";
+            }
             string[] keys  = [.. Enumerable.Range(0, random.Next(0, 3)).Select(_ => Any()).Distinct()];
-            string[] picks = [.. Enumerable.Range(0, random.Next(1, 4)).Select(_ => random.Next(3) switch
+            string[] picks = [.. Enumerable.Range(0, random.Next(1, 4)).Select(_ => random.Next(6) switch
             {
                 0 => "count(*)",
                 1 => $"count({Any()})",
-                _ => $"{Of("sum", "avg")}({(Once(6) ? Of(other) : Of("N", "N", "Shown", "Customer.Name"))})",
+                2 => $"count(* where {Compared(Any())})",
+                3 => $"{Of("first", "last", "list")}({Any()}{(Once(3) ? $" where {Compared(Any())}" : "")})",
+                _ => $"{Of("sum", "avg", "min", "max", "p50", "p95")}({(Once(6) ? Of(other) : Of("N", "N", "Shown", "Customer.Name"))})",
             })];
-            string where = random.Next(3) switch { 0 => "", 1 => $" where {Compared(Any())}", _ => $" where {Compared(Any())} and {Compared(Any())}" };
             string by    = keys.Length > 0 ? " group by " + string.Join(", ", keys) : "";
             return $"select {string.Join("", keys.Select(static k => k + ", "))}{string.Join(", ", picks)} from events{where}{by}{(Once(3) ? " limit " + random.Next(1, 6) : "")}";
         }
@@ -455,7 +462,7 @@ public sealed class McpSilenceTests(McpEndpointTests.Host host) : IClassFixture<
 
         var write = new Writer(new Random(41 + (int)mode), spans: false, []);
         int answered = 0, told = 0, offColumns = 0;
-        for (int q = 0; q < 500; q++)
+        for (int q = 0; q < 1000; q++)
         {
             string query = write.PlainQuery();
             var alone = new string[2];
