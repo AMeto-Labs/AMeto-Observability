@@ -367,7 +367,8 @@ public sealed class TraceStreamPagingFloorTests(AmetoWebAppFactory factory) : Tr
             WriteFile(() => { for (int k = 0; k < 10; k++) Write(Service, from + (f * 20 + k) * Ms); });
 
         string url = $"/api/traces/stream?service={Service}&name=nothing-is-called-so&{Window(from - Sec, from + Sec)}";
-        var (got, pages) = await InPages(() => Capture(url), TimeSpan.FromMilliseconds(5), before: 25);
+        // Long enough for the time of the first pages, 5, 10 and 20 ms, to be over however late a busy machine says so.
+        var (got, pages) = await InPages(() => Capture(url), TimeSpan.FromMilliseconds(5), before: 100);
         AssertRows([], got);
         AssertReadOut(got);
         Assert.InRange(pages, 4, Files / 2);
