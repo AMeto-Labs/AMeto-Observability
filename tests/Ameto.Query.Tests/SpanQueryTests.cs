@@ -729,6 +729,42 @@ public sealed class SpanQueryTests
         Assert.Equal((0, 1), (events.Scans, spans.Scans));
     }
 
+    /// <summary>What a source does for a fold when it has nothing better than a scan: it too ends when the reader has enough.</summary>
+    [Fact]
+    public async Task A_fold_made_of_a_scan_ends_when_the_reader_has_enough()
+    {
+        int seen = 0;
+        ISpanSource source = new Spans(AllSpans);
+        await source.FoldAsync(CompiledFilter.Compile(null), null, null, null, _ => ++seen < 2, new SpanScanReport(), default);
+        Assert.Equal(2, seen);
+    }
+
+    /// <summary>A table that has no room for another group goes on counting into those it has.</summary>
+    [Fact]
+    public async Task Spans_past_the_last_group_there_is_room_for_are_still_counted_in_the_others()
+    {
+        const int Most = AggregationParser.MaxGroups;
+        SpanEvent[] spans = [.. Enumerable.Range(0, Most + 1).Select(static i => Span(1, 1, "n" + i, 1, id: (ulong)i + 1)), Span(1, 1, "n0", 1, id: Most + 2)];
+        var table = await RunAsync(AggregationParser.ParseStatement("select @name, count(*) as calls from spans group by @name order by calls desc"),
+                                   new Again(spans) { Times = 1 });
+        Assert.Equal("n0|2", Rows(table)[0]);
+        Assert.Contains("distinct groups", table.PartialReason);
+    }
+
+    /// <summary>Of two groups whose newest spans are of one time the one with the greater id is first, whichever of its spans came first.</summary>
+    [Fact]
+    public async Task The_newest_span_of_a_group_is_not_the_first_one_met()
+    {
+        SpanEvent[] spans = [Span(1, 1, "a", 1, id: 1), Span(1, 1, "b", 1, id: 3), Span(1, 1, "a", 1, id: 4), Span(1, 1, "b", 1, id: 2)];
+        var table = await RunAsync(AggregationParser.ParseStatement("select @name, count(*) from spans group by @name"), new Again(spans) { Times = 1 });
+        Assert.Equal(["a|2", "b|2"], Rows(table));
+    }
+
+    /// <summary>What is added up is the value, not what it would be put in order by: a level is no number.</summary>
+    [Fact]
+    public async Task A_sum_is_not_of_what_a_value_is_ordered_by() =>
+        Assert.Equal(["null|null"], Rows(await RunAsync("select sum(@l), avg(@l) from events")));
+
     // ── Percentiles ───────────────────────────────────────────────────────────
 
     [Fact]

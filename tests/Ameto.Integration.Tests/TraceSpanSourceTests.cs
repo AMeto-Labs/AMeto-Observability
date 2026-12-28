@@ -971,6 +971,53 @@ public sealed class TraceSpanSourceTests(ITestOutputHelper log) : IDisposable
         }
     }
 
+    /// <summary>A trace has its own way in the store: it is read by its id, not looked for in a fold of the window.</summary>
+    [Fact]
+    public async Task One_trace_is_not_folded()
+    {
+        var e = Engine("one-trace");
+        for (int i = 0; i < 100; i++) e.WriteSpan(Item(i));
+        var store = new Watched(e);
+        var (spans, _) = await ShowAsync(store, "@tr = '00000000000000a00000000000000007'");
+        Assert.Equal((5, 0), (spans.Length, store.Folds.Count));
+    }
+
+    /// <summary>The store is told what of the attributes will be looked at, by the filter and by the query: the rest it need not put together.</summary>
+    [Fact]
+    public async Task A_fold_is_told_which_attributes_are_looked_at()
+    {
+        var store  = new Watched(Engine("told"));
+        var source = new TraceSpanSource(store);
+        await source.FoldAsync(Filter("cache.hit = true"), ["http.route"], null, null, static _ => true, new SpanScanReport(), default);
+        await source.FoldAsync(Filter("cache.hit = true"), null, null, null, static _ => true, new SpanScanReport(), default);
+        await new StatementExecutor(null!, spans: source).ExecuteAsync(
+            AggregationParser.ParseStatement("select http.route, count(*) from spans group by http.route"), null, null);
+        Assert.Equal([true, false, true], store.Folds.Select(static f => f.AttributesRead is not null));
+    }
+
+    /// <summary>The store, with every fold asked of it written down.</summary>
+    private sealed class Watched(TraceStorageEngine store) : ITraceProvider, ISpanFold
+    {
+        public List<SpanFold> Folds { get; } = [];
+
+        public void FoldSpans(SpanFold fold, SpanTake take, TraceReadReport report, CancellationToken ct = default)
+        {
+            Folds.Add(fold);
+            store.FoldSpans(fold, take, report, ct);
+        }
+
+        public IAsyncEnumerable<SpanRecord> GetTraceAsync(TraceId traceId, CancellationToken ct = default) => store.GetTraceAsync(traceId, ct);
+
+        public IAsyncEnumerable<SpanRecord> ScanSpansAsync(SpanScan scan, SpanScanFloor floor, CancellationToken ct = default) =>
+            store.ScanSpansAsync(scan, floor, ct);
+
+        public IAsyncEnumerable<SpanRecord> SearchSpansAsync(
+            DateTimeOffset? from = null, DateTimeOffset? to = null, string? serviceName = null, string? spanName = null, SpanStatusCode? status = null,
+            long? minDurationNanos = null, long? maxDurationNanos = null, short? httpStatusCode = null, int limit = 200,
+            IReadOnlyList<AttrHint>? attrHints = null, bool rootOnly = false, SpanScanFloor? scanFloor = null, CancellationToken ct = default) =>
+            throw new NotSupportedException();
+    }
+
     /// <summary>Shows a span, and ends there.</summary>
     private sealed class Crowded(ITraceProvider store) : ITraceProvider, ISpanFold
     {
