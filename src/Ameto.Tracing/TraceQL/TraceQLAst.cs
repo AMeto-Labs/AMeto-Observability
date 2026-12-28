@@ -661,8 +661,7 @@ public sealed class RegexPredicate : SpanPredicate
     /// <summary>True for <c>!~</c>.</summary>
     public readonly bool Negated;
 
-    /// <summary>The linear-time expression; null once <see cref="IsMatch"/> has given it up. Read and written under <see cref="_counted"/>.</summary>
-    private Regex?           _regex;
+    private readonly Regex   _regex;
     private readonly byte[]? _keyUtf8;
 
     /// <summary>
@@ -672,7 +671,7 @@ public sealed class RegexPredicate : SpanPredicate
     private const int ClockedRun = 1_000;
 
     /// <summary>
-    /// What <see cref="_regex"/>'s matches may allocate with its automaton surely under the engine's
+    /// What <see cref="_ofLong"/>'s matches may allocate with its automaton surely under the engine's
     /// state cap: 125 000 nodes, each an object of its own with its entry in the engine's cache, so no
     /// less than a hundred bytes — measured over nine patterns, 41 to 70 MB when the cap is reached. An
     /// ordinary pattern's matches allocate 2 to 110 KB in all. FAR ABOVE THAT, NOT JUST ABOVE: the count
@@ -682,12 +681,28 @@ public sealed class RegexPredicate : SpanPredicate
     private const long SmallAutomatonBytes = 8 << 20;
 
     /// <summary>
-    /// Held for a match of <see cref="_regex"/>, so that what it allocated is counted before another's
+    /// What the matches of an automaton that has BLOWN UP have allocated by the time the clock stops one. By
+    /// bytes, because they tell the patterns apart and hardly depend on the machine: measured on .NET 11 under
+    /// clocks of 250, 60 and 15 ms, counted repetitions inside one another (<c>(\w{0,99}){10}x</c>,
+    /// <c>(.{0,30}){30}x</c>) had 225 to 318 MB, and patterns that are only large (<c>.*a.{0,100}[^z]</c>,
+    /// <c>.*a.{0,800}zz.*</c>) 45 to 104 MB. One larger yet is taken for blown up (<c>.*a.{0,1000}[^z]</c> on
+    /// 50 KB, 211 MB): where its first match is past the clock, so is every one after.
+    /// </summary>
+    private const long BlownUpAutomatonBytes = 160L << 20;
+
+    /// <summary>
+    /// Held for a match of a linear-time expression, so that what it allocated is counted before another's
     /// answer is judged by the count. Uncontended but for an alert rule, whose check and preview
     /// may run one predicate at a time.
     /// </summary>
     private readonly Lock _counted = new();
-    private long   _automatonBytes;
+    private long   _automatonBytes;   // what _ofLong's matches have allocated
+
+    /// <summary>
+    /// <see cref="_regex"/> again, for values longer than <see cref="ClockedRun"/>: an automaton of their own. Built
+    /// with the first of them, and anew when it has blown up; read and written under <see cref="_counted"/>.
+    /// </summary>
+    private Regex? _ofLong;
     private Regex? _backtracking;
 
     /// <exception cref="TraceQLException">The pattern is not one this TraceQL runs — and nothing else:
@@ -710,7 +725,7 @@ public sealed class RegexPredicate : SpanPredicate
     internal byte[]? KeyUtf8 => _keyUtf8;
 
     /// <summary>Test hook: the expression the pattern became.</summary>
-    internal Regex RegexForTest => _regex!;
+    internal Regex RegexForTest => _regex;
 
     /// <summary>Test hook: the lock a match is made under, for a test to stand in for another query's match.</summary>
     internal Lock MatchLockForTest => _counted;
@@ -781,13 +796,18 @@ public sealed class RegexPredicate : SpanPredicate
     /// answers, needs no automaton, and looks at its clock however long the value. What it can be is
     /// slow, and then the query ends as it does for any match past its clock.</para>
     ///
-    /// <para>AND THE ONE LEFT AFTER A MATCH PAST THE CLOCK WITH A LARGE AUTOMATON. The linear engine keeps what
-    /// that match built, and the next match goes on from there to the state cap, past which it looks at its
-    /// clock once in <see cref="ClockedRun"/> characters, each of them a walk of every state: measured on
-    /// .NET 11, <c>(\w{0,99}){10}x</c> stopped at 0.3 s on its first value and ran 17 to 21 s on its second. A
-    /// query ends at the first, but an alert rule keeps its predicate from check to check. So the linear engine
-    /// is given up there, with the memory its automaton holds. Not after every match past the clock: with a
-    /// small automaton that was a pause of the machine, and the pattern may be one that backtracks.</para>
+    /// <para>A LONG VALUE STARTS FROM AN AUTOMATON THAT HAS NOT BLOWN UP, or it has no clock: the engine looks at
+    /// it as the automaton comes to its state cap and then once in <see cref="ClockedRun"/> characters, each a walk
+    /// of every state. <c>(\w{0,99}){10}x</c> on 2 000 characters stopped at 0.3 s from a new automaton, and ran 17
+    /// to 27 s from one that such a value, or a name of 35 characters, had brought to the cap. A query ends at its
+    /// first match past the clock, but an alert rule keeps its predicate from check to check. So long values have
+    /// an automaton of their own, dropped when a match past the clock leaves it blown up
+    /// (<see cref="BlownUpAutomatonBytes"/>); one that is only large is kept, and the next match, which need not
+    /// build it again, is inside the clock. A short value keeps the automaton it has whatever it has grown to: its
+    /// walk is short, and what it built is there for the next.</para>
+    ///
+    /// <para>NOT THE BACKTRACKING ENGINE FROM THERE ON: it runs past its clock with such a pattern on a name of 35
+    /// characters, and a rule that met one long value would fail at every check after.</para>
     ///
     /// <para><paramref name="started"/> IS READ INSIDE THE LOCK. An alert rule's check and preview match one
     /// predicate, and the wait for the other's match is not this query's matching: charged, it could end a check
@@ -798,23 +818,23 @@ public sealed class RegexPredicate : SpanPredicate
         lock (_counted)
         {
             started = budget?.Started() ?? 0;
-            if (_regex is { } linear)
+            if (text.Length <= ClockedRun) return _regex.IsMatch(text);
+
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            try
             {
-                long before = GC.GetAllocatedBytesForCurrentThread();
-                bool ended  = false;
-                try
-                {
-                    bool matches = linear.IsMatch(text);
-                    ended = true;
-                    if (matches) return true;
-                }
-                finally
-                {
-                    _automatonBytes += GC.GetAllocatedBytesForCurrentThread() - before;
-                    if (!ended && _automatonBytes >= SmallAutomatonBytes) _regex = null;
-                }
-                if (text.Length <= ClockedRun || _automatonBytes < SmallAutomatonBytes) return false;
+                if ((_ofLong ??= new Regex(Anchored(Pattern), Options, MatchTimeout)).IsMatch(text)) return true;
             }
+            catch (RegexMatchTimeoutException)
+                when (_automatonBytes + GC.GetAllocatedBytesForCurrentThread() - before >= BlownUpAutomatonBytes)
+            {
+                _ofLong         = null;
+                _automatonBytes = 0;
+                before          = GC.GetAllocatedBytesForCurrentThread();
+                throw;
+            }
+            finally { _automatonBytes += GC.GetAllocatedBytesForCurrentThread() - before; }
+            if (_automatonBytes < SmallAutomatonBytes) return false;
         }
         return (_backtracking ??= new Regex(Anchored(Pattern), Options & ~RegexOptions.NonBacktracking, MatchTimeout)).IsMatch(text);
     }

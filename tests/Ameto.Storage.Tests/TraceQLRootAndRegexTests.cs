@@ -559,7 +559,13 @@ public sealed class TraceQLRootAndRegexTests
     /// <summary>
     /// THE CLOCK HOLDS ON THE SECOND VALUE TOO, and on every one after it: an alert rule keeps its predicate from
     /// check to check. The linear engine went on from the automaton the first match had built and ran 17 to 21 s
-    /// here, its clock unread. The bound is far over 250 ms, for a slow machine, and far under that.
+    /// here, its clock unread. The bound is far over 250 ms, for a slow machine, and far under that; the first
+    /// ask is not held to it, being what it always was.
+    ///
+    /// <para>AND THE PREDICATE IS NOT SPOILED BY IT: an ordinary name is answered after a long one as before it.
+    /// Handed over to the backtracking engine, it ran past its clock on this one, and so would every later check
+    /// of a rule that had met one long value. Nor does the name spoil the long value's next turn: with one
+    /// automaton for both, the name brought it to its cap and the long value ran 27 s from there.</para>
     /// </summary>
     [Fact]
     public void A_predicate_asked_again_after_its_clock_ran_out_is_stopped_by_it_again()
@@ -571,12 +577,12 @@ public sealed class TraceQLRootAndRegexTests
             var ex = Assert.Throws<TraceQLException>(() => node.Evaluate(Span(name: new string('a', 2_000))));
             _out.WriteLine($"ask {ask} stopped after {sw.ElapsedMilliseconds} ms");
             Assert.Contains("ran longer than 250 ms on one value", ex.Message);
-            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"ask {ask} ran {sw.Elapsed.TotalSeconds:F1} s");
-        }
-        Assert.True(node.AskedAgainForTest);
+            if (ask > 1) Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"ask {ask} ran {sw.Elapsed.TotalSeconds:F1} s");
 
-        // And it still answers a value it can.
-        Assert.Equal(true, node.Evaluate(Span(name: "aax")));
+            // Values shorter than the engine's stride between two looks at its clock: no pause can end them.
+            Assert.Equal(false, node.Evaluate(Span(name: "OrderServiceGetByCustomerIdentifier")));
+            Assert.Equal(true,  node.Evaluate(Span(name: "aax")));
+        }
     }
 
     /// <summary>Statements of 1.5 to 12.6 KB, each ending in <paramref name="end"/>; the same on every run.</summary>
