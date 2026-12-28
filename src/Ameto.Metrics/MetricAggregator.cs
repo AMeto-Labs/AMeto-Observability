@@ -68,7 +68,7 @@ public sealed class MetricAggregator : IMetricAggregator
         if (fragments.Count == 0) return [];
 
         // Merge per-segment fragments of the same series into continuous series first.
-        var raw = MergeFragments(fragments);
+        var raw = MergeFragments(fragments, request.Step.HasValue);
 
         IReadOnlyList<MetricSeries> result = request.Aggregation switch
         {
@@ -172,7 +172,7 @@ public sealed class MetricAggregator : IMetricAggregator
         if (fragments.Count == 0) return new HeatmapResult();
 
         // Merge per-segment fragments so the heatmap is continuous across the window.
-        var raw = MergeFragments(fragments);
+        var raw = MergeFragments(fragments, step.HasValue);
 
         var bounds = raw[0].BucketBounds!;
         int nBuckets = bounds.Length + 1;
@@ -495,7 +495,7 @@ public sealed class MetricAggregator : IMetricAggregator
                 var members = groups.MembersOf(g);
                 if (members.Length == 1 && !grouped)
                 {
-                    outList.Add(series[members[0]]);
+                    outList.Add(op is ScalarReduce.Min or ScalarReduce.Max ? Extremes(series[members[0]], op) : series[members[0]]);
                     continue;
                 }
 
@@ -507,8 +507,16 @@ public sealed class MetricAggregator : IMetricAggregator
                     var points = s.Points;
                     if (rate == RateMode.None)
                     {
+                        bool gauge = s.Kind == MetricKind.Gauge;
                         for (int i = 0; i < points.Count; i++)
-                            Accumulate(slots, ref acc, points[i].TimestampUnixNano, points[i].Value);
+                        {
+                            var p = points[i];
+                            Accumulate(slots, ref acc, p.TimestampUnixNano,
+                                       !gauge                 ? p.Value
+                                       : op == ScalarReduce.Min ? GaugePoint.Min(p)
+                                       : op == ScalarReduce.Max ? GaugePoint.Max(p)
+                                       : p.Value);
+                        }
                     }
                     else
                     {
@@ -551,6 +559,32 @@ public sealed class MetricAggregator : IMetricAggregator
     }
 
     /// <summary>
+    /// A lone gauge series with each point's minimum or maximum for its value — what <c>min</c> and <c>max</c>
+    /// ask of a point that stands for several samples (<see cref="GaugePoint"/>). The series itself when every
+    /// point is its own extreme.
+    /// </summary>
+    private static MetricSeries Extremes(MetricSeries series, ScalarReduce op)
+    {
+        var points = series.Points;
+        if (series.Kind != MetricKind.Gauge) return series;
+        int first = 0;
+        while (first < points.Count && points[first].BucketCounts is null) first++;
+        if (first == points.Count) return series;
+
+        var projected = new List<MetricDataPoint>(points.Count);
+        for (int i = 0; i < points.Count; i++)
+        {
+            var p = points[i];
+            projected.Add(new MetricDataPoint
+            {
+                TimestampUnixNano = p.TimestampUnixNano,
+                Value             = op == ScalarReduce.Min ? GaugePoint.Min(p) : GaugePoint.Max(p),
+            });
+        }
+        return new MetricSeries { Name = series.Name, Kind = series.Kind, Unit = series.Unit, Labels = series.Labels, Points = projected };
+    }
+
+    /// <summary>
     /// One value into its timestamp's accumulator: the first FINITE one seeds sum, min and max with
     /// itself (not 0 + v — a lone -0.0 sums to -0.0), every later one adds, in the order offered.
     ///
@@ -589,8 +623,12 @@ public sealed class MetricAggregator : IMetricAggregator
     /// they would render as separate lines. Points are concatenated and sorted by time
     /// (later fragment wins on exact-timestamp collisions — and inside one fragment, the later
     /// point: each point OVERWRITES its timestamp's slot, in fragment order then point order).
+    ///
+    /// <para><b>A stepped read is different</b> (<paramref name="stepped"/>): two points at one timestamp are two
+    /// parts of one bucket, cut where a file ends. A gauge's are combined (<see cref="GaugePoint.Combine"/>); a
+    /// counter or a histogram keeps the later fragment's, which is the newer, unless it has no finite value.</para>
     /// </summary>
-    private static List<MetricSeries> MergeFragments(IReadOnlyList<MetricSeries> raw)
+    private static List<MetricSeries> MergeFragments(IReadOnlyList<MetricSeries> raw, bool stepped)
     {
         var groups = Grouping.ByFullLabels(raw);
         var result = new List<MetricSeries>(groups.Count);
@@ -616,7 +654,9 @@ public sealed class MetricAggregator : IMetricAggregator
                     {
                         int slot = slots.SlotOf(points[i].TimestampUnixNano, out bool added);
                         if (added) Grow(ref winners, slots.Count, clear: true);
-                        winners[slot] = points[i];   // later wins
+                        if (added || !stepped) winners[slot] = points[i];   // later wins
+                        else if (fragment.Kind == MetricKind.Gauge) winners[slot] = GaugePoint.Combine(winners[slot], points[i]);
+                        else if (double.IsFinite(points[i].Value) || !double.IsFinite(winners[slot].Value)) winners[slot] = points[i];
                     }
                 }
 

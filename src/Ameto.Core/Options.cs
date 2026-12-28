@@ -391,7 +391,7 @@ public sealed class RetentionConfig
     public int WarningDays     { get; init; } = 90;
     public int ErrorDays       { get; init; } = 90;
     public int FatalDays       { get; init; } = 90;
-    public int MetricsDays     { get; init; } = 30;
+    public int MetricsDays     { get; init; } = 90;
     public int TracesDays      { get; init; } = 14;
 }
 
@@ -754,6 +754,18 @@ public sealed class MetricsOptions
     /// the rollup's own first cutoff, so nothing waits longer because of this. Default: 1 h.
     /// </summary>
     public TimeSpan MaxHotAge { get; init; } = TimeSpan.FromHours(1);
+
+    /// <summary>
+    /// How long metric points are kept as they arrived. A raw file whose newest point is older is rolled into
+    /// 5-minute buckets. Default: 7 days; never below 1 h.
+    /// </summary>
+    public TimeSpan RawRetention { get; init; } = TimeSpan.FromDays(7);
+
+    /// <summary>
+    /// How long the 5-minute buckets are kept before they are rolled into 1-hour ones, which live until
+    /// <c>Retention.MetricsDays</c>. Default: 30 days; never below <see cref="RawRetention"/>.
+    /// </summary>
+    public TimeSpan FiveMinuteRetention { get; init; } = TimeSpan.FromDays(30);
 
     /// <summary>
     /// How often the flush loop asks whether the tier has earned its files. A CHECK interval, not

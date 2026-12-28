@@ -21,6 +21,8 @@
     <InternalsVisibleTo Include="Ameto.Storage.Tests" />
     <!-- ColdLoadCompleted: the alert and API tests of #95 wait for the cold scan instead of polling. -->
     <InternalsVisibleTo Include="Ameto.Integration.Tests" />
+    <!-- MetricEngineBaseline rolls up and reads files where its corpus says. -->
+    <InternalsVisibleTo Include="Ameto.Perf" />
   </ItemGroup>
 
 </Project>

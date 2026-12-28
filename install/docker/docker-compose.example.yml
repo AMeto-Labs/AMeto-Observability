@@ -105,7 +105,7 @@ services:
       Ameto__Retention__WarningDays: "90"
       Ameto__Retention__ErrorDays: "90"
       Ameto__Retention__FatalDays: "90"
-      Ameto__Retention__MetricsDays: "30"
+      Ameto__Retention__MetricsDays: "90"
       Ameto__Retention__TracesDays: "14"
 
       # ── Log files of an older format (after an upgrade that changed the segment format) ──

@@ -59,7 +59,8 @@ public sealed class MetricMergeWindowTests : IAsyncLifetime
 
     private async Task<MetricStorageEngine> Engine()
     {
-        _engine = new MetricStorageEngine(_dir, NullLogger<MetricStorageEngine>.Instance);
+        _engine = new MetricStorageEngine(_dir, NullLogger<MetricStorageEngine>.Instance,
+                                          new Ameto.Core.MetricsOptions { RawRetention = TimeSpan.FromHours(1), FiveMinuteRetention = TimeSpan.FromHours(24) });
         await _engine.ColdLoadCompleted;
         return _engine;
     }

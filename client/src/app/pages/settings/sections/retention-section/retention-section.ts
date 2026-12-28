@@ -61,7 +61,7 @@ export class RetentionSectionComponent implements OnInit {
   readonly warningDays = signal(90);
   readonly errorDays = signal(90);
   readonly fatalDays = signal(90);
-  readonly metricsDays = signal(30);
+  readonly metricsDays = signal(90);
   readonly tracesDays = signal(14);
 
   readonly fields: readonly DayField[] = [

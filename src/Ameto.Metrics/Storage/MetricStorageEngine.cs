@@ -561,6 +561,9 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
     /// </summary>
     internal static readonly AsyncLocal<Task?> HoldColdLoadForTest = new();
 
+    /// <summary>How old a file's newest point is before the raw file is rolled into 5-minute buckets, and the 5-minute one into hours.</summary>
+    private readonly TimeSpan _rawAge, _fiveMinAge;
+
     private readonly string                        _dataDir;
     private readonly ILogger<MetricStorageEngine>  _logger;
 
@@ -633,6 +636,15 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
         _maxHotAge                 = _options.MaxHotAge > TimeSpan.Zero
                                         ? _options.MaxHotAge : TimeSpan.FromHours(1);
         _staleSeriesAge            = TimeSpan.FromTicks(_maxHotAge.Ticks * 2);
+        // At least an hour of raw points, and 5-minute points no younger than the raw ones.
+        var rawAge    = _options.RawRetention > TimeSpan.FromHours(1) ? _options.RawRetention : TimeSpan.FromHours(1);
+        var fiveMin   = _options.FiveMinuteRetention > rawAge ? _options.FiveMinuteRetention : rawAge;
+        if (rawAge != _options.RawRetention)
+            _logger.LogWarning("Metric RawRetention {Configured} is below the 1 h floor and was raised to {Effective}.", _options.RawRetention, rawAge);
+        if (fiveMin != _options.FiveMinuteRetention)
+            _logger.LogWarning("Metric FiveMinuteRetention {Configured} is below RawRetention {Raw} and was raised to {Effective}.", _options.FiveMinuteRetention, rawAge, fiveMin);
+        _rawAge = rawAge;
+        _fiveMinAge = fiveMin;
         _maxLabelValuesPerKey      = Math.Max(1, _options.MaxLabelValuesPerKey);
         _maxTrackedSeriesPerMetric = Math.Max(1, _options.MaxTrackedSeriesPerMetric);
         _exemplarsPerMetric        = _options.ExemplarsPerMetricFor(in budgets);
@@ -1261,6 +1273,13 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
     /// </summary>
     internal Task FlushPeriodicForTest() => FlushIfDueAsync();
 
+    /// <summary>
+    /// Test seam: the clock a rollup pass reads the ages of files from, so that a run over weeks of points
+    /// can live through them. Apart from the constructor's clock, which the back-off tests move while their
+    /// files are dated by the machine's. Null in production: the machine's clock.
+    /// </summary>
+    internal TimeProvider? RollupClockForTest;
+
     /// <summary>Test hook: one rollup pass, now — what the rollup loop runs on its timer.</summary>
     internal Task PerformRollupForTest(CancellationToken ct = default) => PerformRollupAsync(ct);
 
@@ -1703,6 +1722,10 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
 
         // Hot tier — this metric's series only; see _hotByName. Matched case-insensitively, as the
         // scan over every series of every metric was.
+        // A stepped answer comes OLDEST FRAGMENT FIRST, so that of two counter points of one bucket the later
+        // fragment's is the newer: cold files by their newest point, then memory. Memory is still READ first, so
+        // a flush in between cannot take points out of both reads. An answer without a step is as it was.
+        List<MetricSeries>? hot = null;
         _hotByName.TryGetValue(metricName, out var byName);
         foreach (var (key, series) in byName ?? EmptyHotIndex)
         {
@@ -1712,7 +1735,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
             var points = series.GetPoints(fromNano, toNano);
             if (points.Count == 0) continue;
 
-            yield return new MetricSeries
+            var fragment = new MetricSeries
             {
                 Name         = key.Name,
                 Kind         = key.Kind,
@@ -1721,6 +1744,8 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
                 BucketBounds = series.Bounds,
                 Points       = step.HasValue ? Downsample(points, step.Value, key.Kind) : points,
             };
+            if (step.HasValue) (hot ??= []).Add(fragment);
+            else               yield return fragment;
         }
 
         // Cold tier. A closed tier answers empty rather than throwing out of the middle of a
@@ -1745,6 +1770,8 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
             finally { _coldLock.ExitReadLock(); }
         }
 
+        if (step.HasValue)
+            coldCandidates.Sort(static (a, b) => a.MaxNano != b.MaxNano ? a.MaxNano.CompareTo(b.MaxNano) : a.MinNano.CompareTo(b.MinNano));
         foreach (var seg in coldCandidates)
         {
             ct.ThrowIfCancellationRequested();
@@ -1765,6 +1792,9 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
                 };
             }
         }
+
+        if (hot is not null)
+            foreach (var series in hot) yield return series;
     }
 
     public async IAsyncEnumerable<MetricSeries> GetLatestAsync(
@@ -2544,13 +2574,14 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
     /// </summary>
     private void PerformRollupPass(CancellationToken ct)
     {
-        // Compact raw files older than 10 min but newer than the 1-h rollup cutoff
+        // Compact raw files older than 10 min but not yet due for rollup, an hour of them at a time
         // (merges many small flush files into one without downsampling)
-        var compactCutoff = DateTimeOffset.UtcNow.AddMinutes(-10).ToUnixTimeMilliseconds() * 1_000_000L;
+        var now           = RollupClockForTest?.GetUtcNow() ?? DateTimeOffset.UtcNow;
+        var compactCutoff = now.AddMinutes(-10).ToUnixTimeMilliseconds() * 1_000_000L;
 
-        // Rollup raw files older than 1 hour → 5-min buckets
-        var cutoff1h   = DateTimeOffset.UtcNow.AddHours(-1).ToUnixTimeMilliseconds()  * 1_000_000L;
-        var cutoff24h  = DateTimeOffset.UtcNow.AddHours(-24).ToUnixTimeMilliseconds() * 1_000_000L;
+        // Rollup raw files past the raw tier's age → 5-min buckets, and 5-min files past theirs → 1 h
+        var rawCutoff     = RetentionMath.CutoffNano(now, _rawAge);
+        var fiveMinCutoff = RetentionMath.CutoffNano(now, _fiveMinAge);
 
         List<MetricSegmentInfo> toCompact;
         List<MetricSegmentInfo> toMerge5m;
@@ -2591,15 +2622,15 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
 
             toCompact  = rewritable
                 .Where(s => s.Granularity == MetricGranularity.Raw
-                         && s.MinNano >= cutoff1h
+                         && s.MinNano >= rawCutoff
                          && s.MaxNano < compactCutoff
-                         && s.MaxNano >= cutoff1h)
+                         && s.MaxNano >= rawCutoff)
                 .ToList();
             toRollup5m = rewritable
-                .Where(s => s.Granularity == MetricGranularity.Raw && s.MaxNano < cutoff1h)
+                .Where(s => s.Granularity == MetricGranularity.Raw && s.MaxNano < rawCutoff)
                 .ToList();
             toRollup1h = rewritable
-                .Where(s => s.Granularity == MetricGranularity.FiveMin && s.MaxNano < cutoff24h)
+                .Where(s => s.Granularity == MetricGranularity.FiveMin && s.MaxNano < fiveMinCutoff)
                 .ToList();
             // Same-granularity merges: each rollup pass emits one small file per
             // metric, so without merging the 5-min and 1-h tiers accumulate
@@ -2607,8 +2638,8 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
             // window. Also selects lone legacy-v2 files so old data migrates to v3.
             toMerge5m  = rewritable
                 .Where(s => s.Granularity == MetricGranularity.FiveMin
-                         && s.MinNano >= cutoff24h
-                         && s.MaxNano >= cutoff24h)
+                         && s.MinNano >= fiveMinCutoff
+                         && s.MaxNano >= fiveMinCutoff)
                 .ToList();
             toMerge1h  = rewritable
                 .Where(s => s.Granularity == MetricGranularity.OneHour)
@@ -2635,8 +2666,12 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
         // left alone (not due, backing off, alone in its window, straddling one).
         _passRewrittenBytes = 0;
 
-        if (toCompact.Count >= 2)  CompactSegments(toCompact, MetricGranularity.Raw, RewriteWork.RawCompaction, minFiles: 2, ct);
-        MergeTier(toMerge5m, MetricGranularity.FiveMin, RewriteWork.FiveMinMerge, ct);
+        // A tier that keeps more than a window is merged window by window, so a merge never rewrites the whole of
+        // it; one no longer than a window is bounded by its own selection above and merged whole.
+        MergeTier(toCompact, MetricGranularity.Raw, RewriteWork.RawCompaction, ct,
+                  _rawAge > TimeSpan.FromHours(1) ? TimeSpan.FromHours(1) : null, minFiles: 2);
+        MergeTier(toMerge5m, MetricGranularity.FiveMin, RewriteWork.FiveMinMerge, ct,
+                  _fiveMinAge > TimeSpan.FromDays(1) ? TimeSpan.FromDays(1) : null);
         // A merged file expires whole (MaxNano vs the retention cutoff), so its
         // window is also its retention granularity — never let it exceed the TTL
         // itself, or a short retention would be violated several times over.
@@ -2713,7 +2748,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
     /// <summary>Metrics processed per rollup pass (rotating) — bounds peak memory.</summary>
     private const int MaxMetricsPerPass = 4;
 
-    private static long TotalSizeBytes(List<MetricSegmentInfo> segments)
+    private static long TotalSizeBytes(IEnumerable<MetricSegmentInfo> segments)
     {
         long bytes = 0;
         foreach (var s in segments) bytes += s.SizeBytes;
@@ -2757,7 +2792,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
     /// boundary is left as it is and expires on its own MaxNano.</para>
     /// </summary>
     private void MergeTier(List<MetricSegmentInfo> tier, MetricGranularity granularity, RewriteWork work,
-                           CancellationToken ct, TimeSpan? maxSpan = null)
+                           CancellationToken ct, TimeSpan? maxSpan = null, int minFiles = 4)
     {
         foreach (var group in tier.GroupBy(s => s.MetricName))
         {
@@ -2779,7 +2814,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
             }
 
             foreach (var (start, files) in windows)
-                CompactSegments(files, granularity, work, minFiles: 4, ct, start);
+                CompactSegments(files, granularity, work, minFiles, ct, start);
         }
     }
 
@@ -2799,7 +2834,8 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
         {
             if (ct.IsCancellationRequested) return;
             var slot = new RewriteSlot(group.Key, work, windowStart);
-            var segs = group.ToList();
+            // Oldest first: where two files hold one bucket, the later one's point is read second.
+            var segs = group.OrderBy(static s => s.MaxNano).ThenBy(static s => s.MinNano).ToList();
             if (segs.Count < 2 && segs.All(s => s.FormatVersion >= 3)) continue;
             if (!MergeDue(slot, segs, minFiles) || BackingOff(slot)) continue;
 
@@ -2807,7 +2843,11 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
             {
                 _passRewrittenBytes += TotalSizeBytes(segs);
                 var newInfos = RewriteMetricInChunks(
-                    segs, granularity, static (pts, _) => DedupeByTimestamp(pts), RetentionKeepFromNano(), ct: ct);
+                    segs, granularity,
+                    granularity == MetricGranularity.Raw
+                        ? static (pts, _) => DedupeByTimestamp(pts)
+                        : static (pts, kind) => MergeRolledPoints(pts, kind),
+                    RetentionKeepFromNano(), ct: ct);
 
                 if (!TryEnterColdWrite()) return;      // closed mid-pass: leave both sets on disk
                 try
@@ -2923,7 +2963,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
     /// could make them heavier than <see cref="RewriteBudgetBytes"/> held. Then the rewrite reads
     /// every source once and keeps what it decodes, as it always did for a one-chunk metric.
     /// </summary>
-    private bool FitsOneChunk(List<MetricSegmentInfo> segs)
+    private bool FitsOneChunk(IEnumerable<MetricSegmentInfo> segs)
     {
         long series = 0, encoded = 0;
         foreach (var seg in segs)
@@ -2986,7 +3026,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
     /// each chunk, slice and planning walk — and inside each read. A rewrite stopped part-way throws
     /// <see cref="OperationCanceledException"/> having taken back every output it wrote.</param>
     internal List<MetricSegmentInfo> RewriteMetricInChunks(
-        List<MetricSegmentInfo> segs,
+        IEnumerable<MetricSegmentInfo> segs,
         MetricGranularity       target,
         Func<List<MetricDataPoint>, MetricKind, List<MetricDataPoint>> transform,
         long keepFromNano      = long.MinValue,
@@ -3074,7 +3114,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
         // ── Plan from the weights, then each chunk: only its series, at their positions ──
         void RewritePlanned()
         {
-            var located = new List<(MetricSegmentInfo Seg, List<long> Positions, List<int> Keys)>(segs.Count);
+            var located = new List<(MetricSegmentInfo Seg, List<long> Positions, List<int> Keys)>();
             foreach (var seg in segs)
             {
                 var positions = new List<long>();
@@ -3243,6 +3283,26 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
         return pts;
     }
 
+    /// <summary>
+    /// The transform of a merge of rolled-up files: <see cref="DedupeByTimestamp"/> would keep one of two points
+    /// of a bucket, and here both may be parts of it (<see cref="GaugePoint.Combine"/>). A counter or a histogram
+    /// keeps the later one, its cumulative state holding the earlier's.
+    /// </summary>
+    internal static List<MetricDataPoint> MergeRolledPoints(List<MetricDataPoint> pts, MetricKind kind)
+    {
+        if (!IsSortedByTimestamp(CollectionsMarshal.AsSpan(pts))) pts = StableSortedByTimestamp(pts);
+        var span = CollectionsMarshal.AsSpan(pts);
+        int kept = 0;
+        for (int i = 0; i < span.Length; i++)
+        {
+            if (kept == 0 || span[kept - 1].TimestampUnixNano != span[i].TimestampUnixNano) span[kept++] = span[i];
+            else if (kind == MetricKind.Gauge) span[kept - 1] = GaugePoint.Combine(span[kept - 1], span[i]);
+            else if (double.IsFinite(span[i].Value) || !double.IsFinite(span[kept - 1].Value)) span[kept - 1] = span[i];
+        }
+        pts.RemoveRange(kept, pts.Count - kept);
+        return pts;
+    }
+
     private void Rollup(
         List<MetricSegmentInfo> sources,
         MetricGranularity       targetGranularity,
@@ -3263,10 +3323,9 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
                 // Aggregate into time buckets — type-aware (see Downsample) — in
                 // bounded series chunks so a high-cardinality metric can't pin
                 // hundreds of MB while it is rewritten.
-                var segs = group.ToList();
-                _passRewrittenBytes += TotalSizeBytes(segs);
+                _passRewrittenBytes += TotalSizeBytes(group);
                 var newInfos = RewriteMetricInChunks(
-                    segs, targetGranularity,
+                    group, targetGranularity,
                     (pts, kind) => RollupPoints(pts, bucketSize, kind),
                     RetentionKeepFromNano(), (long)bucketSize.TotalMilliseconds * 1_000_000L, ct);
 
@@ -3555,7 +3614,8 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
     ///   <item>Counter / Histogram (cumulative): take the LAST point in each bucket so the
     ///   monotonic cumulative series — and the bucket-count snapshot — are preserved for
     ///   later rate/quantile computation. Averaging would corrupt them.</item>
-    ///   <item>Gauge: average within the bucket.</item>
+    ///   <item>Gauge: the average within the bucket, weighted by the samples each point stands for, with their
+    ///   number, total, minimum and maximum (<see cref="GaugePoint"/>).</item>
     /// </list>
     ///
     /// <para><b>One forward pass, and the answer the LINQ chain gave, to the bit.</b> It was
@@ -3672,24 +3732,37 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
             };
         }
 
-        double value  = double.NaN;               // Average's seed: the first FINITE element
-        int    finite = 0;
-        long   count  = 0;                        // Sum's seed: zero
-        double sum    = 0.0;
+        long   samples = 0;
+        double total = 0, min = 0, max = 0;
         for (int i = 0; i < bucket.Length; i++)
         {
-            double v = bucket[i].Value;
-            if (double.IsFinite(v)) { value = finite == 0 ? v : value + v; finite++; }
-            count = checked(count + bucket[i].Count);
-            sum  += bucket[i].Sum;
+            ref readonly var p = ref bucket[i];
+            if (!double.IsFinite(p.Value)) continue;
+            double pTotal = p.Count > 0 ? p.Sum : p.Value;
+            long   pSamples = p.Count > 0 ? p.Count : 1L;
+            double pMin, pMax;
+            if (p.BucketCounts is { Length: 2 } bc)
+            {
+                pMin = BitConverter.Int64BitsToDouble(bc[0]);
+                pMax = BitConverter.Int64BitsToDouble(bc[1]);
+            }
+            else
+            {
+                pMin = p.Value;
+                pMax = p.Value;
+            }
+            if (samples == 0) { total = pTotal; min = pMin; max = pMax; }
+            else
+            {
+                total += pTotal;
+                min    = Math.Min(min, pMin);
+                max    = Math.Max(max, pMax);
+            }
+            samples = checked(samples + pSamples);
         }
-        return new MetricDataPoint
-        {
-            TimestampUnixNano = key,
-            Value             = finite == 0 ? double.NaN : value / finite,   // no finite value: NaN (null)
-            Count             = count,
-            Sum               = sum,
-        };
+        return samples == 0
+            ? new MetricDataPoint { TimestampUnixNano = key, Value = double.NaN }   // no finite value: NaN (null)
+            : GaugePoint.Of(key, samples, total, min, max);
     }
 
     /// <summary>

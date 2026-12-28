@@ -44,7 +44,12 @@ public sealed class MetricRewriteBudgetTests : IDisposable
 
     private static async Task<MetricStorageEngine> Engine(string dir, MetricsOptions? options = null, BackgroundRewriteGate? gate = null)
     {
-        var engine = new MetricStorageEngine(dir, NullLogger<MetricStorageEngine>.Instance, options, rewriteGate: gate);
+        var engine = new MetricStorageEngine(dir, NullLogger<MetricStorageEngine>.Instance,
+                                             new MetricsOptions
+                                             {
+                                                 RawRetention = TimeSpan.FromHours(1), FiveMinuteRetention = TimeSpan.FromHours(24),
+                                                 RewriteBudgetBytes = options?.RewriteBudgetBytes,
+                                             }, rewriteGate: gate);
         await engine.ColdLoadCompleted;
         return engine;
     }

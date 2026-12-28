@@ -193,7 +193,7 @@ public sealed class MetricQueryGoldenTests : IDisposable
 
         using var h = NewHash();
         await QueryAll(engine, h, async q => { await foreach (var s in q) Add(h, s); });
-        Assert.Equal("A3F9774CA790F32F", Finish(h));
+        Assert.Equal("14D197DE14618050", Finish(h));
     }
 
     [Fact]
@@ -243,7 +243,7 @@ public sealed class MetricQueryGoldenTests : IDisposable
             each.Sort(StringComparer.Ordinal);
             foreach (var x in each) Add(h, x);
         });
-        Assert.Equal("577180AA7A46C4CF", Finish(h));
+        Assert.Equal("EEF14FD821B88669", Finish(h));
     }
 
     // ── A repeated label key: matched on its ordinal-greatest value (#92) ─────

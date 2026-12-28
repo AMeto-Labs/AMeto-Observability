@@ -111,22 +111,17 @@ public sealed class MetricDownsampleGoldenTests : IDisposable
     // ── Gauge: the average, in input order ────────────────────────────────────
 
     [Fact]
-    public void A_gauge_averages_its_bucket_and_sums_count_and_sum()
+    public void A_gauge_averages_its_samples_and_keeps_their_number_total_minimum_and_maximum()
     {
-        var pts = new List<MetricDataPoint>
-        {
-            P(T0,          1, count: 1, sum: 0.1, buckets: [9]),
-            P(T0 + 20 * S, 2, count: 2, sum: 0.2),
-            P(T0 + 40 * S, 4, count: 4, sum: 0.4),
-        };
+        var pts = new List<MetricDataPoint> { P(T0, 1), P(T0 + 20 * S, 2), P(T0 + 40 * S, 6) };
 
         var only = Assert.Single(Down(pts, Minute, MetricKind.Gauge));
 
         Assert.Equal(T0, only.TimestampUnixNano);
-        Same((1.0 + 2.0 + 4.0) / 3, only.Value);
-        Assert.Equal(7, only.Count);
-        Same(0.0 + 0.1 + 0.2 + 0.4, only.Sum);
-        Assert.Null(only.BucketCounts);                // an average has no bucket snapshot
+        Same(3, only.Value);
+        Assert.Equal(3, only.Count);
+        Same(9, only.Sum);
+        Assert.Equal((1.0, 6.0), (BitConverter.Int64BitsToDouble(only.BucketCounts![0]), BitConverter.Int64BitsToDouble(only.BucketCounts[1])));
     }
 
     [Fact]
@@ -207,11 +202,13 @@ public sealed class MetricDownsampleGoldenTests : IDisposable
     [Fact]
     public void A_single_point_lands_on_its_bucket_start()
     {
-        var only = Assert.Single(Down([P(T0 + 42 * S + 7, 5, count: 3, sum: 1.25)], Minute, MetricKind.Gauge));
+        // One sample stays one sample: no count, total or extremes to carry.
+        var only = Assert.Single(Down([P(T0 + 42 * S + 7, 5)], Minute, MetricKind.Gauge));
         Assert.Equal(T0, only.TimestampUnixNano);
         Same(5, only.Value);
-        Assert.Equal(3, only.Count);
-        Same(1.25, only.Sum);
+        Assert.Equal(0, only.Count);
+        Same(0, only.Sum);
+        Assert.Null(only.BucketCounts);
     }
 
     [Fact]
@@ -252,8 +249,27 @@ public sealed class MetricDownsampleGoldenTests : IDisposable
 
     // ── Extreme spans (WP7 review, F2) ────────────────────────────────────────
 
+    /// <summary>The gauge rule, written the obvious way: finite points, weighted by the samples each stands for.</summary>
+    private static MetricDataPoint LinqGauge(long key, IEnumerable<MetricDataPoint> bucket)
+    {
+        static double Low(MetricDataPoint p)  => p.BucketCounts is { Length: 2 } b ? BitConverter.Int64BitsToDouble(b[0]) : p.Value;
+        static double High(MetricDataPoint p) => p.BucketCounts is { Length: 2 } b ? BitConverter.Int64BitsToDouble(b[1]) : p.Value;
+
+        var finite = bucket.Where(p => double.IsFinite(p.Value)).ToList();
+        if (finite.Count == 0) return new MetricDataPoint { TimestampUnixNano = key, Value = double.NaN };
+        long   n     = finite.Sum(p => p.Count > 0 ? p.Count : 1);
+        double total = finite.Select(p => p.Count > 0 ? p.Sum : p.Value).Aggregate((a, b) => a + b);
+        if (n == 1) return new MetricDataPoint { TimestampUnixNano = key, Value = total };
+        double average = total / n, min = finite.Select(Low).Aggregate(Math.Min), max = finite.Select(High).Aggregate(Math.Max);
+        return new MetricDataPoint
+        {
+            TimestampUnixNano = key, Value = average, Count = n, Sum = total,
+            BucketCounts = min == average && max == average ? null : [BitConverter.DoubleToInt64Bits(min), BitConverter.DoubleToInt64Bits(max)],
+        };
+    }
+
     /// <summary>
-    /// The LINQ chain <c>Downsample</c> was at <c>db5cdd1</c>, verbatim — the oracle for inputs the
+    /// The LINQ chain <c>Downsample</c> was at <c>db5cdd1</c>, its gauge branch replaced by <see cref="LinqGauge"/> — the oracle for inputs the
     /// seeded golden does not reach.
     /// </summary>
     private static List<MetricDataPoint> LinqDownsample(IReadOnlyList<MetricDataPoint> points, TimeSpan step, MetricKind kind)
@@ -277,13 +293,7 @@ public sealed class MetricDownsampleGoldenTests : IDisposable
                         BucketCounts      = last.BucketCounts,
                     };
                 }
-                return new MetricDataPoint
-                {
-                    TimestampUnixNano = g.Key,
-                    Value             = g.Average(p => p.Value),
-                    Count             = g.Sum(p => p.Count),
-                    Sum               = g.Sum(p => p.Sum),
-                };
+                return LinqGauge(g.Key, g);
             })
             .OrderBy(p => p.TimestampUnixNano)
             .ToList();
@@ -391,12 +401,12 @@ public sealed class MetricDownsampleGoldenTests : IDisposable
     /// <summary>The seeded corpus WITH its NaN points — re-captured for #92 (see <see cref="NaN_is_no_measurement_in_either_rule"/>).</summary>
     [Fact]
     public void Downsample_answers_what_it_answered_on_seeded_input() =>
-        Assert.Equal("23A4E8A91C4E1486", DownsampleHash(finite: false));   // C5BCB1C237CBCC06 before #92
+        Assert.Equal("BB6499C16BA6E533", DownsampleHash(finite: false));   // gauges weighted by samples; 23A4E8A91C4E1486 before
 
     /// <summary>The same corpus with its NaN draws made finite, captured BEFORE #92: every finite answer is what it was, to the bit.</summary>
     [Fact]
     public void Downsample_answers_what_it_answered_on_seeded_finite_input() =>
-        Assert.Equal("2A5DFC53A1F3724B", DownsampleHash(finite: true));
+        Assert.Equal("35BBC88B967B4393", DownsampleHash(finite: true));
 
     private static string DownsampleHash(bool finite)
     {
@@ -411,6 +421,21 @@ public sealed class MetricDownsampleGoldenTests : IDisposable
             Add(h, MetricStorageEngine.Downsample(pts, step, kind));
         }
         return Finish(h);
+    }
+
+    /// <summary>The hashes above pin the bits; this says they are the right ones, against the rules written out again.</summary>
+    [Fact]
+    public void Downsample_agrees_with_the_rules_written_out_on_the_seeded_corpus()
+    {
+        var rng = new GoldenRng(0xD0_5A_3F_1E);
+        for (int c = 0; c < 600; c++)
+        {
+            var kind = (MetricKind)(c % 3);
+            var pts  = RandomPoints(rng, kind, finite: true);
+            var step = Steps[rng.Next(Steps.Length)];
+            if (kind != MetricKind.Gauge) continue;
+            Assert.Equal(Hash(LinqDownsample(pts, step, kind)), Hash(MetricStorageEngine.Downsample(pts, step, kind)));
+        }
     }
 
     // ── The rollup's transform: a stable sort, then Downsample ────────────────
@@ -437,12 +462,12 @@ public sealed class MetricDownsampleGoldenTests : IDisposable
     /// <summary>The seeded corpus WITH its NaN points — re-captured for #92.</summary>
     [Fact]
     public void The_rollup_transform_answers_what_it_answered_on_seeded_input() =>
-        Assert.Equal("B670C96F8EF16621", RollupHash(finite: false));        // ECA15E4E548D3D11 before #92
+        Assert.Equal("E863B914C89A033C", RollupHash(finite: false));        // gauges weighted by samples; B670C96F8EF16621 before
 
     /// <summary>The same corpus with its NaN draws made finite, captured BEFORE #92: bit-identical.</summary>
     [Fact]
     public void The_rollup_transform_answers_what_it_answered_on_seeded_finite_input() =>
-        Assert.Equal("9C4559B91BAC546E", RollupHash(finite: true));
+        Assert.Equal("F239098428F54FBC", RollupHash(finite: true));
 
     private static string RollupHash(bool finite)
     {
@@ -562,7 +587,7 @@ public sealed class MetricDownsampleGoldenTests : IDisposable
 
     [Theory]
     [InlineData(MetricKind.Histogram, 700,  "rollup",  "51E5E50B4186141C")]
-    [InlineData(MetricKind.Gauge,     700,  "rollup",  "13C2A70FFF45D9B8")]
+    [InlineData(MetricKind.Gauge,     700,  "rollup",  "E7D95D6375E3BB13")]
     [InlineData(MetricKind.Counter,   300,  "rollup",  "FA77B2C5BE7AD4D0")]
     [InlineData(MetricKind.Histogram, 1100, "compact", "CFB956B62291192F")]
     [InlineData(MetricKind.Counter,   300,  "compact", "4CA3BB20AFD9400D")]

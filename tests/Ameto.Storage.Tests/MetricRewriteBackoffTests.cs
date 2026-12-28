@@ -29,6 +29,10 @@ public sealed class MetricRewriteBackoffTests : IDisposable
     private const long Min  = 60 * Sec;
     private const long Hour = 60 * Min;
 
+    /// <summary>The tier ages these facts were written for: an hour of raw points, a day of 5-minute ones.</summary>
+    private static Ameto.Core.MetricsOptions Ages(long? rewriteBudget = null) =>
+        new() { RawRetention = TimeSpan.FromHours(1), FiveMinuteRetention = TimeSpan.FromHours(24), RewriteBudgetBytes = rewriteBudget };
+
     private static long Now() => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L;
 
     private sealed class CapturingLogger : ILogger<MetricStorageEngine>
@@ -103,7 +107,7 @@ public sealed class MetricRewriteBackoffTests : IDisposable
 
         var clock = new ManualTimeProvider();
         var log   = new CapturingLogger();
-        await using var engine = new MetricStorageEngine(_dir, log, timeProvider: clock);
+        await using var engine = new MetricStorageEngine(_dir, log, Ages(), timeProvider: clock);
         await engine.ColdLoadCompleted;
 
         int attempts = 0;
@@ -148,7 +152,7 @@ public sealed class MetricRewriteBackoffTests : IDisposable
         // is four files - a window that used to merge again on every pass with nothing new in it.
         Write(_dir, metric, MetricGranularity.FiveMin, 1_600, now - 10 * Hour, 2);
 
-        await using var engine = new MetricStorageEngine(_dir, new CapturingLogger());
+        await using var engine = new MetricStorageEngine(_dir, new CapturingLogger(), Ages());
         await engine.ColdLoadCompleted;
 
         await engine.PerformRollupForTest();
@@ -203,7 +207,7 @@ public sealed class MetricRewriteBackoffTests : IDisposable
             }
 
         var log = new CapturingLogger();
-        await using var engine = new MetricStorageEngine(_dir, log, where == "planned" ? new Ameto.Core.MetricsOptions { RewriteBudgetBytes = 4096 } : null);
+        await using var engine = new MetricStorageEngine(_dir, log, where == "planned" ? Ages(4096) : Ages());
         await engine.ColdLoadCompleted;
         if (where == "truncated")
             using (var fs = new FileStream(bad, FileMode.Open, FileAccess.Write)) fs.SetLength(20);
@@ -256,7 +260,7 @@ public sealed class MetricRewriteBackoffTests : IDisposable
         for (int i = 0; i < 4; i++) Write(_dir, metric, MetricGranularity.FiveMin, 3, now - (20 - i) * Hour, 5);
 
         var clock = new ManualTimeProvider();
-        await using var engine = new MetricStorageEngine(_dir, new CapturingLogger(), timeProvider: clock);
+        await using var engine = new MetricStorageEngine(_dir, new CapturingLogger(), Ages(), timeProvider: clock);
         await engine.ColdLoadCompleted;
 
         await engine.PerformRollupForTest();                                         // merged once: the record
@@ -296,7 +300,7 @@ public sealed class MetricRewriteBackoffTests : IDisposable
         var sources = Directory.GetFiles(_dir, "*.mts").OrderBy(p => p, StringComparer.Ordinal).ToList();
 
         var log = new CapturingLogger();
-        await using var engine = new MetricStorageEngine(_dir, log, new Ameto.Core.MetricsOptions { RewriteBudgetBytes = 64 * 1024 });
+        await using var engine = new MetricStorageEngine(_dir, log, Ages(64 * 1024));
         await engine.ColdLoadCompleted;
         Assert.Equal(sources, Paths(engine, metric, MetricGranularity.Raw));
 
@@ -358,7 +362,7 @@ public sealed class MetricRewriteBackoffTests : IDisposable
         Assert.Equal(3, notDue.Count);
         Assert.Equal(4, backingOff.Count);
 
-        await using (var engine = new MetricStorageEngine(idleDir, new CapturingLogger()))
+        await using (var engine = new MetricStorageEngine(idleDir, new CapturingLogger(), Ages()))
         {
             await engine.ColdLoadCompleted;
             long? asked = null;
@@ -386,7 +390,7 @@ public sealed class MetricRewriteBackoffTests : IDisposable
         var raw = RandomGauges(busyDir, "busy.gauge", MetricGranularity.Raw, 512, now - 50 * Min, Sec, 1_500, seed: 2);
         raw.AddRange(RandomGauges(busyDir, "busy.gauge", MetricGranularity.Raw, 512, now - 50 * Min + Sec / 2, Sec, 1_500, seed: 3));
         Assert.True(raw.Sum(s => s.SizeBytes) >= floor, "setup: the raw files must be over the floor between them");
-        await using (var engine = new MetricStorageEngine(busyDir, new CapturingLogger()))
+        await using (var engine = new MetricStorageEngine(busyDir, new CapturingLogger(), Ages()))
         {
             await engine.ColdLoadCompleted;
             long? asked = null;
@@ -416,7 +420,7 @@ public sealed class MetricRewriteBackoffTests : IDisposable
         Write(_dir, metric, MetricGranularity.Raw, 600, now - 50 * Min, 3);
         Write(_dir, metric, MetricGranularity.Raw, 600, now - 40 * Min, 3);
 
-        await using var engine = new MetricStorageEngine(_dir, new CapturingLogger());
+        await using var engine = new MetricStorageEngine(_dir, new CapturingLogger(), Ages());
         await engine.ColdLoadCompleted;
 
         await engine.PerformRollupForTest();

@@ -161,7 +161,7 @@ public sealed class RetentionStore
             WarningDays     = dict.GetValueOrDefault("warning",     90),
             ErrorDays       = dict.GetValueOrDefault("error",       90),
             FatalDays       = dict.GetValueOrDefault("fatal",       90),
-            MetricsDays     = dict.GetValueOrDefault("metrics",     30),
+            MetricsDays     = dict.GetValueOrDefault("metrics",     90),
             TracesDays      = dict.GetValueOrDefault("traces",      14),
         };
     }
@@ -234,7 +234,7 @@ public sealed class RetentionDto
     public int WarningDays     { get; set; } = 90;
     public int ErrorDays       { get; set; } = 90;
     public int FatalDays       { get; set; } = 90;
-    public int MetricsDays     { get; set; } = 30;
+    public int MetricsDays     { get; set; } = 90;
     public int TracesDays      { get; set; } = 14;
 
     public static RetentionDto FromPolicy(RetentionPolicy policy) => new()

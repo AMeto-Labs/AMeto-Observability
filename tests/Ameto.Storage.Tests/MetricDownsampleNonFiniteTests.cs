@@ -77,7 +77,8 @@ public sealed class MetricDownsampleNonFiniteTests : IAsyncLifetime
         };
         var raw = MetricWriter.Write(_dir, items, MetricGranularity.Raw);
 
-        _engine = new MetricStorageEngine(_dir, NullLogger<MetricStorageEngine>.Instance);
+        _engine = new MetricStorageEngine(_dir, NullLogger<MetricStorageEngine>.Instance,
+                                          new MetricsOptions { RawRetention = TimeSpan.FromHours(1), FiveMinuteRetention = TimeSpan.FromHours(24) });
         await _engine.ColdLoadCompleted;
         await _engine.PerformRollupForTest();
         await _engine.PerformRollupForTest();       // one metric per slice: a second pass for the second

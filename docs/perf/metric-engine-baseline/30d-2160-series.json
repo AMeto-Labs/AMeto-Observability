@@ -1,0 +1,394 @@
+{
+  "Runtime": ".NET 11.0.1",
+  "Cores": 20,
+  "Days": 30,
+  "Seed": 42,
+  "Series": 2160,
+  "Points": 23641200,
+  "MeasuredPoints": 6222960,
+  "Phases": [
+    {
+      "Name": "ingest",
+      "CpuMs": 6984.375,
+      "WallMs": 6817.1136,
+      "AllocatedBytes": 1124827576,
+      "Gen0": 118,
+      "Gen1": 56,
+      "Gen2": 20,
+      "GcPauseMs": 309.683,
+      "PeakPrivateBytes": 101875712,
+      "CpuMicrosPerEvent": 1.1223557599598906,
+      "AllocatedPerEvent": 180.75442811780889
+    },
+    {
+      "Name": "flush",
+      "CpuMs": 27875,
+      "WallMs": 62367.6875,
+      "AllocatedBytes": 1017473288,
+      "Gen0": 70,
+      "Gen1": 31,
+      "Gen2": 10,
+      "GcPauseMs": 198.539,
+      "PeakPrivateBytes": 101875712,
+      "CpuMicrosPerEvent": 4.479379587848869,
+      "AllocatedPerEvent": 163.50310591744122
+    },
+    {
+      "Name": "rollup",
+      "CpuMs": 26625,
+      "WallMs": 38715.2139,
+      "AllocatedBytes": 7920585128,
+      "Gen0": 642,
+      "Gen1": 284,
+      "Gen2": 105,
+      "GcPauseMs": 1766.791,
+      "PeakPrivateBytes": 101875712,
+      "CpuMicrosPerEvent": 4.278510548035019,
+      "AllocatedPerEvent": 1272.8002635401801
+    }
+  ],
+  "Flushes": 960,
+  "RollupPasses": 577,
+  "LongestPassMs": 218.5312,
+  "WalPeakBytes": 531360,
+  "Weights": [
+    {
+      "Name": "FiveMin Counter",
+      "Files": 12,
+      "Points": 272448,
+      "Bytes": 691652
+    },
+    {
+      "Name": "FiveMin Gauge",
+      "Files": 48,
+      "Points": 338040,
+      "Bytes": 2702889
+    },
+    {
+      "Name": "FiveMin Histogram",
+      "Files": 10,
+      "Points": 292860,
+      "Bytes": 6071609
+    },
+    {
+      "Name": "OneHour Counter",
+      "Files": 47,
+      "Points": 651600,
+      "Bytes": 1752506
+    },
+    {
+      "Name": "OneHour Gauge",
+      "Files": 168,
+      "Points": 463968,
+      "Bytes": 3848542
+    },
+    {
+      "Name": "OneHour Histogram",
+      "Files": 22,
+      "Points": 364140,
+      "Bytes": 11232985
+    },
+    {
+      "Name": "Raw Counter",
+      "Files": 24,
+      "Points": 71496,
+      "Bytes": 192067
+    },
+    {
+      "Name": "Raw Gauge",
+      "Files": 144,
+      "Points": 51300,
+      "Bytes": 494242
+    },
+    {
+      "Name": "Raw Histogram",
+      "Files": 20,
+      "Points": 33480,
+      "Bytes": 587769
+    },
+    {
+      "Name": "all",
+      "Files": 495,
+      "Points": 2539332,
+      "Bytes": 27574261
+    }
+  ],
+  "OpenMs": 392.7555,
+  "Queries": [
+    {
+      "Name": "rate by service, 1 h",
+      "Rows": 36,
+      "Answer": "8bfce23bc25386a9",
+      "Ms": 12.1677,
+      "CpuMs": 14.0625,
+      "AllocatedBytes": 7803794
+    },
+    {
+      "Name": "p95 by service, 1 h",
+      "Rows": 36,
+      "Answer": "ecf0274c878d4484",
+      "Ms": 12.681650000000001,
+      "CpuMs": 14.246323529411764,
+      "AllocatedBytes": 9456559
+    },
+    {
+      "Name": "p95, one series, 1 h",
+      "Rows": 1,
+      "Answer": "e9cdb4e2e121c292",
+      "Ms": 5.435499999999999,
+      "CpuMs": 5.034722222222222,
+      "AllocatedBytes": 2990595
+    },
+    {
+      "Name": "counter by service, 1 h",
+      "Rows": 36,
+      "Answer": "694657f8dc55e863",
+      "Ms": 6.9228,
+      "CpuMs": 7.8125,
+      "AllocatedBytes": 7036143
+    },
+    {
+      "Name": "gauge, each, 1 h",
+      "Rows": 36,
+      "Answer": "7944e0d846ae4d5b",
+      "Ms": 1.6043,
+      "CpuMs": 1.1198805460750854,
+      "AllocatedBytes": 1245138
+    },
+    {
+      "Name": "heatmap, 1 h",
+      "Rows": 60,
+      "Answer": "7f9f4726c0c9be37",
+      "Ms": 11.194600000000001,
+      "CpuMs": 10.76388888888889,
+      "AllocatedBytes": 9320498
+    },
+    {
+      "Name": "rate by service, 24 h",
+      "Rows": 36,
+      "Answer": "4bccc8e20050ed09",
+      "Ms": 41.2381,
+      "CpuMs": 39.0625,
+      "AllocatedBytes": 19414016
+    },
+    {
+      "Name": "p95 by service, 24 h",
+      "Rows": 36,
+      "Answer": "9ac5d7905a7f33dc",
+      "Ms": 58.71,
+      "CpuMs": 53.81944444444444,
+      "AllocatedBytes": 37843969
+    },
+    {
+      "Name": "p95, one series, 24 h",
+      "Rows": 1,
+      "Answer": "9bfb2a62df1a9567",
+      "Ms": 21.2107,
+      "CpuMs": 19.53125,
+      "AllocatedBytes": 4994686
+    },
+    {
+      "Name": "counter by service, 24 h",
+      "Rows": 36,
+      "Answer": "65d0e6cba5e45e20",
+      "Ms": 17.8914,
+      "CpuMs": 18.75,
+      "AllocatedBytes": 18310978
+    },
+    {
+      "Name": "gauge, each, 24 h",
+      "Rows": 36,
+      "Answer": "1005506747730906",
+      "Ms": 3.3061499999999997,
+      "CpuMs": 2.4614726027397262,
+      "AllocatedBytes": 2442224
+    },
+    {
+      "Name": "heatmap, 24 h",
+      "Rows": 144,
+      "Answer": "11a689b42f70a61a",
+      "Ms": 60.6035,
+      "CpuMs": 55.55555555555556,
+      "AllocatedBytes": 36774166
+    },
+    {
+      "Name": "rate by service, 7 d",
+      "Rows": 36,
+      "Answer": "0730261f1aa46184",
+      "Ms": 58.5512,
+      "CpuMs": 57.291666666666664,
+      "AllocatedBytes": 31564179
+    },
+    {
+      "Name": "p95 by service, 7 d",
+      "Rows": 36,
+      "Answer": "d1abee182fb53f03",
+      "Ms": 91.1874,
+      "CpuMs": 83.33333333333333,
+      "AllocatedBytes": 63278316
+    },
+    {
+      "Name": "p95, one series, 7 d",
+      "Rows": 1,
+      "Answer": "0175703c6d0ab66d",
+      "Ms": 28.2431,
+      "CpuMs": 27.573529411764707,
+      "AllocatedBytes": 6014952
+    },
+    {
+      "Name": "counter by service, 7 d",
+      "Rows": 36,
+      "Answer": "4b999df557f3ceb1",
+      "Ms": 30.6581,
+      "CpuMs": 28.3203125,
+      "AllocatedBytes": 25258537
+    },
+    {
+      "Name": "gauge, each, 7 d",
+      "Rows": 36,
+      "Answer": "fdba92bdad4583aa",
+      "Ms": 3.9015,
+      "CpuMs": 2.6988636363636362,
+      "AllocatedBytes": 3320380
+    },
+    {
+      "Name": "heatmap, 7 d",
+      "Rows": 168,
+      "Answer": "130746c9914dc313",
+      "Ms": 82.4481,
+      "CpuMs": 73.66071428571429,
+      "AllocatedBytes": 63779014
+    },
+    {
+      "Name": "rate by service, 30 d",
+      "Rows": 36,
+      "Answer": "c2d7fea4df8ff08c",
+      "Ms": 80.5036,
+      "CpuMs": 73.66071428571429,
+      "AllocatedBytes": 41583678
+    },
+    {
+      "Name": "p95 by service, 30 d",
+      "Rows": 36,
+      "Answer": "af6314bacf7c07bd",
+      "Ms": 109.898,
+      "CpuMs": 103.125,
+      "AllocatedBytes": 105455558
+    },
+    {
+      "Name": "p95, one series, 30 d",
+      "Rows": 1,
+      "Answer": "0526cad0eb362e18",
+      "Ms": 46.867599999999996,
+      "CpuMs": 45.3125,
+      "AllocatedBytes": 8506451
+    },
+    {
+      "Name": "counter by service, 30 d",
+      "Rows": 36,
+      "Answer": "28804ac9b68aa388",
+      "Ms": 49.343,
+      "CpuMs": 41.19318181818182,
+      "AllocatedBytes": 38660980
+    },
+    {
+      "Name": "gauge, each, 30 d",
+      "Rows": 36,
+      "Answer": "3bed4ef471574c9b",
+      "Ms": 5.3768,
+      "CpuMs": 3.9533132530120483,
+      "AllocatedBytes": 4705893
+    },
+    {
+      "Name": "heatmap, 30 d",
+      "Rows": 120,
+      "Answer": "e571cf22af21136f",
+      "Ms": 116.0347,
+      "CpuMs": 112.5,
+      "AllocatedBytes": 104107854
+    },
+    {
+      "Name": "alert, 5 min by service",
+      "Rows": 36,
+      "Answer": "1c0bd2a41abda5a3",
+      "Ms": 1.16395,
+      "CpuMs": 1.1741329479768785,
+      "AllocatedBytes": 1026456
+    },
+    {
+      "Name": "catalog",
+      "Rows": 21,
+      "Answer": "6c1c35f8d44372f4",
+      "Ms": 0.0083,
+      "CpuMs": 0.010374957242600454,
+      "AllocatedBytes": 10493
+    }
+  ],
+  "Checks": [
+    {
+      "Name": "rolled-up points stored twice",
+      "Expected": 0,
+      "Answered": 3168
+    },
+    {
+      "Name": "gauge maximum, 1 h by 5 min",
+      "Expected": 7192992961.671106,
+      "Answered": 2050515338.5835235
+    },
+    {
+      "Name": "steps with a right average, 1 h by 5 min",
+      "Expected": 468,
+      "Answered": 252
+    },
+    {
+      "Name": "counter increase, 1 h by 5 min",
+      "Expected": 21623294330,
+      "Answered": 21623294330
+    },
+    {
+      "Name": "gauge maximum, 24 h by 10 min",
+      "Expected": 19980000000,
+      "Answered": 3870003483.647447
+    },
+    {
+      "Name": "steps with a right average, 24 h by 10 min",
+      "Expected": 5220,
+      "Answered": 4573
+    },
+    {
+      "Name": "counter increase, 24 h by 10 min",
+      "Expected": 546244747631,
+      "Answered": 545835269237
+    },
+    {
+      "Name": "gauge maximum, 7 d by 60 min",
+      "Expected": 19980000000,
+      "Answered": 3138451032.0977893
+    },
+    {
+      "Name": "steps with a right average, 7 d by 60 min",
+      "Expected": 6084,
+      "Answered": 5005
+    },
+    {
+      "Name": "counter increase, 7 d by 60 min",
+      "Expected": 3827286667763,
+      "Answered": 3821903045131
+    },
+    {
+      "Name": "gauge maximum, 30 d by 360 min",
+      "Expected": 19980000000,
+      "Answered": 1761070021.7020576
+    },
+    {
+      "Name": "steps with a right average, 30 d by 360 min",
+      "Expected": 4356,
+      "Answered": 3709
+    },
+    {
+      "Name": "counter increase, 30 d by 360 min",
+      "Expected": 16361924487155,
+      "Answered": 16158226546347
+    }
+  ]
+}

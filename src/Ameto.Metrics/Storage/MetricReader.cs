@@ -108,7 +108,7 @@ internal static class MetricReader
     /// </summary>
     public static MetricSegmentInfo ReadSegmentInfo(string filePath)
     {
-        using var handle = File.OpenHandle(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var handle = File.OpenHandle(filePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         long length = RandomAccess.GetLength(handle);
 
         Span<byte> head = stackalloc byte[27];
@@ -171,7 +171,7 @@ internal static class MetricReader
     /// </summary>
     internal static (int SeriesCount, long SectionBytes) ReadSectionSize(string filePath)
     {
-        using var handle = File.OpenHandle(filePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        using var handle = File.OpenHandle(filePath, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         Span<byte> head = stackalloc byte[36];
         if (ReadAt(handle, head, 0) < 36) throw new EndOfStreamException($"{filePath} is shorter than a v3 header");
         return ((int)BinaryPrimitives.ReadUInt32LittleEndian(head[7..]), BinaryPrimitives.ReadUInt32LittleEndian(head[28..]));
@@ -666,7 +666,8 @@ internal static class MetricReader
                     else         StatPointsV2(ref r, in window, ref stats);
                     continue;
                 }
-                points = deltaMs ? ReadPointsV3(ref r, in window, share, out stats.Walked)
+                // A gauge's arrays are its minimum and maximum (GaugePoint): every read keeps them.
+                points = deltaMs ? ReadPointsV3(ref r, in window, window.Buckets || kind == MetricKind.Gauge, share, out stats.Walked)
                                  : ReadPointsV2(ref r, in window, share, out stats.Walked);
                 stats.Kept = points.Count;
             }
@@ -839,7 +840,7 @@ internal static class MetricReader
     /// array per full point as they always did, and a point nobody asked for costs no
     /// allocation.</para>
     /// </summary>
-    private static List<MetricDataPoint> ReadPointsV3(ref MessagePackReader r, in ReadWindow window, double share, out int walked)
+    private static List<MetricDataPoint> ReadPointsV3(ref MessagePackReader r, in ReadWindow window, bool withBuckets, double share, out int walked)
     {
         // A MessagePack array header is a number out of the file like any other: the block it
         // lives in is bounded, but the header can still claim far more points than the block
@@ -873,14 +874,14 @@ internal static class MetricReader
                 {
                     buckets = null; // state set but no buckets recorded
                 }
-                else if (keep && window.Buckets)
+                else if (keep && withBuckets)
                 {
                     buckets = ReadBuckets(ref r);
                 }
                 else
                 {
                     buckets   = null;
-                    pendingAt = window.Buckets ? r.Consumed : -1;
+                    pendingAt = withBuckets ? r.Consumed : -1;
                     SkipBuckets(ref r);
                 }
             }
@@ -1169,7 +1170,7 @@ internal static class MetricReader
     /// is 2 % of this server's allocation; the syscalls are not 2 % of anything.</para>
     /// </summary>
     private static FileStream OpenRead(string path) =>
-        new(path, FileMode.Open, FileAccess.Read, FileShare.Read, 65536, FileOptions.SequentialScan);
+        new(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 65536, FileOptions.SequentialScan);
 }
 
 /// <summary>
