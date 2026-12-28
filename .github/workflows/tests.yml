@@ -97,7 +97,7 @@ jobs:
     name: backend (${{ matrix.part }})
     runs-on: windows-latest
     # The default is six hours. A test that hangs should cost a coffee, not a runner-day.
-    # 45: the longest part has taken 22 minutes, and a hang late in it needs its 15-minute blame
+    # 45: the longest part takes about 10 minutes (22 when it was a whole project), and a hang late in it needs its 15-minute blame
     # timeout (below) to fire and report before the job limit cancels everything silently — on
     # 2026-12-09 a limit of 40 on the whole suite cancelled main's run before Integration had finished.
     timeout-minutes: 45
@@ -315,6 +315,7 @@ jobs:
           path: |
             **/TestResults/**/*.dmp
             **/TestResults/**/Sequence_*.xml
+            **/TestResults/**/*.trx
             test-output.txt
           if-no-files-found: ignore
           retention-days: 7
@@ -367,6 +368,9 @@ jobs:
                  | awk '$1 == "-" && $2 == "part:" { part = $3 } $1 == "projects:" { for (i = 2; i <= NF; i++) print $i, part }')
           unknown=$(comm -23 <(jq -r 'keys[]' "$shards" | tr -d '\r' | sort) <(echo "$in_parts"))
           if [ -n "$unknown" ]; then echo "::error::$shards names what no part of backend-tests runs: $(echo $unknown)"; exit 1; fi
+          # An empty list would give its job no filter, and that job the whole project.
+          empty=$(jq -r '.[] | to_entries[] | select(.value | length == 0) | .key' "$shards" | tr -d '\r')
+          if [ -n "$empty" ]; then echo "::error::$shards lists no class for: $(echo $empty)"; exit 1; fi
           for project in $in_parts; do
             named=$(jq -r --arg p "$project" '.[$p] // {} | keys[]' "$shards" | tr -d '\r' | sort)
             run=$(echo "$jobs" | awk -v p="$project" '$1 == p { print $2 }' | sort)
