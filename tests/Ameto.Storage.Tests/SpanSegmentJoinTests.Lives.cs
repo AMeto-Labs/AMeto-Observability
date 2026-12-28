@@ -1,4 +1,5 @@
 using System.Globalization;
+using Ameto.Testing;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
 using Ameto.Tracing.Storage.Segments;
@@ -60,7 +61,7 @@ public sealed partial class SpanSegmentJoinTests
                     int left = rng.Next(3) switch { 0 => rng.Next(8), 1 => 0, _ => int.MaxValue };       // reads until it fails, and it does from then on
                     file.ReadingForTest = _ => { if (left-- <= 0) throw new IOException("not now"); };
                 }
-            var made = Held(SpanFlush.Write(NewPath(), spans, Listed(life.Files), pools: null, zstdQuality: 1, written: now, unread: static (_, _) => { }, pageSize: size,
+            var made = Held(SpanFlush.Write(NewPath(), spans.InMemory(), Listed(life.Files), pools: null, zstdQuality: 1, written: now, unread: static (_, _) => { }, pageSize: size,
                                             returned: life.Older.Returned, away: away.Count == 0 ? null : away.Max(static file => file.Facts.Generation)));
             foreach (var file in life.Files) file.ReadingForTest = null;
             life.Files.Add(made);

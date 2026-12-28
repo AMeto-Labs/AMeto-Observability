@@ -1,3 +1,4 @@
+using Ameto.Testing;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
 using Ameto.Tracing.Storage.Segments;
@@ -47,7 +48,7 @@ public sealed partial class SpanSegmentJoinTests
             bool isBlind = rng.Next(5) == 0;
             if (isBlind) foreach (var file in life.Files) file.ReadingForTest = static _ => throw new IOException("not now");
             bool isAway = rng.Next(5) == 0;
-            var made = Held(SpanFlush.Write(NewPath(), spans, Listed(life.Files), pools: null, zstdQuality: 1, written: now, unread: static (_, _) => { }, pageSize: size,
+            var made = Held(SpanFlush.Write(NewPath(), spans.InMemory(), Listed(life.Files), pools: null, zstdQuality: 1, written: now, unread: static (_, _) => { }, pageSize: size,
                                             returned: life.Older.Returned, away: isAway ? 0 : null));
             foreach (var file in life.Files) file.ReadingForTest = null;
             life.Files.Add(made);
@@ -251,7 +252,7 @@ public sealed partial class SpanSegmentJoinTests
         Flush(life, [Span(Job, 3, 99, "worker", Noon + 20 * Hour)], fault: static () => new IOException("not now"));
         foreach (var file in life.Files.Take(2)) file.ReadingForTest = static _ => throw new IOException("not now");
         SpanRecord[] more = [Span(Job, 4, 99, "worker", Noon + 30 * Hour)];
-        life.Files.Add(Held(SpanFlush.Write(NewPath(), more, Listed(life.Files), pools: null, zstdQuality: 1, written: Noon + 31 * Hour, unread: static (_, _) => { }, pageSize: Small)));
+        life.Files.Add(Held(SpanFlush.Write(NewPath(), more.InMemory(), Listed(life.Files), pools: null, zstdQuality: 1, written: Noon + 31 * Hour, unread: static (_, _) => { }, pageSize: Small)));
         life.Flushed.AddRange(more);
         foreach (var file in life.Files) file.ReadingForTest = null;
         life.HasReturned();

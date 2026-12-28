@@ -1,8 +1,6 @@
 using Ameto.Core;
 using Ameto.Metrics;
 using Ameto.Metrics.Storage;
-using Ameto.Tracing;
-using Ameto.Tracing.Storage;
 using LogLevel = Ameto.Core.LogLevel;
 
 namespace Ameto.Storage.Tests;
@@ -33,7 +31,6 @@ public sealed class LogFileLookTests : IDisposable
     }
 
     private string LogPath    => Path.Combine(_dir, "3-42.wal");
-    private string SpanPath   => Path.Combine(_dir, "spans.wal");
     private string MetricPath => Path.Combine(_dir, "metrics.wal");
 
     /// <summary>What a share that does not answer says, to a look or an open.</summary>
@@ -145,33 +142,6 @@ public sealed class LogFileLookTests : IDisposable
         Assert.True(thrown is IOException, thrown is null ? "the open went on" : $"the open threw {thrown.GetType().Name}");
         Assert.True(File.Exists(LogPath), "the failed open deleted the log it could not open");
         Assert.Equal(3, WriteAheadLog.ReadForRecovery(LogPath).Entries.Count);
-    }
-
-    /// <summary>
-    /// A span log the file system will not look at, and does open, is opened as the log it is. Read as a
-    /// new file, it was re-initialised in place: every span it held, gone.
-    /// </summary>
-    [Fact]
-    public void A_span_log_the_file_system_will_not_look_at_opens_as_the_log_it_is()
-    {
-        using (var wal = SpanWriteAheadLog.Open(SpanPath, initialCapacity: 64 * 1024))
-            for (int i = 0; i < 3; i++)
-                wal.Append(new SpanIngestItem
-                {
-                    TraceId = new TraceId(1, (ulong)i + 1), SpanId = new SpanId((ulong)i + 1), StartTimeUnixNano = 1_785_000_000_000_000_000L + i,
-                    DurationNanos = 1_000, Name = "GET /x", ServiceName = "svc", Kind = SpanKind.Server, Status = SpanStatusCode.Ok,
-                    AttributesBytes = [],
-                });
-
-        Refuse((p, a) => a == FileRefusal.Access.Look && p == SpanPath);
-        int replayed;
-        try
-        {
-            using var wal = SpanWriteAheadLog.Open(SpanPath, initialCapacity: 64 * 1024);
-            replayed = wal.ReadAll().Count;
-        }
-        finally { Answer(); }
-        Assert.True(replayed == 3, $"the open took a span log it could not look at for a new one: {replayed} of 3 spans replayed");
     }
 
     /// <summary>

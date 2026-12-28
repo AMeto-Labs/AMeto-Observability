@@ -59,7 +59,7 @@ public sealed class ColdSpanSegmentFixture : IDisposable
 
         using var store = new SpanSegmentStore(Dir, pools: null, new UnreadableRegionLog(), NullLogger.Instance);
         store.Load();
-        var file = store.Write(corpus);
+        var file = store.Write(corpus.InMemory());
         SegmentPath = file.FilePath;
         store.Add(file);
 

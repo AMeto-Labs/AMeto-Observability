@@ -56,6 +56,53 @@ public sealed class TraceBatchReadTests : IDisposable
         Assert.False(report.Stopped);
     }
 
+    /// <summary>
+    /// Those in memory are copied out some at a time, as many as a reader can have beside each other: all of them at once would be a tier once more, and with
+    /// what it has once for all spans of a sender there for each. They are those of one moment all the same, whatever goes on meanwhile.
+    /// </summary>
+    [Theory]
+    [InlineData(1_300, 0, 512)]
+    [InlineData(100, 100_000, 11)]
+    public async Task Unflushed_spans_are_handed_over_some_at_a_time(int count, int attributes, int most)
+    {
+        var e = _store.Engine();
+        byte[] map = attributes == 0 ? [] : [0x81, 0xa1, (byte)'a', 0xc6, 0, (byte)(attributes >> 16), (byte)(attributes >> 8), (byte)attributes, .. new byte[attributes]];
+        for (int i = 0; i < count; i++) Write(e, Trace(i % 3), (ulong)(i + 1), BaseNano + i * Ms, attrs: map);
+
+        var asked  = new Counts();
+        var report = new TraceReadReport();
+        var spans  = new List<SpanRecord>();
+        int taken  = 0, steps = 0;
+        await foreach (var s in e.ReadTracesAsync(new TraceRead { TraceIds = [Trace(0), Trace(1), Trace(2)], FromNano = long.MinValue, ToNano = long.MaxValue, Predicate = asked, WithAttributes = true }, report))
+        {
+            if (asked.Spans > taken)
+            {
+                Assert.Equal(spans.Count, taken);                  // all of those before have been handed over
+                Assert.InRange(asked.Spans - taken, 1, most);
+                taken = asked.Spans;
+                if (steps++ == 0)
+                {
+                    Flush(e);
+                    for (int i = 0; i < 50; i++) Write(e, Trace(i % 3), (ulong)(10_000 + i), BaseNano + i * Ms);
+                }
+            }
+            Assert.Equal(map.Length, s.AttributesBytes.Length);
+            spans.Add(s);
+        }
+
+        Assert.Equal(Enumerable.Range(1, count).Select(static i => (ulong)i), Ids(spans).Order());
+        Assert.Equal((count, TraceReadGaps.None), (taken, report.Gaps));
+        Assert.Equal((count + most - 1) / most, steps);
+    }
+
+    /// <summary>Selects every span, and counts how many it was asked about.</summary>
+    private sealed class Counts : SpanPredicate
+    {
+        public int Spans;
+
+        public override bool? Evaluate(SpanRecord span) { Spans++; return true; }
+    }
+
     /// <summary>The unflushed copy of a span is the one kept: it is what the store was told last.</summary>
     [Fact]
     public async Task Of_two_copies_the_unflushed_one_is_kept()
@@ -169,14 +216,16 @@ public sealed class TraceBatchReadTests : IDisposable
     /// For a row per trace only a span that can be the one shown comes with its attributes: the root — or, in a trace
     /// that has none here, the earliest, in whichever page and order it is met.
     /// </summary>
-    [Fact]
-    public async Task For_rows_only_the_span_a_row_shows_brings_its_attributes()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task For_rows_only_the_span_a_row_shows_brings_its_attributes(bool flush)
     {
         var e = _store.Engine();
         Write(e, Trace(1), 1, BaseNano, attrs: Attrs(("http.route", "/orders")));
         for (int i = 1; i < 50; i++) Write(e, Trace(1), (ulong)(i + 1), BaseNano + i * Ms, parent: 1, attrs: Attrs(("db.statement", "select 1")));
         for (int i = 0; i < Page + 50; i++) Write(e, Trace(2), (ulong)(i + 1_001), BaseNano + i * Ms, parent: 999, attrs: Attrs(("k", "v")));
-        Flush(e);
+        if (flush) Flush(e);
 
         var rootless = (await Read(e, [Trace(2)], rowsOnly: true)).Spans.MinBy(s => s.StartTimeUnixNano)!;
         Assert.Equal(1_001UL, rootless.SpanId.RawValue);

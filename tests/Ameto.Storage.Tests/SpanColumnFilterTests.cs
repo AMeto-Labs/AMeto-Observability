@@ -4,6 +4,7 @@ using System.Text;
 using Ameto.Columnar;
 using Ameto.Core;
 using Ameto.Core.Serialization;
+using Ameto.Testing;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage.Segments;
 using Ameto.Tracing.TraceQL;
@@ -42,10 +43,11 @@ public sealed class SpanColumnFilterTests(ITestOutputHelper log)
             using var table   = new PageAssembler(1);
             using var fresh   = new SpanPageIndexBuilder();
             using var bytes   = new PooledBytes();
+            var rows = spans.InMemory();
             for (int i = 0; i < spans.Length; i++)
             {
                 if (i == 0 || !spans[i].TraceId.Equals(spans[i - 1].TraceId)) builder.BeginTrace(spans[i].TraceId);
-                builder.Add(spans[i]);
+                builder.Add(rows.Rows, in rows[i]);
                 if (i + 1 == spans.Length || !spans[i].TraceId.Equals(spans[i + 1].TraceId)) builder.EndTrace();
             }
             Entry = PageEntry.Of(builder);

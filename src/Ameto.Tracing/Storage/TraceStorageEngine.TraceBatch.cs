@@ -1,3 +1,4 @@
+using Ameto.Columnar;
 using Ameto.Tracing.Storage.Segments;
 using Ameto.Tracing.TraceQL;
 
@@ -61,14 +62,17 @@ public sealed partial class TraceStorageEngine
         var services = SpanServiceScope.Of(read.Predicate);
         if (services.IsNone) yield break;   // no service can answer it: nothing to read
 
-        var lost  = _unreadable.Capture();
-        var run   = new TraceBatchRun(read, services, report, ct) { PageRead = _pageReadForTest };
-        var files = TakeUnflushed(run);
+        var lost = _unreadable.Capture();
+        var run  = new TraceBatchRun(read, services, report, ct) { PageRead = _pageReadForTest };
+        var (unflushed, files) = TakeAll();
         try
         {
             _searchSnapshotTakenForTest?.Invoke();
-            foreach (var s in run.Taken) yield return s;
-            run.Taken.Clear();
+            foreach (var some in TakeUnflushed(unflushed, run))
+            {
+                foreach (var s in some) yield return s;
+                some.Clear();
+            }
 
             using var pages = new TraceBatchPages(files.Files, run, _pools, (file, fault, ids) =>
             {
@@ -94,23 +98,39 @@ public sealed partial class TraceStorageEngine
                 report.Missed(run.Ids[t], TraceReadGaps.Unreadable);
     }
 
-    /// <summary>Takes the traces' unflushed spans, and the files of the same moment: held, for the caller to let go.</summary>
-    private SegmentList TakeUnflushed(TraceBatchRun run)
+    /// <summary>The spans in memory and the files of one moment: these held, for the caller to let go.</summary>
+    private (UnflushedRuns Unflushed, SegmentList Files) TakeAll()
     {
         var view = TakeView();
-        try
+        return (view.Runs, view.List);
+    }
+
+    /// <summary>
+    /// The traces' unflushed spans, some at a time and each time in the same list, which the caller clears: they are copies, and all of
+    /// them at once may be more than they take in memory themselves.
+    /// </summary>
+    private static IEnumerable<List<SpanRecord>> TakeUnflushed(UnflushedRuns unflushed, TraceBatchRun run)
+    {
+        const int MostSpans = 512, MostBytes = 1 << 20;
+        using var draft = new SpanDraft();
+        using var found = new Pooled<int>();
+        long bytes = 0;
+        for (int i = 0; i < 2 * run.Ids.Length; i++)
         {
             // The live tier first: a span in both is the same span, met again.
-            foreach (var s in view.Runs.Hot)
-                if (run.Wants(s.TraceId)) OfferHot(s, run);
-            foreach (var s in view.Runs.Flushing)
-                if (run.Wants(s.TraceId)) OfferHot(s, run);
+            var tier = i % 2 == 0 ? unflushed.Hot : unflushed.Flushing;
+            tier.Find(run.Ids[i / 2], found);
+            for (int k = 0; k < found.Count; k++)
+            {
+                int count = run.Taken.Count;
+                OfferHot(tier.Spans, found[k], run, draft);
+                if (run.Taken.Count == count) continue;
+                bytes += run.Taken[count].AttributesBytes.Length;
+                if (count + 1 < MostSpans && bytes < MostBytes) continue;
+                yield return run.Taken;
+                bytes = 0;
+            }
         }
-        catch
-        {
-            view.Dispose();   // the filter gave up, or the caller has gone
-            throw;
-        }
-        return view.List;
+        yield return run.Taken;
     }
 }

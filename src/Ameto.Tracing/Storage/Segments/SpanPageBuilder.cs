@@ -39,10 +39,14 @@ internal sealed class SpanPageBuilder : IDisposable
     private readonly TextTable     _names     = new();
     private readonly TextTable     _services  = new();
 
-    // The resources: their pairs without a header, and how many pairs each is.
+    // The resources: their pairs without a header, and how many pairs each is. And which of them the senders
+    // are whose spans were added: most spans are of the one before them, and nearly all of some met before.
     private readonly ByteStringSet _resources     = new();
     private readonly Pooled<int>   _resourcePairs = new();
     private readonly Pooled<int>   _resourceCodes = new();
+    private readonly Dictionary<SpanResource, int> _codeOf = new(ReferenceEqualityComparer.Instance);
+    private SpanResource? _last;
+    private int           _lastCode;
 
     // The trace being added: its spans' parents, which of them were apart from theirs, and where its ids are when it has many.
     private readonly Pooled<ulong>          _parentIds = new();
@@ -111,65 +115,47 @@ internal sealed class SpanPageBuilder : IDisposable
         _apart.Clear();
     }
 
+    /// <param name="spans">Where the span lies.</param>
     /// <param name="apart">It lay in a page before, and its parent did not lie there.</param>
-    public void Add(SpanRecord span, bool apart = false)
+    public void Add(SpanRows spans, in SpanRow span, bool apart = false)
     {
         _apart.Add(apart);
-        AddRow(span.SpanId.RawValue, span.ParentSpanId.RawValue, span.StartTimeUnixNano, span.DurationNanos,
-               (int)span.Kind, (int)span.Status, span.HttpStatusCode);
+        _ids.Add(span.SpanId.RawValue);
+        _parentIds.Add(span.ParentSpanId.RawValue);
+        _starts.Add(span.StartTimeUnixNano);
+        _durations.Add(span.DurationNanos);
+        _kinds.Add((int)span.Kind);
+        _statuses.Add((int)span.Status);
+        _http.Add(span.HttpStatusCode);
         _names.Add(span.Name);
-        _services.Add(span.ServiceName);
-        AddAttributes(SpanAttributeReading.BlobOf(span).Span, span.ResourceBytes);
+        _services.Add(span.Resource.Service);
+        _resourceCodes.Add(CodeOf(span.Resource));
+
+        // The span's map in two parts: the pairs of its resource are there once for all, and here are its own.
+        // One that did not come apart is all its own, and what is not a map at all is kept as its bytes.
+        var own = spans.OwnOf(in span);
+        int at  = 0;
+        if (span.Resource.Count > 0 && MsgPackCanon.TryReadMapHeader(own, ref at, out int pairs)) _attributes.Add(pairs - span.Resource.Count, own[at..]);
+        else _attributes.Add(own);
+        AttributeBytes += own.Length - at;
     }
 
-    private void AddRow(ulong id, ulong parent, long start, long duration, int kind, int status, long http)
+    /// <summary>The number of the pairs a sender has. Two senders may have the same.</summary>
+    private int CodeOf(SpanResource resource)
     {
-        _ids.Add(id);
-        _parentIds.Add(parent);
-        _starts.Add(start);
-        _durations.Add(duration);
-        _kinds.Add(kind);
-        _statuses.Add(status);
-        _http.Add(http);
-    }
-
-    /// <summary>
-    /// The span's map in two parts: the pairs of its resource, which its sender's other spans repeat,
-    /// and its own. A map that does not come apart where <paramref name="resourceBytes"/> says is
-    /// all its own, and one that is not a map at all is kept as its bytes.
-    /// </summary>
-    private void AddAttributes(ReadOnlySpan<byte> map, int resourceBytes)
-    {
-        int at = 0;
-        if (resourceBytes > 0 && MsgPackCanon.TryReadMapHeader(map, ref at, out int pairs) && resourceBytes <= map.Length - at)
+        if (ReferenceEquals(resource, _last)) return _lastCode;
+        if (!_codeOf.TryGetValue(resource, out int code))
         {
-            int resource = ResourceOf(map.Slice(at, resourceBytes), pairs);
-            if (resource >= 0)
+            code = _resources.GetOrAdd(resource.Pairs);
+            if (code == _resourcePairs.Count)
             {
-                _resourceCodes.Add(resource);
-                _attributes.Add(pairs - _resourcePairs[resource], map.Slice(at + resourceBytes));
-                AttributeBytes += map.Length - at - resourceBytes;
-                return;
+                _resourcePairs.Add(resource.Count);
+                AttributeBytes += resource.Pairs.Length;
             }
+            _codeOf.Add(resource, code);
         }
-        _resourceCodes.Add(ResourceOf(default, 0));
-        _attributes.Add(map);
-        AttributeBytes += map.Length;
-    }
-
-    /// <summary>The number of the resource with these pairs. -1 when the bytes are not whole pairs, or more than <paramref name="most"/>.</summary>
-    private int ResourceOf(ReadOnlySpan<byte> pairs, int most)
-    {
-        int known = _resources.Find(pairs);
-        if (known >= 0) return _resourcePairs[known] <= most ? known : -1;
-
-        int count = 0;
-        for (int at = 0; at < pairs.Length; count++)
-            if (!MsgPackCanon.TrySkip(pairs, ref at) || !MsgPackCanon.TrySkip(pairs, ref at)) return -1;
-        if (count > most) return -1;
-        _resourcePairs.Add(count);
-        AttributeBytes += pairs.Length;
-        return _resources.GetOrAdd(pairs);
+        _last = resource;
+        return _lastCode = code;
     }
 
     /// <summary>Ends the trace begun last, which has at least one span: says of each where its parent is.</summary>
@@ -344,6 +330,8 @@ internal sealed class SpanPageBuilder : IDisposable
         _resources.Clear();
         _resourcePairs.Clear();
         _resourceCodes.Clear();
+        _codeOf.Clear();
+        _last = null;
         _parentIds.Clear();
         _attributes.Clear();
         AttributeBytes = 0;

@@ -152,6 +152,9 @@ internal sealed class SpanSegmentStore : IDisposable
     /// <summary>What is known of the files without reading them. To read them, <see cref="Hold"/>.</summary>
     public SpanSegment[] Files => Volatile.Read(ref _list).Files;
 
+    /// <summary>Whether a file has to be there under its name for now, for a next start that looks for it (<see cref="SpanLog.Needs"/>): it is not merged then.</summary>
+    public Func<string, bool> IsNeeded { get; init; } = static _ => false;
+
     /// <summary>Ends when the search for the files has, whatever it found (<see cref="Load"/>).</summary>
     public Task Loaded => _loaded.Task;
 
@@ -209,7 +212,8 @@ internal sealed class SpanSegmentStore : IDisposable
     /// server stops. What it says of a trace while some file is not open, or does not hand over something, says that it may
     /// lack that; it is found by the first flush the trace goes on in when it is there again.</para>
     /// </summary>
-    public SpanSegment Write(IReadOnlyList<SpanRecord> spans)
+    /// <param name="naming">Told the name of the file before it gets it, when all that is in it is on the disk.</param>
+    public SpanSegment Write(SpanRun spans, Action<string>? naming = null)
     {
         if (Interlocked.Exchange(ref _loadBegun, 1) == 0) Find();
         else if (!_loaded.Task.IsCompleted)
@@ -235,7 +239,7 @@ internal sealed class SpanSegmentStore : IDisposable
                 }
                 _hasReturned = true;                        // for the next one, which may have the memory
                 _logger.LogWarning(fault, "There was no memory to look for what other files have of the traces of a flush. Those they do have are counted twice, and may be listed twice");
-            }, PageSize, unlisted, Soon, before.Older.Returned, away));
+            }, PageSize, unlisted, Soon, before.Older.Returned, away), naming: naming);
             _written = (made, before);
             return made;
         }
@@ -299,7 +303,7 @@ internal sealed class SpanSegmentStore : IDisposable
     /// than the file's <see cref="SegmentFacts.Generation"/>: when it does not open, there is nothing else to go by.
     /// </summary>
     /// <param name="sources">The files it is made of. None of their names says it was given later than its own does: see <see cref="SegmentName.MayBeMadeOf"/>.</param>
-    private SpanSegment Named(Func<string, SpanSegment> write, List<SpanSegment>? sources = null)
+    private SpanSegment Named(Func<string, SpanSegment> write, List<SpanSegment>? sources = null, Action<string>? naming = null)
     {
         string  path  = Path.Combine(_directory, $"{SegmentFormat.NameStart}{Guid.NewGuid():N}{Unfinished}");
         string? named = null;
@@ -311,8 +315,11 @@ internal sealed class SpanSegmentStore : IDisposable
             long at = Math.Max(_clock.GetUtcNow().ToUnixTimeMilliseconds(), file.Facts.Generation);
             foreach (var source in sources ?? [])
                 if (SegmentFormat.TryParseName(source.Name, out var said)) at = Math.Max(at, said.NamedAt);
-            named = Path.Combine(_directory, SegmentFormat.NameOf(in file.Facts, DateTimeOffset.FromUnixTimeMilliseconds(Math.Min(at, SegmentFormat.LatestName))));
-            if (!NameFile(file, named))
+            string name = SegmentFormat.NameOf(in file.Facts, DateTimeOffset.FromUnixTimeMilliseconds(Math.Min(at, SegmentFormat.LatestName)));
+            naming?.Invoke(name);
+            named = Path.Combine(_directory, name);
+            file.IsNameSafe = NameFile(file, named);
+            if (!file.IsNameSafe)
                 _logger.LogWarning("{File} has its name, but its directory could not be written through to the disk: until that is done by the system itself, a power loss can bring the name back it was written under, and the next start deletes such a file", file.Name);
             return file;
         }
@@ -804,7 +811,7 @@ internal sealed class SpanSegmentStore : IDisposable
                 var list = Hold();
                 try
                 {
-                    var files = Array.FindAll(list.Files, f => !f.IsDamaged && !_letBe.ContainsKey(f.Name) && !MayBeReplaced(f));
+                    var files = Array.FindAll(list.Files, f => !f.IsDamaged && !_letBe.ContainsKey(f.Name) && !IsNeeded(f.Name) && !MayBeReplaced(f));
                     var sizes = Array.ConvertAll(files, static f => new MergeFile(f.Facts.Spans, f.Facts.TermFrom, f.CutTraces, f.Facts.LateCalls));
                     sources   = MergePlan.Next(sizes, Now()).ConvertAll(i => files[i]);
                     if (sources.Count == 0) return merges;

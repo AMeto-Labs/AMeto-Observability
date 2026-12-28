@@ -139,7 +139,7 @@ public sealed class CaseFoldTests(ITestOutputHelper log) : IDisposable
     {
         using var store = new SpanSegmentStore(dir, pools: null, new UnreadableRegionLog(), NullLogger.Instance) { PageSize = new PageSize(Page, 1 << 20) };
         store.Load();
-        var file = store.Write(Corpus());
+        var file = store.Write(Corpus().InMemory());
         store.Add(file);
         Assert.Equal(3, file.Pages.Length);
         return file.FilePath;

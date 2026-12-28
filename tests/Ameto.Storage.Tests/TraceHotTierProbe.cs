@@ -11,20 +11,20 @@ namespace Ameto.Storage.Tests;
 /// WHAT ONE SPAN COSTS TO INGEST, AND WHAT THE HOT TIER THEN HOLDS — the gate for the traces half
 /// of issue #83, because the 512 MB stand did not die of CPU. It died of a `List&lt;SpanRecord&gt;`
 /// weighing 1 117 bytes per span at a 50 000-span flush threshold, doubled for the whole of every
-/// flush by the detached snapshot the readers keep seeing, plus 199 MB for a compaction pass built
-/// out of the same records.
+/// flush by the tier that is being written and that the readers keep seeing.
 ///
 /// <para>RETAINED, NOT ALLOCATED, is the number this file exists for. Allocation is gen0 churn and
 /// the collector deals with it; what killed the container is the live set, so the measurement is
 /// <c>GC.GetTotalMemory(forceFullCollection: true)</c> across an ingest whose engine is still
 /// alive and holding everything it took in.</para>
 ///
-/// <para>Two span shapes, because they bracket the cost: an attribute-less span is the floor a
-/// <c>SpanRecord</c> cannot go below, and the eight-attribute SqlClient span is what an
-/// instrumented service actually emits. The distance between them IS the attribute map.</para>
+/// <para>Two span shapes, because they bracket the cost: an attribute-less span is a row
+/// (<c>SpanRow</c>) and nothing more, and the eight-attribute SqlClient span is what an
+/// instrumented service actually emits. The distance between them IS the attributes, as the bytes they came in.
+/// Neither says anything of its resource: what a tier saves by keeping that once is in <c>SpanRowsTests</c>.</para>
 ///
-/// <para>Printed, not asserted, except for one bound: a span in the tier must stay well under the
-/// kilobyte that the dictionary cost. A printed figure that drifts is information; an asserted one
+/// <para>Printed, not asserted, except for one bound: a span in the tier must weigh what its row and its bytes do
+/// and little more. A printed figure that drifts is information; an asserted one
 /// that drifts is a machine-dependent test.</para>
 /// </summary>
 public sealed class TraceHotTierProbe : IDisposable
@@ -62,58 +62,32 @@ public sealed class TraceHotTierProbe : IDisposable
         _out.WriteLine($"at the 50 000-span flush threshold the tier is "
                      + $"{eight.RetainedPerSpan * 50_000 / 1048576.0:N0} MB, and twice that across a flush");
 
-        // THE GATE. main retained 1 117 B/span for this shape; the dictionary alone was 987 B of
-        // it. A tier that holds the blob has no dictionary, no eight key strings and no eight
-        // boxes, so it cannot come near that number — if this trips, the ingest path has started
-        // decoding attributes again.
+        // THE GATE. A record of its own for each span retained 1 117 B of this shape with its attributes in a
+        // dictionary, and 540 B with them as the bytes that came. A row is 80 B, and the bytes are 362:
+        // if this trips there is an object for each span again.
         //
         // RETAINED, AND THEREFORE ALREADY IMMUNE to the two things that move an ALLOCATION figure
         // between runs. It is a difference of two live-set samples taken the same way — a
         // compacting gen2 collect either side of Measure — so a collection inside the window is
         // what the figure is made of rather than noise on it, and it counts what SURVIVES, which
-        // no amount of transient boxing on the ingest path could reach. Measured 540 B/span in
-        // three consecutive full Debug suite runs and again with DOTNET_ReadyToRun=0, against a
-        // 700 gate and the 1 117 it exists to catch.
-        Assert.True(eight.RetainedPerSpan < 700,
-            $"an eight-attribute span retains {eight.RetainedPerSpan:N0} B in the hot tier — the "
-            + "attribute map is being decoded on the ingest path again");
+        // no amount of transient garbage on the ingest path could reach. Measured 454 B/span.
+        Assert.True(eight.RetainedPerSpan < 500,
+            $"an eight-attribute span retains {eight.RetainedPerSpan:N0} B in the hot tier — more than its row and its bytes do");
     }
 
     /// <summary>
-    /// WHAT THE FIRST TRACE-LIST PAGE OVER A FRESH TIER COSTS, and the reason the number belongs in
-    /// this file rather than in the query lens: what it leaves behind is attached to the tier for
-    /// the rest of the tier's life.
+    /// WHAT A PAGE OF THE TRACE LIST COSTS OVER SPANS THAT ARE IN MEMORY ALONE. It looks at every one of them, for
+    /// an outline of each trace, and asks the first root of those it returns for two HTTP attributes, straight out of its bytes.
     ///
-    /// <para>The list has an outline of every trace, which asks the trace's root span for two HTTP attributes.
-    /// While the hot tier inflated every span on ingest that ask was a dictionary probe; once the
-    /// tier holds the blob, reaching it through <c>SpanRecord.Attributes</c> makes it the FIRST
-    /// touch of that blob and the lazy decode runs — a <c>Dictionary</c>, eight
-    /// key strings and eight boxes per root span, memoised onto the record. At the 50 000-span
-    /// threshold and ten spans a trace that is 5 000 decodes and 9,0 MB the tier never gives back,
-    /// on the first page after every flush, i.e. twice a second at 100 k spans/s.</para>
-    ///
-    /// <para>ALLOCATED IS THE ASSERTION, retained is printed beside it. It is counted PER THREAD — the
+    /// <para>ALLOCATED IS THE ASSERTION, counted PER THREAD — the
     /// process-wide counter carries xUnit's own output drain, measured at 6 288 B per printed line
-    /// on a thread of its own, and this class prints twenty-odd lines before this test runs.
-    /// Reading them by <c>GetAttr(s.Attributes, …)</c> failed it at 2 023 B per
-    /// root span against 623. The retained figure says the same thing louder (1 888 against 498)
-    /// but cannot be gated here; the comment on it says why.</para>
+    /// on a thread of its own, and this class prints twenty-odd lines before this test runs. Reaching the two attributes of
+    /// every root through <c>SpanRecord.Attributes</c>, a <c>Dictionary</c>, eight key strings and eight boxes of each, once made it
+    /// 2 023 B per root span against 623. Since #94 a page reads them for the 100 rows it returns and not for all 2 000 roots, and
+    /// <c>TraceHotTierWindowTests</c> holds that to a bound of its own.</para>
     ///
-    /// <para>SINCE #94 THIS GATE NO LONGER SEES THAT REVERT, and the guard has moved. The page now
-    /// reads the two attributes for the 100 rows it returns, not for all 2 000 roots, so a decode
-    /// put back there costs this page ~70 B per root span and passes; it still inflates the tier,
-    /// one page at a time, over a stream. <c>TraceHotTierWindowTests.A_stream_of_list_pages_leaves_no_decoded_attributes_on_the_tier</c>
-    /// reads the record's own memo flag after a stream has returned every trace, and fails on it.
-    /// The gate stays for what it still measures: the page's own allocation.</para>
-    ///
-    /// <para>PAGE 2 IS PRINTED AND NOT ASSERTED, and it is the half of the trade that is a cost
-    /// rather than a saving: the decode was memoised on the record and the blob walk is not, so a
-    /// second page over the same tier pays the walk again. Release, this shape: 2,1 ms with no
-    /// attributes at all, 3,0 ms through the memoised dictionary, 5,1 ms through the blob — ≈ 1 µs
-    /// per root span of read-lock hold, per page, bought for 1 390 B per root span the tier no
-    /// longer keeps. Memoising the two strings on the record was the SSE hot-tier re-walk's to
-    /// decide (WP9), and #94 went the other way: nothing is memoised, and the walk runs only for the
-    /// rows a page returns — 100 of the 2 000 root spans here — after the sort and the cut.</para>
+    /// <para>A page leaves nothing behind: there is nothing in the tier that could keep what one has read. What is live
+    /// after it is printed beside the rest.</para>
     /// </summary>
     [Fact]
     public async Task A_trace_list_page_does_not_inflate_the_hot_tier_it_walks()
@@ -181,11 +155,7 @@ public sealed class TraceHotTierProbe : IDisposable
         sw.Stop();
         long allocated = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
 
-        // A SECOND PAGE OVER THE SAME TIER, because the two paths differ in kind and not only in
-        // size. The dictionary is MEMOISED on the record, so the decode is paid on the first page
-        // and never again — and it is the retention that never goes away. The blob walk is paid
-        // per page and retains nothing. An SSE client pages this tier twice a second, so both
-        // columns belong in the report.
+        // A second page over the same tier costs what the first did: an SSE client pages this tier twice a second.
         var  page2  = await engine.GetTraceListAsync(from, to, null, null, null, null, null, 100);
         long alloc2 = GC.GetAllocatedBytesForCurrentThread();
         var  sw2    = Stopwatch.StartNew();
@@ -215,8 +185,6 @@ public sealed class TraceHotTierProbe : IDisposable
         _out.WriteLine($"  wall        {sw.Elapsed.TotalMilliseconds,10:N1} ms");
         _out.WriteLine($"  allocated   {allocated / 1048576.0,10:N1} MB   {allocated / Roots,8:N0} B/root span");
         _out.WriteLine($"  LEFT ON THE TIER {retained / 1048576.0,5:N1} MB   {retained / Roots,8:N0} B/root span");
-        _out.WriteLine($"  at 50 000 spans  {retained / (double)Roots * (50_000 / SpansPerTrace) / 1048576.0,6:N1} MB "
-                     + "per flush cycle, on the first page after every flush");
         _out.WriteLine($"  page 2      {sw2.Elapsed.TotalMilliseconds,10:N1} ms   "
                      + $"{allocated2 / Roots,8:N0} B/root span   (the SSE re-walk)");
 
@@ -229,11 +197,7 @@ public sealed class TraceHotTierProbe : IDisposable
         Assert.All(paths,   static p => Assert.Equal("/api/v1/tenants/{tenantId}/payments", p));
         Assert.All(methods, static m => Assert.Equal(string.Empty, m));
 
-        // THE ALLOCATION GATE. Measured
-        // on this machine, Release: 527 B per root span over an attribute-less tier of this shape
-        // (what the page makes of each trace, and its rows — the floor), 623 B for the
-        // blob scan, 2 023 B when the list reaches the same two keys through
-        // SpanRecord.Attributes. The decoded map is all of the difference.
+        // THE ALLOCATION GATE: an outline for each trace, its place among the others, and the rows.
         Assert.True(ranHere1 && ranHere2,
             "a trace-list page did not complete synchronously, so the per-thread figures above are "
             + "only the part of it that ran on this thread. This tier is HOT-ONLY and nothing has "
@@ -253,28 +217,13 @@ public sealed class TraceHotTierProbe : IDisposable
         //     3,6 B per root span. Measured: 623 both ways, with and without DOTNET_ReadyToRun=0.
         //   * A GC landing inside the window adds this thread's unused allocation context, at most
         //     8 kB, i.e. 4 B per root span.
-        // Together under 8 B against a 377 B margin, so this figure is taken ONCE and taken FIRST.
-        //
-        // TAKEN FIRST IS NOT A DETAIL: the defect this gate exists to catch is a decode that is
-        // MEMOISED on the record, so it is paid on the first page over a fresh tier and never
-        // again. A best-of-N over repeated pages — which is right for the sibling, whose defect is
-        // rebuilt per page — would read a later page here and see nothing at all.
+        // Together under 8 B, so this figure is taken ONCE and taken FIRST: what is kept for the pages to come would be paid for by it.
         Assert.True(allocated / Roots < 1_000,
-            $"a trace-list page allocated {allocated / Roots:N0} B per root span — it is "
-            + "decoding whole attribute maps again");
+            $"a trace-list page allocated {allocated / Roots:N0} B per root span — it decodes whole attribute maps again");
 
-        // AND WHAT IT LEAVES BEHIND, PRINTED AND NOT ASSERTED. This is the half that outlives the
-        // request — a decode is memoised on the record, so a tier listed once stays that much
-        // heavier until it flushes — and it is also the half that cannot carry a gate at this
-        // denominator. GC.GetTotalMemory is the whole process's live set, so whatever the class
+        // AND WHAT IT LEAVES BEHIND, PRINTED AND NOT ASSERTED. GC.GetTotalMemory is the whole process's live set, so whatever the class
         // that happened to run before this one left behind lands on the figure, and 2 000 root
-        // spans divide a fixed offset into a large per-row number: measured over two full Release
-        // suites, the SAME code read 493 and 1 372 B per root span, while run alone it reads 498
-        // every time. An 900-B gate over that is a coin toss, and a gate loose enough to survive
-        // the offset no longer separates the blob scan from the decode it replaced.
-        //
-        // The figures, taken alone: attribute-less tier 392, blob scan 498, decode 1 888 — at the
-        // 50 000-span threshold, 2,4 MB against 9,0 MB per flush cycle. The gate above is the
+        // spans divide a fixed offset into a large per-row number. The gate above is the
         // allocation, counted per thread, which carries no other thread's work at all and reads
         // the same value to the byte in every context measured.
         _out.WriteLine($"  (retained is printed, not gated — see the comment: it carries the live "

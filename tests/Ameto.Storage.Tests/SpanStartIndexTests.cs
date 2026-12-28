@@ -15,12 +15,9 @@ public sealed class SpanStartIndexTests
 {
     private const long Second = 1_000_000_000L;
 
-    private static List<SpanRecord> Spans(IEnumerable<long> starts) =>
-        [.. starts.Select(static (s, i) => new SpanRecord { SpanId = new SpanId((ulong)i + 1), StartTimeUnixNano = s })];
-
     private static SpanStartIndex Indexed(IReadOnlyList<long> starts)
     {
-        var index = new SpanStartIndex(Spans(starts));
+        var index = new SpanStartIndex();
         foreach (long s in starts) index.Append(s);
         return index;
     }
@@ -106,7 +103,6 @@ public sealed class SpanStartIndexTests
         var index  = Indexed(starts);
 
         var view = index.View(count);
-        Assert.True(view.IsIndexed);
         Assert.Equal(count, index.Count);
         Assert.Equal((count + SpanStartIndex.BlockSize - 1) / SpanStartIndex.BlockSize, view.Blocks);
 
@@ -128,7 +124,7 @@ public sealed class SpanStartIndexTests
         int initial = SpanStartIndex.InitialBlocks * SpanStartIndex.BlockSize;
         var starts  = InOrder(1_785_000_000_000_000_000L, initial + 3 * SpanStartIndex.BlockSize);
         for (int i = 500; i < starts.Count; i += 1_000) starts[i] += 30 * Second;
-        var index   = new SpanStartIndex(Spans(starts));
+        var index   = new SpanStartIndex();
 
         int captured = 0;
         while (index.Outliers < 64) index.Append(starts[captured++]);
@@ -157,10 +153,10 @@ public sealed class SpanStartIndexTests
     }
 
     [Fact]
-    public void An_unindexed_view_is_the_default()
+    public void The_default_view_is_of_a_run_without_spans()
     {
         SpanStartView none = default;
-        Assert.False(none.IsIndexed);
+        Assert.Equal(0, none.Blocks);
         Assert.Equal(0, none.Spans);
         Assert.Equal(0, none.Outliers);
     }
@@ -236,8 +232,8 @@ public sealed class SpanStartIndexTests
     [Fact]
     public void Past_its_cap_the_index_widens_blocks_as_before()
     {
-        var saved = SpanStartIndex.ShapeForTest;
-        SpanStartIndex.ShapeForTest = (SpanStartIndex.ToleranceNanos, 8, SpanStartIndex.ShiftAfter);
+        var saved = SpanStartIndex.ShapeForTest.Value;
+        SpanStartIndex.ShapeForTest.Value = (SpanStartIndex.ToleranceNanos, 8, SpanStartIndex.ShiftAfter);
         try
         {
             long first  = 1_785_000_000_000_000_000L;
@@ -250,7 +246,7 @@ public sealed class SpanStartIndexTests
             Assert.True(view.MaxOf(4) - view.MinOf(4) > 29 * Second, "a skewed span past the cap did not widen its block");
             AssertTight(view, starts, AssertAccountedFor(view, starts, starts.Count));
         }
-        finally { SpanStartIndex.ShapeForTest = saved; }
+        finally { SpanStartIndex.ShapeForTest.Value = saved; }
     }
 
     /// <summary>

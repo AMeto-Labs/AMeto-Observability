@@ -52,14 +52,16 @@ internal sealed class SpanFoldRun(SpanFold fold, SpanServiceScope services, Span
 
     public void ThrowIfFailed() => _failure?.Throw();
 
-    // The unflushed spans come through these two, each one of the tier's own (TraceStorageEngine.OfferHot).
+    // The unflushed spans come through these (TraceStorageEngine.OfferHot): what the filter was asked is what the reader is shown.
+
+    public override bool AsksWithAttributes => ReadsAttributes || base.AsksWithAttributes;
 
     public override Verdict Judge(TraceId trace, SpanId span, long start) => Done ? Verdict.TurnedAway : Verdict.Keep;
 
-    public override void Add(SpanRecord r)
+    public override void Add(SpanRows spans, in SpanRow span, SpanRecord asked)
     {
-        Elsewhere.Add(r.TraceId);
-        Show(r, mayBeCopy: true);
+        Elsewhere.Add(span.TraceId);
+        Show(asked, mayBeCopy: true);
     }
 
     public void Dispose()

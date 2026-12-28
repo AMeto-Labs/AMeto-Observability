@@ -19,6 +19,9 @@ internal sealed class PooledBytes : IBufferWriter<byte>, IDisposable
 
     public int Length => _length;
 
+    /// <summary>How many bytes the buffer it has rented would hold.</summary>
+    public int Capacity => _buffer.Length;
+
     public ReadOnlySpan<byte> Written => _buffer.AsSpan(0, _length);
 
     public ReadOnlyMemory<byte> WrittenMemory => _buffer.AsMemory(0, _length);

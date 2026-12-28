@@ -1,10 +1,10 @@
 namespace Ameto.Tracing.Storage;
 
 /// <summary>
-/// WHERE IN TIME EACH STRETCH OF A HOT-TIER LIST LIES (#94): the smallest and the largest start of
-/// every block of <see cref="BlockSize"/> consecutive spans, in the list's own ARRIVAL order — a
+/// WHERE IN TIME EACH STRETCH OF A TIER LIES (#94): the smallest and the largest start of
+/// every block of <see cref="BlockSize"/> consecutive spans, in the order they ARRIVED — a
 /// zone map over the unflushed spans. A page whose window misses a block's range skips the block
-/// without touching one of its records; a newest-first search visits blocks by their largest start
+/// without touching one of its spans; a newest-first search visits blocks by their largest start
 /// and stops once no block left can hold anything newer than what it already kept.
 ///
 /// <para><b>OUT-OF-ORDER IS THE NORMAL CASE, AND OUTLIERS ARE KEPT OUT OF THE BOUNDS</b> (#127).
@@ -36,11 +36,8 @@ namespace Ameto.Tracing.Storage;
 /// doubles up to its cap. Every allocation comes before the first store, so one that throws leaves
 /// the index as it was.</para>
 ///
-/// <para><b>ONE INDEX PER LIST, AND THE LIST'S LIFE IS ITS LIFE.</b> The engine builds a new index
-/// with every new tier list, BEFORE the log opens a flush window (nothing after that may allocate):
-/// the detached snapshot takes its index with it and the new tier starts empty.
-/// <see cref="Owner"/> and <see cref="Count"/> let a
-/// reader prove the pairing at capture, and a reader that cannot reads every span instead.</para>
+/// <para><b>ONE INDEX PER TIER</b>: it and the spans are a <see cref="SpanTier"/>'s, which
+/// appends to the one and then to the other, and to neither when there is no memory for both.</para>
 ///
 /// <para><b>READ WITHOUT THE LOCK, BY THE SAME ARGUMENT AS THE RUNS.</b> A reader captures
 /// <see cref="View"/> under the read lock together with the run it describes and uses it after the
@@ -98,9 +95,10 @@ internal sealed class SpanStartIndex
 
     /// <summary>
     /// Test seam: the tolerance, cap and level-shift run the NEXT indexes are built with — a probe
-    /// compares values with it. Read once, at construction. Production never sets it.
+    /// compares values with it. Read once, at construction. Production never sets it. An
+    /// <see cref="AsyncLocal{T}"/>, so it reaches only the indexes its test has built.
     /// </summary>
-    internal static (long ToleranceNanos, int MaxOutliers, int ShiftAfter)? ShapeForTest;
+    internal static readonly AsyncLocal<(long ToleranceNanos, int MaxOutliers, int ShiftAfter)?> ShapeForTest = new();
 
     private long[] _min;
     private long[] _max;
@@ -121,46 +119,37 @@ internal sealed class SpanStartIndex
     private long _lastStart;
     private int  _streak;
 
-    /// <param name="owner">The list this index describes, span for span, in the list's order.</param>
-    internal SpanStartIndex(List<SpanRecord> owner)
-    {
-        Owner = owner;
-        _min = new long[InitialBlocks];
-        _max = new long[InitialBlocks];
-        var shape    = ShapeForTest;
-        _tolerance   = shape?.ToleranceNanos ?? ToleranceNanos;
-        _maxOutliers = shape?.MaxOutliers    ?? MaxOutliers;
-        _shiftAfter  = shape?.ShiftAfter     ?? ShiftAfter;
-    }
-
-    /// <summary>
-    /// An index for the list that takes over from <paramref name="previous"/>'s — the next tier, built
-    /// under the write-lock hold that detaches the previous one (#128 review F6). Its first span is
+    /// <param name="previous">
+    /// The index of the tier whose place this one's takes (#128 review F6). The first span is then
     /// judged as the previous index would have judged its next: against the range of the last block
     /// that took a regular span, and as the next of a run of outliers. Judged against nothing, a new
     /// tier's skewed first span became its block's range, and the block was as wide as before #127.
-    /// </summary>
-    internal SpanStartIndex(List<SpanRecord> owner, SpanStartIndex previous) : this(owner)
+    /// </param>
+    internal SpanStartIndex(SpanStartIndex? previous = null)
     {
+        _min = new long[InitialBlocks];
+        _max = new long[InitialBlocks];
+        var shape    = ShapeForTest.Value;
+        _tolerance   = shape?.ToleranceNanos ?? ToleranceNanos;
+        _maxOutliers = shape?.MaxOutliers    ?? MaxOutliers;
+        _shiftAfter  = shape?.ShiftAfter     ?? ShiftAfter;
+        if (previous is null) return;
         _refMin    = previous._refMin;
         _refMax    = previous._refMax;
         _lastStart = previous._lastStart;
         _streak    = previous._streak;
     }
 
-    /// <summary>The list whose spans this index bounds. A reader that does not find this list beside it reads unindexed.</summary>
-    internal List<SpanRecord> Owner { get; }
-
-    /// <summary>Spans appended. Equal to <see cref="Owner"/>'s count whenever the engine lock is free.</summary>
+    /// <summary>Spans appended.</summary>
     internal int Count => _count;
 
     /// <summary>Spans kept out of their block's range.</summary>
     internal int Outliers => _outCount;
 
     /// <summary>
-    /// The next span of <see cref="Owner"/>, by its start. Called under the engine write lock BEFORE the
-    /// span joins the list, which has room for it by then: a growth that throws here leaves both as they
-    /// were, and nothing after it throws.
+    /// The next span of the list, by its start. Called under the engine write lock BEFORE the span joins
+    /// the list, which has room for it by then: a growth that throws here leaves both as they were, and
+    /// nothing after it throws.
     /// </summary>
     internal void Append(long startNano)
     {
@@ -267,8 +256,7 @@ internal sealed class SpanStartIndex
 /// <summary>
 /// A captured <see cref="SpanStartIndex"/>: the bounds of each block of one run of
 /// <see cref="Spans"/> spans, and the run's outliers — its spans kept out of those bounds, by
-/// ascending position, each with its exact start. <c>default</c> is an UNINDEXED run, which a
-/// reader walks whole.
+/// ascending position, each with its exact start. <c>default</c> is of a run without spans.
 /// </summary>
 internal readonly struct SpanStartView
 {
@@ -293,7 +281,6 @@ internal readonly struct SpanStartView
     /// <summary>How many of the run's spans are outliers, every one at a position below <see cref="Spans"/>.</summary>
     internal readonly int Outliers;
 
-    internal bool IsIndexed => _min is not null;
 
     /// <summary>Blocks covering the run; the last may be partial.</summary>
     internal int Blocks => (Spans + SpanStartIndex.BlockSize - 1) >> SpanStartIndex.BlockShift;

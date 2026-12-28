@@ -442,13 +442,16 @@ public sealed class TraceQlScanProbe : IClassFixture<ColdSpanSegmentFixture>, ID
         // 964.
         //
         // AND FROM 788 TO 707 WITH THE COLUMNS: a scan keeps what it has found in one array and makes
-        // no list for each instant. Followed down for the same reason: the key arrays read 811 now, and the
-        // gate is 759.
+        // no list for each instant. Followed down for the same reason: the key arrays read 811 then, and the
+        // gate was 759.
+        //
+        // AND FROM 707 TO 907 SINCE THE TIER HOLDS NO RECORDS: what a scan gives of a span in memory is a record of its
+        // own and a copy of its attributes, 120 and 80 B of this one, as it always was for one out of a file.
         _out.WriteLine($"              a row's two id strings weigh {idsPerRow:N0} B/row around the pass read "
                      + $"({(idsPerRow >= 200 ? "boxed: the handler is running unoptimised" : "unboxed")})");
         Assert.InRange(idsPerRow, 144, 400);   // 144 is the two strings themselves; anything less is a mis-measurement
 
-        const double Baseline = 707;   // the Debug figure less the id strings, rounded up to the byte
+        const double Baseline = 907;   // the Debug figure less the id strings, rounded up to the byte
         double gate   = Baseline + defectPerRow / 2;
 
         Assert.True(perRow < gate,

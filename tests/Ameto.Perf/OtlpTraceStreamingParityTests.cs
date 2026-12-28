@@ -221,7 +221,7 @@ internal sealed class CapturingSpanSink : ISpanSink
     internal readonly record struct Span(
         TraceId TraceId, SpanId SpanId, SpanId ParentSpanId, long Start, long Duration,
         byte[] Name, int ServiceIdx, byte[] Service, SpanKind Kind, SpanStatusCode Status,
-        short Http, byte[] Attrs);
+        short Http, byte[] Attrs, int Resource);
 
     public readonly List<Span>   Spans    = [];
     public readonly List<byte[]> Interned = [];
@@ -241,7 +241,7 @@ internal sealed class CapturingSpanSink : ISpanSink
 
     public bool TryIngestRaw(TraceId traceId, SpanId spanId, SpanId parentSpanId, long startTimeUnixNano,
         long durationNanos, ReadOnlySpan<byte> nameUtf8, int serviceIdx, ReadOnlySpan<byte> serviceUtf8,
-        SpanKind kind, SpanStatusCode status, short httpStatusCode, ReadOnlySpan<byte> msgpackAttributes)
+        SpanKind kind, SpanStatusCode status, short httpStatusCode, ReadOnlySpan<byte> msgpackAttributes, int resourceBytes)
     {
         Assert.True(System.Text.Unicode.Utf8.IsValid(nameUtf8),    "the sink was handed a name that is not valid UTF-8");
         Assert.True(System.Text.Unicode.Utf8.IsValid(serviceUtf8), "the sink was handed a service that is not valid UTF-8");
@@ -252,7 +252,7 @@ internal sealed class CapturingSpanSink : ISpanSink
         if (RefuseFrom >= 0 && _offered++ >= RefuseFrom) return false;
         Spans.Add(new Span(traceId, spanId, parentSpanId, startTimeUnixNano, durationNanos,
                            nameUtf8.ToArray(), serviceIdx, serviceUtf8.ToArray(), kind, status,
-                           httpStatusCode, msgpackAttributes.ToArray()));
+                           httpStatusCode, msgpackAttributes.ToArray(), resourceBytes));
         return true;
     }
 
@@ -279,6 +279,7 @@ internal sealed class CapturingSpanSink : ISpanSink
             Assert.Equal(d.Kind,              s.Kind);
             Assert.Equal(d.Status,            s.Status);
             Assert.Equal(d.HttpStatusCode,    s.Http);
+            Assert.Equal(d.ResourceBytes,     s.Resource);
             Assert.True(System.Text.Encoding.UTF8.GetBytes(d.Name).AsSpan().SequenceEqual(s.Name),
                 $"span {i} ({d.Name}): name bytes differ");
             Assert.True(System.Text.Encoding.UTF8.GetBytes(d.ServiceName).AsSpan().SequenceEqual(s.Service),

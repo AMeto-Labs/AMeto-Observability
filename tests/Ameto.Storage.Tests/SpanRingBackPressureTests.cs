@@ -116,7 +116,7 @@ public sealed class SpanRingBackPressureTests
         services.AddSingleton<ILoggerFactory>(NullLoggerFactory.Instance);
         services.AddSingleton(typeof(ILogger<>), typeof(Logger<>));
         services.AddSingleton(new ServerOptions { Traces = new TracesOptions { RingMaxBytes = 7 * MB } });
-        // The ring's factory resolves the engine (for its budgets), which opens an 8 MB spans.wal
+        // The ring's factory resolves the engine (for its budgets), which opens its log
         // here: the directory goes once the provider — and with it the engine — is disposed.
         string dir = Path.Combine(Path.GetTempPath(), "ameto-ringbp-" + Guid.NewGuid().ToString("N"));
         services.AddAmetoTracing(dir);

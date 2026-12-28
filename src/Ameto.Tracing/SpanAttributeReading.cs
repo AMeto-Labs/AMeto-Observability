@@ -11,9 +11,8 @@ public readonly record struct SpanAttributeEntry(string Key, ReadOnlyMemory<byte
 /// to agree with it: the AI tools hide a value under the same key a query compares, and a key read
 /// two ways is a value hidden under one and compared under the other.
 ///
-/// <para><b>Not the dictionary.</b> <see cref="SpanRecord.Attributes"/> memoises a decoded map on a
-/// hot-tier record, about two and a half times the blob's size, for as long as the tier holds it.
-/// These read the bytes and keep nothing.</para>
+/// <para><b>Not the dictionary.</b> <see cref="SpanRecord.Attributes"/> decodes the map and keeps it on the
+/// record, about two and a half times the blob's size. These read the bytes and keep nothing.</para>
 /// </summary>
 public static class SpanAttributeReading
 {

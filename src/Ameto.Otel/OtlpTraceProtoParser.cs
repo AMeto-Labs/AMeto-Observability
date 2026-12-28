@@ -60,7 +60,7 @@ namespace Ameto.Otel;
 /// attribute map from the per-thread scratch — and the sink copies them into the ring's arena. No
 /// <see cref="SpanIngestItem"/>, no name string, no attribute array per span; the service is
 /// interned once per resource block, at its first span that reaches the sink (<see cref="ISpanSink.InternService"/>). The list-returning
-/// <see cref="Parse(ReadOnlySpan{byte})"/> survives for the gRPC receiver and the tests as an
+/// <see cref="Parse(ReadOnlySpan{byte})"/> survives for the tests as an
 /// adapter over the SAME core (<see cref="SpanItemCollector"/>), so there is one parser and every
 /// parity test exercises it.</para>
 ///
@@ -371,7 +371,8 @@ public static class OtlpTraceProtoParser
                 _ => SpanStatusCode.Unset,
             },
             promo.HttpStatus,
-            attrBytes);
+            attrBytes,
+            st.ResKeyCount > 0 ? st.ResBuf.WrittenCount : 0);
 
         if (taken) st.Ingested++;
         else       st.Refused++;
@@ -659,7 +660,7 @@ public static class OtlpTraceProtoParser
 
 /// <summary>
 /// A sink that builds <see cref="SpanIngestItem"/>s — the parsers' list-returning <c>Parse</c>
-/// overloads, which the gRPC receiver and the tests use, over the one streaming core. It rebuilds
+/// overloads, which the tests use, over the one streaming core. It rebuilds
 /// exactly what the list path always produced: the name decoded from its (valid) UTF-8, ONE service
 /// string per resource block shared by the spans under it (the index <see cref="InternService"/>
 /// hands out is a position in this collector's own list), and the attribute blob copied out of the
@@ -681,7 +682,7 @@ internal sealed class SpanItemCollector : ISpanSink
         long startTimeUnixNano, long durationNanos,
         ReadOnlySpan<byte> nameUtf8, int serviceIdx, ReadOnlySpan<byte> serviceUtf8,
         SpanKind kind, SpanStatusCode status, short httpStatusCode,
-        ReadOnlySpan<byte> msgpackAttributes)
+        ReadOnlySpan<byte> msgpackAttributes, int resourceBytes)
     {
         Items.Add(new SpanIngestItem
         {
@@ -697,6 +698,7 @@ internal sealed class SpanItemCollector : ISpanSink
             Kind              = kind,
             Status            = status,
             AttributesBytes   = msgpackAttributes.IsEmpty ? [] : msgpackAttributes.ToArray(),
+            ResourceBytes     = resourceBytes,
             HttpStatusCode    = httpStatusCode,
         });
         return true;

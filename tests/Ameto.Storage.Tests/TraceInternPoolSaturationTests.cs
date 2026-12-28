@@ -99,7 +99,7 @@ public sealed class TraceInternPoolSaturationTests : IDisposable
 
         for (int i = 0; i < 100; i++)
             Assert.True(sink.TryIngestRaw(new TraceId(5, (ulong)(i + 1)), new SpanId((ulong)(i + 1)), default,
-                1_785_000_000_000_000_000L + i, 1_000, "op"u8, idx, svc, SpanKind.Server, SpanStatusCode.Unset, 0, []));
+                1_785_000_000_000_000_000L + i, 1_000, "op"u8, idx, svc, SpanKind.Server, SpanStatusCode.Unset, 0, [], 0));
         sink.EndBatch();
         while (drainer.DrainOnce(out _) > 0) { }
 
@@ -108,7 +108,7 @@ public sealed class TraceInternPoolSaturationTests : IDisposable
         Assert.All(hot, r => Assert.Equal("billing", r.ServiceName));
         Assert.All(hot, r => Assert.Same(hot[0].ServiceName, r.ServiceName));
         Assert.Equal(1, sink.UnpooledServiceNames);
-        Assert.Equal(100 * TraceStorageEngine.HotSpanBytes(0) + SpanStringPools.UnpooledStringBytes("billing"),
+        Assert.Equal(100 * SpanRows.BytesOfRow + SpanRows.BytesOfResource + SpanStringPools.UnpooledStringBytes("billing"),
                      engine.HotBytesForTest);                              // the string charged once
     }
 }

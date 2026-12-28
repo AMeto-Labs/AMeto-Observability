@@ -110,7 +110,7 @@ public sealed class TraceEngineDamageTests : IDisposable
             for (int f = 0; f < 7; f++)
             {
                 if (f == 5) store.Merge(new BackgroundRewriteGate(), default);
-                store.Add(store.Write(spans.GetRange(f * part, part)));
+                store.Add(store.Write(spans.GetRange(f * part, part).InMemory()));
             }
             foreach (var file in store.Files) times.Add(file.FilePath, file.Facts.Starts);
         }

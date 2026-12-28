@@ -277,9 +277,9 @@ internal sealed class SpanDrainer : IAsyncDisposable
         // engine that will not take spans at all, and the pass stops there and says how many it
         // left — the held tail and what is still in the ring.
         //
-        // WHETHER THE ENGINE HAS ROOM IN MEMORY OR NOT (isLast): the wait for it would be one of those
-        // failures, and while segments cannot be written eight of them are over at once. What is in the ring would be
-        // lost, and the log, which can be written, takes it.
+        // WHETHER THE ENGINE HAS ROOM IN MEMORY OR NOT (isLast): the wait for it used to be one of those
+        // failures, and while segments could not be written eight of them were over at once. What was in the ring was
+        // lost, and the log, which could be written, would have taken it.
         int consecutiveFailures = 0;
         while (true)
         {

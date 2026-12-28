@@ -65,7 +65,7 @@ public sealed partial class SpanSegmentJoinTests : IDisposable
     {
         var unread = new List<Exception>();
         if (fault is not null) foreach (var older in life.Files) older.ReadingForTest = _ => throw fault();
-        var file = Held(SpanFlush.Write(NewPath(), spans, Listed(life.Files), pools: null, zstdQuality: 1, written: Math.Max(written, spans.Max(static s => s.StartTimeUnixNano + s.DurationNanos)),
+        var file = Held(SpanFlush.Write(NewPath(), spans.InMemory(), Listed(life.Files), pools: null, zstdQuality: 1, written: Math.Max(written, spans.Max(static s => s.StartTimeUnixNano + s.DurationNanos)),
                                         unread: (_, ex) => unread.Add(ex), pageSize: size ?? Small, returned: life.Older.Returned, away: isAway ? 0 : null));
         foreach (var older in life.Files) older.ReadingForTest = null;
         Assert.Equal(fault is not null, unread.Count > 0);
@@ -102,7 +102,7 @@ public sealed partial class SpanSegmentJoinTests : IDisposable
         try
         {
             var unflushed = new UnflushedSpans();
-            unflushed.Add(hot);
+            unflushed.Add(hot.InMemory());
             unflushed.Join(life.Older, files, read, null, static (_, ex) => throw ex);
             using var list = new TraceListRead(new TraceListAsk(long.MinValue, long.MaxValue, null, null, null, null, null, 100_000), files, unflushed.Traces, null, static (_, ex) => throw ex);
             Same("the list", truth.Rows().Select(static r => r.Line), list.Read(default, default).Rows.Select(SpanTruth.Line));
@@ -124,8 +124,8 @@ public sealed partial class SpanSegmentJoinTests : IDisposable
 
             using var figures = new SpanFigures();
             WindowRead.AddFigures(files, long.MinValue, long.MaxValue, withCalls: true, figures, read, static (_, ex) => throw ex);
-            UnflushedSpans.AddFigures(hot, long.MinValue, long.MaxValue, figures);
-            unflushed.AddCalls(hot, [], long.MinValue, long.MaxValue, figures, files, read, null, static (_, ex) => throw ex);
+            UnflushedSpans.AddFigures(hot.InMemory(), long.MinValue, long.MaxValue, figures);
+            unflushed.AddCalls(hot.InMemory(), default, long.MinValue, long.MaxValue, figures, files, read, null, static (_, ex) => throw ex);
             Same("the figures", Lines(truth.Figures().Where(f => calls || f.Key.From == f.Key.To)), Lines(SpanTruth.Said(figures).Where(f => calls || f.Key.From == f.Key.To)));
         }
         finally { SpanReadSession.Return(read); }
@@ -230,7 +230,7 @@ public sealed partial class SpanSegmentJoinTests : IDisposable
             try
             {
                 var unflushed = new UnflushedSpans();
-                unflushed.Add(hot);
+                unflushed.Add(hot.InMemory());
                 unflushed.Join(life.Older, life.Files, read, null, static (_, ex) => throw ex);
                 return unflushed.Traces[Job].SpanCount;
             }
@@ -403,7 +403,7 @@ public sealed partial class SpanSegmentJoinTests : IDisposable
             try
             {
                 var unflushed = new UnflushedSpans();
-                unflushed.Add(hot);
+                unflushed.Add(hot.InMemory());
                 unflushed.Join(new OlderParts(), Listed(life.Files), read, null, static (_, ex) => throw ex);
                 using var list = new TraceListRead(new TraceListAsk(Noon, Noon + Minute, null, null, null, null, null, 10), Listed(life.Files), unflushed.Traces, null, static (_, ex) => throw ex);
                 return Assert.Single(list.Read(default, default).Rows, static row => row.TraceId.Equals(Job)).SpanCount;
@@ -577,7 +577,7 @@ public sealed partial class SpanSegmentJoinTests : IDisposable
         try
         {
             var unflushed = new UnflushedSpans();
-            unflushed.Add(hot);
+            unflushed.Add(hot.InMemory());
             unflushed.Join(life.Older, files, read, null, static (_, ex) => throw ex);
             for (long to = long.MaxValue; ;)
             {
@@ -739,7 +739,7 @@ public sealed partial class SpanSegmentJoinTests : IDisposable
                 int flush = f;
                 foreach (var file in life.Files) file.ReadingForTest = _ => reads[flush]++;
                 long at = Noon + f * Minute;
-                Held(SpanFlush.Write(NewPath(), [.. Enumerable.Range(0, 16).Select(i => Span(Job, (ulong)(flush * 16 + i + 1), 99, "worker", at + i, duration))], Listed(life.Files), pools: null, zstdQuality: 1,
+                Held(SpanFlush.Write(NewPath(), Enumerable.Range(0, 16).Select(i => Span(Job, (ulong)(flush * 16 + i + 1), 99, "worker", at + i, duration)).InMemory(), Listed(life.Files), pools: null, zstdQuality: 1,
                                      written: at + Second, unread: static (_, ex) => throw ex, pageSize: Small));
                 foreach (var file in life.Files) file.ReadingForTest = null;
                 life.Files.Add(_open[^1]);
@@ -781,7 +781,7 @@ public sealed partial class SpanSegmentJoinTests : IDisposable
             try
             {
                 var unflushed = new UnflushedSpans();
-                unflushed.Add(next);
+                unflushed.Add(next.InMemory());
                 unflushed.Join(life.Older, life.Files, read, null, static (_, ex) => throw ex, ct);
                 return unflushed.Traces[Job].SpanCount;
             }
@@ -963,7 +963,7 @@ public sealed partial class SpanSegmentJoinTests : IDisposable
             };
         var said = new List<(SpanSegment? File, Exception Fault)>();
         var last = spans.GetRange(2 * (spans.Count / 3), spans.Count - 2 * (spans.Count / 3));
-        var made = Held(SpanFlush.Write(NewPath(), last, Listed(life.Files), pools: null, zstdQuality: 1, unread: (file, fault) => said.Add((file, fault)), pageSize: Small));
+        var made = Held(SpanFlush.Write(NewPath(), last.InMemory(), Listed(life.Files), pools: null, zstdQuality: 1, unread: (file, fault) => said.Add((file, fault)), pageSize: Small));
         foreach (var file in life.Files) file.ReadingForTest = null;
         life.Files.Add(made);
         life.Flushed.AddRange(last);
@@ -981,11 +981,11 @@ public sealed partial class SpanSegmentJoinTests : IDisposable
         Flush(life, [Span(Job, 2, 1, "worker", Noon + Second)]);
         int said = 0;
         life.Files[1].ReadingForTest = static _ => throw new InvalidDataException("damaged");
-        Held(SpanFlush.Write(NewPath(), [Span(Job, 3, 1, "worker", Noon + 2 * Second)], Listed(life.Files), pools: null, zstdQuality: 1, unread: (_, _) => said++, pageSize: Small));
+        Held(SpanFlush.Write(NewPath(), new[] { Span(Job, 3, 1, "worker", Noon + 2 * Second) }.InMemory(), Listed(life.Files), pools: null, zstdQuality: 1, unread: (_, _) => said++, pageSize: Small));
         int once = said;
         said = 0;
         life.Files[1].ReadingForTest = static _ => throw new IOException("not now");
-        Held(SpanFlush.Write(NewPath(), [Span(Job, 3, 1, "worker", Noon + 2 * Second)], Listed(life.Files), pools: null, zstdQuality: 1, unread: (_, _) => said++, pageSize: Small));
+        Held(SpanFlush.Write(NewPath(), new[] { Span(Job, 3, 1, "worker", Noon + 2 * Second) }.InMemory(), Listed(life.Files), pools: null, zstdQuality: 1, unread: (_, _) => said++, pageSize: Small));
         life.Files[1].ReadingForTest = null;
         Assert.InRange(once, 1, 4);
         Assert.Equal(3 * once, said);

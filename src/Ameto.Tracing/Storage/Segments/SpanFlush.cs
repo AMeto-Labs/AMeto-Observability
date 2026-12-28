@@ -67,7 +67,7 @@ internal sealed class SpanPageCutter : IDisposable
     /// <paramref name="pageOf"/> gets the page each of its spans went to; else it is left empty.
     /// </summary>
     /// <param name="counted">Of spans that were in pages before, which of all the spans lay there with their parent.</param>
-    public void Add(TraceId id, ReadOnlySpan<int> rows, IReadOnlyList<SpanRecord> spans, List<int> pageOf, List<bool>? counted = null)
+    public void Add(TraceId id, ReadOnlySpan<int> rows, SpanRun spans, List<int> pageOf, List<bool>? counted = null)
     {
         pageOf.Clear();
         bool cut    = false;
@@ -84,7 +84,7 @@ internal sealed class SpanPageCutter : IDisposable
                 before = 0;
                 _page.BeginTrace(id);
             }
-            _page.Add(spans[rows[i]], apart: counted?[rows[i]] == false);
+            _page.Add(spans.Rows, in spans[rows[i]], apart: counted?[rows[i]] == false);
             if (cut) pageOf.Add(Pages);
         }
         _page.EndTrace();
@@ -134,7 +134,7 @@ internal static class SpanFlush
     /// <param name="soon">How long to wait before the files are asked again.</param>
     /// <param name="returned">See <see cref="OlderParts.Returned"/>.</param>
     /// <param name="away">When there are files that are not open, whatever keeps them: when the last of them was named, in milliseconds since 1970. Should one be there again, this file is found to be written after it, and what it says of a trace to lack what that one has.</param>
-    public static SpanSegment Write(string path, IReadOnlyList<SpanRecord> spans, IReadOnlyList<SpanSegment> before, SpanStringPools? pools,
+    public static SpanSegment Write(string path, SpanRun spans, IReadOnlyList<SpanSegment> before, SpanStringPools? pools,
                                      int zstdQuality, long written = 0, Action<SpanSegment?, Exception>? unread = null, PageSize? pageSize = null,
                                      IEnumerable<string>? replaced = null, TimeSpan soon = default, long returned = 0, long? away = null)
     {
@@ -169,7 +169,7 @@ internal static class SpanFlush
     /// the traces of which they may have more (<see cref="TraceJoin.Lacking"/>); null when that is not known of any.
     /// </summary>
     private static (Dictionary<int, TraceOutline> Older, CutCalls Calls, HashSet<int>? Lacking) Join(
-        IReadOnlyList<SpanRecord> spans, SpanOrder order, IReadOnlyList<SpanSegment> before, long returned, SpanStringPools? pools, Action<SpanSegment?, Exception>? unread, TimeSpan soon)
+        SpanRun spans, SpanOrder order, IReadOnlyList<SpanSegment> before, long returned, SpanStringPools? pools, Action<SpanSegment?, Exception>? unread, TimeSpan soon)
     {
         if (before.Count == 0) return ([], new CutCalls(), []);
         for (int tries = 1; ; tries++)
@@ -186,7 +186,7 @@ internal static class SpanFlush
                     ids[t]   = spans[rows[0]].TraceId;
                     times[t] = new();
                     times[t].Cover(spans[rows[0]].StartTimeUnixNano);
-                    foreach (int row in rows) times[t].Cover(TraceJoin.EndOf(spans[row]));
+                    foreach (int row in rows) times[t].Cover(TraceJoin.EndOf(in spans[row]));
                 }
                 var join  = new TraceJoin(ids, times, before, returned, read, pools, (file, fault) =>
                 {
@@ -196,7 +196,7 @@ internal static class SpanFlush
                 var calls = new CutCalls();
                 join.Look(forCalls: true);
                 foreach (int t in join.Traces())
-                    foreach (int row in order.RowsOf(t)) calls.Add(spans[row]);
+                    foreach (int row in order.RowsOf(t)) calls.Add(in spans[row]);
                 join.Read(calls);
                 if (!again || last)
                 {
@@ -217,13 +217,13 @@ internal static class SpanFlush
     }
 
     /// <summary>A trace that is all in one page: one more in the grid, where its row is.</summary>
-    private static void CountWhole(ReadOnlySpan<int> rows, IReadOnlyList<SpanRecord> spans, TraceGrid grid)
+    private static void CountWhole(ReadOnlySpan<int> rows, SpanRun spans, TraceGrid grid)
     {
         long at = spans[rows[0]].StartTimeUnixNano;
         bool rooted = false, failed = false;
         foreach (int row in rows)
         {
-            var span = spans[row];
+            ref readonly var span = ref spans[row];
             failed |= span.Status == SpanStatusCode.Error;
             if (rooted || !span.ParentSpanId.IsEmpty) continue;
             rooted = true;
@@ -234,7 +234,7 @@ internal static class SpanFlush
 
     /// <param name="older">What the files have of the trace.</param>
     /// <param name="mayLack">There may be more of it in some file that could not be looked into, or not everywhere.</param>
-    private static void CountCut(ReadOnlySpan<int> rows, IReadOnlyList<SpanRecord> spans, List<int> pageOf, TraceOutline? older, CutCalls calls,
+    private static void CountCut(ReadOnlySpan<int> rows, SpanRun spans, List<int> pageOf, TraceOutline? older, CutCalls calls,
                                  bool mayLack, SpanSegmentWriter writer)
     {
         var whole = new TraceOutline { Generation = writer.Generation };
@@ -244,7 +244,7 @@ internal static class SpanFlush
             whole.Add(older);
             writer.Grid.Count(older.RowStart, older.Failed, sign: -1);
         }
-        foreach (int row in rows) whole.Add(spans[row]);
+        foreach (int row in rows) whole.Add(spans.Rows, row);
         writer.Grid.Count(whole.RowStart, whole.Failed);
         writer.Add(whole);
         AddCalls(rows, spans, pageOf, calls, writer.Late);
@@ -254,7 +254,7 @@ internal static class SpanFlush
     /// Adds to <paramref name="late"/> the calls of the spans of a cut trace that no page counts: to
     /// parents in another of its pages, by <paramref name="pageOf"/>, and to those that an older file has.
     /// </summary>
-    private static void AddCalls(ReadOnlySpan<int> rows, IReadOnlyList<SpanRecord> spans, List<int> pageOf, CutCalls older, LateCalls late)
+    private static void AddCalls(ReadOnlySpan<int> rows, SpanRun spans, List<int> pageOf, CutCalls older, LateCalls late)
     {
         // A span may be here twice, sent again by a sender who had no answer: each copy is a span like
         // any other, and its call is counted by its page when a copy of the caller is on that page.
@@ -264,18 +264,19 @@ internal static class SpanFlush
         for (int i = 0; i < rows.Length; i++)
         {
             ulong id = spans[rows[i]].SpanId.RawValue;
-            services.TryAdd(id, spans[rows[i]].ServiceName);
+            services.TryAdd(id, spans[rows[i]].Resource.Service);
             onPage.Add((PageOf(i), id));
         }
 
         for (int i = 0; i < rows.Length; i++)
         {
-            var   span   = spans[rows[i]];
+            ref readonly var span = ref spans[rows[i]];
             ulong parent = span.ParentSpanId.RawValue;
             if (parent == 0 || onPage.Contains((PageOf(i), parent))) continue;
-            string? caller = services.GetValueOrDefault(parent) ?? older.CallerOf(span);
-            if (caller is null || string.Equals(caller, span.ServiceName, StringComparison.Ordinal)) continue;
-            late.Add(LateCalls.KeyOf(trace, span.SpanId.RawValue), span.StartTimeUnixNano, span.DurationNanos, span.Status == SpanStatusCode.Error, caller, span.ServiceName);
+            string  called = span.Resource.Service;
+            string? caller = services.GetValueOrDefault(parent) ?? older.CallerOf(in span);
+            if (caller is null || string.Equals(caller, called, StringComparison.Ordinal)) continue;
+            late.Add(LateCalls.KeyOf(trace, span.SpanId.RawValue), span.StartTimeUnixNano, span.DurationNanos, span.Status == SpanStatusCode.Error, caller, called);
         }
 
         int PageOf(int i) => pageOf.Count > 0 ? pageOf[i] : 0;

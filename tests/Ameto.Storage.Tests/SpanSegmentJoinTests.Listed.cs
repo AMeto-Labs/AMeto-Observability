@@ -1,3 +1,4 @@
+using Ameto.Testing;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
 using Ameto.Tracing.Storage.Segments;
@@ -57,7 +58,7 @@ public sealed partial class SpanSegmentJoinTests
         SpanSegment first = life.Files[0], second = life.Files[1];
         first.ReadingForTest  = static _ => throw new IOException("not now");
         second.ReadingForTest = at => { if (at == second.Outlines[0].Offset) throw new IOException("not now"); };
-        life.Files.Add(Held(SpanFlush.Write(NewPath(), more, Listed(life.Files), pools: null, zstdQuality: 1, written: Noon + 22 * Second, unread: static (_, _) => { }, pageSize: Small)));
+        life.Files.Add(Held(SpanFlush.Write(NewPath(), more.InMemory(), Listed(life.Files), pools: null, zstdQuality: 1, written: Noon + 22 * Second, unread: static (_, _) => { }, pageSize: Small)));
         life.Flushed.AddRange(more);
         first.ReadingForTest = second.ReadingForTest = null;
         Assert.Equal([(3u, Noon), (3u, Noon + 10 * Second)], life.Files.SelectMany(OutlinesOf).Select(static outline => ((uint)outline.SpanCount, outline.FirstStart)));
@@ -393,7 +394,7 @@ public sealed partial class SpanSegmentJoinTests
     /// <summary>A file of these outlines, whatever they were made of, and of a span of another trace at <paramref name="at"/> and what other spans it is to have.</summary>
     private SpanSegment Written(long at, TraceOutline[] outlines, List<SpanRecord>? rows = null, PageSize? size = null)
     {
-        List<SpanRecord> spans = [Span(new TraceId(8, (ulong)_named), 1, 0, "others", at), .. rows ?? []];
+        var spans        = new[] { Span(new TraceId(8, (ulong)_named), 1, 0, "others", at) }.Concat(rows ?? []).InMemory();
         using var writer = new SpanSegmentWriter(NewPath(), 1) { Generation = outlines.Select(static outline => outline.Generation).DefaultIfEmpty().Max(), Written = at };
         using var pages  = new SpanPageCutter(1, size ?? Small, writer.Add);
         using var order  = new SpanOrder();

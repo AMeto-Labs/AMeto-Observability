@@ -33,11 +33,11 @@ public sealed partial class TraceStorageEngine : ISpanFold
         using var view = TakeView();
         _searchSnapshotTakenForTest?.Invoke();
 
-        long traces = view.Runs.Flushing.Length + view.Runs.Hot.Length;
+        long traces = view.Runs.Flushing.Count + view.Runs.Hot.Count;
         foreach (var file in view.Files) traces += file.CutTraces;
         using var run = new SpanFoldRun(fold, services, take, traces, ct) { PageRead = _pageReadForTest, Copies = _copiesForTest ?? new SpanCopies() };
 
-        var hot = new HotScan(view.Runs.Flushing, view.Runs.FlushingStarts, view.Runs.Hot, view.Runs.HotStarts, fold.FromNano, fold.ToNano);
+        var hot = new HotScan(view.Runs.Flushing, view.Runs.Hot, fold.FromNano, fold.ToNano);
         try
         {
             while (!run.Done && !report.Stopped && hot.TryPeek(fold.ToNano, out _))

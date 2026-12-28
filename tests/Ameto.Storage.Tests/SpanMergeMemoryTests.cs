@@ -41,7 +41,7 @@ public sealed class SpanMergeMemoryTests(ITestOutputHelper log) : IDisposable
                     TraceId = new TraceId(9, (ulong)t + 1), SpanId = new SpanId((ulong)i + 1), StartTimeUnixNano = RandomSpans.Noon + (t * SpansOfOne + i) * 1_000_000L,
                     DurationNanos = 1_000_000, Name = "send", ServiceName = "mail", AttributesBytes = Map(t, i),
                 });
-            files.Add(SpanFlush.Write(Path.Combine(_dir, $"{t}.trc"), spans, [], null, zstdQuality: 1, unread: static (_, ex) => throw ex, pageSize: size));
+            files.Add(SpanFlush.Write(Path.Combine(_dir, $"{t}.trc"), spans.InMemory(), [], null, zstdQuality: 1, unread: static (_, ex) => throw ex, pageSize: size));
         }
 
         try
@@ -121,11 +121,11 @@ public sealed class SpanMergeMemoryTests(ITestOutputHelper log) : IDisposable
         for (int s = 0; s < Senders; s++)
         {
             var (map, resourceBytes) = Map(s);
-            files.Add(SpanFlush.Write(Path.Combine(_dir, $"{s}.trc"), [.. Enumerable.Range(1, 2).Select(i => new SpanRecord
+            files.Add(SpanFlush.Write(Path.Combine(_dir, $"{s}.trc"), Enumerable.Range(1, 2).Select(i => new SpanRecord
             {
                 TraceId = new TraceId(9, (ulong)(s + 1)), SpanId = new SpanId((ulong)i), StartTimeUnixNano = RandomSpans.Noon + (s * 2 + i) * 1_000_000L,
                 DurationNanos = 1_000_000, Name = "send", ServiceName = "mail", AttributesBytes = map, ResourceBytes = resourceBytes,
-            })], [], null, zstdQuality: 1, unread: static (_, ex) => throw ex, pageSize: size));
+            }).InMemory(), [], null, zstdQuality: 1, unread: static (_, ex) => throw ex, pageSize: size));
         }
         try
         {
@@ -137,19 +137,60 @@ public sealed class SpanMergeMemoryTests(ITestOutputHelper log) : IDisposable
         }
         finally { foreach (var file in files) file.LetGo(); }
 
-        static (byte[] Map, int ResourceBytes) Map(int sender)
+        static (byte[] Map, int ResourceBytes) Map(int sender) => FromSender($"{sender} " + new string('x', Line), 3);
+    }
+
+    /// <summary>The attributes of a span, the first of which its sender says of itself with every one.</summary>
+    private static (byte[] Map, int ResourceBytes) FromSender(string line, int own)
+    {
+        var bytes = new ArrayBufferWriter<byte>();
+        var w     = new MessagePackWriter(bytes);
+        w.WriteMapHeader(2);
+        w.Write("process.command_line");
+        w.Write(line);
+        w.Flush();
+        int resource = bytes.WrittenCount - 1;
+        w.Write("rows");
+        w.Write(own);
+        w.Flush();
+        return (bytes.WrittenSpan.ToArray(), resource);
+    }
+
+    /// <summary>
+    /// Twenty kilobytes that a sender says of itself come with each of its spans. A page has them once, and so has a merge that takes such pages apart:
+    /// with a map for every span it would hold hundreds of megabytes to write one.
+    /// </summary>
+    /// <param name="isSaid">Which bytes of a span's map are its sender's. Without that all are the span's own, and a page is full after a few hundred spans.</param>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void A_merge_holds_what_the_spans_of_a_sender_share_once(bool isSaid)
+    {
+        const int Files = 8, SpansOfOne = 900;
+        string line = new('x', 20_000);
+        var files = new List<SpanSegment>();
+        SpanSegment? merged = null;
+        try
         {
-            var bytes = new ArrayBufferWriter<byte>();
-            var w     = new MessagePackWriter(bytes);
-            w.WriteMapHeader(2);
-            w.Write("process.command_line");
-            w.Write($"{sender} " + new string('x', Line));
-            w.Flush();
-            int resource = bytes.WrittenCount - 1;
-            w.Write("rows");
-            w.Write(3);
-            w.Flush();
-            return (bytes.WrittenSpan.ToArray(), resource);
+            for (int f = 0; f < Files; f++)
+                files.Add(Flush($"{f}.trc", [.. Enumerable.Range(f * SpansOfOne, SpansOfOne).Select(i =>
+                {
+                    var (map, resourceBytes) = FromSender(line, i);
+                    return new SpanRecord
+                    {
+                        TraceId = new TraceId(9, (ulong)(i / 4) + 1), SpanId = new SpanId((ulong)i + 1), StartTimeUnixNano = RandomSpans.Noon + i * 1_000_000L,
+                        DurationNanos = 1_000_000, Name = "send", ServiceName = "mail", AttributesBytes = map, ResourceBytes = isSaid ? resourceBytes : 0,
+                    };
+                })]));
+            long held = Held([.. files], 3, () => merged = SpanSegmentMerge.Write(Path.Combine(_dir, "merged.trc"), files, [], null, zstdQuality: 1));
+            log.WriteLine($"{files.Sum(static f => f.Pages.Length)} pages into {merged!.Pages.Length}, which have {merged.Pages.Sum(static p => p.AttributeBytes) / 1e6:N1} MB of attributes: held {held / 1e6:N1} MB");
+            Assert.Equal(Files * SpansOfOne, merged.Facts.Spans);
+            Assert.InRange(held, 0, isSaid ? 6_000_000 : 40_000_000);
+        }
+        finally
+        {
+            foreach (var file in files) file.LetGo();
+            merged?.LetGo();
         }
     }
 
@@ -171,7 +212,7 @@ public sealed class SpanMergeMemoryTests(ITestOutputHelper log) : IDisposable
     }
 
     private SpanSegment Flush(string name, List<SpanRecord> spans, params SpanSegment[] before) =>
-        SpanFlush.Write(Path.Combine(_dir, name), spans, before, null, zstdQuality: 1, unread: static (_, ex) => throw ex);
+        SpanFlush.Write(Path.Combine(_dir, name), spans.InMemory(), before, null, zstdQuality: 1, unread: static (_, ex) => throw ex);
 
     private static SpanRecord Span(ulong trace, ulong id, ulong parent, long start, string service, byte[]? attributes = null) => new()
     {
@@ -246,7 +287,7 @@ public sealed class SpanMergeMemoryTests(ITestOutputHelper log) : IDisposable
             long list = Held([.. files], 1, () =>
             {
                 var unflushed = new UnflushedSpans();
-                unflushed.Add([.. more.Select(static s => Span(1, s.SpanId.RawValue + 100, s.ParentSpanId.RawValue, s.StartTimeUnixNano + 100, "other"))]);
+                unflushed.Add(more.Select(static s => Span(1, s.SpanId.RawValue + 100, s.ParentSpanId.RawValue, s.StartTimeUnixNano + 100, "other")).InMemory());
                 var read = SpanReadSession.Rent();
                 unflushed.Join(new OlderParts(), files, read, null, static (_, ex) => throw ex);
                 SpanReadSession.Return(read);

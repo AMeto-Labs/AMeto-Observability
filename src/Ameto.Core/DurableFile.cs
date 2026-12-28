@@ -3,17 +3,15 @@ using System.Runtime.InteropServices;
 namespace Ameto.Core;
 
 /// <summary>
-/// THE COMMIT POINT OF A WRITE-AHEAD LOG'S FORMAT UPGRADE: a rename that survives a power loss. Both
-/// logs upgrade the same way — the old file rewritten in the new layout beside it, fsynced, and moved
-/// over it — and the move is what makes the new file the log. An atomic rename the disk has not
-/// committed can come undone in a power loss and bring the old file back under the name: for the
-/// metric WAL with the watermark it had at the upgrade (every flush since replays as duplicates,
-/// every point logged since is gone), for the span WAL with the generation it had (every span
-/// logged since is gone).
+/// A RENAME THAT SURVIVES A POWER LOSS. An atomic rename the disk has not committed can come undone in one,
+/// and bring the old state back under the name. The metric WAL's format upgrade commits with it — the old
+/// file rewritten in the new layout beside it, fsynced, and moved over it: undone, the log would have the
+/// watermark it had at the upgrade (every flush since replays as duplicates, every point logged since is
+/// gone). A span segment gets its name with it, and the span log lets go of what the segment holds only
+/// after that: undone, the spans would be in neither.
 ///
-/// <para>IN Ameto.Core BECAUSE IT HAS TWO CALLERS. It was written for the metric WAL's v1 → v2 upgrade
-/// (44797aa, bedba1b) and lived inside that class; the span WAL's upgrade (#103) needs exactly the
-/// same guarantee over exactly the same operation, and a second copy is the shape
+/// <para>IN Ameto.Core BECAUSE IT HAS SEVERAL CALLERS. It was written for the metric WAL's v1 → v2 upgrade
+/// (44797aa, bedba1b) and lived inside that class; a second copy is the shape
 /// <see cref="FileBounds"/> and <see cref="Crc32c"/> were moved here to end — the last copy diverged
 /// within a single review round.</para>
 /// </summary>

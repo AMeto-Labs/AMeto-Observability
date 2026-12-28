@@ -50,7 +50,7 @@ public sealed class SpanFlushTests(ITestOutputHelper log) : IDisposable
         var spans  = Spans(12_000);
         var before = spans.ToArray();
         using var store = Store("untouched");
-        store.Add(store.Write(spans));
+        store.Add(store.Write(spans.InMemory()));
 
         Assert.True(spans.Zip(before).All(static p => ReferenceEquals(p.First, p.Second)), "the flush reordered the list it was given");
         Assert.Contains(spans, static s => s.ParentSpanId.IsEmpty && !s.AttributesBytes.IsEmpty);        // a root's method and path were looked for
@@ -73,7 +73,7 @@ public sealed class SpanFlushTests(ITestOutputHelper log) : IDisposable
         for (int file = 0; file < 4; file++)
         {
             var part = Enumerable.Range(0, 250).Select(i => Span(file * 250 + i, i == 125 && file % 2 == 0 ? heavy : Map("light", copies: 1))).ToArray();
-            store.Add(store.Write(part));
+            store.Add(store.Write(part.InMemory()));
             spans.AddRange(part);
         }
         AssertAll(4);
@@ -107,7 +107,7 @@ public sealed class SpanFlushTests(ITestOutputHelper log) : IDisposable
 
         int[] File(int count, int bytes, int ofOne = 1)
         {
-            var file = store.Write(Heavy(before, ofOne, [.. Enumerable.Repeat(bytes, count)]));
+            var file = store.Write(Heavy(before, ofOne, [.. Enumerable.Repeat(bytes, count)]).InMemory());
             store.Add(file);
             before += count;
             Assert.All(file.Pages, page => Assert.Equal(page.Rows * (long)bytes, page.AttributeBytes));
@@ -137,7 +137,8 @@ public sealed class SpanFlushTests(ITestOutputHelper log) : IDisposable
         {
             int at = before, behind = at + first.Length + trace.Length;
             before = behind + last.Length;
-            var file = store.Write([.. Heavy(at, 1, first), .. Heavy(at + first.Length, trace.Length, trace), .. Heavy(behind, 1, last)]);
+            SpanRecord[] spans = [.. Heavy(at, 1, first), .. Heavy(at + first.Length, trace.Length, trace), .. Heavy(behind, 1, last)];
+            var file = store.Write(spans.InMemory());
             store.Add(file);
             Assert.Equal(rows, file.Pages.Select(static p => p.Rows));
             Assert.Equal(cut, file.CutTraces);
@@ -164,7 +165,7 @@ public sealed class SpanFlushTests(ITestOutputHelper log) : IDisposable
             int before = 0;
             foreach (int[] bytes in files)
             {
-                var file = store.Write(Heavy(before, ofOne, bytes));
+                var file = store.Write(Heavy(before, ofOne, bytes).InMemory());
                 Assert.Single(file.Pages);
                 store.Add(file);
                 before += bytes.Length;
@@ -215,7 +216,7 @@ public sealed class SpanFlushTests(ITestOutputHelper log) : IDisposable
     {
         const int Count = 20_000;
         const long Bound = 64L * Count;
-        var spans = Spans(Count);
+        var spans = Spans(Count).InMemory();
         using var store = Store("cost");
         long bytes = 0;
         store.Write(spans);

@@ -105,7 +105,7 @@ public sealed partial class TraceStorageEngine
         using var view = TakeView();
         _searchSnapshotTakenForTest?.Invoke();
 
-        var hot = new HotScan(view.Runs.Flushing, view.Runs.FlushingStarts, view.Runs.Hot, view.Runs.HotStarts, fromNano, toNano);
+        var hot = new HotScan(view.Runs.Flushing, view.Runs.Hot, fromNano, toNano);
         try
         {
             using var pages = new PageScan(view.Files, run, _pools);

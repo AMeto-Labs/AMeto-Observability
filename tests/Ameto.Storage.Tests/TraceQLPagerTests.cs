@@ -770,6 +770,37 @@ public sealed class TraceQLPagerTests(ITestOutputHelper output) : IDisposable
         Assert.True(spent.MatchesForTest >= one + 200, $"{spent.MatchesForTest} matches charged after {one}");
     }
 
+    /// <summary>
+    /// A row shows a method and a path, of one span of its trace. The scan behind a page of rows says so and is handed no more of any span, out of memory and out of
+    /// a file alike: it keeps ten spans for each row, and some have a map of many kilobytes.
+    /// </summary>
+    [Theory]
+    [InlineData("hot")]
+    [InlineData("flushed")]
+    public async Task The_scan_behind_a_page_has_of_a_span_what_a_row_shows(string where)
+    {
+        byte[] map = Attrs(("db.statement", new string('s', 5_000)), ("http.request.method", "PUT"), ("order.id", "7"), ("http.route", "/orders/{id}"), ("url.path", "/orders/7"));
+        var e = _store.Engine();
+        for (int i = 0; i < 300; i++) Write(e, Trace(i / 3), (ulong)(i + 1), BaseNano + i * Ms, parent: i % 3 == 0 ? 0UL : (ulong)(i / 3 * 3 + 1), attrs: map);
+        if (where == "flushed") Flush(e);
+
+        var store = new Counting(e);
+        long to   = BaseNano + 1_000 * Ms;
+        foreach (string query in new[] { "{}", "{ .order.id = \"7\" }", "{ .db.statement =~ \"s+\" }" })
+        {
+            store.Scanned.Clear();
+            var pager = new TraceQLPager(store, TraceQLParser.Parse(query), BaseNano, to);
+            var rows  = (await pager.NextAsync(200, default, default)).Rows;
+            Assert.Equal(300, store.Scanned.Count);
+            rows.AddRange((await TraceQLExecutor.ExecuteAsync(store, TraceQLParser.Parse(query), DateTimeOffset.FromUnixTimeMilliseconds(BaseNano / Ms), DateTimeOffset.FromUnixTimeMilliseconds(to / Ms), 200, default)).Rows);
+            Assert.Equal(600, store.Scanned.Count);
+
+            Assert.Equal(200, rows.Count);
+            Assert.All(rows, static r => Assert.Equal(("PUT", "/orders/7", 3), (r.HttpMethod, r.HttpPath, r.SpanCount)));
+            Assert.All(store.Scanned, static s => Assert.Equal(["http.request.method", "http.route", "url.path"], s.Attributes!.Keys.Order(StringComparer.Ordinal)));
+        }
+    }
+
     // ── Helpers ─────────────────────────────────────────────────────────────────
 
     private static async Task<(List<TraceRowDto> Rows, int Pages)> All(ITraceProvider store, string query, int limit, long? to = null)
@@ -789,13 +820,20 @@ public sealed class TraceQLPagerTests(ITestOutputHelper output) : IDisposable
     private sealed class Counting(ITraceProvider store) : ITraceProvider
     {
         public List<TraceId> Asked { get; } = [];
+        public List<SpanRecord> Scanned { get; } = [];
         public Func<SpanRecord, bool>? Drop { get; init; }
         public int? PerTrace { get; init; }
 
         public IAsyncEnumerable<SpanRecord> GetTraceAsync(TraceId traceId, CancellationToken ct = default) => store.GetTraceAsync(traceId, ct);
 
-        public IAsyncEnumerable<SpanRecord> ScanSpansAsync(SpanScan scan, SpanScanFloor floor, CancellationToken ct = default) =>
-            store.ScanSpansAsync(scan, floor, ct);
+        public async IAsyncEnumerable<SpanRecord> ScanSpansAsync(SpanScan scan, SpanScanFloor floor, [EnumeratorCancellation] CancellationToken ct = default)
+        {
+            await foreach (var s in store.ScanSpansAsync(scan, floor, ct))
+            {
+                Scanned.Add(s);
+                yield return s;
+            }
+        }
 
         public async IAsyncEnumerable<SpanRecord> ReadTracesAsync(
             TraceRead read, TraceReadReport report, [EnumeratorCancellation] CancellationToken ct = default)

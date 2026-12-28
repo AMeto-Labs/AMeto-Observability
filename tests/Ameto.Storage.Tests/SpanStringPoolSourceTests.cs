@@ -53,7 +53,7 @@ public sealed class SpanStringPoolSourceTests : IDisposable
         {
             _span++;
             Assert.True(_sink.TryIngestRaw(new TraceId(5, _span), new SpanId(_span), default, 1_785_000_000_000_000_000L + (long)_span, 1_000,
-                                           Encoding.UTF8.GetBytes(name), index, svc, SpanKind.Server, SpanStatusCode.Unset, 0, []));
+                                           Encoding.UTF8.GetBytes(name), index, svc, SpanKind.Server, SpanStatusCode.Unset, 0, [], 0));
         }
         if (++_blocks % 256 == 0) Drain();
     }

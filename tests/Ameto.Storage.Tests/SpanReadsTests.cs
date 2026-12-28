@@ -53,7 +53,7 @@ public sealed class SpanReadsTests(ITestOutputHelper log) : IDisposable
     private SpanSegment Flush(Store store, List<SpanRecord> spans, PageSize size)
     {
         string path = Path.Combine(_dir, $"{_named++}.trc");
-        return Held(SpanFlush.Write(path, spans, store.Files, store.Pools, zstdQuality: 1, written: spans.Max(static s => s.StartTimeUnixNano), unread: static (_, ex) => throw ex, pageSize: size));
+        return Held(SpanFlush.Write(path, spans.InMemory(), store.Files, store.Pools, zstdQuality: 1, written: spans.Max(static s => s.StartTimeUnixNano), unread: static (_, ex) => throw ex, pageSize: size));
     }
 
     private void Merge(Store store, Random rng, PageSize size)
@@ -165,8 +165,8 @@ public sealed class SpanReadsTests(ITestOutputHelper log) : IDisposable
     {
         var floor = new SpanScanFloor();
         var run   = new SpanScanRun(scan, scan.Evaluator ?? new SpanPredicateEvaluator(scan.Predicate), SpanServiceScope.Of(scan.Predicate), TraceQLExecutor.ExtractHints(scan.Predicate), scan.Budget, default) { PageRead = pageRead };
-        foreach (var span in store.Hot) TraceStorageEngine.OfferHot(span, run);
-        foreach (var span in store.Flushing) TraceStorageEngine.OfferHot(span, run);
+        store.Hot.OfferTo(run);
+        store.Flushing.OfferTo(run);
         run.NoteSpent(scan.ToNano);
         using var pages = new PageScan(store.Files, run, store.Pools);
         while (pages.TryPeek(out long top))
@@ -221,8 +221,8 @@ public sealed class SpanReadsTests(ITestOutputHelper log) : IDisposable
             allPairs  += kept.Sum(static s => s.Attributes?.Count ?? 0);
             somePairs += some.Sum(static s => s.Attributes?.Count ?? 0);
         }
-        // Those of spans no file has yet are whole: they are handed over as they are.
-        Assert.True(somePairs * 3 < allPairs * 2, $"{somePairs} of {allPairs} pairs");
+        // Three of the names at the most, whether a file has the span or not. A map no page can pull apart is whole.
+        Assert.True(somePairs * 4 < allPairs, $"{somePairs} of {allPairs} pairs");
         log.WriteLine($"{store.Files.Count} files, {store.Files.Sum(static f => f.Pages.Length)} pages, {store.Hot.Length + store.Flushing.Length} spans in none; read out {whole}, limit {limited}, budget {spent}, instants cut {cut}");
         Assert.True(whole > 50 && limited > 20 && spent > 5);
     }
@@ -241,8 +241,8 @@ public sealed class SpanReadsTests(ITestOutputHelper log) : IDisposable
     {
         long traces = store.Hot.Length + store.Flushing.Length + store.Files.Sum(static f => f.CutTraces);
         using var run = new SpanFoldRun(fold, SpanServiceScope.Of(fold.Predicate), take, traces, default) { Copies = new SpanCopies(first: 8, most) };
-        foreach (var span in store.Flushing) TraceStorageEngine.OfferHot(span, run);
-        foreach (var span in store.Hot) TraceStorageEngine.OfferHot(span, run);
+        store.Flushing.OfferTo(run);
+        store.Hot.OfferTo(run);
         using var pages = new PageFold(store.Files, run, store.Pools, asksAfter);
         while (!run.Done && pages.HasNext) pages.ReadNext();
         run.ThrowIfFailed();
@@ -512,8 +512,7 @@ public sealed class SpanReadsTests(ITestOutputHelper log) : IDisposable
     {
         var run  = new TraceBatchRun(read, SpanServiceScope.Of(read.Predicate), report, default) { PageRead = pageRead };
         var came = new List<SpanRecord>();
-        foreach (var span in store.Hot.Concat(store.Flushing))
-            if (run.Wants(span.TraceId)) TraceStorageEngine.OfferHot(span, run);
+        store.Hot.Concat(store.Flushing).Where(span => run.Wants(span.TraceId)).OfferTo(run);
         using var pages = new TraceBatchPages(store.Files, run, store.Pools, unread ?? (static (_, ex, _) => throw ex));
         do
         {
@@ -679,10 +678,10 @@ public sealed class SpanReadsTests(ITestOutputHelper log) : IDisposable
                 foreach (var (into, withCalls) in new[] { (figures, true), (services, false) })
                 {
                     WindowRead.AddFigures(store.Files, from, to, withCalls, into, read, static (_, ex) => throw ex);
-                    UnflushedSpans.AddFigures(store.Flushing, from, to, into);
-                    UnflushedSpans.AddFigures(store.Hot, from, to, into);
+                    UnflushedSpans.AddFigures(store.Flushing.InMemory(), from, to, into);
+                    UnflushedSpans.AddFigures(store.Hot.InMemory(), from, to, into);
                 }
-                Unflushed(store, read).AddCalls(store.Flushing, store.Hot, from, to, figures, store.Files, read, store.Pools, static (_, ex) => throw ex);
+                Unflushed(store, read).AddCalls(store.Flushing.InMemory(), store.Hot.InMemory(), from, to, figures, store.Files, read, store.Pools, static (_, ex) => throw ex);
             });
             var expected = truth.Figures(from, to);
             Assert.Equal(Lines(expected), Lines(SpanTruth.Said(figures)));
@@ -699,8 +698,8 @@ public sealed class SpanReadsTests(ITestOutputHelper log) : IDisposable
     private static UnflushedSpans Unflushed(Store store, SpanReadSession read)
     {
         var unflushed = new UnflushedSpans();
-        unflushed.Add(store.Flushing);
-        unflushed.Add(store.Hot);
+        unflushed.Add(store.Flushing.InMemory());
+        unflushed.Add(store.Hot.InMemory());
         unflushed.Join(store.Older, store.Files, read, store.Pools, static (_, ex) => throw ex);
         return unflushed;
     }
@@ -1467,8 +1466,8 @@ public sealed class SpanReadsTests(ITestOutputHelper log) : IDisposable
             void Join(Action<SpanSegment, Exception> unread)
             {
                 var unflushed = new UnflushedSpans();
-                unflushed.Add(store.Flushing);
-                unflushed.Add(store.Hot);
+                unflushed.Add(store.Flushing.InMemory());
+                unflushed.Add(store.Hot.InMemory());
                 unflushed.Join(store.Older, store.Files, read, store.Pools, unread);
                 Assert.All(unflushed.Traces, t => Assert.Equal(truth.Row(t.Key), SpanTruth.Line(t.Value.ToSummary())));
             }

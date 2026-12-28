@@ -1,13 +1,12 @@
 using Ameto.Core;
 using Ameto.Metrics.Storage;
-using Ameto.Tracing.Storage;
 
 namespace Ameto.Storage.Tests;
 
 /// <summary>
-/// THE COMMIT POINT OF BOTH WRITE-AHEAD LOGS' FORMAT UPGRADES: <see cref="DurableFile"/>. Moved to
-/// Ameto.Core from the metric WAL (44797aa, bedba1b) when the span WAL's upgrade (#103) needed the
-/// same rename; these facts moved with it from <c>MetricWalV2Tests</c>. The backend-linux CI job runs
+/// THE RENAME THAT SURVIVES A POWER LOSS: <see cref="DurableFile"/>. Moved to Ameto.Core from the metric WAL
+/// (44797aa, bedba1b), whose format upgrade commits with it (#103); these facts moved with it from
+/// <c>MetricWalV2Tests</c>. A span segment gets its name with it too. The backend-linux CI job runs
 /// this class: on Linux the rename is <c>File.Move</c> and the directory fsync is the path under test.
 /// </summary>
 public sealed class DurableFileTests : IDisposable
@@ -63,7 +62,7 @@ public sealed class DurableFileTests : IDisposable
         string deep = _dir;
         while (deep.Length < 300) deep = Path.Combine(deep, "a-directory-name-of-forty-characters-xx");
         Directory.CreateDirectory(deep);
-        string from = Path.Combine(deep, "spans.wal.upgrade.tmp"), to = Path.Combine(deep, "spans.wal");
+        string from = Path.Combine(deep, "metrics.wal.upgrade.tmp"), to = Path.Combine(deep, "metrics.wal");
         File.WriteAllBytes(from, [1, 2, 3]);
         File.WriteAllBytes(to,   [9]);
 
@@ -75,16 +74,14 @@ public sealed class DurableFileTests : IDisposable
     }
 
     /// <summary>
-    /// BOTH LOGS' UPGRADES COMMIT WITH IT. The span WAL's upgrade used to rename with a plain
-    /// File.Move — atomic, not durable: until the directory entry reached the disk, a power loss could
-    /// bring the old log back under the name, with the generation it had at the upgrade, and every
-    /// span logged to the new file since would be gone.
+    /// THE METRIC LOG'S UPGRADE COMMITS WITH IT. A plain File.Move is atomic, not durable: until the directory
+    /// entry reached the disk, a power loss could bring the old log back under the name, with the generation it
+    /// had at the upgrade, and every point logged to the new file since would be gone.
     /// </summary>
     [Fact]
-    public void Both_write_ahead_logs_upgrade_through_the_durable_move()
+    public void The_metric_log_upgrades_through_the_durable_move()
     {
         Action<string, string> durable = DurableFile.Replace;
-        Assert.Equal(durable, SpanWriteAheadLog.UpgradeIo.Default.Move);
         Assert.Equal(durable, MetricWriteAheadLog.UpgradeIo.Default.Move);
     }
 }

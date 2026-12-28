@@ -352,10 +352,11 @@ public static partial class TraceQLExecutor
     {
         // Ten selected spans a trace of headroom for the grouping.
         //
-        // WHAT THIS RETAINS, MEASURED, because ten times a caller-supplied number is worth
+        // WHAT THIS RETAINS AT THE MOST, because ten times a caller-supplied number is worth
         // writing down. A SpanRecord carrying an ordinary eight-attribute OTel attribute map
         // weighs about 607 bytes — the 375-byte msgpack blob, two strings and the record
-        // (SpanSearchBoundTests measures it on its fixture) — so the scan's heap peaks at
+        // (SpanSearchBoundTests measures it on its fixture). These have of the map what a row
+        // shows and no more (HttpSemconvKeys.OfARow), however heavy it is. So the scan's heap peaks at
         // spanLimit × ~0.6 KB, and at twice that when its oldest instant holds more spans than
         // fit: it keeps as many again of that instant, and past them cuts it, said
         // (SpanScanFloor.InstantCut) — a batch stamped with one time no longer makes the peak
@@ -388,6 +389,7 @@ public static partial class TraceQLExecutor
             Budget    = limits.Budget > 0 ? limits.Budget : SpanScan.DefaultBudget,
             Stop      = limits.Stop,
             Evaluator = evaluator,
+            AttributesRead = HttpSemconvKeys.OfARow,
         };
 
         // Every span handed over is one the predicate selected — ONLY TRUE SELECTS, three-valued
@@ -534,13 +536,7 @@ public static partial class TraceQLExecutor
     internal static TraceRowDto RowOf(
         SpanRecord root, bool ofRoot, bool hasErr, string[] services, int spanCount, long placeNano, string? partial)
     {
-        // OUT OF THE BLOB, NOT OUT OF THE MEMOISED DICTIONARY — the same walk the trace list
-        // makes, for the same reason and over the same records. `root.Attributes` was the FIRST
-        // touch of a hot-tier record's blob here, so the lazy decode ran per page: a Dictionary,
-        // a key string and a box per attribute (~987 B against the blob's 375 B for an ordinary
-        // eight-attribute span), MEMOISED on the record, so the tier stayed that much heavier
-        // until it flushed. Every TraceQL page put back onto the live tier exactly what
-        // the trace list had been rewritten to stop putting there.
+        // Out of the bytes, as the trace list has them, and not out of root.Attributes: that would decode all of them for two.
         HttpSemconvKeys.Resolve(root, out string httpMethod, out string httpPath);
 
         return new TraceRowDto

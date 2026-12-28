@@ -176,6 +176,16 @@ internal class SpanScanRun
         if (_cutAt == oldest) _cutAt = long.MinValue;   // the cut instant left whole: none of it is handed over
     }
 
+    /// <summary>The same of a span in memory. <paramref name="asked"/> is it as the filter was asked, and is another with the next.</summary>
+    public virtual void Add(SpanRows spans, in SpanRow span, SpanRecord asked) =>
+        Add(spans.RecordOf(in span, ReadsAttributes && WantsAttributes(span.TraceId, span.ParentSpanId, span.StartTimeUnixNano), AttributesRead));
+
+    /// <summary>Whether the filter is asked of a span with its attributes. One that looks at none is answered the same without.</summary>
+    public virtual bool AsksWithAttributes => Evaluator.LooksAtAttributes;
+
+    /// <summary>Whether who takes the spans may look at any attribute.</summary>
+    protected bool ReadsAttributes => AttributesRead is not { Utf8.Length: 0 };
+
     private void Forget(SpanRecord r)
     {
         if (!r.SpanId.IsEmpty) _present.Remove((r.TraceId, r.SpanId.RawValue));

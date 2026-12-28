@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 
 namespace Ameto.Tracing.Storage.Segments;
@@ -54,8 +55,9 @@ internal sealed class TraceOutline
     public string         RootName = string.Empty, RootService = string.Empty;
     private string        _httpMethod = string.Empty, _httpPath = string.Empty;
 
-    /// <summary>The root whose attributes say its method and path, until somebody asks for them: most outlines of spans that are not in a file yet never make a row.</summary>
-    private SpanRecord? _unread;
+    /// <summary>Where the root is whose attributes say its method and path, until somebody asks for them: most outlines of spans that are not in a file yet never make a row.</summary>
+    private SpanRows? _unread;
+    private int       _unreadAt;
 
     /// <summary>The services of its spans, each once, in the order they were met: the first <see cref="FewTexts.Most"/> of them.</summary>
     public FewTexts Services;
@@ -82,7 +84,7 @@ internal sealed class TraceOutline
     private void ReadHttp()
     {
         if (_unread is null) return;
-        HttpSemconvKeys.Resolve(_unread, out _httpMethod, out _httpPath);
+        HttpSemconvKeys.Resolve(_unread.MapOf(in _unread[_unreadAt]), out _httpMethod, out _httpPath);
         _unread = null;
     }
 
@@ -90,25 +92,24 @@ internal sealed class TraceOutline
     private bool IsRootFor(long start, long duration, ulong id) =>
         !Rooted || (start != RootStart ? start < RootStart : duration != RootDuration ? duration > RootDuration : id < RootId.RawValue);
 
-    public void Add(SpanRecord span)
+    /// <summary>Adds a span that is in memory.</summary>
+    public void Add(SpanRows spans, int at)
     {
+        ref readonly var span = ref spans[at];
+        string service = span.Resource.Service;
         Id = span.TraceId;
         SpanCount++;
         Failed |= span.Status == SpanStatusCode.Error;
-        Services.Add(span.ServiceName);
+        Services.Add(service);
         if (span.StartTimeUnixNano < FirstStart)
         {
             FirstStart   = span.StartTimeUnixNano;
-            FirstService = span.ServiceName;
+            FirstService = service;
         }
         LastStart = Math.Max(LastStart, span.StartTimeUnixNano);
-        _lastEnd  = Math.Max(_lastEnd, TraceJoin.EndOf(span));
+        _lastEnd  = Math.Max(_lastEnd, TraceJoin.EndOf(in span));
 
-        if (span.ParentSpanId.IsEmpty && IsRootFor(span.StartTimeUnixNano, span.DurationNanos, span.SpanId.RawValue)) SetRoot(span);
-    }
-
-    private void SetRoot(SpanRecord span)
-    {
+        if (!span.ParentSpanId.IsEmpty || !IsRootFor(span.StartTimeUnixNano, span.DurationNanos, span.SpanId.RawValue)) return;
         Rooted         = true;
         RootId         = span.SpanId;
         RootStart      = span.StartTimeUnixNano;
@@ -116,8 +117,9 @@ internal sealed class TraceOutline
         RootStatus     = span.Status;
         RootHttpStatus = span.HttpStatusCode;
         RootName       = span.Name;
-        RootService    = span.ServiceName;
-        _unread        = span;
+        RootService    = service;
+        _unread        = spans;
+        _unreadAt      = at;
     }
 
     /// <summary>Adds the rows a page has of the trace.</summary>
@@ -126,6 +128,7 @@ internal sealed class TraceOutline
     /// <summary>Adds some of them, those from <paramref name="begin"/> to before <paramref name="end"/>.</summary>
     public void Add(SpanPage page, int trace, int begin, int end, SpanStringPools? pools)
     {
+        Debug.Assert(_unread is null, "What pages have of a trace is put together first, and is then added to what is in memory.");
         Id         = page.TraceIds[trace];
         SpanCount += end - begin;
 
@@ -147,8 +150,16 @@ internal sealed class TraceOutline
             if (root < 0 && parents[row] == 0 && IsRootFor(starts[row], page.Durations[row], page.Ids[row])) root = row;        // of those of a page the first is the one
         }
         if (root < 0) return;
-        SetRoot(page.ReadSpan(root, trace, pools));
-        ReadHttp();                                   // at once: what a page gives may be shared by reads, and is not to change
+        var span       = page.ReadSpan(root, trace, pools);
+        Rooted         = true;
+        RootId         = span.SpanId;
+        RootStart      = span.StartTimeUnixNano;
+        RootDuration   = span.DurationNanos;
+        RootStatus     = span.Status;
+        RootHttpStatus = span.HttpStatusCode;
+        RootName       = span.Name;
+        RootService    = span.ServiceName;
+        HttpSemconvKeys.Resolve(span, out _httpMethod, out _httpPath);      // at once: what a page gives may be shared by reads, and is not to change
     }
 
     public void Add(TraceOutline other)
@@ -176,6 +187,7 @@ internal sealed class TraceOutline
         _httpMethod    = other._httpMethod;
         _httpPath      = other._httpPath;
         _unread        = other._unread;
+        _unreadAt      = other._unreadAt;
     }
 
     /// <summary>Whether a span of the trace is of the service, its case ignored: the service filter of the list.</summary>

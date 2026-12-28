@@ -1265,7 +1265,7 @@ public sealed unsafe partial class WriteAheadLog : IDisposable
         // from Append). If extension or re-map fails (disk full is the typical cause —
         // and doubling is exactly when it bites), restore the OLD mapping before
         // rethrowing: leaving _ptr dangling let the next smaller append write through
-        // freed memory. Same shape as the metric/span WAL Grow, which were hardened
+        // freed memory. Same shape as the metric WAL's Grow, which was hardened
         // for this first.
         long oldCapacity = _capacity;
         long oldFileSize = FileHeaderSize + oldCapacity;

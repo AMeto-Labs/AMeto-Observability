@@ -50,7 +50,7 @@ public sealed class SpanStartIndexToleranceProbe : IDisposable
 
     public void Dispose()
     {
-        SpanStartIndex.ShapeForTest = null;
+        SpanStartIndex.ShapeForTest.Value = null;
         try { Directory.Delete(_dir, true); } catch { }
     }
 
@@ -82,12 +82,12 @@ public sealed class SpanStartIndexToleranceProbe : IDisposable
         {
             foreach (long tolerance in Tolerances)
             {
-                SpanStartIndex.ShapeForTest = (tolerance, SpanStartIndex.MaxOutliers, SpanStartIndex.ShiftAfter);
+                SpanStartIndex.ShapeForTest.Value = (tolerance, SpanStartIndex.MaxOutliers, SpanStartIndex.ShiftAfter);
                 var (outliers, page0, deeper, kb, us) = Measure(items);
                 string tol = tolerance == long.MaxValue ? "-" : $"{tolerance / 1e9:0.#}s";
                 _out.WriteLine($"  {name,-26} {tol,9} {outliers,9:N0} {page0,11:N0} {deeper,9:N0} {kb,7:N0} {us,7:N0}");
             }
-            SpanStartIndex.ShapeForTest = null;
+            SpanStartIndex.ShapeForTest.Value = null;
             _out.WriteLine("");
         }
     }
@@ -117,12 +117,12 @@ public sealed class SpanStartIndexToleranceProbe : IDisposable
         {
             foreach (int run in Runs)
             {
-                SpanStartIndex.ShapeForTest = (SpanStartIndex.ToleranceNanos, SpanStartIndex.MaxOutliers, run);
+                SpanStartIndex.ShapeForTest.Value = (SpanStartIndex.ToleranceNanos, SpanStartIndex.MaxOutliers, run);
                 var (outliers, page0, deeper, _, _) = Measure(items);
                 string r = run == int.MaxValue ? "-" : run.ToString();
                 _out.WriteLine($"  {name,-26} {r,5} {outliers,9:N0} {page0,11:N0} {deeper,9:N0}");
             }
-            SpanStartIndex.ShapeForTest = null;
+            SpanStartIndex.ShapeForTest.Value = null;
             _out.WriteLine("");
         }
     }

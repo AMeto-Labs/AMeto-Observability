@@ -7,8 +7,8 @@ namespace Ameto.Core;
 /// RESERVES THE DISK BLOCKS OF A FILE A LOG HAS JUST SIZED, where the platform leaves them unallocated
 /// (round-5 review H-F).
 ///
-/// <para>The three write-ahead logs — the logs' WAL and its spill files, the span WAL (round-6 review
-/// R5-H1) and the metric WAL — are written through a memory mapping over a file sized with
+/// <para>Two write-ahead logs — the logs' WAL and its spill files, and the metric WAL (round-6 review
+/// R5-H1) — are written through a memory mapping over a file sized with
 /// <see cref="FileStream.SetLength"/> (or a mapping's own capacity). On Linux that is <c>ftruncate</c>:
 /// the file is sparse, and a block is taken only when a write through the mapping first touches its
 /// page. On a volume that has filled meanwhile — segments, merges and other files take it — that write

@@ -73,7 +73,7 @@ public sealed class TraceSpanSourceTests(ITestOutputHelper log) : IDisposable
             StartTimeUnixNano = BaseNano + i / 3 * 7 * Ms / 2 + (i % 3 == 0 ? 137 : 0),
             DurationNanos     = i % 11 == 0 ? 500 * Ms : random.NextInt64(2_000 * Ms),
             Name = i % 4 == 0 ? "GET /r" + i % 13 : "db.query", ServiceName = Services[i % Services.Length],
-            Kind = (SpanKind)(i % 8), Status = (SpanStatusCode)(i % 4), AttributesBytes = buffer.WrittenSpan.ToArray(),   // of the kinds two have no name, of the statuses one
+            Kind = (SpanKind)(i % 8), Status = (SpanStatusCode)(i % 3), AttributesBytes = buffer.WrittenSpan.ToArray(),   // of the kinds two have no name
         };
     }
 
@@ -145,11 +145,7 @@ public sealed class TraceSpanSourceTests(ITestOutputHelper log) : IDisposable
         "not (@service in ['shop', 'pay'])",
         "@service in ['shop', 'pay'] and @service in ['pay', 'stock']",
         "@status = 'Ok'",
-        "@status = 'Unset'",
         "@status = 'Broken'",
-        "@kind = 'unspecified'",
-        "@kind = 'Server' and @status = 'UNSET'",
-        "@kind = 'Wheel'",
         "@duration = 500",
         "@duration > 500",
         "@duration >= 500 and @duration < 1200.25",

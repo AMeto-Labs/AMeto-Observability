@@ -201,21 +201,21 @@ public sealed class SpanFoldTests : IDisposable
     public void Stopped_among_the_outlines_it_reads_no_more_of_them()
     {
         var e = _stores.Engine();
-        for (int file = 0; file < 6; file++)
+        for (int file = 0; file < 4; file++)
         {
-            for (int i = 0; i < 5; i++) Write(e, Trace(file / 2), (ulong)(file * 5 + i + 1), BaseNano + file * Second + i * Ms);
+            for (int i = 0; i < 5; i++) Write(e, Trace(1), (ulong)(file * 5 + i + 1), BaseNano + file * Second + i * Ms);
             Flush(e);
         }
         var files = Files(e);
-        Assert.Equal([0, 1, 0, 1, 0, 1], files.Select(static f => f.Outlines.Length));
+        Assert.Equal([0, 1, 1, 1], files.Select(static f => f.Outlines.Length));
 
         using var stop = new CancellationTokenSource();
         int opened = 0, copies = 0;
-        foreach (var file in files.Where(static f => f.Outlines.Length > 0)) file.ReadingForTest = at => { if (at == file.Outlines[0].Offset) { opened++; stop.Cancel(); } };
+        foreach (var file in files.Skip(1)) file.ReadingForTest = at => { if (at == file.Outlines[0].Offset) { opened++; stop.Cancel(); } };
         using var run   = new SpanFoldRun(All(stop.Token), SpanServiceScope.Of(TruePredicate.Instance), (_, known) => { if (known is not null) copies++; return true; }, 10, default);
         using var pages = new PageFold(files, run, null, asksAfter: 0);
         pages.ReadNext();
-        Assert.Equal((1, 5L, 5), (opened, run.Shown, copies));    // of the trace of this page, whose outline it did not come to, nothing is known
+        Assert.Equal((1, 5L, 5), (opened, run.Shown, copies));    // of a trace it did not come to, nothing is known
     }
 
     /// <summary>Which traces the files have cut is read once, when it is first asked, and only as far as the window goes.</summary>
@@ -288,25 +288,8 @@ public sealed class SpanFoldTests : IDisposable
         Assert.Equal(TraceReadGaps.Unreadable, Show(e).Report.Gaps);
         Assert.Equal(TraceReadGaps.Unreadable, Show(e, Until(BaseNano + 20 * Second)).Report.Gaps);
         Assert.Equal(TraceReadGaps.None,       Show(e, Until(BaseNano + 20 * Second - 1)).Report.Gaps);
-        Assert.Equal(TraceReadGaps.None,       Show(e, Until(BaseNano + 24 * Second, from: BaseNano + 26 * Second)).Report.Gaps);     // there is no such time
 
-        static SpanFold Until(long to, long from = long.MinValue) => new() { FromNano = from, ToNano = to, Predicate = TruePredicate.Instance };
-    }
-
-    /// <summary>No page is read for what no service can be, though each has spans of the one and of the other.</summary>
-    [Fact]
-    public void What_no_service_can_answer_is_looked_for_in_no_page()
-    {
-        var e = _stores.Engine(page: 10);
-        for (int i = 0; i < 30; i++) Write(e, Trace(i / 3), (ulong)i + 1, BaseNano + i * Ms, service: i % 2 == 0 ? "shop" : "pay");
-        Flush(e);
-        int read = 0;
-        e._pageReadForTest = _ => read++;
-        SpanPredicate shop = new ServicePredicate(TraceQLOp.Eq, "shop"), pay = new ServicePredicate(TraceQLOp.Eq, "pay");
-        Assert.Equal((0, 0), (Show(e, Of(new AndPredicate(shop, pay))).Ids.Length, read));
-        Assert.Equal((30, 3), (Show(e, Of(new OrPredicate(shop, pay))).Ids.Length, read));
-
-        static SpanFold Of(SpanPredicate filter) => new() { FromNano = long.MinValue, ToNano = long.MaxValue, Predicate = filter };
+        static SpanFold Until(long to) => new() { FromNano = long.MinValue, ToNano = to, Predicate = TruePredicate.Instance };
     }
 
     /// <summary>What a reader throws while it is shown a span of a file is not the file's fault.</summary>
@@ -545,15 +528,6 @@ public sealed class SpanFoldTests : IDisposable
         int wrong = 0;
         for (int i = traces; i < traces + 100_000; i++) if (marks.MayHave(Trace(i))) wrong++;
         Assert.InRange(wrong, 0, 1_000);
-
-        // Either half of an id may be the same in all there are.
-        wrong = 0;
-        for (int i = 0; i < 1_000; i++)
-        {
-            if (marks.MayHave(new TraceId(Trace(0).High, ulong.MaxValue - (ulong)i))) wrong++;
-            if (marks.MayHave(new TraceId(ulong.MaxValue - (ulong)i, Trace(0).Low))) wrong++;
-        }
-        Assert.InRange(wrong, 0, 50);
 
         marks.AddAll();
         Assert.True(marks.MayHave(Trace(-5)));

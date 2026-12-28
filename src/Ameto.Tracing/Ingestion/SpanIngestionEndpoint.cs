@@ -3,8 +3,8 @@ using Microsoft.Extensions.Logging;
 namespace Ameto.Tracing.Ingestion;
 
 /// <summary>
-/// Entry point for span ingestion: the raw sink the OTLP/HTTP parsers stream into
-/// (<see cref="ISpanSink"/>, TI#3), and the item door the gRPC receiver and the tests use
+/// Entry point for span ingestion: the raw sink the OTLP parsers stream into, over HTTP and gRPC
+/// (<see cref="ISpanSink"/>, TI#3), and the item door the tests use
 /// (<see cref="ISpanIngester"/>) — both into the one raw ring.
 ///
 /// <para><b>A FULL RING IS REPORTED ONCE A SECOND, NOT ONCE A REQUEST.</b> This used to write one
@@ -153,7 +153,7 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
         long startTimeUnixNano, long durationNanos,
         ReadOnlySpan<byte> nameUtf8, int serviceIdx, ReadOnlySpan<byte> serviceUtf8,
         SpanKind kind, SpanStatusCode status, short httpStatusCode,
-        ReadOnlySpan<byte> msgpackAttributes)
+        ReadOnlySpan<byte> msgpackAttributes, int resourceBytes)
     {
         ref var batch = ref t_batch;
         if (batch.Owner != this) batch = new RawBatch { Owner = this };
@@ -163,14 +163,15 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
 
         var fields = new SpanHeader
         {
-            TraceId           = traceId,
-            SpanId            = spanId,
-            ParentSpanId      = parentSpanId,
-            StartTimeUnixNano = startTimeUnixNano,
-            DurationNanos     = durationNanos,
-            Kind              = kind,
-            Status            = status,
-            HttpStatusCode    = httpStatusCode,
+            TraceId            = traceId,
+            SpanId             = spanId,
+            ParentSpanId       = parentSpanId,
+            StartTimeUnixNano  = startTimeUnixNano,
+            DurationNanos      = durationNanos,
+            Kind               = kind,
+            Status             = status,
+            HttpStatusCode     = httpStatusCode,
+            ResourceByteLength = SpanHeader.ResourceLength(resourceBytes),
         };
         if (_ring.TryEnqueueRaw(in fields, nameUtf8, serviceIdx, serviceUtf8, msgpackAttributes)) return true;
 

@@ -123,26 +123,26 @@ public sealed class SpanDrainerRetryTests : IDisposable
     }
 
     /// <summary>
-    /// The log refuses an entry in the MIDDLE of a hold — the probe's full volume, where the span WAL
-    /// could not grow under the 51st append. The 50 it took are in the log and the tier, and the drainer
-    /// must hear 50, which the per-hold finally mirrors. Mirrored only at a hold's end, the 50 would be
-    /// offered again and stored twice.
+    /// The log refuses the second of a run's two frames, with a part of it written — a full volume. The spans of the
+    /// first are in the log and the tier, and the drainer must hear how many they are: it keeps the rest, and
+    /// offers them again. None of them is stored twice, in the tier or in the log.
     /// </summary>
     [Fact]
-    public async Task A_log_that_refuses_an_entry_mid_hold_keeps_the_rest_and_stores_each_span_once()
+    public async Task A_log_that_refuses_a_frame_of_a_run_keeps_the_rest_and_stores_each_span_once()
     {
         var pools = new SpanStringPools();
         using var ring   = new SpanRingBuffer(capacity: 1_024, maxBytes: 8 * 1024 * 1024, pools);
         using var engine = new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance, null, pools);
         engine._maxSpansPerWriteHold = 128;
-        int faults = 0;
-        engine.WalForTest._beforeBatchEntryForTest = index =>
+        int frames = 0;
+        engine.LogForTest.WriteFrame = (file, bytes, at) =>
         {
-            if (index == 50 && Interlocked.Increment(ref faults) == 1)
-                throw new IOException("injected: the span WAL could not grow");
+            bool isRefused = Interlocked.Increment(ref frames) == 2;
+            RandomAccess.Write(file, isRefused ? bytes[..(bytes.Length / 2)] : bytes, at);
+            if (isRefused) throw new IOException("injected: there is no room on the volume");
         };
         await using var drainer = new SpanDrainer(ring, engine, NullLogger<SpanDrainer>.Instance, startLoop: false);
-        Publish(ring, 300);
+        Publish(ring, 300, heavyAt: 50, HeavyBlob(SpanLog.EnoughBytes));   // which ends the first frame
 
         Assert.Throws<IOException>(() => drainer.DrainOnce(out _));
         Assert.Equal(250, drainer.HeldForTest);                     // 50 in the log and the tier, 250 kept
@@ -150,11 +150,12 @@ public sealed class SpanDrainerRetryTests : IDisposable
         Assert.Equal(250, taken);
         Assert.Equal(0, drainer.HeldForTest);
         await AssertEachStoredOnce(engine, 300);
+        Assert.Equal(Enumerable.Range(1, 300).Select(static i => (ulong)i), SpanLogFiles.Read(_dir).Select(static s => s.TraceId.Low));
     }
 
     /// <summary>
     /// The shutdown lands while the drainer holds a tail the store keeps refusing: the final drain offers
-    /// it again, and every span is stored once. The store refuses every hold at its first entry until the
+    /// it again, and every span is stored once. The log refuses every frame until the
     /// test lets go, so the tail is held across every pause, not only the first 100 ms.
     /// </summary>
     [Fact]
@@ -171,10 +172,10 @@ public sealed class SpanDrainerRetryTests : IDisposable
         {
             if (Interlocked.Increment(ref holds) == 1) throw new InvalidOperationException("write fault after the first hold (test seam)");
         };
-        engine.WalForTest._beforeBatchEntryForTest = index =>
+        engine.LogForTest.WriteFrame = (file, bytes, at) =>
         {
-            if (index == 0 && Volatile.Read(ref holds) >= 1 && Volatile.Read(ref refusing))
-                throw new IOException("injected: the volume is still full");
+            if (Volatile.Read(ref holds) >= 1 && Volatile.Read(ref refusing)) throw new IOException("injected: the volume is still full");
+            RandomAccess.Write(file, bytes, at);
         };
         Publish(ring, 300);
         await using var drainer = new SpanDrainer(ring, engine, NullLogger<SpanDrainer>.Instance, startLoop: true);
@@ -201,11 +202,12 @@ public sealed class SpanDrainerRetryTests : IDisposable
         using var engine = new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance, null, pools);
         engine._maxSpansPerWriteHold = 128;
         int calls = 0;
-        engine.WalForTest._beforeBatchEntryForTest = _ =>
+        engine.LogForTest.WriteFrame = (file, bytes, at) =>
         {
             // The ceiling keeps a drain without the cap from hanging the run: it gets through on call 101
             // and fails the count below instead.
             if (Interlocked.Increment(ref calls) <= 100) throw new IOException("injected: the volume is full");
+            RandomAccess.Write(file, bytes, at);
         };
         var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         int parks = 0;
@@ -220,7 +222,7 @@ public sealed class SpanDrainerRetryTests : IDisposable
         await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(30));
         await drainer.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(30));
 
-        Assert.Equal(8, Volatile.Read(ref calls));     // eight passes, each refused at its first entry, then it gave up
+        Assert.Equal(8, Volatile.Read(ref calls));     // eight passes, each refused at its first frame, then it gave up
         Assert.Equal(300, drainer.HeldForTest);       // all of it still held, and counted in the give-up line
     }
 
@@ -236,7 +238,11 @@ public sealed class SpanDrainerRetryTests : IDisposable
         using var engine = new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance, null, pools);
         await using var drainer = new SpanDrainer(ring, engine, NullLogger<SpanDrainer>.Instance, startLoop: false);
         bool isFull = true;
-        engine.WalForTest._beforeBatchEntryForTest = _ => { if (isFull) throw new IOException("injected: the volume is full"); };
+        engine.LogForTest.WriteFrame = (file, bytes, at) =>
+        {
+            if (isFull) throw new IOException("injected: the volume is full");
+            RandomAccess.Write(file, bytes, at);
+        };
         Publish(ring, 1_100);
 
         Assert.Throws<IOException>(() => drainer.DrainOnce(out _));

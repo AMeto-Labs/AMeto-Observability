@@ -119,7 +119,7 @@ internal sealed class SpanSegmentMerge : IDisposable
     private readonly Dictionary<TraceId, Cut> _cut = [];
 
     // The spans of the small pages in hand, and of each whether it lay in its page with its parent, and its call was counted there.
-    private readonly List<SpanRecord> _spans   = [];
+    private readonly SpanRows         _spans   = new();
     private readonly List<bool>       _counted = [];
     private readonly SpanOrder        _order   = new();
     private readonly Pooled<long>     _starts  = new();
@@ -340,26 +340,27 @@ internal sealed class SpanSegmentMerge : IDisposable
                 IsCut(page.TraceIds[t], source);
                 for (int row = first[t]; row < first[t + 1]; row++)
                 {
-                    _spans.Add(page.ReadSpan(row, t, _pools));
+                    page.CopyTo(_spans, row, t, _pools);
                     _counted.Add(parents[row] >= 2);
                 }
             }
         }
         _reading = null;
         _read.GiveBack();                        // the builder is to have the room the last page read took
-        _order.Sort(_spans);
-        _cutter.Expect(_spans.Count);
+        var spans = _spans.All;
+        _order.Sort(spans);
+        _cutter.Expect(spans.Count);
         var pageOf = new List<int>();
         for (int t = 0; t < _order.TraceCount; t++)
         {
             if (t == _order.FirstLong) _cutter.Finish();
             var rows = _order.RowsOf(t);
-            var id   = _spans[rows[0]].TraceId;
-            _cutter.Add(id, rows, _spans, pageOf, _counted);
+            var id   = spans[rows[0]].TraceId;
+            _cutter.Add(id, rows, spans, pageOf, _counted);
             Debug.Assert(pageOf.Count == 0, "What is in hand is less than what a trace is cut at.");
             if (!_cut.ContainsKey(id)) continue;
             var starts = _starts.Resize(rows.Length);
-            for (int i = 0; i < starts.Length; i++) starts[i] = _spans[rows[i]].StartTimeUnixNano;
+            for (int i = 0; i < starts.Length; i++) starts[i] = spans[rows[i]].StartTimeUnixNano;
             Meet(id, starts);
         }
         _cutter.Finish();

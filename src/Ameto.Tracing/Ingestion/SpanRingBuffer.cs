@@ -145,8 +145,8 @@ internal sealed unsafe class SpanRingBuffer : IDisposable
         public SpanRingBuffer? Owner;
         public int             Chunk;   // -1 = none
         public int             Used;
-        public bool            LastRefusalNeverFits;   // the last refusal was a span heavier than the whole ring (#138)
         public bool            IsTurnedAway;           // the batch began while the ring was held up
+        public bool            LastRefusalNeverFits;   // the last refusal was a span heavier than the whole ring (#138)
     }
 
     [ThreadStatic] private static ProducerState t_producer;
@@ -289,7 +289,7 @@ internal sealed unsafe class SpanRingBuffer : IDisposable
     // ── Produce ───────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// Takes one span. <paramref name="fields"/> supplies ids, times, kind, status and HTTP status;
+    /// Takes one span. <paramref name="fields"/> supplies ids, times, kind, statuses and the length of the resource;
     /// the payload fields are the ring's own. False when refused — by bytes, by slots, or for want
     /// of an arena chunk, or because the store takes nothing (<see cref="IsHeldUp"/>); <see cref="LastRefusalWasForRoom"/> then says whether a retry could fit
     /// it. The calling thread must end its batch with <see cref="EndBatch"/>.
@@ -388,7 +388,7 @@ internal sealed unsafe class SpanRingBuffer : IDisposable
             h.NameByteLength       = nameUtf8.Length;
             h.ServiceByteLength    = serviceUtf8.Length;
             h.AttributesByteLength = attributes.Length;
-            h.ServiceNamePoolIndex = serviceIdx;
+            h.ServiceNamePoolIndex = SpanHeader.ServiceIndex(serviceIdx);
             h.PayloadArenaOffset   = offset;
         }
         catch
@@ -414,8 +414,8 @@ internal sealed unsafe class SpanRingBuffer : IDisposable
 
     /// <summary>
     /// An ingest ITEM into the ring: the name and service transcoded to UTF-8 on the stack (pooled
-    /// past 1 KB), the service interned. The shape the item APIs (gRPC, the tests) come in through;
-    /// the ring still holds only the raw form.
+    /// past 1 KB), the service interned. The shape the tests come in through; the ring still holds
+    /// only the raw form.
     /// </summary>
     public bool TryEnqueue(SpanIngestItem item)
     {
@@ -965,7 +965,7 @@ internal sealed class ServiceIndexCache
 /// <summary>
 /// A drained run of the raw ring as the engine's <see cref="ISpanBatch"/>: the name, service and
 /// attribute bytes are windows onto the ring's arena, valid until the drainer releases the run —
-/// which is why <see cref="AttributesForTier"/> COPIES.
+/// which is why the tier copies them (<see cref="SpanTier.Add"/>).
 /// </summary>
 internal readonly ref struct DrainedSpans : ISpanBatch
 {
@@ -1004,14 +1004,4 @@ internal readonly ref struct DrainedSpans : ISpanBatch
 
     public string Service(int i, SpanStringPools pools, out bool pooled) =>
         _services.Resolve(_headers[i].ServiceNamePoolIndex, ServiceUtf8(i), pools, out pooled);
-
-    /// <summary>
-    /// A COPY, never a view: the arena under these bytes is reused the moment the drainer releases
-    /// the run, and the record that keeps them is read long after by lock-free aggregate passes.
-    /// </summary>
-    public ReadOnlyMemory<byte> AttributesForTier(int i)
-    {
-        var a = Attributes(i);
-        return a.IsEmpty ? ReadOnlyMemory<byte>.Empty : a.ToArray();
-    }
 }
