@@ -661,7 +661,8 @@ public sealed class RegexPredicate : SpanPredicate
     /// <summary>True for <c>!~</c>.</summary>
     public readonly bool Negated;
 
-    private readonly Regex   _regex;
+    /// <summary>The linear-time expression; null once <see cref="IsMatch"/> has given it up. Read and written under <see cref="_counted"/>.</summary>
+    private Regex?           _regex;
     private readonly byte[]? _keyUtf8;
 
     /// <summary>
@@ -709,7 +710,7 @@ public sealed class RegexPredicate : SpanPredicate
     internal byte[]? KeyUtf8 => _keyUtf8;
 
     /// <summary>Test hook: the expression the pattern became.</summary>
-    internal Regex RegexForTest => _regex;
+    internal Regex RegexForTest => _regex!;
 
     /// <summary>Test hook: the lock a match is made under, for a test to stand in for another query's match.</summary>
     internal Lock MatchLockForTest => _counted;
@@ -780,6 +781,14 @@ public sealed class RegexPredicate : SpanPredicate
     /// answers, needs no automaton, and looks at its clock however long the value. What it can be is
     /// slow, and then the query ends as it does for any match past its clock.</para>
     ///
+    /// <para>AND THE ONE LEFT AFTER A MATCH PAST THE CLOCK WITH A LARGE AUTOMATON. The linear engine keeps what
+    /// that match built, and the next match goes on from there to the state cap, past which it looks at its
+    /// clock once in <see cref="ClockedRun"/> characters, each of them a walk of every state: measured on
+    /// .NET 11, <c>(\w{0,99}){10}x</c> stopped at 0.3 s on its first value and ran 17 to 21 s on its second. A
+    /// query ends at the first, but an alert rule keeps its predicate from check to check. So the linear engine
+    /// is given up there, with the memory its automaton holds. Not after every match past the clock: with a
+    /// small automaton that was a pause of the machine, and the pattern may be one that backtracks.</para>
+    ///
     /// <para><paramref name="started"/> IS READ INSIDE THE LOCK. An alert rule's check and preview match one
     /// predicate, and the wait for the other's match is not this query's matching: charged, it could end a check
     /// that had matched for a moment.</para>
@@ -789,13 +798,23 @@ public sealed class RegexPredicate : SpanPredicate
         lock (_counted)
         {
             started = budget?.Started() ?? 0;
-            long before = GC.GetAllocatedBytesForCurrentThread();
-            try
+            if (_regex is { } linear)
             {
-                if (_regex.IsMatch(text)) return true;
+                long before = GC.GetAllocatedBytesForCurrentThread();
+                bool ended  = false;
+                try
+                {
+                    bool matches = linear.IsMatch(text);
+                    ended = true;
+                    if (matches) return true;
+                }
+                finally
+                {
+                    _automatonBytes += GC.GetAllocatedBytesForCurrentThread() - before;
+                    if (!ended && _automatonBytes >= SmallAutomatonBytes) _regex = null;
+                }
+                if (text.Length <= ClockedRun || _automatonBytes < SmallAutomatonBytes) return false;
             }
-            finally { _automatonBytes += GC.GetAllocatedBytesForCurrentThread() - before; }
-            if (text.Length <= ClockedRun || _automatonBytes < SmallAutomatonBytes) return false;
         }
         return (_backtracking ??= new Regex(Anchored(Pattern), Options & ~RegexOptions.NonBacktracking, MatchTimeout)).IsMatch(text);
     }

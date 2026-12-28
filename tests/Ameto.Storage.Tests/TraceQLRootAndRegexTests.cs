@@ -556,6 +556,29 @@ public sealed class TraceQLRootAndRegexTests
         await Assert.ThrowsAsync<TraceQLException>(() => page);
     }
 
+    /// <summary>
+    /// THE CLOCK HOLDS ON THE SECOND VALUE TOO, and on every one after it: an alert rule keeps its predicate from
+    /// check to check. The linear engine went on from the automaton the first match had built and ran 17 to 21 s
+    /// here, its clock unread. The bound is far over 250 ms, for a slow machine, and far under that.
+    /// </summary>
+    [Fact]
+    public void A_predicate_asked_again_after_its_clock_ran_out_is_stopped_by_it_again()
+    {
+        var node = new RegexPredicate(RegexTarget.Name, null, @"(\w{0,99}){10}x", negated: false);
+        for (int ask = 1; ask <= 3; ask++)
+        {
+            var sw = Stopwatch.StartNew();
+            var ex = Assert.Throws<TraceQLException>(() => node.Evaluate(Span(name: new string('a', 2_000))));
+            _out.WriteLine($"ask {ask} stopped after {sw.ElapsedMilliseconds} ms");
+            Assert.Contains("ran longer than 250 ms on one value", ex.Message);
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"ask {ask} ran {sw.Elapsed.TotalSeconds:F1} s");
+        }
+        Assert.True(node.AskedAgainForTest);
+
+        // And it still answers a value it can.
+        Assert.Equal(true, node.Evaluate(Span(name: "aax")));
+    }
+
     /// <summary>Statements of 1.5 to 12.6 KB, each ending in <paramref name="end"/>; the same on every run.</summary>
     private static string[] Statements(int count, string end)
     {
