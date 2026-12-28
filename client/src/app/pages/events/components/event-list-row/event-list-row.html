@@ -1,4 +1,9 @@
 @if (event(); as ev) {
+  @if (selectable()) {
+    <input type="checkbox" class="ev-tick"
+           [checked]="ticked()"
+           (click)="onTick($event)" />
+  }
   <div class="ev-main"
        (click)="onRowClick()"
        (contextmenu)="onRowContextMenu($event)"
