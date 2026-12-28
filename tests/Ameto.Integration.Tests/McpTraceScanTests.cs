@@ -3273,6 +3273,48 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
         OutsideAtMost   = read.OutsideAtMost + outside,
     };
 
+    /// <summary>
+    /// Services of as many spans stand by their names, and so do the calls made as often. The store counts both in the order it
+    /// meets them in, which spans of services the profile does not see have a part in: in that order the answer would tell of them.
+    /// </summary>
+    [Theory]
+    [InlineData(460, "012")]
+    [InlineData(465, "210")]
+    [InlineData(470, "120")]
+    public async Task ServicesAndCallsOfOneCount_StandByTheirNames_NotAsTheStoreMetThem(int minutesAgo, string met)
+    {
+        await McpTraceTesting.ReadyAsync(host);
+        var admin = host.CreateClient();
+        string[] names = [.. Enumerable.Range(0, 3).Select(static _ => McpTesting.NewService()).Order(StringComparer.Ordinal)];
+        long t0 = McpTraceTesting.Ago(TimeSpan.FromMinutes(minutesAgo));
+        foreach (int i in met.Select(static c => c - '0'))
+        {
+            // Each calls both others, the one after it first: four spans of every service, and six calls between them.
+            foreach (int step in new[] { 1, 2 })
+            {
+                var call = One(names[i], "call", t0);
+                McpTraceTesting.Write(host, call,
+                    new McpTraceTesting.Span(call.Trace, McpTraceTesting.NewSpanId(), names[(i + step) % 3], "called", t0) { Parent = call.Id });
+            }
+        }
+        // The profile names them last first, and is read service by service in that order.
+        var (_, key) = await McpTraceTesting.ProfileAsync(admin, "rows of one count", [.. Enumerable.Reverse(names)]);
+        await using var client = await McpTesting.ConnectAsync(host, key);
+        string any = $"(?:{string.Join('|', names.Select(Regex.Escape))})";
+
+        var (overview, overviewError) = await McpTraceTesting.Call(client, "traces_overview", Around(t0));
+        Assert.False(overviewError, overview);
+        Assert.Equal(names, Matches(overview, $@"^({any})\s+4\s+0\s"));
+        Assert.Equal(names.SelectMany(from => names.Where(to => to != from).Select(to => from + " " + to)), Matches(overview, $@"^({any}\s+{any})\s+1\s+0\s"));
+
+        var (fields, fieldsError) = await McpTraceTesting.Call(client, "traces_fields", Around(t0));
+        Assert.False(fieldsError, fields);
+        Assert.Contains($"\nservices in these spans: {names[0]} 4 · {names[1]} 4 · {names[2]} 4\n", fields);
+
+        static string[] Matches(string text, string pattern) =>
+            [.. Regex.Matches(text, pattern, RegexOptions.Multiline).Select(static m => Regex.Replace(m.Groups[1].Value, @"\s+", " "))];
+    }
+
     [Fact]
     public async Task AnOverview_SaysWhatItsCountsByServiceVouchFor_AsTheStoresReadOfTheWindowSaysIt()
     {

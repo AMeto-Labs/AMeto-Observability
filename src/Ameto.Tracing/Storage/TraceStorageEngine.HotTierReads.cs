@@ -113,6 +113,7 @@ public sealed partial class TraceStorageEngine
         if (!run.PassesHints(s.ParentSpanId, s.DurationNanos, s.Status, s.HttpStatusCode)) return;
         run.Examined++;
         if (run.Evaluator.Evaluate(s) != true) return;
+        run.Selected++;
         // Kept as it is: an unflushed record is never changed.
         if (run.Judge(s.TraceId, s.SpanId, ts) == SpanScanRun.Verdict.Keep) run.Add(s);
     }

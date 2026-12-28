@@ -103,7 +103,7 @@ public sealed class DiagnosticsBudgetTests : IClassFixture<DiagnosticsBudgetTest
         foreach (string counter in new[]
                  {
                      "metricsExemplarMetricsRefused", "tracesRingBytesInFlight",
-                     "tracesRingRefusedForBytes", "tracesRingRefusedNoSlot", "tracesRingRefusedNoArena",
+                     "tracesRingRefusedForBytes", "tracesRingRefusedNoSlot", "tracesRingRefusedNoArena", "tracesRingRefusedHeldUp",
                      "tracesUnpooledSpanNames", "tracesUnpooledServiceNames", "tracesInternPoolSaturations",
                      "metricsLabelPoolStrings", "metricsLabelPoolSaturations", "metricsLabelPoolResets",
                  })
@@ -185,6 +185,32 @@ public sealed class DiagnosticsBudgetTests : IClassFixture<DiagnosticsBudgetTest
         Assert.Equal(Long(before, "tracesRingRefusedNoSlot"),       Long(after, "tracesRingRefusedNoSlot"));
         Assert.Equal(Long(before, "tracesRingRefusedNoArena"),      Long(after, "tracesRingRefusedNoArena"));
         Assert.Equal(Long(before, "metricsExemplarMetricsRefused") + 1, Long(after, "metricsExemplarMetricsRefused"));
+    }
+
+    /// <summary>While the trace store takes nothing a batch is to be sent again later, whatever room there is in the ring, and it is counted by that cause.</summary>
+    [Fact]
+    public async Task A_batch_that_comes_while_the_trace_store_takes_nothing_is_to_be_sent_again()
+    {
+        var ring   = _factory.Services.GetRequiredService<Ameto.Tracing.Ingestion.SpanRingBuffer>();
+        var before = await Diagnostics();
+        ring.IsHeldUp = true;
+        try
+        {
+            using var refused = await Send();
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, refused.StatusCode);
+            Assert.Equal(TimeSpan.FromSeconds(1), refused.Headers.RetryAfter?.Delta);
+        }
+        finally { ring.IsHeldUp = false; }
+        var after = await Diagnostics();
+        Assert.Equal(Long(before, "tracesRingRefusedHeldUp") + 1, Long(after, "tracesRingRefusedHeldUp"));
+
+        using var taken = await Send();
+        Assert.Equal("{\"ingested\":1,\"dropped\":0}", await taken.Content.ReadAsStringAsync());
+
+        Task<HttpResponseMessage> Send() => _client.PostAsync("/otlp/v1/traces", new StringContent(
+            "{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"traceId\":\"0af7651916cd43dd8448eb211c80319d\",\"spanId\":\"b7ad6b7169203332\","
+          + "\"name\":\"later\",\"kind\":2,\"startTimeUnixNano\":\"1727000000000000000\",\"endTimeUnixNano\":\"1727000000001000000\"}]}]}]}",
+            Encoding.UTF8, "application/json"));
     }
 
     private static MetricIngestItem WithExemplar(string name, long nano) => new()

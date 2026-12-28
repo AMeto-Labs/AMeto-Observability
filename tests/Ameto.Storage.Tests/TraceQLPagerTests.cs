@@ -622,6 +622,111 @@ public sealed class TraceQLPagerTests(ITestOutputHelper output) : IDisposable
     }
 
     /// <summary>
+    /// A LIST LOOKS AS DEEP INTO LONG TRACES AS INTO SHORT ONES: it has every trace that is met among as many of the newest spans as it
+    /// may pass. A file keeps each trace together, so as many of its pages reach over one moment as there are traces under way,
+    /// and a scan asks about all of them to come down by a few spans. Counted by that, what the list may look at was spent on the first
+    /// traces of the window, and it ended there without a word.
+    /// </summary>
+    /// <param name="apart">Milliseconds from the beginning of one trace to that of the next; each takes a second.</param>
+    [Theory]
+    [InlineData(100)]
+    [InlineData(1)]
+    public async Task A_list_looks_as_deep_into_long_traces_as_into_short_ones(int apart)
+    {
+        const int Traces = 40, Spans = 300, Budget = 6_000;
+        var (e, spans) = LongTraces(Traces, Spans, apart);
+        int  met       = spans.OrderByDescending(static s => s.Start).Take(Budget).Select(static s => s.Trace).Distinct().Count();
+        Assert.True(met > Traces / 2 && e.ColdSegmentsForTest[0].Pages.Length > Traces / 4, $"{met} traces are met in {e.ColdSegmentsForTest[0].Pages.Length} pages");
+
+        var list = await ListOf(e, met, Budget);
+
+        Assert.Equal(Enumerable.Range(1, met).Select(k => Trace(Traces - k).ToString()), list.Select(static r => r.TraceId));
+        Assert.All(list, static r => Assert.Equal((Spans, null), (r.SpanCount, r.Partial)));
+    }
+
+    /// <summary>The same list has a bound for its work too: what it goes through by its scans and by its reads by id, counted together.</summary>
+    [Fact]
+    public async Task A_list_of_long_traces_goes_through_no_more_than_it_may()
+    {
+        const int Traces = 40, Spans = 300, Budget = 3_000;
+        var (e, _) = LongTraces(Traces, Spans, apart: 1);
+        var file   = e.ColdSegmentsForTest[0];
+        long asked = 0;
+        int  looks = 0;
+        e._pageReadForTest            = page => asked += file.Pages[page].Rows;
+        e._searchSnapshotTakenForTest = () => looks++;
+
+        await ListOf(e, Traces, Budget);
+        long free = asked;
+        (asked, looks) = (0, 0);
+        var list = await ListOf(e, Traces, Budget, maxRows: 9_000);
+
+        output.WriteLine($"{asked} spans gone through in {looks} looks, {list.Count} rows; {free} when it may go through all");
+        Assert.InRange(asked, 9_000, 20_000);
+        Assert.True(free > 2 * asked);
+        Assert.InRange(list.Count, 1, Traces - 1);
+    }
+
+    /// <summary>
+    /// The reads by id are counted into that work: of long traces in which the filter is asked about few spans they are nearly all of it.
+    /// </summary>
+    [Fact]
+    public async Task The_reads_by_id_of_a_list_count_against_what_it_may_go_through()
+    {
+        const int Traces = 40, Spans = 300, Budget = 60;
+        var (e, _) = LongTraces(Traces, Spans, apart: 1, errorEvery: 100);
+        int looks = 0;
+        e._searchSnapshotTakenForTest = () => looks++;
+
+        await ListOf(e, Traces, Budget, query: "{ status = error }");
+        int free = looks;
+        looks = 0;
+        // More than all its scans ask about, and less than one page's reads by id.
+        await ListOf(e, Traces, Budget, maxRows: 600, query: "{ status = error }");
+
+        output.WriteLine($"{looks} looks; {free} when it may go through all");
+        Assert.Equal(2, looks);                                  // one page: its scan, and its read by id
+        Assert.True(free > looks);
+    }
+
+    /// <summary>A list ends once its scans have passed what they may, though it has room for more rows and its work has not run out.</summary>
+    [Fact]
+    public async Task A_list_ends_when_its_scans_have_passed_what_they_may()
+    {
+        const int Traces = 3_000, Budget = 2_000;
+        var e = _store.Engine();
+        for (int i = 0; i < Traces; i++) Write(e, Trace(i), (ulong)(i + 1), BaseNano + i * Ms);
+
+        var list = await ListOf(e, limit: 5_000, Budget);
+
+        Assert.InRange(list.Count, Budget - 200, Budget + 200);
+    }
+
+    /// <summary>One file of traces as long as each other, one begun after the other. And its spans.</summary>
+    private (TraceStorageEngine Engine, List<(int Trace, long Start)> Spans) LongTraces(int traces, int each, int apart, int errorEvery = 0)
+    {
+        var e     = _store.Engine();
+        var spans = new List<(int Trace, long Start)>();
+        ulong id  = (ulong)traces;
+        for (int i = 0; i < each; i++)
+            for (int t = 0; t < traces; t++)
+            {
+                long start = BaseNano + t * apart * Ms + i * 1_000 * Ms / each;
+                spans.Add((t, start));
+                Write(e, Trace(t), i == 0 ? (ulong)(t + 1) : ++id, start, parent: i == 0 ? 0UL : (ulong)(t + 1),
+                      error: errorEvery > 0 && i % errorEvery == errorEvery - 1);
+            }
+        Flush(e);
+        Assert.Single(e.ColdSegmentsForTest);
+        return (e, spans);
+    }
+
+    private static Task<List<TraceRowDto>> ListOf(TraceStorageEngine e, int limit, int budget, long maxRows = 5_000_000, string? query = null) => TraceQueryEndpointMapper.NewestTracesAsync(
+        e, query is null ? TruePredicate.Instance : TraceQLParser.Parse(query),
+        DateTimeOffset.FromUnixTimeMilliseconds(BaseNano / Ms), DateTimeOffset.FromUnixTimeMilliseconds(BaseNano / Ms + 60_000),
+        limit, default, budget, maxRows);
+
+    /// <summary>
     /// The reads by id of one list are bounded together: a list has no deadline, and each of its pages may go through as
     /// many rows as a page may. What was read whole by then is on it.
     /// </summary>

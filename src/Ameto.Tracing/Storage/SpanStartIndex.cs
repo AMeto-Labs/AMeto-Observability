@@ -38,8 +38,8 @@ namespace Ameto.Tracing.Storage;
 ///
 /// <para><b>ONE INDEX PER LIST, AND THE LIST'S LIFE IS ITS LIFE.</b> The engine builds a new index
 /// with every new tier list, BEFORE the log opens a flush window (nothing after that may allocate):
-/// the detached snapshot takes its index with it and the new tier starts empty; a failed flush's
-/// rebuilt list gets an index rebuilt for it. <see cref="Owner"/> and <see cref="Count"/> let a
+/// the detached snapshot takes its index with it and the new tier starts empty.
+/// <see cref="Owner"/> and <see cref="Count"/> let a
 /// reader prove the pairing at capture, and a reader that cannot reads every span instead.</para>
 ///
 /// <para><b>READ WITHOUT THE LOCK, BY THE SAME ARGUMENT AS THE RUNS.</b> A reader captures
@@ -122,13 +122,11 @@ internal sealed class SpanStartIndex
     private int  _streak;
 
     /// <param name="owner">The list this index describes, span for span, in the list's order.</param>
-    /// <param name="spans">How many spans to size for; the arrays grow past it.</param>
-    internal SpanStartIndex(List<SpanRecord> owner, int spans = InitialBlocks * BlockSize)
+    internal SpanStartIndex(List<SpanRecord> owner)
     {
         Owner = owner;
-        int blocks = Math.Max(InitialBlocks, (spans + BlockMask) >> BlockShift);
-        _min = new long[blocks];
-        _max = new long[blocks];
+        _min = new long[InitialBlocks];
+        _max = new long[InitialBlocks];
         var shape    = ShapeForTest;
         _tolerance   = shape?.ToleranceNanos ?? ToleranceNanos;
         _maxOutliers = shape?.MaxOutliers    ?? MaxOutliers;
@@ -160,10 +158,9 @@ internal sealed class SpanStartIndex
     internal int Outliers => _outCount;
 
     /// <summary>
-    /// The next span of <see cref="Owner"/>, by its start. Called under the engine write lock BEFORE
-    /// the span joins the list: a growth that throws then leaves both as they were, and a list add
-    /// that throws after it leaves this index one ahead — which <see cref="Count"/> makes every
-    /// reader see, and read the list unindexed, until the tier is replaced.
+    /// The next span of <see cref="Owner"/>, by its start. Called under the engine write lock BEFORE the
+    /// span joins the list, which has room for it by then: a growth that throws here leaves both as they
+    /// were, and nothing after it throws.
     /// </summary>
     internal void Append(long startNano)
     {
@@ -220,13 +217,6 @@ internal sealed class SpanStartIndex
       : start > hi ? (ulong)(start - hi) <= (ulong)tolerance
       :              true;
 
-    /// <summary>An index over a list that was built some other way (a failed flush's restored tier). O(n), once.</summary>
-    internal static SpanStartIndex Build(List<SpanRecord> spans)
-    {
-        var index = new SpanStartIndex(spans, spans.Count);
-        foreach (var s in spans) index.Append(s.StartTimeUnixNano);
-        return index;
-    }
 
     /// <summary>
     /// The bounds of the first <paramref name="spans"/> spans and the outliers among them — taken

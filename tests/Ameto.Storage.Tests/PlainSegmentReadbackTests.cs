@@ -10,7 +10,7 @@ namespace Ameto.Storage.Tests;
 /// A HEALTHY SEGMENT READS BACK IN FULL — asserted, because a bounds check that had never been
 /// pointed at one refused two ordinary shapes of file and the whole suite stayed green.
 ///
-/// <para>The bound in question divided the bytes remaining in the file by the larger of an entry's
+/// <para>That was in a format before this one. The bound in question divided the bytes remaining in the file by the larger of an entry's
 /// on-disk size and its in-memory size. Bytes remaining are bytes ON DISK, so dividing by a bigger
 /// heap figure made the limit tighter than the format allows — four times tighter for a
 /// <c>HashSet&lt;uint&gt;</c>. Measured against the previous commit, a 20 000-span segment with no
@@ -18,8 +18,8 @@ namespace Ameto.Storage.Tests;
 /// <c>HotFlushThreshold</c> spans, and the throw was content-shaped so it classified as PERMANENT
 /// DAMAGE over data that was completely intact.</para>
 ///
-/// <para>Every other fixture in this suite writes attributes, and attributes inflate the per-block
-/// bloom index that the remaining-bytes figure is measured from — which is exactly why 430 tests
+/// <para>Every other fixture in this suite wrote attributes, and attributes inflated the per-block
+/// filter that the remaining-bytes figure was measured from — which is exactly why 430 tests
 /// could not see it. So these fixtures write NO attributes on purpose, and they exist to be the
 /// boring case nothing else covers: read the file back and get everything.</para>
 /// </summary>
@@ -66,8 +66,7 @@ public sealed class PlainSegmentReadbackTests : IDisposable
         var seg = Assert.Single(e.ColdSegmentsForTest);
         _out.WriteLine($"{spans:N0} spans, {new FileInfo(seg.FilePath).Length:N0} B on disk");
 
-        // The service filter is the path that reads the service index, which is where the bound
-        // that refused these files lived.
+        // The service filter: the bound that refused those files lived in an index of the services.
         int found = 0;
         await foreach (var _ in e.SearchSpansAsync(
             from: Base.AddMinutes(-5), to: Base.AddDays(7), serviceName: "billing", limit: spans))
@@ -75,7 +74,7 @@ public sealed class PlainSegmentReadbackTests : IDisposable
 
         Assert.Equal(spans, found);
 
-        // And the list path, which reads the summary sidecar's own counts.
+        // And the list, which goes by the outlines of the traces and their own counts.
         var page = await e.GetTraceListAsync(
             Base.AddMinutes(-5), Base.AddDays(7), "billing", null, null, null, null, spans);
         Assert.Equal(spans, page.Rows.Count);
@@ -83,12 +82,9 @@ public sealed class PlainSegmentReadbackTests : IDisposable
     }
 
     [Fact]
-    public async Task A_plain_segment_survives_a_TraceQL_query_that_uses_the_bloom_index()
+    public async Task A_plain_segment_is_searched_with_a_hint_none_of_its_spans_meets()
     {
-        // The bloom path has the widest gap between an entry's four bytes on disk and its sixteen in
-        // a HashSet, so it is where a heap-sized bound bites hardest — and a file with no attributes
-        // has the smallest bloom index to measure against.
-        string dir = Path.Combine(_root, "plainbloom");
+        string dir = Path.Combine(_root, "plainhint");
         Directory.CreateDirectory(dir);
 
         using var e = new TraceStorageEngine(dir, NullLogger<TraceStorageEngine>.Instance);
@@ -106,17 +102,10 @@ public sealed class PlainSegmentReadbackTests : IDisposable
         // the segment was not flagged as damaged.
         //
         // AND THE EXPECTED NUMBER IS EVERY SPAN, NOT ZERO, which is the part worth reading twice.
-        // An AttrHint is a block-SKIPPING hint — "a necessary attribute condition ... used to skip
-        // storage blocks via their attribute blooms" — and not a per-span filter; a bloom is
-        // one-sided and can only ever rule a block out. These spans carry no attributes, so the
-        // attribute bloom is absent, and an absent index section means NO INFORMATION and must
-        // answer "might match" (Ameto.Indexing.Tests.EmptyIndexSemanticsTests, whose whole subject
-        // is that a match-nothing answer would make the segment permanently invisible to filtered
-        // queries). So nothing is skipped and all 20 000 come back.
-        //
-        // Asserting 0 here would encode exactly the behaviour that convention forbids, and would
-        // turn this test into a guard for the bug rather than against it.
-        _out.WriteLine($"bloom-filtered matches: {found}");
+        // An AttrHint is a hint a store MAY step over data by, and not a filter of each span: who
+        // searches with one still asks the filter itself. This store takes no notice of it here — its
+        // scans are given the filter — so all 20 000 come back.
+        _out.WriteLine($"spans the hint let through: {found}");
         Assert.Equal(20_000, found);
 
         var page = await e.GetTraceListAsync(
@@ -137,21 +126,21 @@ public sealed class PlainSegmentReadbackTests : IDisposable
         });
 
     [Fact]
-    public async Task A_bloom_hint_never_loses_a_span_that_carries_the_attribute()
+    public async Task A_hint_never_loses_a_span_that_carries_the_attribute()
     {
         // THE PROPERTY A SKIPPING HINT ACTUALLY HAS, and the one worth defending: it may return
-        // spans that do not match, never fewer than the ones that do. A bloom is one-sided, so the
-        // only way this path can be wrong is a FALSE NEGATIVE — a block ruled out that held a
-        // matching span — and that failure is silent, which is what makes it worth a test.
+        // spans that do not match, never fewer than the ones that do. So the only way this path can be
+        // wrong is a FALSE NEGATIVE — data stepped over that held a matching span — and that failure
+        // is silent, which is what makes it worth a test.
         //
         // Counting is not enough to see it: today nothing is skipped, so a count assertion passes
-        // whatever the bloom decides. So the tagged spans are identified and every one of them has
-        // to come back. A regression that starts rejecting blocks fails here by name.
-        string dir = Path.Combine(_root, "mixedbloom");
+        // whatever the hint says. So the tagged spans are identified and every one of them has
+        // to come back. A regression that starts stepping over pages fails here by name.
+        string dir = Path.Combine(_root, "mixedhint");
         Directory.CreateDirectory(dir);
 
         const int total = 20_000;
-        const int withAttr = 137;      // not a round number, and not a fraction of the block size
+        const int withAttr = 137;      // not a round number, and not a fraction of a page's rows
 
         using var e = new TraceStorageEngine(dir, NullLogger<TraceStorageEngine>.Instance);
         var expected = new HashSet<ulong>(withAttr);
@@ -160,7 +149,7 @@ public sealed class PlainSegmentReadbackTests : IDisposable
             ulong id = 200_000 + (ulong)k;
 
             // Spread across the file rather than bunched at the front, so surviving depends on
-            // every block being consulted and not just the first one.
+            // every page being consulted and not just the first one.
             if (expected.Count < withAttr && k % 140 == 0)
             {
                 WriteWithAttr(e, id, _baseNano + k * Ms, "mssql");

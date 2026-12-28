@@ -97,6 +97,64 @@ public sealed class SpanScanTests : IDisposable
     }
 
     /// <summary>
+    /// SPANS OF ONE INSTANT COME BY THEIR IDS, the greater first, and not as they were met: from memory in the order they came in, from
+    /// a file in the order a flush lays them, the longer first. A page of three has all six of the instant.
+    /// </summary>
+    [Fact]
+    public async Task Spans_of_one_instant_come_in_one_order_wherever_they_lie()
+    {
+        long at = BaseNano + 500 * Ms;
+        (ulong Trace, ulong Id, long Duration)[] given = [(1, 7, 30), (2, 9, 10), (2, 3, 20), (1, 9, 40), (3, 5, 90), (3, 1, 50)];
+        (ulong, ulong)[] sorted = [(2, 9), (1, 9), (1, 7), (3, 5), (2, 3), (3, 1)];
+        foreach (string how in new[] { "as they came", "the other way round", "in a file", "in two files", "in a file and in memory" })
+        {
+            var e = Engine($"one order, {how}");
+            foreach (var (n, (trace, id, duration)) in (how == "the other way round" ? given.Reverse() : given).Index())
+            {
+                e.WriteSpan(new SpanIngestItem
+                {
+                    TraceId = new TraceId(0xD2, trace), SpanId = new SpanId(id), ParentSpanId = new SpanId(100), StartTimeUnixNano = at, DurationNanos = duration * Ms,
+                    Name = "op", ServiceName = "checkout", Kind = SpanKind.Server, Status = SpanStatusCode.Ok, AttributesBytes = [],
+                });
+                if (n == 2 && how is "in two files" or "in a file and in memory") Flush(e);
+            }
+            if (how is "in a file" or "in two files") Flush(e);
+
+            var (spans, floor) = await Scan(e, "{}", BaseNano, BaseNano + 1_000 * Ms, limit: 3);
+            Assert.True(sorted.SequenceEqual(spans.Select(static s => (s.TraceId.Low, s.SpanId.RawValue))), how);
+            Assert.False(floor.InstantCut, how);
+        }
+    }
+
+    /// <summary>The row of a search shows a trace's root by the rule there is everywhere, and of a trace whose root was not selected its first span by the same: the earliest, the longest of those, the one with the lowest id.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task The_row_of_a_search_shows_the_same_span_whichever_was_met_first(bool roots)
+    {
+        long at = BaseNano + 500 * Ms;
+        (ulong Id, long Start, long Duration)[] given = [(2, at + Ms, 900), (3, at, 20), (6, at, 40), (4, at, 40), (5, at, 40), (1, at, 30)];
+        if (roots) given = [.. given, (7, at - Ms, 10)];          // the earliest is no root: the trace stands where it is, and shows its root
+        foreach (bool flush in new[] { false, true })
+        foreach (bool backwards in new[] { false, true })
+        {
+            var e = Engine($"one row, {roots} {flush} {backwards}");
+            foreach (var (id, start, duration) in backwards ? given.Reverse() : given)
+                e.WriteSpan(new SpanIngestItem
+                {
+                    TraceId = new TraceId(0xD2, 1), SpanId = new SpanId(id), ParentSpanId = roots && id != 7 ? default : new SpanId(100), StartTimeUnixNano = start, DurationNanos = duration * Ms,
+                    Name = "op", ServiceName = "checkout", Kind = SpanKind.Server, Status = SpanStatusCode.Ok, AttributesBytes = [],
+                });
+            if (flush) Flush(e);
+
+            var page = await TraceQLExecutor.ExecuteAsync(e, TraceQLParser.Parse("{}"), Base, Base.AddSeconds(10), 20, CancellationToken.None);
+            var row  = Assert.Single(page.Rows);
+            Assert.Equal((new SpanId(4).ToString(), at, 40 * Ms, given.Length), (row.SpanId, row.StartTimeUnixNano, row.DurationNanos, row.SpanCount));
+            Assert.Equal((roots ? true : null, given.Min(static s => s.Start)), (row.HasRoot, row.PlaceNano));
+        }
+    }
+
+    /// <summary>
     /// AN INSTANT OF MORE THAN TWICE THE LIMIT IS CUT, AND SAID. Twenty thousand matches at one nanosecond — a batch
     /// an exporter stamped with one time — under a limit of ten: the scan holds the limit and as many again, the
     /// five newer spans and fifteen of the instant, not the twenty thousand; its floor is the instant, its stop
@@ -370,6 +428,49 @@ public sealed class SpanScanTests : IDisposable
 
         Assert.Equal(N / Every, page.Rows.Count);
         Assert.Equal((false, (long)(N / Every)), (page.Capped, page.SpansExamined));
+    }
+
+    /// <summary>
+    /// WHAT A SCAN HAS PASSED is what it asked about above its floor. A page is asked about whole, and what it has below the floor will be
+    /// asked about again by the scan that goes on from there: a caller that counts how deep it has come does not count it twice.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task What_a_scan_has_passed_is_what_it_asked_about_above_its_floor(bool flush)
+    {
+        const int N = 2_000;
+        var e = Engine($"passed-{flush}");
+        for (int i = 0; i < N; i++)
+            Write(e, (ulong)(i + 1), BaseNano + i * Ms, attrs: Attrs(i % 4 == 0 ? ("a", 1) : ("b", i == 1 ? 7 : 1)));
+        if (flush) Flush(e);
+        Task<(List<SpanRecord> Spans, SpanScanFloor Floor)> Newest(string query, int limit, int budget = 100_000) =>
+            Scan(e, query, BaseNano, BaseNano + N * Ms, limit, budget);
+
+        // Every span is selected: exactly those handed over, however many were asked about with them.
+        var (spans, floor) = await Newest("{}", limit: 30);
+        Assert.Equal((30, 30L), (spans.Count, floor.Passed));
+        Assert.True(flush ? floor.Examined == N : floor.Examined > 30, $"{floor.Examined} asked about");
+
+        // One in four is: four times as many, give or take where the last block or page was cut.
+        (spans, floor) = await Newest("{ .a = 1 }", limit: 30);
+        Assert.Equal(30, spans.Count);
+        Assert.InRange(floor.Passed, 110, 130);
+        Assert.True(floor.Examined >= floor.Passed);
+
+        // To the window's end, or with nothing found before the budget was spent: all that was asked about.
+        (_, floor) = await Newest("{}", limit: 2 * N);
+        Assert.Equal((SpanScanStop.None, (long)N, (long)N), (floor.StopCause, floor.Examined, floor.Passed));
+
+        // A span that is there twice is asked about twice and handed over once: the window's end was still reached.
+        Write(e, 1, BaseNano, attrs: Attrs(("a", 1)));
+        if (flush) Flush(e);
+        (spans, floor) = await Newest("{}", limit: 2 * N);
+        Assert.Equal((N, (long)N + 1, (long)N + 1), (spans.Count, floor.Examined, floor.Passed));
+        if (flush) return;
+        (spans, floor) = await Newest("{ .b = 7 }", limit: 30, budget: 500);
+        Assert.Equal((0, SpanScanStop.Budget, floor.Examined), (spans.Count, floor.StopCause, floor.Passed));
+        Assert.InRange(floor.Passed, 500, 1_000);
     }
 
     // ── The services a filter can select ────────────────────────────────────────
@@ -678,6 +779,15 @@ public sealed class SpanScanTests : IDisposable
 
         Assert.Equal([10UL, 9UL, 8UL, 7UL, 6UL], got.Select(s => s.SpanId.RawValue));
         Assert.Equal((SpanScanStop.Limit, spans[5].StartTimeUnixNano, 5L), (floor.StopCause, floor.StopFloorNano, floor.Selected));
+    }
+
+    /// <summary>The scan over a search hands spans of one instant over as the store's own does, by their ids.</summary>
+    [Fact]
+    public async Task A_scan_over_a_search_puts_spans_of_one_instant_in_the_same_order()
+    {
+        var spans = new[] { 3, 9, 1, 7, 5 }.Select(id => Span((ulong)id, BaseNano)).ToArray();
+        var (got, _) = await Scan(new SearchOnly(spans), "{}", BaseNano, BaseNano, limit: 5);
+        Assert.Equal([9UL, 7UL, 5UL, 3UL, 1UL], got.Select(s => s.SpanId.RawValue));
     }
 
     /// <summary>

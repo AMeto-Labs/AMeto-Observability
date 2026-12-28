@@ -127,26 +127,35 @@ public sealed class TraceMemoryBudgetTests : IDisposable
     }
 
     /// <summary>
-    /// A FAILED FLUSH PUTS ITS BYTES BACK WITH ITS SPANS. The snapshot's bytes leave the tier when it
-    /// is detached; if the build throws, the spans are restored in front of whatever arrived since,
-    /// and the budget must see them again — or the next flush of that tier comes a whole snapshot
-    /// late.
+    /// THE BYTES OF A FAILED FLUSH STAY WITH ITS SPANS. The tier that came after it counts its own from nothing, so that it is as
+    /// large a file as any other; and what may be in memory in all is held against both, or a disk that takes nothing for an hour would have
+    /// the tier grow for an hour.
     /// </summary>
     [Fact]
-    public void A_failed_flush_returns_its_bytes_to_the_tier_with_its_spans()
+    public void The_bytes_of_a_failed_flush_are_held_against_the_most_there_may_be_and_not_against_the_next_tier()
     {
-        using var e = new TraceStorageEngine(Dir("restore"), NullLogger<TraceStorageEngine>.Instance);
+        using var e = new TraceStorageEngine(Dir("failed"), NullLogger<TraceStorageEngine>.Instance);
         byte[] blob = Blob(1_000);
+        long   per  = TraceStorageEngine.HotSpanBytes(blob.Length);
         for (int i = 0; i < 10; i++) e.WriteSpan(Span(i, blob));
-        long before = e.HotBytesForTest;
-        Assert.Equal(10 * TraceStorageEngine.HotSpanBytes(blob.Length), before);
+        Assert.Equal(10 * per, e.HotBytesForTest);
 
         e._beforeSegmentWrite = static () => throw new IOException("the disk said no");
-        e.FlushHotTier();                                    // fails, restores
-        e._beforeSegmentWrite = null;
-
+        e.FlushHotTier();
         Assert.Equal(0, e.ColdSegmentCountForTest);
-        Assert.Equal(before, e.HotBytesForTest);
+        Assert.Equal(0, e.HotBytesForTest);
+
+        e._mostUnflushedBytes = 13 * per;
+        e._longestWaitForRoom = TimeSpan.Zero;
+        for (int i = 10; i < 13; i++) Assert.True(e.WriteSpan(Span(i, blob)));
+        Assert.Equal(3 * per, e.HotBytesForTest);
+        Assert.Throws<IOException>(() => e.WriteSpan(Span(13, blob)));
+
+        e._beforeSegmentWrite = null;
+        e.FlushHotTier();
+        Assert.Equal(2, e.ColdSegmentCountForTest);
+        Assert.True(e.WriteSpan(Span(13, blob)));
+        Assert.Equal(per, e.HotBytesForTest);
     }
 
     /// <summary>

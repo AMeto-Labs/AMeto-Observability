@@ -223,4 +223,52 @@ public sealed class SpanDrainerRetryTests : IDisposable
         Assert.Equal(8, Volatile.Read(ref calls));     // eight passes, each refused at its first entry, then it gave up
         Assert.Equal(300, drainer.HeldForTest);       // all of it still held, and counted in the give-up line
     }
+
+    /// <summary>
+    /// A store that takes nothing is not given a ring full of spans to lose, for they are acknowledged and in no log: from the second pass in a row on that took none the
+    /// receivers turn batches away, and the first pass that takes one has them in again.
+    /// </summary>
+    [Fact]
+    public async Task The_ring_is_held_up_while_the_store_takes_nothing()
+    {
+        var pools = new SpanStringPools();
+        using var ring   = new SpanRingBuffer(capacity: 2_048, maxBytes: 8 * 1024 * 1024, pools);
+        using var engine = new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance, null, pools);
+        await using var drainer = new SpanDrainer(ring, engine, NullLogger<SpanDrainer>.Instance, startLoop: false);
+        bool isFull = true;
+        engine.WalForTest._beforeBatchEntryForTest = _ => { if (isFull) throw new IOException("injected: the volume is full"); };
+        Publish(ring, 1_100);
+
+        Assert.Throws<IOException>(() => drainer.DrainOnce(out _));
+        Assert.False(ring.IsHeldUp);                             // once may be a hiccup
+        for (int i = 0; i < 3; i++)
+        {
+            Assert.Throws<IOException>(() => drainer.DrainOnce(out _));
+            Assert.True(ring.IsHeldUp);
+        }
+        isFull = false;
+        Assert.Equal(512, drainer.DrainOnce(out _));
+        Assert.False(ring.IsHeldUp);
+
+        // Not in a row: it is counted anew.
+        isFull = true;
+        Assert.Throws<IOException>(() => drainer.DrainOnce(out _));
+        Assert.False(ring.IsHeldUp);
+
+        // A store that takes some at every pass, and fails after that, is one that takes them.
+        isFull = false;
+        engine._maxSpansPerWriteHold = 128;
+        engine._afterWriteHoldForTest = static _ => throw new InvalidOperationException("write fault (test seam)");
+        for (int i = 0; i < 4; i++)
+        {
+            Assert.Throws<InvalidOperationException>(() => drainer.DrainOnce(out _));
+            Assert.Equal(512 - 128 * (i + 1), drainer.HeldForTest);
+            Assert.False(ring.IsHeldUp);
+        }
+        engine._afterWriteHoldForTest = null;
+        Assert.Equal(1_100 - 2 * 512, drainer.DrainOnce(out _));
+        Assert.Equal(0, drainer.DrainOnce(out _));
+        Assert.False(ring.IsHeldUp);
+        await AssertEachStoredOnce(engine, 1_100);
+    }
 }

@@ -200,12 +200,24 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
     [Fact]
     public void Files_nobody_finished_are_deleted_at_a_start()
     {
-        foreach (string name in new[] { $"spans-{Guid.NewGuid():N}.tmp", "spans-1-2-3-ab12cd34.trc.tmp", "spans-1-2-3-ab12cd34.stats.tmp", "spans-merge-ab12cd34.trc.mrg.tmp" })
+        foreach (string name in new[] { $"spans-{Guid.NewGuid():N}.tmp", "spans-1-2-3-ab12cd34.stats.tmp", "spans-1-2-3-ab12cd34.tix.tmp", "spans-merge-ab12cd34.trc.mrg.tmp" })
             File.WriteAllText(Path.Combine(_dir, name), "half of it");
         File.WriteAllText(Path.Combine(_dir, "spans.wal"), "the log");
         File.WriteAllText(Path.Combine(_dir, "spans.wal.upgrade.tmp"), "the log's own");
         Start(load: false);
         Assert.Equal(["spans.wal", "spans.wal.upgrade.tmp"], OnDisk());
+    }
+
+    /// <summary>They are in nobody's way: that they cannot be looked for is no reason for a server not to start.</summary>
+    [Fact]
+    public void A_start_that_cannot_look_for_them_is_one_all_the_same()
+    {
+        string gone = Path.Combine(_dir, "gone");
+        var store = new SpanSegmentStore(gone, pools: null, _unreadable, _log, _clock);
+        _stores.Add(store);
+        Assert.Contains("nobody finished writing", Assert.Single(_log.Above(LogLevel.Information)));
+        store.Load();
+        Assert.Equal(1, _unreadable.Count);                      // that there may be segments nobody finds is another matter
     }
 
     // ── Reads hold what they read ────────────────────────────────────
@@ -1377,7 +1389,7 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
         store.OpenFile        = path => lost = SpanSegment.Open(path);
         store.ChangingForTest = static () => throw new OutOfMemoryException();
         _clock.Advance(TimeSpan.FromSeconds(10));
-        Assert.Throws<OutOfMemoryException>(store.Retry);
+        Assert.Throws<OutOfMemoryException>(() => store.Retry());
         Assert.Equal((1, true), (store.Files.Length, store.IsShort));
         Assert.False(lost!.TryHold());                                          // it is closed again
 
@@ -1643,7 +1655,7 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
             go.Wait();
             return Directory.GetFiles(directory, "*.trc");
         };
-        var loading = Task.Run(store.Load);
+        var loading = Task.Run(() => store.Load());
         listing.Wait();
         bool written = false;
         store.WritingForTest = _ => written = true;
@@ -1670,7 +1682,7 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
             go.Wait();
             File.Move(from, to);
         };
-        var loading = Task.Run(store.Load);
+        var loading = Task.Run(() => store.Load());
         moving.Wait();
         try
         {
@@ -1717,7 +1729,7 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
         };
         store.PageSize = new PageSize(16, 4096);
         store.LongestWaitForLoad = TimeSpan.FromMinutes(5);
-        var loading = Task.Run(store.Load);
+        var loading = Task.Run(() => store.Load());
         listing.Wait();
         try
         {
@@ -1738,9 +1750,14 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
         await loading;
     }
 
-    /// <summary>The server stops, or its process ends, while the files of an earlier version are set aside: the next start does the rest.</summary>
-    [Fact]
-    public void What_a_start_did_not_come_to_set_aside_the_next_one_does()
+    /// <summary>
+    /// The server stops, or its process ends, while the files of an earlier version are set aside: the next start does the rest. Who called for it may be told to end before the
+    /// store itself is.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void What_a_start_did_not_come_to_set_aside_the_next_one_does(bool isItsCaller)
     {
         string[] segments = [.. Enumerable.Range(0, 3).Select(i => Earlier($"spans-{Now - Minute}-{Now + i}-100-ab12cd34.trc"))];
         foreach (string segment in segments)
@@ -1753,11 +1770,12 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
             using var stop = new CancellationTokenSource();
             int left = moves;
             if (left == 0) stop.Cancel();
-            Start(stopping: stop.Token, before: s => s.MoveFile = (from, to) =>
+            var store = Start(load: false, stopping: isItsCaller ? default : stop.Token, before: s => s.MoveFile = (from, to) =>
             {
                 File.Move(from, to);
                 if (--left == 0) stop.Cancel();
             });
+            store.Load(isItsCaller ? stop.Token : default);
             Assert.Equal(moves, OnDisk().Count(static n => n.EndsWith(".old")));
             Start();
             Assert.Equal(all.Select(static n => n + ".old").Order(StringComparer.Ordinal), OnDisk());
@@ -1851,11 +1869,103 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
         });
         Assert.Equal([name], OnDisk());
         Assert.Equal((0, 0, false), (store.Files.Length, _unreadable.Count, store.IsShort));
+        Assert.StartsWith("1 span segments (200 bytes) were written by an earlier version", Assert.Single(_log.Above(LogLevel.Information)));     // the one word of it an operator gets
         held = false;
         _clock.Advance(TimeSpan.FromSeconds(10));
         store.Retry();
         Assert.Equal([name + ".old"], OnDisk());
         Assert.Null(store.NextRetry());
+        Assert.Single(_log.Above(LogLevel.Information));
+    }
+
+    /// <summary>
+    /// That version writes a segment as <c>.trc.tmp</c> and renames it, and a power loss takes the last rename back: the segment is whole, and what it was made of may be gone. It would
+    /// be given its name by the next start of that version. When this one starts next the file is set aside like any other, with what lies beside it; and goes by its term.
+    /// </summary>
+    [Fact]
+    public void A_segment_an_earlier_version_has_not_given_its_name_yet_is_set_aside_too()
+    {
+        long day = 24 * 60 * Minute, old = Now - 13 * day, recent = Now - 2 * day;
+        string a = Path.GetFileNameWithoutExtension(Earlier($"spans-{old - Minute}-{old}-100-ab12cd34.trc.tmp")[..^4]);
+        string b = Path.GetFileNameWithoutExtension(Earlier($"spans-{recent - Minute}-{recent}-100-ab12cd35.trc.tmp")[..^4]);
+        // Two of the three beside it have their names already.
+        foreach (string name in new[] { a + ".stats", a + ".svcgraph", a + ".tracesum.tmp", b + ".stats.tmp", b + ".svcgraph.tmp", b + ".tracesum.tmp", "traces.manifest" })
+            File.WriteAllText(Path.Combine(_dir, name), name);
+        var before = OnDisk().ToDictionary(static n => n, n => File.ReadAllBytes(Path.Combine(_dir, n)));
+
+        var store = Start();
+        Assert.Equal((0, false, 0, null), (store.Files.Length, store.IsShort, _unreadable.Count, store.NextRetry()));
+        Assert.Equal(before.Keys.Select(static n => n + ".old").Order(StringComparer.Ordinal), OnDisk());
+        foreach (var (name, bytes) in before) Assert.Equal(bytes, File.ReadAllBytes(Path.Combine(_dir, name + ".old")));      // the ending off, and all is as it was
+
+        Assert.Equal(0, store.DeleteBefore(old));
+        Assert.Equal(before.Count, OnDisk().Length);
+        Assert.Equal(1, Start().DeleteBefore(old + 1));
+        Assert.Equal(before.Keys.Where(n => !n.StartsWith(a)).Select(static n => n + ".old").Order(StringComparer.Ordinal), OnDisk());
+        Assert.Equal(1, store.DeleteBefore(recent + 1));
+        Assert.Empty(OnDisk());
+    }
+
+    /// <summary>What lies beside a segment has its ending before that has when another program holds the segment. It is not left alone, and stays.</summary>
+    [Theory]
+    [InlineData(".trc")]
+    [InlineData(".trc.tmp")]
+    public void What_lies_beside_a_segment_is_kept_while_that_waits_for_its_ending(string ending)
+    {
+        string stem = $"spans-{Now - Minute}-{Now}-100-ab12cd34";
+        Earlier(stem + ending);
+        foreach (string beside in new[] { ".stats", ".svcgraph", ".tracesum" }) File.WriteAllText(Path.Combine(_dir, stem + beside), beside);
+        File.WriteAllText(Path.Combine(_dir, "traces.manifest"), "the catalogue");
+        bool held = true;
+        var store = Start(before: s => s.MoveFile = (from, to) =>
+        {
+            if (held && from.EndsWith(ending, StringComparison.Ordinal)) throw new IOException("a scanner has it");
+            File.Move(from, to, overwrite: true);
+        });
+        string[] waiting = [.. new[] { stem + ending, stem + ".stats.old", stem + ".svcgraph.old", stem + ".tracesum.old", "traces.manifest.old" }.Order(StringComparer.Ordinal)];
+        Assert.Equal(waiting, OnDisk());
+        Assert.Equal(0, store.DeleteBefore(Now - 14 * 24 * 60 * Minute));
+        Assert.Equal(waiting, OnDisk());
+
+        // A segment of this version keeps nothing of an earlier one: once that one is gone the rest goes.
+        held = false;
+        _clock.Advance(TimeSpan.FromSeconds(10));
+        store.Retry();
+        Flush(store, at: Now + 60 * Minute);
+        Assert.Equal(1, store.DeleteBefore(Now));
+        Assert.Equal(Names(store), OnDisk());
+    }
+
+    /// <summary>What was beside a segment that is gone, for another program had it when that went, goes with a later round.</summary>
+    [Theory]
+    [InlineData(".stats.old")]
+    [InlineData(".tracesum.tmp.old")]
+    [InlineData("manifest")]
+    public void What_lies_beside_no_segment_goes(string ending)
+    {
+        string name = ending.EndsWith("manifest", StringComparison.Ordinal) ? "traces.manifest.old" : $"spans-{Now - Minute}-{Now}-100-ab12cd34{ending}";
+        File.WriteAllText(Path.Combine(_dir, name), "beside it");
+        var store = Start();
+        Assert.Equal([name], OnDisk());
+        Assert.Equal(0, store.DeleteBefore(Now - 60 * Minute));
+        Assert.Empty(OnDisk());
+    }
+
+    /// <summary>The process ends when the segments have their endings and what lies beside them has not: the operator has been told what became of the traces, for no later start finds the segments.</summary>
+    [Fact]
+    public void It_is_said_before_it_is_done()
+    {
+        string segment = Earlier($"spans-{Now - Minute}-{Now}-100-ab12cd34.trc");
+        File.WriteAllText(Path.Combine(_dir, Path.ChangeExtension(segment, ".stats")), "beside it");
+        Assert.Throws<InvalidOperationException>(() => Start(before: static s => s.MoveFile = static (from, to) =>
+        {
+            if (!from.EndsWith(".trc", StringComparison.Ordinal)) throw new InvalidOperationException("the process ends here");
+            File.Move(from, to, overwrite: true);
+        }));
+        Assert.StartsWith("1 span segments (200 bytes) were written by an earlier version", Assert.Single(_log.Above(LogLevel.Information)));
+        Start();
+        Assert.All(OnDisk(), static n => Assert.EndsWith(".old", n));
+        Assert.Single(_log.Above(LogLevel.Information));
     }
 
     // ── A trace of days ───────────────────────────────────────────────

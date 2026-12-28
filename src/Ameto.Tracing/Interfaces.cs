@@ -445,6 +445,15 @@ public sealed class SpanScanFloor
     public long Selected { get; private set; }
 
     /// <summary>
+    /// Of the spans asked about (<see cref="Examined"/>), those above <see cref="StopFloorNano"/>: how far down its window
+    /// the scan has come. A store that asks about a page of a file as a whole asks about what the page has below the floor
+    /// as well, and the scan that goes on from there asks about it again. So who reads a window by many scans bounds by this
+    /// how deep it looks, and by <see cref="Examined"/> its work. Told by the share of the selected spans that were handed
+    /// over: exact for a filter that selects all it is asked about, else about right.
+    /// </summary>
+    public long Passed { get; private set; }
+
+    /// <summary>
     /// Records one place the scan stopped short of its window at its LIMIT — the call the search
     /// always made, <see cref="StoppedAbove(long, SpanScanStop)"/> with <see cref="SpanScanStop.Limit"/>.
     /// </summary>
@@ -489,12 +498,16 @@ public sealed class SpanScanFloor
         if (UnreadableAboveNano is not { } above || aboveNano > above) UnreadableAboveNano = aboveNano;
     }
 
-    /// <summary>The scan's counts, set once as it ends (<see cref="Examined"/>, <see cref="Selected"/>).</summary>
-    internal void Counted(long examined, long selected)
+    /// <summary>The scan's counts, set once as it ends (<see cref="Examined"/>, <see cref="Selected"/>, <see cref="Passed"/>).</summary>
+    internal void Counted(long examined, long selected, long passed)
     {
         Examined = examined;
         Selected = selected;
+        Passed   = passed;
     }
+
+    /// <summary>The counts of a scan that asked about nothing below its floor.</summary>
+    internal void Counted(long examined, long selected) => Counted(examined, selected, examined);
 
     /// <summary>The scan hands over part of the instant at its floor (<see cref="InstantCut"/>).</summary>
     internal void CutInstant() => InstantCut = true;
@@ -599,6 +612,15 @@ public sealed class SpanScan
     /// times all its matches against one <see cref="TraceQL.TraceQLMatchBudget"/>. Null — one of the scan's own.
     /// </summary>
     internal TraceQL.SpanPredicateEvaluator? Evaluator { get; init; }
+
+    /// <summary>
+    /// The order spans are handed over in: the newest first, and those of one instant by their ids, the greater first — one
+    /// order wherever they lie, in memory or in files, and whatever lies between them.
+    /// </summary>
+    internal static int NewestFirst(SpanRecord a, SpanRecord b) =>
+        a.StartTimeUnixNano != b.StartTimeUnixNano ? b.StartTimeUnixNano.CompareTo(a.StartTimeUnixNano)
+        : a.SpanId.RawValue != b.SpanId.RawValue   ? b.SpanId.RawValue.CompareTo(a.SpanId.RawValue)
+        : b.TraceId.CompareTo(a.TraceId);
 
     /// <summary>
     /// The nanosecond a window bound in milliseconds starts at — how every reader turns a <see cref="DateTimeOffset"/> into a
@@ -707,9 +729,9 @@ public interface ITraceProvider : Ameto.Core.IQueryAvailability
     /// <summary>
     /// The newest spans of <c>[scan.FromNano, scan.ToNano]</c> that <see cref="SpanScan.Predicate"/>
     /// selects — at most <see cref="SpanScan.Limit"/>, but for the rest of the oldest instant kept, up to
-    /// as many again — newest first, and in <paramref name="floor"/> where the scan stopped, why, and how
-    /// many spans it asked the filter about. Every selected span above <see cref="SpanScanFloor.FloorNano"/>
-    /// is handed over.
+    /// as many again — newest first, those of one instant by their ids, and in <paramref name="floor"/>
+    /// where the scan stopped, why, and how many spans it asked the filter about. Every selected span above
+    /// <see cref="SpanScanFloor.FloorNano"/> is handed over.
     ///
     /// <para>The store reads what the filter can select and no more: a page that by its index has no span
     /// for the filter is not read, and the newest pages are read first, down to where nothing older can make

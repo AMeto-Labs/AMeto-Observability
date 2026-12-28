@@ -291,6 +291,11 @@ var app = builder.Build();
     logger.LogInformation("Limits: {Limits}", limits.Summary);
     foreach (string warning in limits.Warnings)
         logger.LogWarning("{Warning}", warning);
+    var removed = RemovedSettings.StillIn(AmetoSection);
+    if (removed.Count > 0)
+        logger.LogWarning(
+            "The configuration has settings of earlier releases that nothing reads any more: {Settings}. They have no effect and can be taken out.",
+            string.Join(", ", removed));
 }
 
 // ── Middleware ─────────────────────────────────────────────────────────────────

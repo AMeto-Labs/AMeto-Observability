@@ -90,9 +90,10 @@ internal static class SpanQuestions
         }
         Assert.True(Texts(above).AsSpan().SequenceEqual(Texts(kept)), $"{what}: {above.Count} are above the floor {floor.StopFloorNano}, {kept.Count} came");
         Assert.InRange(floor.Selected, 0, 2L * scan.Limit);
+        Assert.InRange(floor.Passed, floor.Selected, floor.Examined);
         switch (floor.StopCause)
         {
-            case SpanScanStop.None:   Assert.Equal(selected.Count, kept.Count); break;
+            case SpanScanStop.None:   Assert.Equal((selected.Count, floor.Examined), (kept.Count, floor.Passed)); break;
             case SpanScanStop.Limit:  Assert.True(floor.Selected >= scan.Limit, what); break;
             case SpanScanStop.Budget: Assert.True(floor.Examined >= scan.Budget, what); break;
             default:                  Assert.Fail(what); break;

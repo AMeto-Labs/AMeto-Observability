@@ -200,7 +200,9 @@ internal sealed class TraceTools
         }
         catch (OperationCanceledException) when (call.TimedOut()) { }
 
-        var rows = (read?.Services ?? []).Where(s => Shown(s.ServiceName)).OrderByDescending(static s => s.SpanCount).ToList();
+        // Of as many spans, by name: in the order the store counted them in, they would tell of the services it met between them.
+        var rows = (read?.Services ?? []).Where(s => Shown(s.ServiceName))
+                                         .OrderByDescending(static s => s.SpanCount).ThenBy(static s => s.ServiceName, StringComparer.Ordinal).ToList();
         long spans   = rows.Sum(static s => (long)s.SpanCount);
         long errors  = rows.Sum(static s => (long)s.ErrorCount);
         // How many of the spans counted for the services shown may have started outside the window:
@@ -211,7 +213,8 @@ internal sealed class TraceTools
         // does not see would name that service, and its numbers are made of that service's spans.
         var edges = (graph?.Edges ?? []).Where(e => FilterGuard.MaySee(profile, e.From) && FilterGuard.MaySee(profile, e.To)
                                                   && (service is null || Shown(e.From) || Shown(e.To)))
-                                         .OrderByDescending(static e => e.CallCount).ToList();
+                                         .OrderByDescending(static e => e.CallCount)
+                                         .ThenBy(static e => e.From, StringComparer.Ordinal).ThenBy(static e => e.To, StringComparer.Ordinal).ToList();
 
         // A call whose time ran out in the read of the window counted no span: its head shows no
         // count, and its answer says the spans were not counted — never "no spans", which only a
@@ -1778,7 +1781,7 @@ internal sealed class TraceTools
         if (services.Count > 0)
         {
             sb.Append("services in these spans: ");
-            sb.AppendJoin(" · ", services.OrderByDescending(static s => s.Value).Select(static s => $"{s.Key} {s.Value}"));
+            sb.AppendJoin(" · ", services.OrderByDescending(static s => s.Value).ThenBy(static s => s.Key, StringComparer.Ordinal).Select(static s => $"{s.Key} {s.Value}"));
             sb.Append('\n');
         }
 

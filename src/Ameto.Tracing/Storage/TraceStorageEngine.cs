@@ -39,9 +39,13 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     // for as long as it took.
     private bool _flushInProgress;                                      // under _lock(write)
     private Task? _flushTask;                                           // under _lock(write)
-    // The spans of the flush under way. They have left _hotSpans and are in no file yet: every read
-    // takes them along (UnflushedRunsLocked).
+    // The spans of the flush under way, or of one that has failed and is to be tried again. They have
+    // left _hotSpans and are in no file yet: every read takes them along (UnflushedRunsLocked). While
+    // there are any, the log's flush window is open: they are what is before its boundary.
     private volatile List<SpanRecord>? _flushingSpans;
+    private int  _failedFlushes;                                        // under _lock(write), as the two below
+    private long _nextFlushAt;                                          // _clock's timestamps
+    private long _flushFailureSaidAt;
 
     // ── Shutdown gate ────────────────────────────────────────────────────────
     //
@@ -341,6 +345,21 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     private readonly long _hotTierBudgetBytes;
 
     /// <summary>
+    /// What may be in memory and in no file at the most: three times what begins a flush, for the spans of one that is under way or
+    /// has failed and for those that come meanwhile. Past it none are taken in (<see cref="WaitForRoom"/>). A budget below the least a server
+    /// gives itself counts as that: it is a flush for every request then, and not a store that takes nothing.
+    ///
+    /// <para>WITHOUT AN END THERE IS NO WAY BACK. Flushes that fail for as long as a volume is out of reach would leave
+    /// all there is in memory, until the process had none; and the log, which has the same spans, would be read back by
+    /// the next start, to end the same way.</para>
+    /// </summary>
+    internal long _mostUnflushedBytes;
+    internal int  _mostUnflushedSpans = 3 * HotFlushThreshold;
+
+    /// <summary>Test seam: how long a batch waits for room before it is refused.</summary>
+    internal TimeSpan _longestWaitForRoom = TimeSpan.FromSeconds(1);
+
+    /// <summary>
     /// The span-name and service intern pools (TI#5): the tier keeps one shared string per distinct
     /// name and service instead of one per span. See <see cref="SpanStringPools"/>.
     /// </summary>
@@ -355,13 +374,16 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         get { _lock.EnterReadLock(); try { return [.. _hotSpans]; } finally { _lock.ExitReadLock(); } }
     }
 
+    /// <summary>Test hook: the spans of a flush under way, or of one that failed; and then the live tier's.</summary>
+    internal List<SpanRecord> UnflushedSpansForTest
+    {
+        get { _lock.EnterReadLock(); try { return [.. _flushingSpans ?? [], .. _hotSpans]; } finally { _lock.ExitReadLock(); } }
+    }
+
     /// <summary>Bytes the live tier holds, by <see cref="HotSpanBytes"/>. Under the write lock.</summary>
     private long _hotBytes;
 
-    /// <summary>
-    /// What the detached snapshot held when it left the tier, so a failed flush that puts the
-    /// snapshot back puts its bytes back with it. Under the write lock.
-    /// </summary>
+    /// <summary>What <see cref="_flushingSpans"/> held when they left the tier. Under the write lock.</summary>
     private long _flushingBytes;
 
     /// <summary>Test hook: the live tier's bytes by <see cref="HotSpanBytes"/>.</summary>
@@ -417,25 +439,40 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         options ??= new TracesOptions();
         _hotStarts          = new SpanStartIndex(_hotSpans);
         _hotTierBudgetBytes = options.HotTierMaxBytesFor(MemoryBudgets.Current());
+        _mostUnflushedBytes = 3 * Math.Max(_hotTierBudgetBytes, MemoryBudgets.MinTraceHotTierBytes);
         _hotFlushAge        = options.EffectiveHotTierFlushAge;
         _rewriteGate        = rewriteGate ?? new BackgroundRewriteGate();
         _pools              = pools ?? new SpanStringPools();
         _logger             = logger;
         _clock              = clock ?? TimeProvider.System;
 
-        // The files are not searched for here: this runs before Kestrel binds, and a directory of thousands
-        // of them would delay the first span taken in. LoadColdSegments does it, in the background.
         Directory.CreateDirectory(dataDir);
-        _store = new SpanSegmentStore(dataDir, _pools, _unreadable, logger, clock, _stopping.Token);
 
-        // The WAL, by contrast, must be open and replayed before the first span is
-        // accepted, or a restart would interleave recovered and live spans. Replay is a
-        // sequential walk of one mmap'd file bounded by the flush thresholds, so it costs
-        // milliseconds even at the 50k ceiling.
+        // The WAL first of all: it is what keeps a second server off the directory, and the store deletes
+        // what a flush has begun and not finished: that of a server that runs, too.
         // A v1 log whose upgrade cannot complete opens as v1 rather than throwing out of here —
         // a throw from this constructor fails the host (see SpanWriteAheadLog.Open).
         _wal = SpanWriteAheadLog.Open(Path.Combine(dataDir, "spans.wal"), logger: logger);
-        RecoverFromWal();
+        try
+        {
+            // The files are not searched for here: this runs before Kestrel binds, and a directory of thousands
+            // of them would delay the first span taken in. LoadColdSegments does it, in the background.
+            _store = new SpanSegmentStore(dataDir, _pools, _unreadable, logger, clock, _stopping.Token);
+
+            // What is in the WAL, by contrast, must be read before the first span is
+            // accepted, or a restart would interleave recovered and live spans. Replay is a
+            // sequential walk of one mmap'd file, of what one or two flushes take, so it costs
+            // milliseconds even at the 50k ceiling; three times a tier, and what was in the ring at the end, when
+            // they could not be written.
+            RecoverFromWal();
+        }
+        catch
+        {
+            // Closed as it is: the next start replays it.
+            try { _wal.Dispose(); }
+            catch (Exception) { /* the process is ending its start; the handle goes with it */ }
+            throw;
+        }
     }
 
     /// <summary>
@@ -465,8 +502,6 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             // the replay had not read. The log is closed as it is, and the next start replays it.
             try { _logger.LogCritical(ex, "Span WAL replay failed — the trace engine does not start; the WAL is kept for the next start to replay"); }
             catch (Exception) { /* the throw below says it */ }
-            try { _wal.Dispose(); }
-            catch (Exception) { /* the process is ending its start; the handle goes with it */ }
             throw new IOException("The span WAL could not be replayed; it is kept for the next start (see the inner exception)", ex);
         }
 
@@ -586,9 +621,14 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// the return value of the other overload is lost to a throw. A span the log took and the tier did
     /// not — an insert that ran out of memory — is behind the count, and the retry appends it to the
     /// log a second time: the tier holds it once, the log twice until the next flush commits it.
+    /// A count that falls short WITHOUT a throw says one thing only: the write path has closed.
     /// </summary>
-    internal void WriteRaw<TBatch>(ref TBatch batch, ref int taken) where TBatch : ISpanBatch, allows ref struct
-        => WriteBatch(ref batch, ref taken);
+    /// <param name="isLast">
+    /// Nobody can offer these again, for the server stops: they are taken though there is no room for them (<see cref="WaitForRoom"/>). It is
+    /// one ring of them at the most, and the log takes them for the next start whether a segment can be written or not.
+    /// </param>
+    internal void WriteRaw<TBatch>(ref TBatch batch, ref int taken, bool isLast = false) where TBatch : ISpanBatch, allows ref struct
+        => WriteBatch(ref batch, ref taken, isLast);
 
     /// <summary>
     /// The one write core. Per hold: the tier's strings and blob copies are resolved OUTSIDE the
@@ -597,26 +637,30 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// <paramref name="takenSoFar"/> mirrors the count of spans taken after every hold, so a caller
     /// reads it even when this throws.
     /// </summary>
-    private void WriteBatch<TBatch>(ref TBatch batch, ref int takenSoFar) where TBatch : ISpanBatch, allows ref struct
+    private void WriteBatch<TBatch>(ref TBatch batch, ref int takenSoFar, bool isLast = false) where TBatch : ISpanBatch, allows ref struct
     {
         int count = batch.Count;
         if (count == 0) return;
-        if (!TryEnterEngine()) return;
-        int taken = 0;
 
         // A hold is at most 4 096 spans whatever a probe sets (the production cap is 128), so the
         // per-hold scratch is bounded by a literal the convention scan can read.
+        // RENTED BEFORE THE ENGINE IS ENTERED: a rent that ran out of memory behind the gate left a caller
+        // counted who was gone, and the teardown waited for it until its budget was spent.
         int perHold = Math.Clamp(_maxSpansPerWriteHold, 1, 4_096);
         int scratch = Math.Min(perHold, count);
         string[] names    = System.Buffers.ArrayPool<string>.Shared.Rent(Math.Min(scratch, 4_096));
         string[] services = System.Buffers.ArrayPool<string>.Shared.Rent(Math.Min(scratch, 4_096));
         var      blobs    = System.Buffers.ArrayPool<ReadOnlyMemory<byte>>.Shared.Rent(Math.Min(scratch, 4_096));
         bool[]   pooled   = System.Buffers.ArrayPool<bool>.Shared.Rent(Math.Min(2 * scratch, 8_192));
+        int  taken   = 0;
+        bool entered = false;
         Exception? flushStartFault = null;
         try
         {
-            while (taken < count)
+            entered = TryEnterEngine();
+            while (entered && taken < count)
             {
+                if (!isLast) WaitForRoom();
                 int n        = Math.Min(perHold, count - taken);
                 int appended = 0;
 
@@ -677,17 +721,13 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                         taken += appended;
                     }
 
-                    // max(spanCount ≥ N, hotBytes ≥ budget): whichever the tier reaches first. The
-                    // count bounds what a span costs beyond its bytes; the bytes bound what a
-                    // span carrying a SQL statement or a stack would otherwise make of 50 000.
-                    //
                     // BEST-EFFORT, AS FAR AS THIS BATCH IS CONCERNED. This hold's spans are already
                     // in the log and in the tier; a flush that cannot START changes nothing about
                     // them (TryStartFlushLocked leaves the tier and the log as they were), and the
                     // next hold or due check retries it. Letting the throw out of here ended the
                     // batch after this hold, and the drainer then released the rest of what it had
                     // drained — 384 of every 512 spans, already acknowledged to the exporter, gone.
-                    if (_hotSpans.Count >= HotFlushThreshold || _hotBytes >= _hotTierBudgetBytes)
+                    if (IsFlushToBeginLocked())
                     {
                         try     { TryStartFlushLocked(); }
                         catch (Exception ex) { flushStartFault = ex; }   // logged off the lock, below
@@ -717,9 +757,66 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             System.Buffers.ArrayPool<string>.Shared.Return(services);
             System.Buffers.ArrayPool<ReadOnlyMemory<byte>>.Shared.Return(blobs);
             System.Buffers.ArrayPool<bool>.Shared.Return(pooled);
-            ExitEngine();
+            if (entered) ExitEngine();
         }
     }
+
+    /// <summary>
+    /// Waits until there is room in memory for the next hold's spans, for as long as a flush under way may take on a disk that is well. It begins
+    /// one itself when one is due.
+    /// </summary>
+    /// <exception cref="IOException">
+    /// There is none: spans come faster than they can be written, or cannot be written at all. The caller keeps its own and offers them
+    /// again, and who sends more is told to come back later.
+    /// </exception>
+    private void WaitForRoom()
+    {
+        _lock.EnterReadLock();
+        try { if (!IsFullLocked()) return; }
+        finally { _lock.ExitReadLock(); }
+
+        long begun = System.Diagnostics.Stopwatch.GetTimestamp();
+        while (true)
+        {
+            Exception? fault = null;
+            Task?      flush;
+            (int Spans, long Bytes) held;
+            _lock.EnterWriteLock();
+            try
+            {
+                if (!IsFullLocked()) return;
+                if (IsFlushToBeginLocked())
+                {
+                    try     { TryStartFlushLocked(); }
+                    catch (Exception ex) { fault = ex; }     // logged off the lock, below
+                }
+                flush = _flushTask;
+                held  = UnflushedLocked();
+            }
+            finally { _lock.ExitWriteLock(); }
+            if (fault is not null) NoteFlushStartFailure(fault);
+
+            var left = _longestWaitForRoom - System.Diagnostics.Stopwatch.GetElapsedTime(begun);
+            if (flush is null || left <= TimeSpan.Zero || !HasEnded(flush, left))
+                throw new IOException(string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                    $"{held.Spans:N0} spans ({held.Bytes / 1e6:N1} MB) are in memory and in no segment yet, the most there may be. No more are taken in until a flush has written some of them."));
+        }
+
+        static bool HasEnded(Task flush, TimeSpan within)
+        {
+            try { return flush.Wait(within); }
+            catch (AggregateException) { return true; }     // CompleteFlush logged it
+        }
+    }
+
+    private bool IsFullLocked()
+    {
+        var (spans, bytes) = UnflushedLocked();
+        return spans >= _mostUnflushedSpans || bytes >= _mostUnflushedBytes;
+    }
+
+    /// <summary>How many spans are in memory and in no file, and what they weigh.</summary>
+    private (int Spans, long Bytes) UnflushedLocked() => (_hotSpans.Count + (_flushingSpans?.Count ?? 0), _hotBytes + _flushingBytes);
 
     // ── A FLUSH THAT CANNOT START IS SAID, AT MOST ONCE A MINUTE ─────────────────
     //
@@ -902,19 +999,23 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             AttributesBytes   = attributes,
         };
 
+        // WHAT CAN RUN OUT OF MEMORY COMES FIRST, and nothing is in the tier then: the drainer offers this
+        // span again, and one that was in the list without its place in the trace index was there twice after that.
         int offset = _hotSpans.Count;
-        _hotStarts.Append(h.StartTimeUnixNano);   // first: see SpanStartIndex.Append for the order
-        _hotSpans.Add(record);
-        _hotBytes += HotSpanBytes(attributes.Length)
-                   + (namePooled    ? 0 : SpanStringPools.UnpooledStringBytes(name))
-                   + (servicePooled ? 0 : SpanStringPools.UnpooledStringBytes(service));
-
+        _hotSpans.EnsureCapacity(offset + 1);
         if (!_traceIdx.TryGetValue(h.TraceId, out var offsets))
         {
             offsets = new List<int>(4);
             _traceIdx[h.TraceId] = offsets;
         }
+        offsets.EnsureCapacity(offsets.Count + 1);
+        _hotStarts.Append(h.StartTimeUnixNano);   // the last that can throw, and changes nothing when it does
+
         offsets.Add(offset);
+        _hotSpans.Add(record);
+        _hotBytes += HotSpanBytes(attributes.Length)
+                   + (namePooled    ? 0 : SpanStringPools.UnpooledStringBytes(name))
+                   + (servicePooled ? 0 : SpanStringPools.UnpooledStringBytes(service));
 
         _hotSince ??= DateTime.UtcNow;
     }
@@ -943,8 +1044,9 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     // ── Flush ─────────────────────────────────────────────────────────────────
 
     /// <summary>
-    /// SYNCHRONOUSLY flushes the in-memory hot tier to a cold segment — waits out any
-    /// in-flight background flush first, then runs the write on the calling thread.
+    /// SYNCHRONOUSLY writes what is in memory when it is called: waits out any
+    /// in-flight background flush first, then runs the write on the calling thread; the spans of a flush that
+    /// has failed first, then the live tier. It ends with the first that fails, and does not wait for the time of the next try.
     /// No-op when empty. Used on shutdown and by tests; the periodic path is
     /// <see cref="FlushIfDue"/>.
     /// </summary>
@@ -962,18 +1064,21 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
 
     private void FlushHotTierCore()
     {
+        List<SpanRecord>? last = null;      // the live tier of the call: what comes after it has gone is not waited for
         while (true)
         {
-            Task? inflight;
-            List<SpanRecord>?     snapshot   = null;
-            TaskCompletionSource? inlineDone = null;
+            Task?                 inflight;
+            List<SpanRecord>?     snapshot = null;
+            TaskCompletionSource? done     = null;
             _lock.EnterWriteLock();
             try
             {
+                last   ??= _hotSpans;
                 inflight = _flushTask;
                 if (!_flushInProgress)
                 {
-                    if (_hotSpans.Count == 0) return;
+                    if (last != _hotSpans && last != _flushingSpans) return;
+                    if (_flushingSpans is null && _hotSpans.Count == 0) return;
                     // Publish the INLINE flush as the in-flight one as well. Without a task
                     // to wait on, a second caller (the drainer's dispose overlapping the
                     // engine's) saw _flushInProgress with _flushTask still null and spun the
@@ -981,22 +1086,26 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                     // BUILT BEFORE THE SNAPSHOT IS TAKEN: allocated after it, a throw here left
                     // _flushInProgress set with no task to wait on and nothing to complete it —
                     // this very loop then spun on it for ever. See TakeSnapshotLocked.
-                    var done   = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                    snapshot   = TakeSnapshotLocked();
-                    inlineDone = done;
-                    _flushTask = done.Task;
+                    done = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    if (_flushingSpans is null) TakeSnapshotLocked();
+                    snapshot         = _flushingSpans;
+                    _flushInProgress = true;
+                    _flushTask       = done.Task;
                 }
             }
             finally { _lock.ExitWriteLock(); }
 
-            if (snapshot is not null)
+            if (snapshot is null)
             {
-                // On this thread — the caller wants it durable NOW.
-                try     { CompleteFlush(snapshot); }
-                finally { inlineDone!.TrySetResult(); }
-                return;
+                try { inflight?.Wait(); } catch { /* CompleteFlush logged it */ }
+                continue;
             }
-            try { inflight?.Wait(); } catch { /* CompleteFlush logged it */ }
+
+            // On this thread — the caller wants it durable NOW.
+            bool isWritten;
+            try     { isWritten = CompleteFlush(snapshot); }
+            finally { done!.TrySetResult(); }
+            if (!isWritten || snapshot == last) return;
         }
     }
 
@@ -1006,7 +1115,8 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// merging and retention whatever their number
     /// (<see cref="MaxHotAge"/>). Called on <see cref="Ingestion.SpanDrainer"/>'s tick; spans that
     /// do not meet either bar stay in memory, durable through the WAL. A tier that reaches its
-    /// byte budget or the span cap is flushed by the write path, without waiting for this.
+    /// byte budget or the span cap is flushed by the write path, without waiting for this. A flush that
+    /// failed is tried again here when nothing comes that would have it tried sooner.
     ///
     /// <para><b>THE AGE BAR IS WHAT KEEPS A SEGMENT A SEGMENT.</b> This used to flush any tier of
     /// <see cref="MinSegmentSpans"/> on every 30-second tick, so at a hundred spans a second —
@@ -1020,13 +1130,16 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         _lock.EnterWriteLock();
         try
         {
-            if (_hotSpans.Count == 0 || _hotSince is not { } since) return;
-            var  age = FlushClockNow() - since;
-            bool due = (_hotSpans.Count >= MinSegmentSpans && age >= _hotFlushAge)
-                    || age >= MaxHotAge;
-            if (due) TryStartFlushLocked();
+            if (IsFlushToBeginLocked() || (_flushingSpans is null && IsOldEnough())) TryStartFlushLocked();
         }
         finally { _lock.ExitWriteLock(); }
+
+        bool IsOldEnough()
+        {
+            if (_hotSpans.Count == 0 || _hotSince is not { } since) return false;
+            var age = FlushClockNow() - since;
+            return (_hotSpans.Count >= MinSegmentSpans && age >= _hotFlushAge) || age >= MaxHotAge;
+        }
     }
 
     /// <summary>How old the hot tier must be before a due check writes it (<see cref="TracesOptions.HotTierFlushAge"/>).</summary>
@@ -1038,9 +1151,28 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     private DateTime FlushClockNow() => _flushClockForTest?.Invoke() ?? DateTime.UtcNow;
 
     /// <summary>
-    /// Detaches the hot tier for a flush: the snapshot goes to the writer, a fresh list
+    /// Whether there is a flush to begin that does not wait for its age. The spans of one that has failed come before the live tier, once their
+    /// pause is over; the live tier when it has reached its size, whichever comes first: the
+    /// count bounds what a span costs beyond its bytes; the bytes bound what a
+    /// span carrying a SQL statement or a stack would otherwise make of 50 000.
+    /// </summary>
+    private bool IsFlushToBeginLocked() =>
+        _flushingSpans is not null
+            ? !_flushInProgress && IsPauseOver()
+            : _hotSpans.Count >= HotFlushThreshold || _hotBytes >= _hotTierBudgetBytes;
+
+    /// <summary>
+    /// A flush that failed is not tried again at once: it takes as much work as one that does not, and the disk is seldom well again a
+    /// moment later. A second, then two, at last ten.
+    /// </summary>
+    private bool IsPauseOver() => _failedFlushes == 0 || _clock.GetTimestamp() >= _nextFlushAt;
+
+    private const int LongestFlushPauseSeconds = 10;
+
+    /// <summary>
+    /// Detaches the hot tier for a flush: its spans become <see cref="_flushingSpans"/>, a fresh list
     /// takes its place, and the WAL opens its two-generation window. Caller holds the
-    /// write lock and MUST hand the snapshot to <see cref="CompleteFlush"/>.
+    /// write lock, there are none of a failed flush, and it hands them to <see cref="CompleteFlush"/>.
     ///
     /// <para><b>NOTHING AFTER THE LOG OPENS ITS WINDOW MAY THROW</b> — every allocation the detach
     /// needs is made before <see cref="SpanWriteAheadLog.BeginFlush"/>, and after it there are only
@@ -1051,7 +1183,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// for good: every later flush met "already open", so the tier and the log grew without bound.
     /// Allocated first, a failure leaves the tier and the log exactly where they were.</para>
     /// </summary>
-    private List<SpanRecord> TakeSnapshotLocked()
+    private void TakeSnapshotLocked()
     {
         var nextTier   = new List<SpanRecord>();
         var nextStarts = new SpanStartIndex(nextTier, _hotStarts);   // continues where this tier's left off
@@ -1061,7 +1193,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         // must still be where it was — detaching first would strand the snapshot with no flush to
         // carry it and no caller holding a reference.
         _wal.BeginFlush();
-        return DetachTierLocked(nextTier, nextStarts, nextNames);
+        DetachTierLocked(nextTier, nextStarts, nextNames);
     }
 
     /// <summary>
@@ -1070,24 +1202,21 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// <paramref name="nextNames"/> were built by the caller before the window opened. The snapshot
     /// takes its start index with it. Under _lock(write).
     /// </summary>
-    private List<SpanRecord> DetachTierLocked(
+    private void DetachTierLocked(
         List<SpanRecord> nextTier, SpanStartIndex nextStarts, Ameto.Core.StringInternPool nextNames)
     {
-        var snapshot = _hotSpans;
+        _flushingSpans  = _hotSpans;
         _flushingStarts = _hotStarts;
         _hotSpans  = nextTier;
         _hotStarts = nextStarts;
         _traceIdx.Clear();
         _hotSince = null;
-        _flushingBytes = _hotBytes;       // travels with the snapshot, back into the tier if it fails
+        _flushingBytes = _hotBytes;
         _hotBytes      = 0;
         // SHED ON FLUSH: the next tier interns into an empty name pool, so the pool never holds
         // more than one tier's distinct names. Safe at any moment — the tier stores the shared
         // instances, never pool indices, so nothing that was handed out can change meaning.
         _pools.InstallNames(nextNames);
-        _flushInProgress = true;
-        _flushingSpans   = snapshot;
-        return snapshot;
     }
 
     /// <summary>
@@ -1119,7 +1248,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// </summary>
     private void TryStartFlushLocked()
     {
-        if (_flushInProgress || _hotSpans.Count == 0) return;
+        if (_flushInProgress || (_flushingSpans is null && _hotSpans.Count == 0)) return;
         // The slot is claimed BEFORE the tier is detached. Claimed after, there would be an
         // instant in which the spans are in neither tier and nothing counts the task that holds
         // them — the one state the teardown must never mistake for quiet.
@@ -1127,17 +1256,19 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         bool started = false;
         try
         {
-            var snapshot   = _hotSpans;
-            var nextTier   = new List<SpanRecord>();
-            var nextStarts = new SpanStartIndex(nextTier, _hotStarts);   // continues where this tier's left off
-            var nextNames  = _pools.CreateNamePool();
+            // Those of a flush that failed first: they have left the tier, and the log's window is open for them.
+            bool isAgain   = _flushingSpans is not null;
+            var snapshot   = _flushingSpans ?? _hotSpans;
+            var nextTier   = isAgain ? null : new List<SpanRecord>();
+            var nextStarts = isAgain ? null : new SpanStartIndex(nextTier!, _hotStarts);   // continues where this tier's left off
+            var nextNames  = isAgain ? null : _pools.CreateNamePool();
             var flush      = new Task(() =>
             {
                 try     { CompleteFlush(snapshot); }
                 finally { EndHeavyPhase(); }
             }, TaskCreationOptions.DenyChildAttach);            // what Task.Run passes
 
-            _wal.BeginFlush();
+            if (!isAgain) _wal.BeginFlush();
             try
             {
                 _beforeFlushTaskStartForTest?.Invoke();
@@ -1145,13 +1276,14 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             }
             catch
             {
-                _wal.AbandonFlush();                            // flag-only, no I/O — fine under the lock
+                if (!isAgain) _wal.AbandonFlush();              // flag-only, no I/O — fine under the lock
                 throw;
             }
             started = true;                                     // the slot is the task's to release now
 
-            DetachTierLocked(nextTier, nextStarts, nextNames);
-            _flushTask = flush;
+            if (!isAgain) DetachTierLocked(nextTier!, nextStarts!, nextNames!);
+            _flushInProgress = true;
+            _flushTask       = flush;
         }
         finally
         {
@@ -1162,10 +1294,15 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// <summary>
     /// The heavy half of a flush, OFF the engine lock: writes the spans as a file, then takes the lock
     /// only to change places — the file into the list, the spans out of memory — and lets the log go of
-    /// them. On failure the snapshot returns to the hot tier: the WAL still holds every span of it
-    /// (Abandon keeps its generation live), so nothing is lost and the next due-check retries.
+    /// them. Whether they are in a file now.
+    ///
+    /// <para>WHEN THEY ARE NOT, NOTHING HAS CHANGED, and nothing is made: the spans are where every read finds them,
+    /// the log has every one of them too, its window open for them, and they are the next to be written. They used to be
+    /// put back into the tier in front of those that had come since, which takes memory, a list and two indexes of all of
+    /// them; there being none is one of the reasons for a flush to fail, and the next one that went through then had the log let
+    /// go of spans that no file had.</para>
     /// </summary>
-    private void CompleteFlush(List<SpanRecord> snapshot)
+    private bool CompleteFlush(List<SpanRecord> snapshot)
     {
         SpanSegment? file    = null;
         Exception?   failure = null;
@@ -1176,35 +1313,33 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         }
         catch (Exception ex) { failure = ex; }
 
+        int  failures = 0;
+        bool isToSay  = false;
         try
         {
             // ── The change of places. _flushInProgress deliberately STAYS set: it is
             //    what stops another flush opening a WAL cycle before this one commits.
-            _lock.EnterWriteLock();
-            try
+            if (file is not null)
             {
-                if (file is not null)
+                _lock.EnterWriteLock();
+                try
                 {
-                    try { _store.Add(file); }
-                    catch (Exception ex) { failure = ex; }
+                    _store.Add(file);
+                    _flushingSpans  = null;       // the file has them now
+                    _flushingStarts = null;
+                    _flushingBytes  = 0;
                 }
-                if (failure is not null)
-                {
-                    _wal.AbandonFlush();          // flag-only, no I/O — fine under the lock
-                    RestoreSnapshotLocked(snapshot);
-                }
-                _flushingSpans  = null;           // the file (or the restored tier) now carries them
-                _flushingStarts = null;
-                _flushingBytes  = 0;
+                catch (Exception ex) { failure = ex; }
+                finally { _lock.ExitWriteLock(); }
             }
-            finally { _lock.ExitWriteLock(); }
 
             // ── Commit the log OFF the lock: it relocates the tail and issues two
             //    whole-mapping device flushes. Under the exclusive lock that would stall
             //    every ingest and query for the duration. A failure here is survivable and
-            //    reported: the header keeps the flushed generation, so those spans replay next
-            //    start as duplicates of a file that is already durable, which the read paths
-            //    dedupe by span id.
+            //    reported: the header keeps the flushed generation, and those spans replay at the next
+            //    start beside the file that has them. So they do when the process ends between the
+            //    file's name and this. A trace by its id and a search show each of them once then; the statistics,
+            //    the trace list and the map count them twice.
             if (failure is null)
             {
                 try { _wal.CommitFlush(); }
@@ -1226,43 +1361,25 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
             {
                 _flushInProgress = false;
                 _flushTask       = null;
+                if (failure is null) _failedFlushes = 0;
+                else
+                {
+                    long now     = _clock.GetTimestamp();
+                    int  pause   = Math.Min(LongestFlushPauseSeconds, 1 << Math.Min(_failedFlushes, 10));
+                    failures     = ++_failedFlushes;
+                    _nextFlushAt = now + pause * _clock.TimestampFrequency;
+                    isToSay      = failures == 1 || _clock.GetElapsedTime(_flushFailureSaidAt, now) >= FlushStartWarningInterval;
+                    if (isToSay) _flushFailureSaidAt = now;
+                }
             }
             finally { _lock.ExitWriteLock(); }
         }
 
         if (failure is null)
             _logger.LogInformation("Flushed {Count} spans to {File}", snapshot.Count, file!.FilePath);
-        else
-            _logger.LogError(failure, "Failed to flush hot-tier spans to cold storage — spans returned to the hot tier");
-    }
-
-    /// <summary>
-    /// Puts a failed flush's snapshot back in front of whatever arrived since, and
-    /// rebuilds the trace index over the combined list. Under _lock(write). A NEW list —
-    /// never the snapshot itself: readers may still be iterating it through the
-    /// <see cref="_flushingSpans"/> reference they took lock-free, and mutating a list
-    /// under a live enumerator faults them. Its start index is a new one too, built before
-    /// anything is swapped, for the same readers.
-    /// </summary>
-    private void RestoreSnapshotLocked(List<SpanRecord> snapshot)
-    {
-        var combined = new List<SpanRecord>(snapshot.Count + _hotSpans.Count);
-        combined.AddRange(snapshot);
-        combined.AddRange(_hotSpans);
-        var starts = SpanStartIndex.Build(combined);
-        _hotSpans  = combined;
-        _hotStarts = starts;
-        _hotBytes += _flushingBytes;      // the snapshot's bytes come back with its spans
-
-        _traceIdx.Clear();
-        for (int i = 0; i < _hotSpans.Count; i++)
-        {
-            var r = _hotSpans[i];
-            if (!_traceIdx.TryGetValue(r.TraceId, out var offsets))
-                _traceIdx[r.TraceId] = offsets = new List<int>(4);
-            offsets.Add(i);
-        }
-        _hotSince ??= DateTime.UtcNow;
+        else if (isToSay)
+            _logger.LogError(failure, "Failed to flush hot-tier spans to cold storage ({Failures} time(s) in a row) — {Count} spans stay in memory and in the span WAL until they can be written", failures, snapshot.Count);
+        return failure is null;
     }
 
     // ── Work on the files, by the background worker ───────────────────────────────
@@ -1271,10 +1388,11 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// Finds the files of the directory. Spans are taken in and reads are answered meanwhile, from what
     /// is in memory (<see cref="Availability"/>); a flush waits for the end of it.
     /// </summary>
-    internal void LoadColdSegments()
+    /// <param name="ct">The caller is to end: files an earlier version left are set aside by the next start then.</param>
+    internal void LoadColdSegments(CancellationToken ct = default)
     {
         if (!TryBeginHeavyPhase()) return;
-        try { _store.Load(); }
+        try { _store.Load(ct); }
         finally { EndHeavyPhase(); }
     }
 
@@ -1300,10 +1418,10 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     }
 
     /// <summary>Asks again for what the file system refused, as far as it is due: files that did not open, deletions.</summary>
-    internal void RetryColdSegments()
+    internal void RetryColdSegments(CancellationToken ct = default)
     {
         if (!TryBeginHeavyPhase()) return;
-        try { _store.Retry(); }
+        try { _store.Retry(ct); }
         finally { EndHeavyPhase(); }
     }
 
@@ -1319,8 +1437,8 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// <para><b>WHY A RUN IS SAFE TO WALK WITHOUT THE LOCK.</b> Each is a prefix of a
     /// <c>List&lt;SpanRecord&gt;</c>'s backing array, and nothing ever writes inside that prefix:
     /// <c>_hotSpans</c> only grows (an <c>Add</c> writes past the captured count, or into a NEW
-    /// array, leaving this one as it was); a flush SWAPS it for a fresh list instead of clearing it,
-    /// and <see cref="RestoreSnapshotLocked"/> builds a new list too; the detached snapshot is never
+    /// array, leaving this one as it was); a flush SWAPS it for a fresh list instead of clearing it;
+    /// the detached snapshot is never
     /// mutated: a flush sorts places, not the list (<see cref="SpanOrder.Sort"/>). A <c>SpanRecord</c>
     /// is init-only. So the elements a run covers cannot change while it is walked.</para>
     ///
@@ -1493,7 +1611,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         // ── Final flush, BEFORE the close, so it goes through the ordinary heavy-phase path.
         //    It waits out an in-flight background flush and then drains the tier — a clean stop
         //    commits the WAL and leaves nothing to replay. A failure leaves every span in the
-        //    log (Abandon keeps its generation live). Off this thread and bounded, because the
+        //    log, and FreeAtShutdown says how many. Off this thread and bounded, because the
         //    wait inside it is a blocking Task.Wait on whatever flush is already running.
         //    How it ended is read off its task: the await throws only when it cannot be set up,
         //    and the flush is then still at work — not failed — and polled for (#178).
@@ -1612,6 +1730,13 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// </summary>
     private void FreeAtShutdown()
     {
+        // Nobody is inside the engine any more: what is in memory now stays in the log.
+        if (UnflushedLocked().Spans is > 0 and var left)
+        {
+            try { _logger.LogError("The final span flush left {Count} spans in the span WAL: they are in no segment yet, and the next start reads them back", left); }
+            catch (Exception) { /* the line is lost; the teardown is not */ }
+        }
+
         try { _store.Dispose(); } catch (Exception ex) { _logger.LogWarning(ex, "Not all span segments could be closed"); }
 
         try { _lock.Dispose(); }

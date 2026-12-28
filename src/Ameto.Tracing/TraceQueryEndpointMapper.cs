@@ -918,17 +918,21 @@ public static class TraceQueryEndpointMapper
         skipped, unreadable);
 
     /// <summary>
-    /// The most rows the pages of one list go through by id. It has no deadline as the stream has, and
-    /// each of its fifty pages may go through <see cref="TraceQLPager.MaxReadRows"/>.
+    /// The most spans the pages of one list go through: those their scans ask the filter about, again and again where
+    /// traces are long, and those of their reads by id. It has no deadline as the stream has.
     /// </summary>
     private const long MaxListRows = 5_000_000;
 
     /// <summary>
     /// The newest <paramref name="limit"/> traces a TraceQL query selects — fewer only when the window holds no more, or
-    /// the query's scans have asked its filter about <see cref="SpanScan.DefaultBudget"/> spans between them: what one
-    /// page of it was bounded by — or its reads by id have gone through <see cref="MaxListRows"/>. Then the rows already
+    /// its scans have come down past <paramref name="budget"/> of the spans the filter has to be asked about, or
+    /// the list has gone through <paramref name="maxRows"/> in all. Then the rows already
     /// read whole fill the list, though a trace no scan got down to may belong between them: a window full of long
     /// traces must not be answered with nothing.
+    ///
+    /// <para>How deep it looks is counted by what the scans have PASSED (<see cref="TraceQueryPage.SpansPassed"/>), not by what they
+    /// asked about: the pages of a file hold whole traces, so of long ones many reach over one moment, and a scan asks about
+    /// each of them whole to come down by a few spans.</para>
     /// </summary>
     internal static async Task<List<TraceRowDto>> NewestTracesAsync(
         ITraceProvider provider, SpanPredicate predicate, DateTimeOffset from, DateTimeOffset to, int limit, CancellationToken ct,
@@ -936,13 +940,13 @@ public static class TraceQueryEndpointMapper
     {
         var  pager    = new TraceQLPager(provider, predicate, SpanScan.NanosOf(from), SpanScan.NanosOf(to));
         var  rows     = new List<TraceRowDto>();
-        long examined = 0;
-        while (!pager.AtEnd && pager.Moved && rows.Count < limit && examined < budget && pager.RowsRead < maxRows)
+        long passed = 0, asked = 0;
+        while (!pager.AtEnd && pager.Moved && rows.Count < limit && passed < budget && asked + pager.RowsRead < maxRows)
         {
-            var page = await pager.NextAsync(limit - rows.Count,
-                new SpanScanLimits((int)(budget - examined), default), ct);
+            var page = await pager.NextAsync(limit - rows.Count, new SpanScanLimits(budget, default), ct);
             rows.AddRange(page.Rows);
-            examined += page.SpansExamined;
+            passed += page.SpansPassed;
+            asked  += page.SpansExamined;
         }
         if (rows.Count < limit) rows.AddRange(pager.TakeWaiting());
         if (rows.Count > limit) rows.RemoveRange(limit, rows.Count - limit);

@@ -98,7 +98,7 @@ internal static class SpanScanOverSearch
     private static int Settle(SpanRecord[] held, int count, int limit, SpanScanFloor floor)
     {
         var spans = held.AsSpan(0, count);
-        spans.Sort(static (a, b) => b.StartTimeUnixNano.CompareTo(a.StartTimeUnixNano));
+        spans.Sort(SpanScan.NewestFirst);
 
         int  keep = count;
         long stop = floor.StopFloorNano;

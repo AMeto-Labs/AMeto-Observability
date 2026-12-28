@@ -1069,6 +1069,49 @@ public sealed class SpanRingRawTests : IDisposable
         sink.EndBatch();
     }
 
+    /// <summary>
+    /// While the store takes nothing the ring takes nothing either, however much room it has: a batch that begins then is refused from its first
+    /// span to its last, and its sender told that a retry could fit. One that had begun goes on to its end: the rest of a batch
+    /// that is taken in part is rejected for good.
+    /// </summary>
+    [Fact]
+    public void A_ring_that_is_held_up_turns_whole_batches_away_and_none_in_the_middle()
+    {
+        using var ring = new SpanRingBuffer(capacity: 64, maxBytes: 64 * 1024);
+        var sink = new SpanIngestionEndpoint(ring, NullLogger<SpanIngestionEndpoint>.Instance);
+
+        Assert.True(Raw(sink, 0, Filled(10)));
+        ring.IsHeldUp = true;
+        Assert.True(Raw(sink, 1, Filled(10)));
+        sink.EndBatch();
+        Assert.Equal(2, ring.ApproximateCount);
+
+        Assert.False(Raw(sink, 2, Filled(10)));
+        Assert.True(sink.RefusedForRoom);
+        sink.EndBatch();
+        Assert.Equal(1, ring.RefusedHeldUp);
+
+        // To its last span, though the store takes spans again meanwhile.
+        var span = new SpanHeader { TraceId = new TraceId(1, 1), SpanId = new SpanId(1), StartTimeUnixNano = 1 };
+        Assert.False(ring.TryEnqueueRaw(in span, "n"u8, -1, "s"u8, []));
+        ring.IsHeldUp = false;
+        Assert.False(ring.TryEnqueueRaw(in span, "n"u8, -1, "s"u8, []));
+        Assert.True(ring.LastRefusalWasForRoom);
+        ring.EndBatch();
+        Assert.True(ring.TryEnqueueRaw(in span, "n"u8, -1, "s"u8, []));
+        ring.EndBatch();
+        Assert.Equal(3, ring.ApproximateCount);
+        Assert.Equal(3, ring.RefusedHeldUp);
+
+        // One that would never fit is told that, held up or not: nobody is to send it again and again.
+        ring.IsHeldUp = true;
+        Assert.False(Raw(sink, 3, Filled(100_000)));
+        Assert.False(sink.RefusedForRoom);
+        sink.EndBatch();
+        Assert.Equal((4L, 0L, 0L, 0L), (ring.RefusedHeldUp, ring.RefusedForBytes, ring.RefusedNoSlot, ring.RefusedNoArena));
+        Assert.Equal(3, ring.ApproximateCount);
+    }
+
     private const int Traces = 100;
 
     private static int ChunkOf(in SpanHeader h) => h.PayloadArenaOffset / SpanRingBuffer.ChunkBytes;

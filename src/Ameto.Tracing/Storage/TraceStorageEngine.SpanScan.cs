@@ -159,7 +159,10 @@ public sealed partial class TraceStorageEngine
             if (keep < kept.Count) kept.RemoveRange(keep, kept.Count - keep);
         }
         if (cut) floor.CutInstant();
-        floor.Counted(run.Examined, kept.Count);
+        // A page of a file is asked about whole, however little of it lies above the floor: that part is told by the
+        // share of the selected spans that are handed over.
+        long passed = stop == long.MinValue || run.Selected == 0 ? run.Examined : run.Examined * kept.Count / run.Selected;
+        floor.Counted(run.Examined, kept.Count, passed);
         return kept;
     }
 }

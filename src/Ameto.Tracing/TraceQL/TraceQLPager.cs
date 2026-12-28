@@ -206,6 +206,7 @@ public sealed class TraceQLPager
             RetryAboveNano      = floor.RetryAboveNano,
             UnreadableAboveNano = floor.UnreadableAboveNano,
             SpansExamined       = floor.Examined,
+            SpansPassed         = floor.Passed,
             InstantCut          = cut,
         };
     }

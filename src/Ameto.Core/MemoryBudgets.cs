@@ -332,7 +332,8 @@ public readonly struct MemoryBudgets
     /// avoid. A host too small for this floor has a file-count problem, not a memory one.
     /// </summary>
     private const long MinMetricHotTierBytes    =  4L * 1000 * 1000;
-    private const long MinTraceHotTierBytes     =  8L * 1024 * 1024;
+    /// <summary>The least the span hot tier is given.</summary>
+    public const long MinTraceHotTierBytes      =  8L * 1024 * 1024;
     private const long MinRewriteBytes          = 16L * 1024 * 1024;
     /// <summary>A heap whose share is under this is too small for a tier of text at all; the tier keeps this much.</summary>
     private const long MinLogOwnTextBytes       =  8L * 1024 * 1024;

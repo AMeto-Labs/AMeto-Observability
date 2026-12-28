@@ -177,7 +177,7 @@ public sealed partial class TraceStorageEngine
             if (spans.Count > limit)
             {
                 floor.StoppedAbove(spans[limit].StartTimeUnixNano);
-                floor.Counted(floor.Examined, limit);
+                floor.Counted(floor.Examined, limit, floor.Passed);
                 spans.RemoveRange(limit, spans.Count - limit);
             }
 

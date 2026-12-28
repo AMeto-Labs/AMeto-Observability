@@ -15,9 +15,8 @@ namespace Ameto.Metrics.Storage;
 /// </summary>
 internal static class MetricReader
 {
-    /// <summary>Largest block this reader will decompress. The same ceiling SpanReader uses, and
-    /// for the same reason: nothing on disk bounds what an LZ4 payload claims to expand to. The
-    /// writer keeps every section it writes at or under it (<c>MetricWriter</c>).</summary>
+    /// <summary>Largest block this reader will decompress: nothing on disk bounds what an LZ4 payload
+    /// claims to expand to. The writer keeps every section it writes at or under it (<c>MetricWriter</c>).</summary>
     internal const int MaxBlockBytes = 64 * 1024 * 1024;
 
     /// <summary>

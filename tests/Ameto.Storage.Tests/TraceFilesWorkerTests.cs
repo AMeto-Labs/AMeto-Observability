@@ -190,6 +190,39 @@ public sealed class TraceFilesWorkerTests : IAsyncLifetime
         Assert.Equal((_sent.Count, QueryAvailability.Available), (Spans(), _engine.Availability));
     }
 
+    /// <summary>There may be twenty thousand files of an earlier version, and each is a rename. A stop waits for the one under way: at a start, and when renames that were refused are asked for again.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_stop_does_not_wait_until_all_earlier_files_are_set_aside(bool isAgain)
+    {
+        await _engine.DisposeAsync();
+        for (int i = 0; i < 20; i++) File.WriteAllBytes(Path.Combine(_dir, $"spans-{i}-{i + 1}-100-ab12cd34.trc"), [0x43, 0x54, 0x44, 0x52, 3, 0, .. new byte[100]]);
+        _engine = Engine();
+        using ManualResetEventSlim moving = new(), stopping = new();
+        int moved = 0;
+        if (isAgain)
+        {
+            _engine.StoreForTest.MoveFile = static (_, _) => throw new IOException("in use");
+            _engine.LoadColdSegments();
+            _clock.Advance(TimeSpan.FromMinutes(1));
+        }
+        _engine.StoreForTest.MoveFile = (from, to) =>
+        {
+            moving.Set();
+            Assert.True(stopping.Wait(HangGuard));
+            Interlocked.Increment(ref moved);
+            File.Move(from, to);
+        };
+        await WorkAsync();
+        Assert.True(moving.Wait(HangGuard));
+        var stop = _worker!.StopAsync(CancellationToken.None);
+        stopping.Set();
+        await stop.WaitAsync(HangGuard);
+        Assert.Equal((1, 1), (moved, Directory.GetFiles(_dir, "*.trc.old").Length));
+        Assert.Empty(_errors.Said);
+    }
+
     [Fact]
     public async Task A_stop_does_not_wait_for_a_merge_to_come_to_its_end()
     {

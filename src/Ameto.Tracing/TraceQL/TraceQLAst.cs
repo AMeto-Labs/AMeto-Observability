@@ -195,7 +195,7 @@ public sealed class AttributePredicate(string key, TraceQLOp op, TraceQLValue va
     ///
     /// <para>Nothing here allocates. A string attribute is compared as UTF-8 decoded into the
     /// stack; a number met by a string query is formatted into the stack with the same INVARIANT
-    /// text the boxed path uses and the block bloom hashes (#86); and a value no dictionary could
+    /// text the boxed path uses and a page's index knows it by (#86); and a value no dictionary could
     /// hold answers null exactly as the boxed path's <c>null</c> does.</para>
     /// </summary>
     internal static bool? CompareAttr(in SpanAttrValue v, TraceQLOp op, in TraceQLValue qv)
@@ -872,7 +872,7 @@ public sealed class RegexPredicate : SpanPredicate
         if (v.Kind == SpanAttrKind.Boolean)
             return Answer(v.Boolean ? bool.TrueString : bool.FalseString);
 
-        // The INVARIANT text (#86), the one = compares a quoted string with and the block bloom hashes.
+        // The INVARIANT text (#86), the one = compares a quoted string with and a page's index knows it by.
         var inv = System.Globalization.CultureInfo.InvariantCulture;
         bool ok = v.Kind == SpanAttrKind.Integer
             ? v.Integer.TryFormat(stack, out int len, default, inv)

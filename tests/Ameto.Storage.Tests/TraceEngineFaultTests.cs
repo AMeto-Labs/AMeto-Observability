@@ -178,7 +178,7 @@ public sealed class TraceEngineFaultTests : IDisposable
             Assert.True(listed.Wait(TimeSpan.FromSeconds(30)));
             return Directory.GetFiles(path, "*.trc");
         };
-        var load = Task.Run(_engine.LoadColdSegments);
+        var load = Task.Run(() => _engine.LoadColdSegments());
         Assert.True(listing.Wait(TimeSpan.FromSeconds(30)));
         Assert.Equal(QueryAvailability.Loading, _engine.Availability);
         listed.Set();

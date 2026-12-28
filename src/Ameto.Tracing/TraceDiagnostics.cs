@@ -53,6 +53,9 @@ public sealed partial class TraceDiagnostics
     /// </summary>
     public long RingRefusedNoArena => _ring.RefusedNoArena;
 
+    /// <summary>Spans refused because the trace store was taking none, room in the ring or not.</summary>
+    public long RingRefusedHeldUp => _ring.RefusedHeldUp;
+
     /// <summary>Span-name strings built outside the (full) name pool since the process started.</summary>
     public long UnpooledSpanNames => _ring.Pools.UnpooledNames;
 

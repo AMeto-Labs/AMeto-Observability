@@ -134,13 +134,13 @@ internal sealed class TraceFilesWorker(TraceStorageEngine engine, ILogger<TraceF
 
     protected override async Task ExecuteAsync(CancellationToken ct)
     {
-        await Do("finding the span segments", engine.LoadColdSegments).ConfigureAwait(false);
+        await Do("finding the span segments", () => engine.LoadColdSegments(ct)).ConfigureAwait(false);
         while (!ct.IsCancellationRequested)
         {
             await Task.Delay(Pause(), ct).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             if (ct.IsCancellationRequested) return;
             // Each on its own: one that fails every time must not keep the other from its turn.
-            await Do("asking again for files that were refused", engine.RetryColdSegments).ConfigureAwait(false);
+            await Do("asking again for files that were refused", () => engine.RetryColdSegments(ct)).ConfigureAwait(false);
             await Do("merging span segments", () => engine.CompactSmallSegments(ct)).ConfigureAwait(false);
         }
     }

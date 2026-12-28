@@ -290,9 +290,9 @@ public static class DiagnosticsEndpointMapper
 
                 // ── Traces: the EFFECTIVE budgets, and the ring's back-pressure ─
                 // Refusals by cause, because they are different problems: RefusedForBytes is a
-                // burst heavier than RingMaxBytes, RefusedNoSlot a drainer that fell behind, and
+                // burst heavier than RingMaxBytes, RefusedNoSlot a drainer that fell behind,
                 // RefusedNoArena a payload mix the 64 KiB chunks pack badly (32–64 KB spans take a
-                // chunk each). Null when tracing is disabled.
+                // chunk each), and RefusedHeldUp a store that cannot write. Null when tracing is disabled.
                 tracesHotTierBudgetBytes        = traces?.HotTierBudgetBytes,
                 tracesRingCapacity              = traces?.RingCapacity,
                 tracesRingMaxBytes              = traces?.RingMaxBytes,
@@ -300,6 +300,7 @@ public static class DiagnosticsEndpointMapper
                 tracesRingRefusedForBytes       = traces?.RingRefusedForBytes,
                 tracesRingRefusedNoSlot         = traces?.RingRefusedNoSlot,
                 tracesRingRefusedNoArena        = traces?.RingRefusedNoArena,
+                tracesRingRefusedHeldUp         = traces?.RingRefusedHeldUp,
                 // A full intern pool drops nothing — each span then keeps its own string — so
                 // these are memory, not loss: a service.name per pod, or span names carrying ids.
                 tracesUnpooledSpanNames         = traces?.UnpooledSpanNames,

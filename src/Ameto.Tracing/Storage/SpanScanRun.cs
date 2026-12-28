@@ -41,6 +41,9 @@ internal class SpanScanRun
     /// </summary>
     public long Examined;
 
+    /// <summary>The spans the filter selected of them, whatever became of each: kept, kept already, or turned away.</summary>
+    public long Selected;
+
     /// <summary>The unflushed spans read, in the window or not — what the hot pass's test seam reports.</summary>
     public int HotRead;
 
@@ -178,13 +181,14 @@ internal class SpanScanRun
         if (!r.SpanId.IsEmpty) _present.Remove((r.TraceId, r.SpanId.RawValue));
     }
 
-    /// <summary>The spans kept, newest first: the heap drained, the oldest instant's other spans last.</summary>
+    /// <summary>The spans kept, in the order they are handed over in (<see cref="SpanScan.NewestFirst"/>).</summary>
     public List<SpanRecord> TakeNewestFirst()
     {
         var all = new List<SpanRecord>(Kept);
+        foreach (var (span, _) in _top.UnorderedItems) all.Add(span);
         all.AddRange(_ties);
-        while (_top.TryDequeue(out var s, out _)) all.Add(s);
-        all.Reverse();
+        all.Sort(SpanScan.NewestFirst);
+        _top.Clear();
         _ties.Clear();
         _present.Clear();
         return all;
