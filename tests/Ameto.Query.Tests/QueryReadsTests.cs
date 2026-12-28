@@ -45,13 +45,13 @@ public sealed class QueryReadsTests
         Assert.Equal(attributes, Attributes(reads));
     }
 
-    /// <summary>A caller that is given the event itself may look at anything of it.</summary>
+    /// <summary>What tells rows apart is given the text of a key and the service of the row, and looks at no other property.</summary>
     [Fact]
-    public void Of_a_table_whose_rows_are_told_apart_by_the_event()
+    public void Of_a_table_whose_rows_are_told_apart_no_more_than_of_any()
     {
         var group = AggregationParser.ParseStatement("select a, count(*) from spans group by a").Groups!;
-        Assert.NotNull(QueryReads.By(group));
-        Assert.Null(QueryReads.By(new GroupQuery { Keys = group.Keys, Values = group.Values, Columns = group.Columns, Apart = static (_, _, _) => null }));
+        var apart = new GroupQuery { Keys = group.Keys, Values = group.Values, Columns = group.Columns, Apart = static (_, _, _, _) => null };
+        Assert.Equal("a", Attributes(QueryReads.By(apart)));
     }
 
     private sealed class SomethingNew : FilterNode;

@@ -41,7 +41,6 @@ internal static class QueryReads
     /// <summary>The keys and the values of a table, and what the values are counted <c>where</c>.</summary>
     public static HashSet<string>? By(GroupQuery query)
     {
-        if (query.Apart is not null) return null;   // it is given the whole event
         var paths = new HashSet<string>(StringComparer.Ordinal);
         foreach (var key in query.Keys) paths.Add(key.Property);
         foreach (var value in query.Values)
