@@ -249,6 +249,13 @@ public sealed record TraceStatsRead(
     }
 }
 
+/// <summary>HTTP statuses from <paramref name="From"/> to <paramref name="To"/>, both included: one of them, or a class.</summary>
+public readonly record struct HttpStatusRange(int From, int To)
+{
+    /// <summary>A span with no HTTP status has 0, and is in no range.</summary>
+    public bool Holds(int code) => code != 0 && code >= From && code <= To;
+}
+
 /// <summary>
 /// Pre-aggregated trace-level views built from <c>.tracesum</c> sidecars — the list rows
 /// and the volume sparkline are served without deserialising any spans.
@@ -377,11 +384,17 @@ public interface ITraceSummaryProvider : Ameto.Core.IQueryAvailability
 /// keeps the ranges instead, bounded in size and pruned by retention, and this bit is set for any
 /// window overlapping one — which is why a page can carry it with <see cref="Capped"/> false.</para>
 /// </param>
+/// <param name="StopFloorNano">
+/// Where the read itself ended, at its limit or when its time was up; <c>long.MinValue</c> when it has been
+/// all the way down. It lies below <see cref="ScanFloorNano"/> when data higher up could not be read right
+/// now. The lists of the span segments say it (<see cref="Ameto.Tracing.Storage.Segments"/>), and nobody asks yet.
+/// </param>
 public readonly record struct TraceListPage(
     IReadOnlyList<Ameto.Tracing.Storage.TraceSummary> Rows,
     bool Capped,
     long ScanFloorNano,
-    bool Unreadable = false);
+    bool Unreadable = false,
+    long StopFloorNano = long.MinValue);
 
 /// <summary>
 /// Where a bounded span scan actually stopped, filled in by
@@ -674,6 +687,12 @@ public sealed class SpanScan
 
     /// <summary>Whether the spans handed over carry their attributes; a caller that reads none passes false and none are copied.</summary>
     public bool WithAttributes { get; init; } = true;
+
+    /// <summary>
+    /// The attributes the caller looks at of the spans handed over, which may come without the others: null, any of
+    /// them; <see cref="SpanAttributeKeys.None"/> for a caller that looks at none.
+    /// </summary>
+    public SpanAttributeKeys? AttributesRead { get; init; }
 
     /// <summary>
     /// The evaluator the scan asks: one the caller built for the filter, so that a query of many pages

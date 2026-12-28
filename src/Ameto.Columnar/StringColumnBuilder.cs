@@ -90,11 +90,40 @@ internal sealed class StringColumnBuilder : IDisposable
         _plain = true;
     }
 
-    public void Clear()
+    /// <summary>
+    /// The values of the column: each distinct one once while it keeps a dictionary, every one
+    /// after. For an index over a page, which files a value once however many rows have it.
+    /// </summary>
+    public ValueEnumerator GetEnumerator() => new(this);
+
+    public ref struct ValueEnumerator(StringColumnBuilder column)
     {
-        _distinct.Clear();
+        private readonly int _count = column._plain ? column._count : column._distinct.Count;
+        private int _next, _offset;
+
+        public ReadOnlySpan<byte> Current { get; private set; }
+
+        public bool MoveNext()
+        {
+            if (_next >= _count) return false;
+            if (column._plain)
+            {
+                int length = (int)column._lengths[_next];
+                Current  = column._bytes.Written.Slice(_offset, length);
+                _offset += length;
+            }
+            else Current = column._distinct[_next];
+            _next++;
+            return true;
+        }
+    }
+
+    /// <param name="mostKept">A buffer of more bytes than this is given back.</param>
+    public void Clear(int mostKept = int.MaxValue)
+    {
+        _distinct.Clear(mostKept);
         _codes.Clear();
-        _bytes.Clear();
+        _bytes.Clear(mostKept);
         _lengths.Clear();
         _plain = _neverDictionary;
         _count = 0;
@@ -107,29 +136,35 @@ internal sealed class StringColumnBuilder : IDisposable
     /// </summary>
     public void Encode(PageAssembler page, ChunkKind kind, int column)
     {
-        page.Meta.Clear();
-        page.StreamA.Clear();
-        page.StreamB.Clear();
-
         if (!_plain && (_distinct.Count <= 1 || (long)_distinct.Count * 4 <= _count))
         {
-            int entries = _distinct.Count;
-            page.Meta.WriteVarUInt((uint)entries);
-            for (int i = 0; i < entries; i++) page.StreamA.WriteVarUInt((uint)_distinct.LengthOf(i));
-            for (int i = 0; i < entries; i++) page.StreamA.Write(_distinct[i]);
-            ColumnCodec.EncodeCodes(_codes.Span, page.Meta, page.StreamB);
-
-            page.BeginChunk(kind, column, ChunkEncoding.StringDictionary, _count, page.Meta.Written);
-            page.AddStream(0, page.StreamA.Written);
-            page.AddStream(1, page.StreamB.Written);
+            EncodeDictionary(page, kind, column, _distinct, _codes.Span);
             return;
         }
 
         if (!_plain) GoPlain();
+        page.Meta.Clear();
+        page.StreamA.Clear();
         ColumnCodec.EncodeInts(_lengths.Span, tryDelta: false, page.Scratch, page.Meta, page.StreamA);
-        page.BeginChunk(kind, column, ChunkEncoding.StringPlain, _count, page.Meta.Written);
-        page.AddStream(0, page.StreamA.Written);
-        page.AddStream(1, _bytes.Written);
+        page.Chunk(kind, column, ChunkEncoding.StringPlain, _count, page.Meta.Written, page.StreamA.Written, _bytes.Written);
+    }
+
+    /// <summary>
+    /// Writes a column of texts as the distinct ones, <paramref name="distinct"/>, and the number of
+    /// one a row: for an owner that keeps the two itself, and wants them so however few rows repeat.
+    /// </summary>
+    public static void EncodeDictionary(PageAssembler page, ChunkKind kind, int column, ByteStringSet distinct, ReadOnlySpan<int> codes)
+    {
+        page.Meta.Clear();
+        page.StreamA.Clear();
+        page.StreamB.Clear();
+
+        int entries = distinct.Count;
+        page.Meta.WriteVarUInt((uint)entries);
+        for (int i = 0; i < entries; i++) page.StreamA.WriteVarUInt((uint)distinct.LengthOf(i));
+        for (int i = 0; i < entries; i++) page.StreamA.Write(distinct[i]);
+        ColumnCodec.EncodeCodes(codes, page.Meta, page.StreamB);
+        page.Chunk(kind, column, ChunkEncoding.StringDictionary, codes.Length, page.Meta.Written, page.StreamA.Written, page.StreamB.Written);
     }
 
     public void Dispose()

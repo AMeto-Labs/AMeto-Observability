@@ -142,7 +142,7 @@ public sealed class SpanStringPoolSourceTests : IDisposable
     public void A_request_of_twenty_thousand_names_leaves_the_tiers_pool_to_the_names_that_come_again()
     {
         for (int i = 0; i < 20_000; i++) _pools.Name(Encoding.UTF8.GetBytes("GET /api/user/" + i), out _);
-        Assert.Equal(SpanStringPools.DefaultMaxNames / 2, _pools.NamesForTest.ClaimedCount);
+        Assert.Equal(SpanStringPools.DefaultMaxNames / 2, _pools.Names.ClaimedCount);
 
         for (int i = 0; i < 10; i++) Block("billing", "GET /orders/{id}", spans: 1);
         Drain();

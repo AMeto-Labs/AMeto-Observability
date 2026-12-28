@@ -280,7 +280,7 @@ public sealed partial class TraceStorageEngine
     /// those are handed over, and the cut said (<see cref="SpanScanFloor.InstantCut"/>) — dropped, a page of
     /// that instant alone would hand over nothing and come back to it for ever.
     /// </summary>
-    private static List<SpanRecord> Finish(SpanScanRun run, SpanScanFloor floor)
+    internal static List<SpanRecord> Finish(SpanScanRun run, SpanScanFloor floor)
     {
         if (run.TurnedAway != long.MinValue) floor.StoppedAbove(run.TurnedAway, SpanScanStop.Limit);
         var kept = run.TakeNewestFirst();
@@ -393,7 +393,7 @@ public sealed partial class TraceStorageEngine
     }
 
     /// <summary>One unflushed span: the window, the service, the hints, then the filter — asked, and counted — and the heap.</summary>
-    private static void OfferHot(SpanRecord s, SpanScanRun run)
+    internal static void OfferHot(SpanRecord s, SpanScanRun run)
     {
         run.HotRead++;
         long ts = s.StartTimeUnixNano;

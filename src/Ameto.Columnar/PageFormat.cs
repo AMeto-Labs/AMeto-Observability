@@ -49,6 +49,22 @@ namespace Ameto.Columnar;
 ///
 /// <para>Shape tokens: <c>varint entries</c>, then per entry either <c>column &lt;&lt; 1</c>, or
 /// <c>(path &lt;&lt; 1) | 1</c> followed by the tokens of the map nested there.</para>
+///
+/// <para><b>Small columns together.</b> A column costs a line of the directory and a frame that
+/// shares nothing with its neighbours: some forty bytes before its first value. Rows with hundreds
+/// of properties that few of them have (a query's parameters, one name each) pay that hundreds of
+/// times a page. So a writer may put the streams of its small columns one after another into the
+/// stream of a <see cref="ChunkKind.PropertyGroup"/>, and list those columns in one
+/// <see cref="ChunkKind.GroupedColumns"/> chunk:</para>
+///
+/// <code>
+/// per group, in the order of the groups' numbers, per column of it:
+///   varint column   u8 encoding   varint value count   varint meta length, meta
+///   varint length of its stream 0   varint length of its stream 1   (0: it has none)
+/// </code>
+///
+/// <para>A group's chunk says how many columns are its, and they fill its stream to the last byte.
+/// Pages of events do not use it.</para>
 /// </summary>
 internal static class PageFormat
 {
@@ -78,8 +94,9 @@ internal static class PageFormat
 /// <summary>
 /// What a chunk holds. The numbers are in files: one is never given to anything else, and all are
 /// below 64, for a reader names the kinds it takes as bits of one word. Up to
-/// <see cref="Exceptions"/> they are the columns of an event; from <see cref="Schema"/> on, what the
-/// properties of any page are kept in.
+/// <see cref="Exceptions"/> they are the columns of an event; from <see cref="Schema"/> to
+/// <see cref="GroupedColumns"/>, what the properties of any page are kept in; from
+/// <see cref="TraceTable"/> to <see cref="TimeUnit"/>, the columns of a span.
 /// </summary>
 internal enum ChunkKind : byte
 {
@@ -98,6 +115,51 @@ internal enum ChunkKind : byte
     Shapes            = 13,
     RawProperties     = 14,
     Property          = 15,
+
+    /// <summary>The streams of several small property columns, one after another. Its column number is the group's, counted from 0.</summary>
+    PropertyGroup     = 16,
+    /// <summary>Which columns the page's groups hold, and how each is laid out; see <see cref="PageFormat"/>.</summary>
+    GroupedColumns    = 17,
+
+    // A page of spans. A trace's rows lie together, and a value a trace has once is stored once.
+
+    /// <summary>The page's traces, 16 bytes each, in the order their rows lie.</summary>
+    TraceTable        = 18,
+    /// <summary>How many rows each trace has.</summary>
+    TraceRows         = 19,
+    /// <summary>When each trace's first span of the page starts, in the page's time unit.</summary>
+    TraceStarts       = 20,
+    /// <summary>How long after <see cref="TraceStarts"/> each row starts, in the page's time unit.</summary>
+    StartOffsets      = 21,
+    /// <summary>How long each row lasted, in the page's time unit.</summary>
+    Durations         = 22,
+    /// <summary>Each row's own id, 8 bytes.</summary>
+    RowIds            = 23,
+    /// <summary>
+    /// Where each row's parent is: 0, it has none; 1, a span that is not among the trace's rows in
+    /// this page, its id the next of <see cref="OutsideParents"/>; from 2 on, <c>2 + zigzag(d)</c>,
+    /// the row <c>d</c> rows before this one.
+    /// </summary>
+    Parents           = 24,
+    /// <summary>The ids of the parents that are not in the page, 8 bytes each. Left out when there are none.</summary>
+    OutsideParents    = 25,
+    Kinds             = 26,
+    Statuses          = 27,
+    /// <summary>The HTTP status a span was given out of its attributes; 0, it has none.</summary>
+    HttpStatuses      = 28,
+    Names             = 29,
+    SpanServices      = 30,
+    /// <summary>
+    /// The attributes of the resource each row came from, as one map a distinct resource: the pairs
+    /// every span of a sender repeats in front of its own. The page's properties are then the pairs
+    /// that are the span's own.
+    /// </summary>
+    Resources         = 31,
+    /// <summary>One value: the nanoseconds of the page's time unit. Left out when it is one.</summary>
+    TimeUnit          = 32,
+
+    /// <summary>A column of a table that is not rows with properties; its column number says which, and the owner of the table what that is.</summary>
+    TableColumn       = 33,
 }
 
 internal enum ChunkEncoding : byte
@@ -206,11 +268,35 @@ internal sealed class ZstdCodec : IDisposable
 /// </summary>
 internal sealed class PageAssembler : IDisposable
 {
+    /// <summary>
+    /// A property column shares a stream when its own are at most this long together and few rows
+    /// have it, or when they are so short that no reader notices (<see cref="TinyColumnBytes"/>).
+    /// </summary>
+    private const int SmallColumnBytes = 8 * 1024, TinyColumnBytes = 512;
+
+    /// <summary>
+    /// "Few": a row in eight. A column many rows have is one many questions ask for, and asking for
+    /// a column of a group unpacks the group.
+    /// </summary>
+    private const int FewRows = 8;
+
+    /// <summary>
+    /// A group is closed before it would pass this. It is what a reader unpacks for one value of one
+    /// of its columns: some tens of microseconds.
+    /// </summary>
+    public const int GroupBytes = 128 * 1024;
+
     private readonly PooledBytes _directory = new(2048);
     private readonly PooledBytes _streams   = new(64 * 1024);
     private readonly ZstdCodec   _zstd;
     private int _chunks;
     private int _streamCountAt = -1;
+
+    // The group being filled, the list of the columns of all groups, and the rows of the page while
+    // small columns are to be grouped (0: every column has streams of its own).
+    private readonly PooledBytes _group   = new();
+    private readonly PooledBytes _grouped = new();
+    private int _groupRows, _groups, _columnsInGroup, _groupedColumns;
 
     /// <summary>Working room for the encoders: the meta and up to two streams of the chunk being written.</summary>
     public readonly PooledBytes  Meta     = new(64);
@@ -227,6 +313,67 @@ internal sealed class PageAssembler : IDisposable
         _streams.Clear();
         _chunks = 0;
         _streamCountAt = -1;
+        _groupRows = 0;
+    }
+
+    /// <summary>
+    /// From here to <see cref="EndGroups"/> the small property columns of the page, which has
+    /// <paramref name="rows"/> rows, share streams.
+    /// </summary>
+    public void BeginGroups(int rows)
+    {
+        _group.Clear();
+        _grouped.Clear();
+        _groups = _columnsInGroup = _groupedColumns = 0;
+        _groupRows = rows;
+    }
+
+    /// <summary>Writes the last group and the list of what the groups hold, when a column went into one.</summary>
+    public void EndGroups()
+    {
+        CloseGroup();
+        _groupRows = 0;
+        if (_groupedColumns == 0) return;
+        BeginChunk(ChunkKind.GroupedColumns, 0, ChunkEncoding.Opaque, _groupedColumns, default);
+        AddStream(0, _grouped.Written);
+    }
+
+    private void CloseGroup()
+    {
+        if (_columnsInGroup == 0) return;
+        BeginChunk(ChunkKind.PropertyGroup, _groups++, ChunkEncoding.Opaque, _columnsInGroup, default);
+        AddStream(0, _group.Written);
+        _group.Clear();
+        _columnsInGroup = 0;
+    }
+
+    private bool SharesAStream(int valueCount, long bytes) =>
+        bytes <= TinyColumnBytes || (bytes <= SmallColumnBytes && (long)valueCount * FewRows <= _groupRows);
+
+    /// <summary>Writes one chunk with its streams, the second of them only when the encoding has two.</summary>
+    public void Chunk(ChunkKind kind, int column, ChunkEncoding encoding, int valueCount,
+                      ReadOnlySpan<byte> meta, ReadOnlySpan<byte> first, ReadOnlySpan<byte> second = default)
+    {
+        if (_groupRows == 0 || kind != ChunkKind.Property || !SharesAStream(valueCount, (long)first.Length + second.Length))
+        {
+            BeginChunk(kind, column, encoding, valueCount, meta);
+            AddStream(0, first);
+            AddStream(1, second);
+            return;
+        }
+
+        if (_group.Length > 0 && _group.Length + first.Length + second.Length > GroupBytes) CloseGroup();
+        _grouped.WriteVarUInt((uint)column);
+        _grouped.WriteByte((byte)encoding);
+        _grouped.WriteVarUInt((uint)valueCount);
+        _grouped.WriteVarUInt((uint)meta.Length);
+        _grouped.Write(meta);
+        _grouped.WriteVarUInt((uint)first.Length);
+        _grouped.WriteVarUInt((uint)second.Length);
+        _group.Write(first);
+        _group.Write(second);
+        _columnsInGroup++;
+        _groupedColumns++;
     }
 
     private void ClearScratch()
@@ -236,7 +383,7 @@ internal sealed class PageAssembler : IDisposable
         StreamB.Clear();
     }
 
-    public void BeginChunk(ChunkKind kind, int column, ChunkEncoding encoding, int valueCount, ReadOnlySpan<byte> meta)
+    private void BeginChunk(ChunkKind kind, int column, ChunkEncoding encoding, int valueCount, ReadOnlySpan<byte> meta)
     {
         _directory.WriteByte((byte)kind);
         _directory.WriteVarUInt((uint)column);
@@ -250,7 +397,7 @@ internal sealed class PageAssembler : IDisposable
     }
 
     /// <summary>A stream of the chunk begun last; an empty one is left out.</summary>
-    public void AddStream(byte slot, ReadOnlySpan<byte> raw)
+    private void AddStream(byte slot, ReadOnlySpan<byte> raw)
     {
         if (raw.IsEmpty) return;
         int at        = _streams.Length;
@@ -268,39 +415,32 @@ internal sealed class PageAssembler : IDisposable
     {
         ClearScratch();
         ColumnCodec.EncodeInts(values, tryDelta, Scratch, Meta, StreamA);
-        BeginChunk(kind, column, ChunkEncoding.Ints, values.Length, Meta.Written);
-        AddStream(0, StreamA.Written);
+        Chunk(kind, column, ChunkEncoding.Ints, values.Length, Meta.Written, StreamA.Written);
     }
 
     public void CodeChunk(ChunkKind kind, int column, ReadOnlySpan<int> codes)
     {
         ClearScratch();
         ColumnCodec.EncodeCodes(codes, Meta, StreamA);
-        BeginChunk(kind, column, ChunkEncoding.Codes, codes.Length, Meta.Written);
-        AddStream(0, StreamA.Written);
+        Chunk(kind, column, ChunkEncoding.Codes, codes.Length, Meta.Written, StreamA.Written);
     }
 
     public void BitChunk(ChunkKind kind, int column, ReadOnlySpan<byte> flags)
     {
         ClearScratch();
         ColumnCodec.EncodeBits(flags, Meta, StreamA);
-        BeginChunk(kind, column, ChunkEncoding.Bits, flags.Length, Meta.Written);
-        AddStream(0, StreamA.Written);
+        Chunk(kind, column, ChunkEncoding.Bits, flags.Length, Meta.Written, StreamA.Written);
     }
 
     public void DoubleChunk(ChunkKind kind, int column, ReadOnlySpan<long> bits)
     {
         ClearScratch();
         int exponent = ColumnCodec.EncodeDoubles(bits, Scratch, Scratch2, Meta, StreamA);
-        BeginChunk(kind, column, exponent >= 0 ? ChunkEncoding.DoubleScaled : ChunkEncoding.DoubleRaw, bits.Length, Meta.Written);
-        AddStream(0, StreamA.Written);
+        Chunk(kind, column, exponent >= 0 ? ChunkEncoding.DoubleScaled : ChunkEncoding.DoubleRaw, bits.Length, Meta.Written, StreamA.Written);
     }
 
-    public void OpaqueChunk(ChunkKind kind, int column, int valueCount, ReadOnlySpan<byte> bytes)
-    {
-        BeginChunk(kind, column, ChunkEncoding.Opaque, valueCount, default);
-        AddStream(0, bytes);
-    }
+    public void OpaqueChunk(ChunkKind kind, int column, int valueCount, ReadOnlySpan<byte> bytes) =>
+        Chunk(kind, column, ChunkEncoding.Opaque, valueCount, default, bytes);
 
     /// <summary>Appends the finished page to <paramref name="output"/> and returns its length.</summary>
     public int Finish(int rowCount, long minTimestamp, long maxTimestamp, PooledBytes output)
@@ -329,6 +469,8 @@ internal sealed class PageAssembler : IDisposable
     {
         _directory.Dispose();
         _streams.Dispose();
+        _group.Dispose();
+        _grouped.Dispose();
         _zstd.Dispose();
         Meta.Dispose();
         StreamA.Dispose();

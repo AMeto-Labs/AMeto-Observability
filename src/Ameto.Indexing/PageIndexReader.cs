@@ -40,8 +40,7 @@ public readonly record struct PageIndexShape(
 ///
 /// <para>A demand is made only where its answer can be believed. A spelling this host compares
 /// otherwise than the section's table folds it is not asked about, nor anything at all on a host
-/// whose comparer equates a non-ASCII character with an ASCII one — the rule
-/// <c>SegmentBloomFilter.MightContain</c> keeps too. And an equality is put
+/// whose comparer equates a non-ASCII character with an ASCII one. And an equality is put
 /// to a section only when the section knows one of the buckets it names
 /// (<see cref="PageIndexSection.Knows"/>). Where it knows none, the property itself is asked for
 /// (<see cref="PageIndexSection.Has"/>): a section none of whose rows has the property holds no

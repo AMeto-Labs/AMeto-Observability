@@ -28,6 +28,13 @@ internal sealed class PooledBytes : IBufferWriter<byte>, IDisposable
 
     public void Clear() => _length = 0;
 
+    /// <summary>Clears it, and gives the buffer back when it is of more than <paramref name="most"/> bytes: the next write rents one that will do.</summary>
+    public void Clear(int most)
+    {
+        if (_buffer.Length > most) Dispose();
+        else Clear();
+    }
+
     public void Truncate(int length)
     {
         if ((uint)length > (uint)_length) throw new ArgumentOutOfRangeException(nameof(length));
@@ -260,9 +267,9 @@ internal sealed class ByteStringSet : IDisposable
         return index;
     }
 
-    public void Clear()
+    public void Clear(int mostBytes = int.MaxValue)
     {
-        _arena.Clear();
+        _arena.Clear(mostBytes);
         _entries.Clear();
         _table.AsSpan(0, _mask + 1).Clear();
     }

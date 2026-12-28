@@ -338,8 +338,11 @@ internal sealed class SpanStringPools
     /// <summary>The service pool — bounded, never shed. Its indices are safe to carry through the ring.</summary>
     public Ameto.Core.StringInternPool Services { get; }
 
-    /// <summary>Test hook: the name pool currently in use.</summary>
-    internal Ameto.Core.StringInternPool NamesForTest => _names;
+    /// <summary>
+    /// The name pool the hot tier has now; the next flush puts an empty one in its place. For a reader of
+    /// old spans, which looks a name up in it and adds none.
+    /// </summary>
+    internal Ameto.Core.StringInternPool Names => _names;
 
     /// <summary>Names the pool did not take, since the process started. Each kept its own string.</summary>
     public long UnpooledNames => Interlocked.Read(ref _unpooledNames);
@@ -451,6 +454,14 @@ public sealed class SpanRecord
 
     /// <summary>Promoted HTTP response status code (0 = not extracted from attributes).</summary>
     public short HttpStatusCode { get => _httpStatusCode; init => _httpStatusCode = value; }
+
+    /// <summary>
+    /// How many of the <see cref="AttributesBytes"/> behind the map's header are the attributes of the
+    /// RESOURCE that sent the span: the decoders write them first, the span's own after them. 0 when
+    /// nobody knows, which costs a file some room and changes no answer. All spans of one sender have
+    /// these bytes alike, and a file keeps them once.
+    /// </summary>
+    internal int ResourceBytes { get; init; }
 
     /// <summary>
     /// THE DRAFT A SPAN SCAN ASKS ITS FILTER ABOUT (Д1): this one instance, filled in again for every
@@ -774,9 +785,36 @@ internal static class SpanAttributeBlob
     }
 
     /// <summary>
+    /// The map of a record that was built from a dictionary, as msgpack: <c>int</c>, <c>short</c> and
+    /// <c>byte</c> as integers, <c>float</c> as a double, and what msgpack has no type for as its text
+    /// (<see cref="InvariantText"/>).
+    /// </summary>
+    internal static void Write(ref MessagePackWriter w, IReadOnlyDictionary<string, object?> attributes)
+    {
+        w.WriteMapHeader(attributes.Count);
+        foreach (var (key, value) in attributes)
+        {
+            w.Write(key);
+            switch (value)
+            {
+                case null:       w.WriteNil();       break;
+                case string str: w.Write(str);       break;
+                case bool b:     w.Write(b);         break;
+                case long l:     w.Write(l);         break;
+                case int n:      w.Write((long)n);   break;
+                case short sh:   w.Write((long)sh);  break;
+                case byte by:    w.Write((long)by);  break;
+                case double d:   w.Write(d);         break;
+                case float f:    w.Write((double)f); break;
+                default:         w.Write(InvariantText(value)); break;
+            }
+        }
+    }
+
+    /// <summary>
     /// THE TEXT OF A VALUE msgpack HAS NO TYPE FOR — a <c>DateTime</c>, a <c>decimal</c>, a <c>ulong</c>,
     /// whatever a dictionary-built record carries — and the ONE definition of it: what
-    /// <c>SpanWriter.WriteAttributes</c> stores as a string, what <c>SpanBloom.AddAttr</c> hashes, and
+    /// <see cref="Write"/> stores as a string, what <c>SpanBloom.AddAttr</c> hashes, and
     /// what <c>AttributePredicate</c> compares for the same value still in the hot tier. Invariant for
     /// anything that formats (review F2 of #86): with the process culture, a ru-KZ writer stored
     /// <c>0.5m</c> as "0,5" while the hot tier compared "0.5", so one query answered differently for a
@@ -948,6 +986,65 @@ internal static class SpanAttributeBlob
             return false;
         }
         return found;
+    }
+
+    /// <summary>
+    /// The pairs of one map, one after another, each value as <see cref="TryFind"/> finds it when it
+    /// is asked for that key: for a page index, which has to know of whatever a filter can find.
+    ///
+    /// <para>A map that does not read to its end has no pairs here, as it has no key for a filter. A
+    /// value that can be stepped over but not read (an integer above <c>long.MaxValue</c>) is
+    /// <see cref="SpanAttrKind.Missing"/>, and the pairs beside it are handed out all the same: it
+    /// costs a filter its own key and no other.</para>
+    /// </summary>
+    internal ref struct Pairs
+    {
+        private MessagePackReader _reader;
+        private int _left;
+
+        /// <summary>False when the map does not read to its end: there is a map, and nothing of it here.</summary>
+        public bool AreRead { get; } = true;
+
+        public Pairs(ReadOnlyMemory<byte> map)
+        {
+            if (map.IsEmpty) return;
+            try
+            {
+                var walk  = new MessagePackReader(map);
+                int count = walk.ReadMapHeader();
+                for (int i = 0; i < count; i++)
+                {
+                    walk.ReadStringSequence();
+                    walk.Skip();
+                }
+                _reader = new MessagePackReader(map);
+                _left   = _reader.ReadMapHeader();
+            }
+            catch
+            {
+                _left   = 0;
+                AreRead = false;
+            }
+        }
+
+        public bool TryNext(out ReadOnlySpan<byte> key, out SpanAttrValue value)
+        {
+            value = default;
+            while (_left > 0)
+            {
+                _left--;
+                var name = _reader.ReadStringSequence();
+                var at   = _reader;
+                _reader.Skip();
+                if (name is not { IsSingleSegment: true } text) continue;   // a nil for a key: no filter names it
+                key = text.First.Span;
+                try { ReadValue(ref at, ref value); }
+                catch { value = default; }
+                return true;
+            }
+            key = default;
+            return false;
+        }
     }
 
     /// <summary>

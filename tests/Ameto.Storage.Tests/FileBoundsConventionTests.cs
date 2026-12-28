@@ -42,6 +42,8 @@ public sealed class FileBoundsConventionTests
     private static readonly string[] ScannedDirs =
     [
         Path.Combine("src", "Ameto.Tracing", "Storage"),
+        Path.Combine("src", "Ameto.Tracing", "Storage", "Segments"),
+        Path.Combine("src", "Ameto.Columnar"),
         Path.Combine("src", "Ameto.Metrics", "Storage"),
     ];
 
@@ -54,6 +56,8 @@ public sealed class FileBoundsConventionTests
                                 + "sized from in-memory counts; it reads no file",
         ["PooledLz4Pickler.cs"] = "the segment WRITER's LZ4 frame buffer: sized by the widest frame header plus the raw block "
                                 + "this process just serialised (SpanWriter.WriteBlock, the index stream); it reads no file",
+        ["PooledBuffers.cs"] = "the buffers columns are written into and unpacked into: each grows to what its user asks for, and "
+                             + "ColumnPage asks for a length out of a file only past the page's checksum, MaxRows and MaxStreamBytes",
         ["MetricWriter.cs"] = "writes files rather than reading them",
         ["SpanStartIndex.cs"] = "the hot tier's in-memory start index: sized from a tier list's own span count or a "
                               + "constant, and doubled from its own length; it reads no file",
@@ -176,6 +180,34 @@ public sealed class FileBoundsConventionTests
             "Grow, the one helper for the scan's pooled block buffers: every caller bounds length first — the "
           + "compressed and the raw size by FileBounds and MaxBlockBytes in ReadBlock, the row count by the "
           + "50 000-span block bound in IndexRows",
+        // The segment files of version 5. Their readers take every column through ColumnPage, which
+        // checks the count a column says it has against the bytes it unpacks to; these sizes are of
+        // what is unpacked already, or of nothing in a file.
+        ["ColumnPage.cs:_systemChunk = new int[64 - BitOperations.LeadingZeroCount(_kinds)]"] =
+            "one for each bit of a 64-bit set of kinds: 64 at most",
+        ["ColumnPage.cs:r.ReadBytes(chunk.MetaLength)"] =
+            "r is a cursor over bytes in memory: it gives a slice of them, checked against their end, and no copy",
+        ["ColumnPage.cs:_keyBytes.Write(r.ReadBytes((int)total))"] =
+            "r is a cursor over bytes in memory: it gives a slice of them, checked against their end",
+        ["TraceOutline.cs:var texts = new string[_count]"] =
+            "a copy of the few services an outline has in memory",
+        ["LateCalls.cs:var services = new int[table.Texts(Services)]"] =
+            "SpanTable.Texts unpacks the column before it says how many texts there are",
+
+        ["PageScan.cs:Span<bool> admitted = services <= 256 ? stackalloc bool[services] : new bool[services]"] =
+            "the services of a page, whose names the line above unpacked with the rows' numbers of them",
+        ["TraceListRead.cs:var asked = new bool[page.TextSlots(SpanPage.ServiceText)]"] =
+            "the services of a page, whose names are unpacked with the rows' numbers of them",
+        ["TraceListRead.cs:var asked = new bool[block.ServiceCount]"] =
+            "the services of a block of outlines, whose names are unpacked before it says how many there are",
+        ["SpanFlush.cs:var ids   = new TraceId[order.TraceCount]"] =
+            "the segment WRITER: the traces among the spans being flushed",
+        ["SpanPageIndex.cs:ulong[] old  = _set, grown = ArrayPool<ulong>.Shared.Rent(size)"] =
+            "the index WRITER (SpanPageIndexBuilder): its own set of entries, doubled",
+        ["WindowRead.cs:_traces = new double[Math.Max(1, columns)]"] =
+            "columns is the resolution the caller asked for; the API clamps it to 1..1000",
+        ["SpanSegment.cs:var services = new string[figures.ServiceCount]"] =
+            "the services of a table that is unpacked and added up on the line above",
         ["SpanScanRun.cs:var all = new List<SpanRecord>(Kept)"] =
             "Kept is the count of the spans the run already holds in memory — its heap and its oldest instant's "
           + "other spans; no file",

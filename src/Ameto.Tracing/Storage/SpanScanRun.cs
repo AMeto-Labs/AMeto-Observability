@@ -28,6 +28,7 @@ internal class SpanScanRun
     public readonly int    Limit;
     public readonly int    Budget;
     public readonly bool   WithAttributes;
+    public readonly SpanAttributeKeys?      AttributesRead;
     public readonly SpanServiceScope        Services;
     public readonly SearchHints             Hints;
     public readonly SpanPredicateEvaluator  Evaluator;
@@ -45,6 +46,9 @@ internal class SpanScanRun
 
     /// <summary>Test seam: the index of every cold block this scan decodes — a sorted segment's newest first.</summary>
     public Action<uint>? BlockDecoded;
+
+    /// <summary>Test seam: a page of a file is opened — its number in the file.</summary>
+    public Action<int>? PageRead;
 
     /// <summary>
     /// The budget ran out, in the instant <see cref="SpentAt"/>: the scan reads on only what may still hold a
@@ -75,6 +79,7 @@ internal class SpanScanRun
         Limit          = scan.Limit;
         Budget         = budget;
         WithAttributes = scan.WithAttributes;
+        AttributesRead = scan.WithAttributes ? scan.AttributesRead : SpanAttributeKeys.None;
         Services       = services;
         Hints          = hints;
         Evaluator      = evaluator;
