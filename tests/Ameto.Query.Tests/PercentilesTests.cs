@@ -83,6 +83,42 @@ public sealed class PercentilesTests
         }
     }
 
+    /// <summary>The same numbers in another order: rows read off the columns of a page do not come as events do.</summary>
+    [Theory]
+    [MemberData(nameof(Shapes))]
+    public void They_do_not_depend_on_the_order_the_numbers_come_in(string shape)
+    {
+        double[] numbers = Shape(shape), sorted = [.. numbers.Order()];
+        Percentiles met = Of(numbers), back = Of([.. numbers.Reverse()]), least = Of(sorted);
+        foreach (double part in new[] { 0.001, 0.05, 0.3, 0.5, 0.9, 0.95, 0.99, 0.999 })
+        {
+            Assert.Equal(met.At(part), back.At(part));
+            Assert.Equal(met.At(part), least.At(part));
+            // What is shown is not exceeded by at least so many of them.
+            Assert.True(met.At(part) >= sorted[(int)Math.Ceiling(part * sorted.Length - 1e-9) - 1], $"p{part}");
+        }
+    }
+
+    /// <summary>Nor does a sum, where adding plainly would.</summary>
+    [Fact]
+    public void A_sum_does_not_depend_on_it_either()
+    {
+        static double Sum(IEnumerable<double> numbers)
+        {
+            var sum = new RunningSum();
+            foreach (double n in numbers) sum.Add(n);
+            return sum.Value;
+        }
+
+        Assert.Equal(0.6, Sum([0.1, 0.2, 0.3]));
+        Assert.Equal(0.6, Sum([0.3, 0.2, 0.1]));
+        Assert.Equal(2.0, Sum([1.0, 1e100, 1.0, -1e100]));
+        double[] numbers = Shape("both signs");
+        Assert.Equal(Sum(numbers), Sum(numbers.Reverse()));
+        Assert.Equal(Sum(numbers), Sum(numbers.Order()));
+        Assert.Equal(double.PositiveInfinity, Sum([double.MaxValue, double.MaxValue, 1]));
+    }
+
     [Fact]
     public void The_ends_are_exact()
     {

@@ -25,12 +25,13 @@ internal sealed class GroupKeyBuilder(int keys)
     public ReadOnlySpan<char> Composite => _buffer.AsSpan(0, _length);
 
     /// <summary>
-    /// The current key in a row of <paramref name="service"/>: the service behind the parts. The key itself
-    /// stays as it was, and what is given is good until the key is written on.
+    /// The current key in a row of <paramref name="service"/>: the service behind the parts, and what the row
+    /// is. The key itself stays as it was, and what is given is good until the key is written on.
     /// </summary>
-    public ReadOnlySpan<char> InRowOf(string? service)
+    public ReadOnlySpan<char> InRowOf(bool ofSpan, string? service)
     {
         int end = Put(_length, service, none: service is null);     // before the buffer is read: it may be another after
+        if (ofSpan) end = Put(end, default);
         return _buffer.AsSpan(0, end);
     }
 

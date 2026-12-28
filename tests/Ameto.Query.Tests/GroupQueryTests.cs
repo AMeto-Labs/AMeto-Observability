@@ -303,10 +303,10 @@ public sealed class GroupQueryTests
             new GroupQuery
             {
                 Keys = [WithRow("G"), plain.Keys[1]], Values = plain.Values, Columns = plain.Columns,
-                Apart = (key, text, row) =>
+                Apart = (key, text, _, service) =>
                 {
                     asked.Add(key.Property + text);
-                    return key.Property == "G" && text == "a" && row.ServiceName == "two" ? "hidden" : null;
+                    return key.Property == "G" && text == "a" && service == "two" ? "apart" : null;
                 },
             }, null, null);
         Assert.Equal(["a@one|1|2", "a@two|1|1", "b@two|1|1", "null|1|2"],
@@ -417,7 +417,7 @@ public sealed class GroupQueryTests
         var q       = Q("select G, H, count(* where not has(Missing)) from events group by G, H limit 1000");
         var grouped = await new GroupExecutor(new StubExecutor(events), 10_000, 1 << 26).ExecuteAsync(new GroupQuery
         {
-            Keys = q.Keys, Values = q.Values, Columns = q.Columns, Limit = q.Limit, Apart = toldApart ? static (_, text, _) => text : null,
+            Keys = q.Keys, Values = q.Values, Columns = q.Columns, Limit = q.Limit, Apart = toldApart ? static (_, text, _, _) => text : null,
         }, null, null);
         Assert.Equal(pairs.Length, grouped.GroupsFound);
         Assert.Equal(pairs.ToHashSet(), grouped.Rows.Select(static r => ((string?)r[0], (string?)r[1])).ToHashSet());

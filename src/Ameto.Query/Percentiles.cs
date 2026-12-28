@@ -8,8 +8,8 @@ namespace Ameto.Query;
 /// are, from microseconds to hours, the one shown is within that of the one that stands at the percentile, in a few kilobytes
 /// for any count of them.</para>
 ///
-/// <para>The first value of each bucket is remembered, and it is the one shown: a percentile is always a number that was there,
-/// with its own digits, and not the middle of a bucket.</para>
+/// <para>The greatest value of each bucket is remembered, and it is the one shown: a percentile is always a number that was there,
+/// with its own digits, and not the middle of a bucket; and it is the same one in whatever order the numbers came.</para>
 /// </summary>
 internal sealed class Percentiles
 {
@@ -27,7 +27,7 @@ internal sealed class Percentiles
     private double   _least    = double.PositiveInfinity;
     private double   _greatest = double.NegativeInfinity;
     private Buckets  _above;       // of the positive numbers, by magnitude
-    private Buckets  _below;       // of the negative ones, by magnitude too
+    private Buckets  _below;       // of the negative ones, by magnitude too: the greatest of a bucket is the least of it by that
 
     /// <summary>Takes a finite number.</summary>
     /// <returns>By how many bytes this has grown, or shrunk.</returns>
@@ -59,7 +59,7 @@ internal sealed class Percentiles
     private long Put(double number)
     {
         if (number == 0) { _zeros++; return 0; }
-        return number > 0 ? _above.Add(number) : _below.Add(-number);
+        return number > 0 ? _above.Add(number, keepLeast: false) : _below.Add(-number, keepLeast: true);
     }
 
     /// <summary>
@@ -89,16 +89,17 @@ internal sealed class Percentiles
     {
         private int       _first;     // the number of the bucket at 0
         private int[]?    _counts;
-        private double[]? _seen;      // the first number of each bucket
+        private double[]? _seen;      // the number of each bucket that is shown for it
 
         public long Total { get; private set; }
 
-        public long Add(double number)
+        /// <param name="keepLeast">Which number of the bucket stands for it: the least or the greatest. The same in every call.</param>
+        public long Add(double number, bool keepLeast)
         {
             int  bucket = (int)Math.Ceiling(Math.Log(number) / LogStep);
             long grown  = MakeRoom(bucket);
             int  at     = bucket - _first;
-            if (_counts![at]++ == 0) _seen![at] = number;
+            if (_counts![at]++ == 0 || (keepLeast ? number < _seen![at] : number > _seen![at])) _seen![at] = number;
             Total++;
             return grown;
         }

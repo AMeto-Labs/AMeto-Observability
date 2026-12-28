@@ -259,6 +259,14 @@ internal readonly struct SortKey
 
     public static SortKey Of(long value) => new(Rank.Number, value, value);
 
+    /// <summary>The key of a double, unboxed: what <see cref="Of(object?)"/> gives for it.</summary>
+    public static SortKey Of(double value)
+    {
+        if (double.IsNaN(value)) return new(Rank.Unordered);
+        Ameto.Indexing.IndexValueForms.TryIntegral(value, out Int128 whole);
+        return new(Rank.Number, value, whole);
+    }
+
     public static SortKey Of(object? value)
     {
         switch (value)

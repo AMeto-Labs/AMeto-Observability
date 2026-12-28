@@ -163,7 +163,8 @@ public static class IndexValueForms
         return false;
     }
 
-    private static bool TryIntegral(double d, out Int128 integer)
+    /// <summary>The same of a double, unboxed.</summary>
+    public static bool TryIntegral(double d, out Int128 integer)
     {
         if (double.IsInteger(d) && Math.Abs(d) < TwoTo127)
         {

@@ -105,7 +105,10 @@ public sealed class McpGroupKeyTests(McpEndpointTests.Host host) : IClassFixture
         async Task<string[]> Tables() => [.. (await Task.WhenAll(queries.Select(query => Table(client, query + " limit 200")))).Select(static table => string.Join("\n", Rows(table)))];
 
         string[] ofEvents = await Tables();
-        await host.Services.GetRequiredService<Ameto.Storage.StorageEngine>().FlushHotTierAsync();
+        // A flush asked for while the server is at one of its own does nothing.
+        var engine = host.Services.GetRequiredService<Ameto.Storage.StorageEngine>();
+        for (int wait = 0; wait < 200 && AnyInMemory(); wait++) { await engine.FlushHotTierAsync(); await Task.Delay(25); }
+        Assert.False(AnyInMemory());
         long made = Ameto.Storage.SegmentReader.RowsMaterialised, offColumns = Ameto.Storage.SegmentReader.RowsTakenOffColumns;
         string[] ofColumns = await Tables();
 
@@ -121,6 +124,12 @@ public sealed class McpGroupKeyTests(McpEndpointTests.Host host) : IClassFixture
             Assert.DoesNotContain("e+", paid, StringComparison.OrdinalIgnoreCase);     // nor in what it adds to the others
         }
         Assert.Contains("left out of sum, min, max", await Table(client, queries[11]));
+
+        bool AnyInMemory()
+        {
+            using var hot = engine.OpenHotTierReader();
+            return hot.ReadAll().Any();
+        }
     }
 
     [Theory]
