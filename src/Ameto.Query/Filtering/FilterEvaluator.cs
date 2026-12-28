@@ -16,8 +16,8 @@ namespace Ameto.Query.Filtering;
 ///
 /// <para>This runs once per CANDIDATE event, not once per returned row, so the per-event
 /// allocation is the number that matters. The common shapes — a text or numeric predicate on a
-/// plain top-level property — are read straight out of the event's msgpack into stack scratch
-/// and allocate nothing at all (see <c>CanProbeUserValue</c>). Everything the probe declines
+/// property that is one key of the row, dots in its name or none — are read straight out of the
+/// event's msgpack into stack scratch and allocate nothing at all (see <c>KeyOf</c>). Everything the probe declines
 /// falls back to <c>GetValue</c>, which decodes the value to <c>object?</c> and therefore boxes
 /// numbers and builds a string per string; a property already materialised into the event's
 /// dictionary takes that road too, since the dictionary is then the cheaper answer.</para>
@@ -45,8 +45,8 @@ public static class FilterEvaluator
                                        return Matches(or.Left, ev)  || Matches(or.Right, ev);
             case NodeKind.Not:         return !Matches(((NotNode)filter).Operand, ev);
             case NodeKind.Level:       return ev.Level == ((LevelNode)filter).Level;
-            case NodeKind.Has:         { var n = (HasNode)filter;       return HasProperty(ev, n.Property, n.AnyElement); }
-            case NodeKind.IsDefined:   { var n = (IsDefinedNode)filter; return HasProperty(ev, n.Property, n.AnyElement); }
+            case NodeKind.Has:         { var n = (HasNode)filter;       return HasProperty(ev, n.Property, n.Key, n.AnyElement); }
+            case NodeKind.IsDefined:   { var n = (IsDefinedNode)filter; return HasProperty(ev, n.Property, n.Key, n.AnyElement); }
             case NodeKind.Compare:     return EvalCompare((CompareNode)filter, ev);
             case NodeKind.TimeCompare: return EvalTimeCompare((TimeCompareNode)filter, ev);
             case NodeKind.TraceIdCompare:
@@ -76,8 +76,8 @@ public static class FilterEvaluator
             OrNode or                     => Matches(or.Left, ev)   || Matches(or.Right, ev),
             NotNode not                   => !Matches(not.Operand, ev),
             LevelNode lvl                 => ev.Level == lvl.Level,
-            HasNode has                   => HasProperty(ev, has.Property, has.AnyElement),
-            IsDefinedNode def             => HasProperty(ev, def.Property, def.AnyElement),
+            HasNode has                   => HasProperty(ev, has.Property, has.Key, has.AnyElement),
+            IsDefinedNode def             => HasProperty(ev, def.Property, def.Key, def.AnyElement),
             CompareNode cmp               => EvalCompare(cmp, ev),
             TimeCompareNode tc            => EvalTimeCompare(tc, ev),
             TraceIdCompareNode tid        => EvalTraceIdCompare(tid, ev),
@@ -270,7 +270,7 @@ public static class FilterEvaluator
 
     // ── Property access ───────────────────────────────────────────────────────
 
-    private static bool HasProperty(LogEvent ev, string prop, bool anyElement)
+    private static bool HasProperty(LogEvent ev, string prop, string? key, bool anyElement)
     {
         // has(items[%].id): some element has it.
         if (anyElement) return AnyElement(ev, prop, 0, static (value, _) => value is not null);
@@ -281,10 +281,24 @@ public static class FilterEvaluator
         // the scan touches. LogEvent.HasException is documented as exactly
         // `Exception is not null`, and ExceptionType is the field @x resolves to, so the two
         // readings cannot disagree.
-        if (BuiltinFields.TryResolve(prop, out var builtin) && builtin == BuiltinField.ExceptionType)
+        if (key is null && BuiltinFields.TryResolve(prop, out var builtin) && builtin == BuiltinField.ExceptionType)
             return ev.HasException;
 
-        return GetValue(ev, prop) is not null;
+        return IsThere(ev, prop, key);
+    }
+
+    /// <summary><see cref="ReadProperty"/> is not null, with nothing made of a value that lies under one key.</summary>
+    /// <param name="key">The property's <see cref="KeyOf"/>.</param>
+    internal static bool IsThere(LogEvent ev, string prop, string? key) => IsThereUnread(ev, prop, key, out _) ?? GetValue(ev, prop) is not null;
+
+    /// <summary>Whether <see cref="GetValue"/> of the property is something. Null where the value has to be read to know.</summary>
+    /// <param name="isList">It is a list, each element of which is a value to a predicate.</param>
+    private static bool? IsThereUnread(LogEvent ev, string prop, string? key, out bool isList)
+    {
+        isList = false;
+        if (key is null) return (ev as SpanEvent)?.HasField(prop);
+        if (!IsReadByKey(ev, prop)) return null;
+        return Ameto.Core.Serialization.LogEventSerializer.HasProperty(ev.RawProperties, key, out bool isNil, out isList) && !isNil;
     }
 
     /// <summary>
@@ -355,54 +369,103 @@ public static class FilterEvaluator
     private const int MaxProbeTextChars = 512;
 
     /// <summary>What the unboxed probe was able to say about a property.</summary>
-    private enum ScalarProbe : byte
+    internal enum ScalarProbe : byte
     {
         /// <summary>Not answerable here — use <see cref="GetValue"/>, as before.</summary>
         Unavailable,
-        /// <summary>Answered: the value is in the caller's scratch buffer.</summary>
+        /// <summary>Answered: the caller has the value, and no object was made for it.</summary>
         Value,
         /// <summary>Answered: the event does not carry this property at all.</summary>
         Absent,
     }
 
     /// <summary>
-    /// Reads a plain top-level string property into <paramref name="scratch"/> without
-    /// allocating, or says it cannot.
+    /// Reads a string property into <paramref name="scratch"/> without allocating, or says it
+    /// cannot. Asked where <see cref="IsReadByKey"/>, with the property's <see cref="KeyOf"/>: a
+    /// caller asks that BEFORE the scratch buffer exists, because <c>stackalloc</c> zeroes what it
+    /// reserves and a kilobyte of that on a road the probe cannot serve is pure loss. It doubled the
+    /// cost of <c>@mt like 'Handled%'</c>, which the matcher already rejects at the first character.
     ///
     /// <para><see cref="ScalarProbe.Absent"/> means exactly what a null from
-    /// <see cref="GetValue"/> would have meant for such a name, so the caller may stop on it.
+    /// <see cref="GetValue"/> would have meant for the property, so the caller may stop on it.
     /// Anything the probe declines — an array, a nested map, a number, a value past the
     /// scratch ceiling — falls through to the general road unchanged. When the map has already
     /// been materialised the dictionary is the cheaper answer and is left alone; that is also
     /// what keeps last-wins duplicate-key semantics identical, since both roads are the same
     /// walk over the same bytes.</para>
     /// </summary>
-    private static ScalarProbe ProbeUserText(LogEvent ev, string prop, Span<char> scratch, out int length)
+    private static ScalarProbe ProbeUserText(LogEvent ev, string key, Span<char> scratch, out int length)
     {
         if (Ameto.Core.Serialization.LogEventSerializer.TryReadPropertyText(
-                ev.RawProperties, prop, scratch, out length, out bool present))
+                ev.RawProperties, key, scratch, out length, out bool present))
             return ScalarProbe.Value;
 
         return present ? ScalarProbe.Unavailable : ScalarProbe.Absent;
     }
 
     /// <summary>
-    /// Whether the unboxed probe can speak for this property at all — asked BEFORE the scratch
-    /// buffer exists, because <c>stackalloc</c> zeroes what it reserves and a kilobyte of that
-    /// on a road the probe cannot serve is pure loss. It doubled the cost of
-    /// <c>@mt like 'Handled%'</c>, which the matcher already rejects at the first character.
-    ///
-    /// <para>Built-in fields are resolved by the CALLER and never reach here, so this is one
-    /// lookup per event rather than two. What is left to establish is that the event carries
-    /// raw msgpack, that its dictionary has not been built, and that the name is a plain
-    /// top-level key rather than a dotted path — exactly the case where <see cref="GetValue"/>
-    /// would have done nothing but <c>ev.TryGetProperty(prop, …)</c>.</para>
+    /// The same of a number, an integer exactly beside the double nearest to it. <see cref="ScalarProbe.Unavailable"/> of
+    /// anything that is no number.
     /// </summary>
-    private static bool CanProbeUserValue(LogEvent ev, string prop)
-        => !ev.PropertiesMaterialised
-        && !ev.RawProperties.IsEmpty
-        && prop.IndexOf(PropertyPath.Separator) < 0
-        && !(ev is SpanEvent && SpanFields.IsOwn(prop));
+    private static ScalarProbe ProbeUserNumber(LogEvent ev, string key, out double number, out Int128 integer, out bool isInteger)
+    {
+        if (Ameto.Core.Serialization.LogEventSerializer.TryReadPropertyNumber(
+                ev.RawProperties, key, out number, out integer, out isInteger, out bool present))
+            return ScalarProbe.Value;
+
+        return present ? ScalarProbe.Unavailable : ScalarProbe.Absent;
+    }
+
+    /// <summary>
+    /// The one key of the event's bytes that <see cref="GetValue"/> reads a property under where nothing is nested in the first
+    /// part of its name: the name itself, a dotted one with its dots. Null for a field, and for a path into a list.
+    /// </summary>
+    internal static string? KeyOf(string prop)
+    {
+        if (BuiltinFields.TryResolve(prop, out _) || SpanFields.IsOwn(prop)) return null;
+        if (prop.IndexOf(PropertyPath.Separator) < 0) return prop;
+        return PropertyPath.MayBeFlatKey(prop) && prop.Length <= MaxFlatKeyChars ? prop.Replace(PropertyPath.Separator, '.') : null;
+    }
+
+    /// <summary>Whether <see cref="GetValue"/> of the property is, for this event, what lies under its <see cref="KeyOf"/>.</summary>
+    private static bool IsReadByKey(LogEvent ev, string prop)
+    {
+        if (ev.PropertiesMaterialised || ev.RawProperties.IsEmpty) return false;
+        int head = prop.IndexOf(PropertyPath.Separator);
+        return head < 0 || !ev.HasNonNullProperty(prop.AsSpan(0, head));
+    }
+
+    /// <summary>
+    /// The text a property is grouped by (<see cref="FilterScan.TextOf"/> of <see cref="ReadProperty"/>), written into
+    /// <paramref name="destination"/>: for a reader that looks a row's text up and does not keep it. A string and an integer are
+    /// answered here, and that there is nothing; the rest is <see cref="ScalarProbe.Unavailable"/>, as is what does not fit.
+    /// </summary>
+    /// <param name="key">The property's <see cref="KeyOf"/>.</param>
+    internal static ScalarProbe ReadText(LogEvent ev, string prop, string key, Span<char> destination, out int length)
+    {
+        length = 0;
+        return IsReadByKey(ev, prop) ? ReadTextAt(ev, key, destination, out length) : ScalarProbe.Unavailable;
+    }
+
+    /// <summary><see cref="ReadText"/> where <see cref="IsReadByKey"/>.</summary>
+    private static ScalarProbe ReadTextAt(LogEvent ev, string key, Span<char> destination, out int length)
+    {
+        var found = ProbeUserText(ev, key, destination, out length);
+        return found == ScalarProbe.Unavailable
+            && ProbeUserNumber(ev, key, out _, out Int128 integer, out bool isInteger) == ScalarProbe.Value
+            && isInteger && integer.TryFormat(destination, out length, default, System.Globalization.CultureInfo.InvariantCulture)
+            ? ScalarProbe.Value : found;
+    }
+
+    /// <summary>The number a property holds, an integer exactly beside it: for a reader that has something to do with the number alone.</summary>
+    /// <param name="key">The property's <see cref="KeyOf"/>.</param>
+    internal static ScalarProbe ReadNumber(LogEvent ev, string prop, string key, out double number, out Int128 integer, out bool isInteger)
+    {
+        number    = 0;
+        integer   = 0;
+        isInteger = false;
+        return IsReadByKey(ev, prop) ? ProbeUserNumber(ev, key, out number, out integer, out isInteger) : ScalarProbe.Unavailable;
+    }
 
     /// <summary>The dotted name read as ONE key, when the grammar allows that reading.</summary>
     private static object? ReadFlatKeyOrNull(LogEvent ev, string prop) =>
@@ -662,29 +725,25 @@ public static class FilterEvaluator
                               static (value, s) => CompareAgainst(value, s.rightV, s.Op, s.twoProps));
         }
 
-        // THE UNBOXED NUMERIC ROAD, and it is narrow on purpose. It engages only when the
-        // right operand is a numeric LITERAL — not another property, not a string, not a bool —
-        // and the left is a plain top-level key whose msgpack value is genuinely a number.
-        // Under exactly those conditions CompareProperty() is provably the numeric tail and
-        // nothing else: neither side is null, a container or a bool, and the left is not a
-        // string, so the string road (which would compare `Elapsed > 100` textually for a
-        // string-valued Elapsed, and still must) is unreachable. Everything outside that falls
-        // through with its semantics untouched, at the cost of one extra frozen-dictionary probe.
+        // THE UNBOXED ROAD. It engages when the right operand is a LITERAL that is a text or a
+        // number — not another property, not a bool — and the left is one key of the row
+        // (CompareNode.Key) that has one of the same. Under exactly those conditions
+        // CompareProperty() is provably its numeric tail or its text one, and nothing else.
+        // Everything outside that falls through with its semantics untouched.
         //
-        // The probe hands the number back as it was written — an integer exactly, a float as a
-        // double — and the comparison is the one the general road makes of the same value
-        // (IndexValueForms.CompareInteger / CompareDouble are what CompareNumber dispatches to),
-        // so an id past 2^53 is compared exactly here too, with no box and no second walk.
-        if (ComparesANumber(node, out object? literal) && CanProbeUserValue(ev, node.Property))
+        // Of null the question is whether there is a value: what the value is is not looked at.
+        if (node.Value is null && node.RightProperty is null)
         {
-            if (Ameto.Core.Serialization.LogEventSerializer.TryReadPropertyNumber(
-                    ev.RawProperties, node.Property, out double number, out Int128 integer, out bool isInteger, out bool present))
-                return isInteger ? IntegerHolds(integer, literal, node.Op) : DoubleHolds(number, literal, node.Op);
-
-            // Absent is not "false": Compare(null, <a literal>, op) answers true for Ne and
-            // false for everything else, and that is the answer the scan has always given.
-            if (!present) return AbsentHolds(node.Op);
+            if (IsThereUnread(ev, node.Property, node.Key, out bool isList) is { } isThere && !isList)
+                return node.Op == (isThere ? CompareOp.Ne : CompareOp.Eq);
         }
+        else if (node.Key is { } key)
+        {
+            if (IsReadByKey(ev, node.Property) && CompareByKey(ev, key, node) is { } holds) return holds;
+        }
+        // A span's own number is one there always is.
+        else if (ev is SpanEvent span && node.Property == SpanFields.Duration && node.Value is { } literal)
+            return DoubleHolds(span.Milliseconds, literal, node.Op);
 
         // Inline MatchAny: avoids closure/delegate allocation on every event
         object? actual = GetValue(ev, node.Property);
@@ -694,6 +753,42 @@ public static class FilterEvaluator
         object? right        = twoProperties ? GetValue(ev, node.RightProperty!) : node.Value;
 
         return CompareAgainst(actual, right, node.Op, twoProperties);
+    }
+
+    /// <summary>
+    /// The comparison with a literal of what lies under <paramref name="key"/> in the row's bytes, with no object made of it;
+    /// null of what is neither a number nor a text, and of a long text. As the literal, so most often the value: what the one is,
+    /// the other is looked for as first.
+    ///
+    /// <para>Not there is not "false": null against a literal is true for <c>!=</c>.</para>
+    /// </summary>
+    private static bool? CompareByKey(LogEvent ev, string key, CompareNode node) =>
+        node.Value is string ? CompareTextByKey(ev, key, node)   ?? CompareNumberByKey(ev, key, node)
+                             : CompareNumberByKey(ev, key, node) ?? CompareTextByKey(ev, key, node);
+
+    /// <summary>
+    /// A number is handed back as it was written — an integer exactly, a float as a double — and compared as the general road
+    /// compares the same value, whatever the literal (<see cref="IndexValueForms.CompareNumber"/> goes on to the same two): an id
+    /// past 2^53 is compared exactly here too.
+    /// </summary>
+    private static bool? CompareNumberByKey(LogEvent ev, string key, CompareNode node) =>
+        ProbeUserNumber(ev, key, out double number, out Int128 integer, out bool isInteger) switch
+        {
+            ScalarProbe.Value  => isInteger ? IntegerHolds(integer, node.Value!, node.Op) : DoubleHolds(number, node.Value!, node.Op),
+            ScalarProbe.Absent => AbsentHolds(node.Op),
+            _                  => null,
+        };
+
+    /// <summary>A text goes by its letters, with a number too: <c>Elapsed > 100</c> for an <c>Elapsed</c> that is a string.</summary>
+    private static bool? CompareTextByKey(LogEvent ev, string key, CompareNode node)
+    {
+        Span<char> scratch = stackalloc char[MaxProbeTextChars];
+        return ProbeUserText(ev, key, scratch, out int length) switch
+        {
+            ScalarProbe.Value  => TextHolds(scratch[..length], node.Text, node.Op),
+            ScalarProbe.Absent => AbsentHolds(node.Op),
+            _                  => null,
+        };
     }
 
     /// <summary>A comparison against one value read: any element of a list, the value itself otherwise.</summary>
@@ -756,23 +851,8 @@ public static class FilterEvaluator
     //
     // A page of a segment keeps a property's numbers side by side, and a filter that reads them
     // there (PageFilter) rules rows out before they are built. It may do that only by the
-    // comparison EvalCompare makes, so that comparison is these four members, and EvalCompare's
+    // comparison EvalCompare makes, so that comparison is these three members, and EvalCompare's
     // unboxed road is written in them: there is no second definition to drift.
-
-    /// <summary>
-    /// Whether <paramref name="node"/> compares a plain top-level property with a numeric literal:
-    /// the comparison <see cref="EvalCompare"/> answers by <see cref="IntegerHolds"/>,
-    /// <see cref="DoubleHolds"/> and <see cref="AbsentHolds"/> for an event whose property is an
-    /// integer, a float or not there. For any other value of the property it says nothing.
-    /// </summary>
-    internal static bool ComparesANumber(CompareNode node, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out object? literal)
-    {
-        literal = node.Value;
-        return node.RightProperty is null
-            && literal is not null && IsNumeric(literal)
-            && !BuiltinFields.TryResolve(node.Property, out _)
-            && node.Property.IndexOf(PropertyPath.Separator) < 0;
-    }
 
     /// <summary>The verdict for a property that holds the integer <paramref name="value"/>.</summary>
     internal static bool IntegerHolds(Int128 value, object literal, CompareOp op)
@@ -1045,13 +1125,13 @@ public static class FilterEvaluator
         if (BuiltinFields.TryResolve(node.Property, out var field))
             return LikeAgainst(ReadBuiltin(ev, field), node);
 
-        // The unboxed road: a plain top-level string property is compared straight out of the
-        // event's msgpack, so the string the old road allocated for every candidate event is
+        // The unboxed road: a string property that is one key of the row is compared straight out
+        // of the event's msgpack, so the string the old road allocated for every candidate event is
         // never built. Anything the probe cannot answer falls through untouched.
-        if (CanProbeUserValue(ev, node.Property))
+        if (node.Key is { } key && IsReadByKey(ev, node.Property))
         {
             Span<char> scratch = stackalloc char[MaxProbeTextChars];
-            switch (ProbeUserText(ev, node.Property, scratch, out int len))
+            switch (ProbeUserText(ev, key, scratch, out int len))
             {
                 case ScalarProbe.Value:  return LikeMatchFast(scratch[..len], node);
                 case ScalarProbe.Absent: return false;
@@ -1086,10 +1166,10 @@ public static class FilterEvaluator
         if (BuiltinFields.TryResolve(node.Property, out var field))
             return StartsWithAgainst(ReadBuiltin(ev, field), node, cmp);
 
-        if (CanProbeUserValue(ev, node.Property))
+        if (node.Key is { } key && IsReadByKey(ev, node.Property))
         {
             Span<char> scratch = stackalloc char[MaxProbeTextChars];
-            switch (ProbeUserText(ev, node.Property, scratch, out int len))
+            switch (ProbeUserText(ev, key, scratch, out int len))
             {
                 case ScalarProbe.Value:  return scratch[..len].StartsWith(node.Prefix, cmp);
                 case ScalarProbe.Absent: return false;
@@ -1121,10 +1201,10 @@ public static class FilterEvaluator
         if (BuiltinFields.TryResolve(node.Property, out var field))
             return ContainsAgainst(ReadBuiltin(ev, field), node, cmp);
 
-        if (CanProbeUserValue(ev, node.Property))
+        if (node.Key is { } key && IsReadByKey(ev, node.Property))
         {
             Span<char> scratch = stackalloc char[MaxProbeTextChars];
-            switch (ProbeUserText(ev, node.Property, scratch, out int len))
+            switch (ProbeUserText(ev, key, scratch, out int len))
             {
                 case ScalarProbe.Value:  return scratch[..len].Contains(node.Text, cmp);
                 case ScalarProbe.Absent: return false;
@@ -1156,10 +1236,10 @@ public static class FilterEvaluator
         if (BuiltinFields.TryResolve(node.Property, out var field))
             return EndsWithAgainst(ReadBuiltin(ev, field), node, cmp);
 
-        if (CanProbeUserValue(ev, node.Property))
+        if (node.Key is { } key && IsReadByKey(ev, node.Property))
         {
             Span<char> scratch = stackalloc char[MaxProbeTextChars];
-            switch (ProbeUserText(ev, node.Property, scratch, out int len))
+            switch (ProbeUserText(ev, key, scratch, out int len))
             {
                 case ScalarProbe.Value:  return scratch[..len].EndsWith(node.Suffix, cmp);
                 case ScalarProbe.Absent: return false;
@@ -1718,10 +1798,30 @@ public static class FilterEvaluator
         return Compare(ToDouble(val), node.Value, node.Op);
     }
 
-    private static bool EvalIn(InNode node, LogEvent ev) =>
-        node.AnyElement
-            ? AnyElement(ev, node.Property, node, static (value, n) => InAgainst(value, n.Values))
-            : InAgainst(GetValue(ev, node.Property), node.Values);
+    private static bool EvalIn(InNode node, LogEvent ev)
+    {
+        if (node.AnyElement) return AnyElement(ev, node.Property, node, static (value, n) => InAgainst(value, n.Texts));
+
+        // The unboxed road, of a text and of an integer.
+        if (node.Key is { } key && IsReadByKey(ev, node.Property))
+        {
+            Span<char> scratch = stackalloc char[MaxProbeTextChars];
+            switch (ReadTextAt(ev, key, scratch, out int length))
+            {
+                case ScalarProbe.Value:  return IsAmong(scratch[..length], node.Texts);
+                case ScalarProbe.Absent: return false;
+            }
+        }
+
+        return InAgainst(GetValue(ev, node.Property), node.Texts);
+    }
+
+    private static bool IsAmong(ReadOnlySpan<char> text, string[] items)
+    {
+        foreach (string item in items)
+            if (InItemHolds(text, item)) return true;
+        return false;
+    }
 
     /// <summary>Inline MatchAny: no closure; string items in Values avoid ToString() call.</summary>
     private static bool InAgainst(object? val, object?[] values)

@@ -17,9 +17,12 @@ public sealed class McpTraceGuardTests
     [Fact]
     public void EveryKindOfSpanPredicate_IsOneTheGuardJudges()
     {
-        // One the store keeps for itself, inside its own class, is of no filter.
+        // One the store keeps for itself, inside its own class, is of no filter; nor is the one that says what a
+        // statement of the query language cannot do without: that language's guard has judged the statement, and the
+        // adapter puts it beside the filter afterwards. No text of TraceQL gives it, and the test below has it refused.
         var kinds = typeof(SpanPredicate).Assembly.GetTypes()
-            .Where(static t => t.IsSubclassOf(typeof(SpanPredicate)) && !t.IsAbstract && t.DeclaringType != typeof(Ameto.Tracing.Storage.TraceStorageEngine))
+            .Where(static t => t.IsSubclassOf(typeof(SpanPredicate)) && !t.IsAbstract && t.DeclaringType != typeof(Ameto.Tracing.Storage.TraceStorageEngine)
+                            && t != typeof(SoughtAttributePredicate))
             .ToHashSet();
 
         // A kind added to the engine is refused by the guard until someone decides what part of a
@@ -60,6 +63,12 @@ public sealed class McpTraceGuardTests
             Assert.Equal(RefusalKind.Input, prepared.Kind);
             Assert.StartsWith("NotYetJudged is not available here.", prepared.Error);
         }
+
+        // Of the query language's own, which says nothing of a span and reads the index of a hidden value all the same.
+        var sought = TraceGuard.PrepareParsed(new AndPredicate(known, new SoughtAttributePredicate { Key = "password" }), policy, vault, profile, service: null);
+        Assert.Null(sought.Predicate);
+        Assert.Equal(RefusalKind.Input, sought.Kind);
+        Assert.StartsWith("SoughtAttributePredicate is not available here.", sought.Error);
 
         // The same trees without it are judged and run.
         Assert.NotNull(TraceGuard.PrepareParsed(new OrPredicate(known, new NotPredicate(known)), policy, vault, profile, null).Predicate);

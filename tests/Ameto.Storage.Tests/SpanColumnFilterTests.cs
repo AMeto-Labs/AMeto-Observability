@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Globalization;
 using System.Text;
 using Ameto.Columnar;
 using Ameto.Core;
@@ -772,6 +773,113 @@ public sealed class SpanColumnFilterTests(ITestOutputHelper log)
         }
         log.WriteLine($"had {had}, disowned {disowned}, in a range {inRange}, texts beside one {besideRange}, pages with a map that does not read {unread}");
         Assert.True(had > 5000 && disowned > 1000 && inRange > 400 && besideRange > 400 && unread is > 100 and < 1000);
+    }
+
+    /// <summary>
+    /// What a filter of the query language cannot do without is asked of the index alone, and a page where a span has it is never
+    /// ruled out, wherever the page keeps it: in a column, with the resource, in a map it could not pull apart.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void A_page_with_what_is_sought_is_let_through(int seed)
+    {
+        var rng = new Random(seed);
+        int found = 0, without = 0, ruledOut = 0, nestedOut = 0;
+        for (int i = 0; i < 1200; i++)
+        {
+            using var page = new OnePage(Spans(rng, rng.Next(1, 10), clean: rng.Next(3) == 0));
+            var maps = page.Spans.Select(static s => LogEventSerializer.DeserializePropertiesMap(s.AttributesBytes.Span)).Where(static m => m is not null).ToArray();
+            for (int q = 0; q < 12; q++)
+            {
+                var sought = Sought(rng);
+                bool isThere = maps.Any(map => Has(sought, map!)), isOut = RulesOut(page, sought);
+                Assert.False(isThere && isOut, $"{sought.Key} in {sought.Within} = {sought.Value}, {sought.Least}..{sought.Greatest} is there");
+                Assert.Equal(Enumerable.Range(0, page.Spans.Length), Selected(sought, page.Spans));     // of a span it says nothing
+                if (isThere) found++;
+                else without++;
+                if (isOut) ruledOut++;
+                if (isOut && sought.Key is null) nestedOut++;
+            }
+        }
+        log.WriteLine($"found {found}, not there {without}, of which ruled out {ruledOut}, {nestedOut} of them for what can only be inside another");
+        Assert.True(found > 3000 && ruledOut > without / 2 && nestedOut > 200);
+
+        static SoughtAttributePredicate Sought(Random rng)
+        {
+            string? key = rng.Next(8) == 0 ? null : Keys[rng.Next(Keys.Length)];
+            return new SoughtAttributePredicate
+            {
+                Key    = key,
+                Within = key is null || rng.Next(5) == 0 ? Keys[rng.Next(Keys.Length)] : null,
+                Value  = key is null || rng.Next(2) == 0 ? null : rng.Next(3) == 0 ? rng.Next(-3, 9).ToString(CultureInfo.InvariantCulture) : Texts[rng.Next(Texts.Length)],
+                Least    = rng.Next(3) == 0 ? rng.Next(-4, 9) : double.NegativeInfinity,
+                Greatest = rng.Next(3) == 0 ? rng.Next(-4, 9) : double.PositiveInfinity,
+            };
+        }
+
+        static bool Has(SoughtAttributePredicate sought, Dictionary<string, object?> map)
+        {
+            if (sought.Within is not null && map.GetValueOrDefault(sought.Within) is Dictionary<string, object?> { Count: > 0 } or object?[]) return true;
+            if (sought.Key is null || map.GetValueOrDefault(sought.Key) is not { } value) return false;
+            return value switch
+            {
+                Dictionary<string, object?> { Count: 0 } => sought.Value is null && IsAnyNumber(sought),
+                string text                              => sought.Value is null || text.Equals(sought.Value, StringComparison.OrdinalIgnoreCase),
+                bool flag                                => sought.Value is { } word ? (flag ? "true" : "false").Equals(word, StringComparison.OrdinalIgnoreCase) : IsAnyNumber(sought),
+                long number                              => HasNumber(sought, number),
+                double number                            => HasNumber(sought, number),
+                _                                        => true,
+            };
+        }
+
+        // A value asked for is asked for alone, whatever the bounds beside it. A NaN is within none, and a bool neither.
+        static bool HasNumber(SoughtAttributePredicate sought, double number) =>
+            sought.Value is { } value ? double.TryParse(value, NumberStyles.Any, CultureInfo.InvariantCulture, out double wanted) && wanted.Equals(number)
+                                      : IsAnyNumber(sought) || (number >= sought.Least && number <= sought.Greatest);
+
+        static bool IsAnyNumber(SoughtAttributePredicate sought) => sought is { Least: double.NegativeInfinity, Greatest: double.PositiveInfinity };
+    }
+
+    /// <summary>Each thing that is known of what is sought rules a page out by itself: its key, its value, its bounds.</summary>
+    [Fact]
+    public void A_page_is_ruled_out_by_the_key_by_the_value_and_by_the_bounds_of_what_is_sought()
+    {
+        using var page = new OnePage([.. Enumerable.Range(0, 200).Select(static i => Span((ulong)i + 1, Size(100 + i % 50)))]);
+        foreach (var (sought, isOut) in new (SoughtAttributePredicate, bool)[]
+        {
+            (new() { Key = "size" }, false),
+            (new() { Key = "weight" }, true),
+            (new() { Key = "size", Value = "120" }, false),
+            (new() { Key = "size", Value = "99" }, true),
+            (new() { Key = "size", Least = 149 }, false),
+            (new() { Key = "size", Least = 150 }, true),
+            (new() { Key = "size", Greatest = 100 }, false),
+            (new() { Key = "size", Greatest = 99 }, true),
+            (new() { Key = "size", Least = 60, Greatest = 70 }, true),
+            (new() { Within = "size" }, true),                      // a number has nothing inside it
+            (new() { Key = "weight", Within = "size" }, true),
+            (new() { Key = "size", Within = "weight" }, false),
+        })
+        {
+            Assert.True(isOut == RulesOut(page, sought), $"{sought.Key} in {sought.Within} = {sought.Value}, {sought.Least}..{sought.Greatest}");
+
+            // Of a span it says nothing but "yes", so its opposite is true of none.
+            Assert.Empty(Selected(new NotPredicate(sought), page.Spans));
+            AssertAnswers(page, new NotPredicate(sought), $"not {sought.Key}");
+        }
+
+        static (byte[], int) Size(long size)
+        {
+            var bytes = new ArrayBufferWriter<byte>();
+            var w     = new MessagePackWriter(bytes);
+            w.WriteMapHeader(1);
+            w.Write("size");
+            w.Write(size);
+            w.Flush();
+            return (bytes.WrittenSpan.ToArray(), 0);
+        }
     }
 
     /// <summary>One builder makes the indexes of a whole file, a page after another, and each is of its page alone.</summary>

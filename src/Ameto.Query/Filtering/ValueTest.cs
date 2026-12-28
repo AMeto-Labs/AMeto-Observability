@@ -54,13 +54,12 @@ internal sealed class ValueTest
         {
             case CompareNode cmp:
                 _literal     = cmp.Value;
-                _literalText = FilterEvaluator.LiteralText(cmp.Value);
+                _literalText = cmp.Text;
                 _op          = cmp.Op;
                 break;
 
             case InNode inNode:
-                _items = new string[inNode.Values.Length];
-                for (int i = 0; i < _items.Length; i++) _items[i] = FilterEvaluator.InItemText(inNode.Values[i]);
+                _items = inNode.Texts;
                 break;
         }
     }

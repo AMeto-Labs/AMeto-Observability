@@ -320,7 +320,7 @@ public sealed class CompiledFilter : IPreparedFilter
 
     public bool IsMatchAll => _root is MatchAllNode;
 
-    /// <summary>The condition as it is asked, for a reader of its own hints (<see cref="SpanBounds"/>).</summary>
+    /// <summary>The condition as it is asked, for what makes hints of its own (<see cref="SpanDemand"/>).</summary>
     internal FilterNode Root => _root;
 
     /// <summary>The properties the filter looks at, as it names them, an event's own fields among them; null when it may look at any.</summary>

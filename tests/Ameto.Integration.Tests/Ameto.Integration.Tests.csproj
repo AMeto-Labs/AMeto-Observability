@@ -29,6 +29,8 @@
     <Compile Include="..\Shared\TestPageSize.cs" Link="Shared\TestPageSize.cs" />
     <!-- A log segment as the releases before format v8 wrote one: for the tests of the migration of those files. -->
     <Compile Include="..\Shared\OldFormatSegmentFile.cs" Link="Shared\OldFormatSegmentFile.cs" />
+    <!-- Attributes and filters that meet often: the same ones for a filter alone and for the store. -->
+    <Compile Include="..\Shared\RandomSpanFilters.cs" Link="Shared\RandomSpanFilters.cs" />
   </ItemGroup>
 
   <ItemGroup>

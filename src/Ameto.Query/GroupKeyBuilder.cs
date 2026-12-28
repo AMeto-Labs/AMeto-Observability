@@ -41,6 +41,12 @@ internal sealed class GroupKeyBuilder(int keys)
     /// </summary>
     public void Begin() => _length = _count = 0;
 
+    /// <summary>
+    /// Where the text of the next part is going to stand, as far as there is room: one that is written
+    /// here is given to <see cref="Part"/> like any other, and is in its place already.
+    /// </summary>
+    public Span<char> Room => _buffer.AsSpan(Math.Min(_length + 2, _buffer.Length));
+
     public void Part(ReadOnlySpan<char> text)
     {
         _length            = Put(_length, text);

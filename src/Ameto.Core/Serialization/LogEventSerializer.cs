@@ -708,7 +708,7 @@ public static class LogEventSerializer
         {
             MessagePackType.Array or MessagePackType.Map when nesting >= MaxValueNesting => SkipAndReturnNull(ref reader),
             MessagePackType.Nil      => ReadNil(ref reader),
-            MessagePackType.Boolean  => (object)reader.ReadBoolean(),
+            MessagePackType.Boolean  => reader.ReadBoolean() ? BoxedTrue : BoxedFalse,
             MessagePackType.Integer  => ReadInteger(ref reader),
             MessagePackType.Float    => reader.ReadDouble(),
             MessagePackType.String   => reader.ReadString(),
@@ -718,6 +718,8 @@ public static class LogEventSerializer
             _                        => SkipAndReturnNull(ref reader),
         };
     }
+
+    private static readonly object BoxedTrue = true, BoxedFalse = false;
 
     private static object? SkipAndReturnNull(ref MessagePackReader reader)
     {
@@ -798,8 +800,19 @@ public static class LogEventSerializer
     /// Presence of a key WITHOUT decoding its value — used where only "is there anything
     /// under this name" matters, so a nested subtree is never built just to be discarded.
     /// </summary>
+    /// <param name="isNil">Its value reads as null: a nil, or an extension.</param>
     public static bool HasProperty(ReadOnlyMemory<byte> map, ReadOnlySpan<char> key, out bool isNil)
-        => Probe(map, key, ProbeWant.Presence, out _, out isNil, default, out _, out _, out _, out _, out _);
+        => HasProperty(map, key, out isNil, out _);
+
+    /// <inheritdoc cref="HasProperty(ReadOnlyMemory{byte}, ReadOnlySpan{char}, out bool)"/>
+    /// <param name="isArray">Its value is an array, each element of which is a value of its own to a predicate.</param>
+    public static bool HasProperty(ReadOnlyMemory<byte> map, ReadOnlySpan<char> key, out bool isNil, out bool isArray)
+    {
+        bool isThere = Probe(map, key, ProbeWant.Presence, out _, out var type, default, out _, out _, out _, out _, out _);
+        isNil   = type is MessagePackType.Nil or MessagePackType.Extension;
+        isArray = type is MessagePackType.Array;
+        return isThere;
+    }
 
     /// <summary>
     /// A string-valued property decoded straight into the CALLER'S buffer — no string, no box,
@@ -854,7 +867,7 @@ public static class LogEventSerializer
     /// <summary>What the caller wants out of the one walk below.</summary>
     private enum ProbeWant : byte
     {
-        /// <summary>Is the key there at all (and is its value nil)?</summary>
+        /// <summary>Is the key there at all (and of what type is its value)?</summary>
         Presence,
         /// <summary>Decode the value to <c>object?</c>, boxing as the dictionary would.</summary>
         Decode,
@@ -866,11 +879,11 @@ public static class LogEventSerializer
 
     private static bool Probe(
         ReadOnlyMemory<byte> map, ReadOnlySpan<char> key, ProbeWant want,
-        out object? value, out bool isNil,
+        out object? value, out MessagePackType type,
         Span<char> destination, out int charsWritten, out double number, out Int128 integer, out bool isInteger, out bool keyPresent)
     {
         value        = null;
-        isNil        = false;
+        type         = MessagePackType.Unknown;
         charsWritten = 0;
         number       = 0;
         integer      = 0;
@@ -916,7 +929,7 @@ public static class LogEventSerializer
                 {
                     found = true;
                     hit   = reader;          // struct copy: a bookmark at this value
-                    isNil = reader.NextMessagePackType == MessagePackType.Nil;
+                    type  = reader.NextMessagePackType;
                 }
                 reader.Skip();               // step over the value and try the next entry
             }

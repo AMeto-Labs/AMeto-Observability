@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using MessagePack;
 using Ameto.Core;
 using Ameto.Query.Filtering;
+using Ameto.Testing;
 
 namespace Ameto.Query.Tests;
 
@@ -50,6 +51,47 @@ public sealed class SpanQueryTests
                 if (ct.IsCancellationRequested) yield break;
                 yield return NarrowedSpan.To(span, reads);
                 await Task.Yield();
+            }
+        }
+    }
+
+    /// <summary>
+    /// Shows a table its spans as a store of many files does: in no order, and through one row that is filled again for each, its
+    /// bytes written over.
+    /// </summary>
+    /// <param name="after">How many it shows before <paramref name="time"/> is over; it ends there without a word.</param>
+    private sealed class Shown(IReadOnlyList<SpanEvent> spans, string? lacks = null, int seed = 7, CancellationTokenSource? time = null, int after = 0) : ISpanSource
+    {
+        public int Folds { get; private set; }
+        public int Rows  { get; private set; }
+
+        public IAsyncEnumerable<SpanEvent> ScanAsync(
+            CompiledFilter filter, IReadOnlyCollection<string>? reads, DateTimeOffset? fromUtc, DateTimeOffset? toUtc, int count,
+            SpanScanReport report, CancellationToken ct) => new Spans(spans, lacks).ScanAsync(filter, reads, fromUtc, toUtc, count, report, ct);
+
+        public async ValueTask FoldAsync(
+            CompiledFilter filter, IReadOnlyCollection<string>? reads, DateTimeOffset? fromUtc, DateTimeOffset? toUtc,
+            Func<SpanEvent, bool> take, SpanScanReport report, CancellationToken ct)
+        {
+            Folds++;
+            var found = new List<SpanEvent>();
+            await foreach (var span in ScanAsync(filter, reads, fromUtc, toUtc, int.MaxValue, report, default)) found.Add(span);
+            SpanEvent[] order = [.. found];
+            new Random(seed).Shuffle(order);
+
+            var row   = new SpanEvent();
+            var bytes = new byte[Math.Max(4096, order.Length == 0 ? 0 : order.Max(static s => s.RawProperties.Length))];
+            foreach (var span in order)
+            {
+                if (ct.IsCancellationRequested) return;
+                Array.Clear(bytes);
+                span.RawProperties.CopyTo(bytes);
+                row.Fill(
+                    span.TraceIdHi, span.TraceIdLo, span.SpanId, span.ParentSpanId, (span.Timestamp - DateTimeOffset.UnixEpoch).Ticks * 100,
+                    span.DurationNanos, span.MessageTemplate, span.ServiceName ?? "", span.Status, span.Kind, bytes.AsMemory(0, span.RawProperties.Length));
+                Rows++;
+                if (!take(row)) return;
+                if (Rows == after) time?.Cancel();
             }
         }
     }
@@ -107,8 +149,19 @@ public sealed class SpanQueryTests
         Event(4, 0, LogLevel.Error,       ("Reason", "disk")),
     ];
 
-    private static Task<QueryTable> RunAsync(string text, SpanEvent[]? spans = null, CancellationToken ct = default) =>
-        new StatementExecutor(new Events(AllEvents), spans: new Spans(spans ?? AllSpans)).ExecuteAsync(AggregationParser.ParseStatement(text), null, null, ct);
+    /// <summary>The table, which is one and the same whether its spans are found newest first or shown in no order.</summary>
+    private static async Task<QueryTable> RunAsync(string text, SpanEvent[]? spans = null, string? lacks = null, int seed = 7)
+    {
+        var statement = AggregationParser.ParseStatement(text);
+        var table     = await RunAsync(statement, new Spans(spans ?? AllSpans, lacks));
+        var shown     = await RunAsync(statement, new Shown(spans ?? AllSpans, lacks, seed));
+        Assert.Equal(Rows(table), Rows(shown));
+        Assert.Equal((table.PartialReason, table.More, table.Scanned), (shown.PartialReason, shown.More, shown.Scanned));
+        return table;
+    }
+
+    private static Task<QueryTable> RunAsync(QueryStatement statement, ISpanSource spans, CancellationToken ct = default) =>
+        new StatementExecutor(new Events(AllEvents), spans: spans).ExecuteAsync(statement, null, null, ct);
 
     private static string[] Rows(QueryTable table) => [.. table.Rows.Select(static row => string.Join("|", row.Select(Text)))];
 
@@ -147,6 +200,9 @@ public sealed class SpanQueryTests
     [InlineData("@duration > 1000",                          "INSERT,POST /orders")]
     [InlineData("@duration >= 12.25 and @duration < 1500",   "GET /orders,INSERT")]
     [InlineData("@duration = 0.5",                           "GET /health")]
+    [InlineData("@duration = '12.25'",                       "GET /orders")]
+    [InlineData("@duration > http.status_code",              "POST /orders")]
+    [InlineData("@duration <> http.status_code",             "GET /health,GET /orders,INSERT,POST /orders")]
     [InlineData("round(@duration, 0) = 1201",                "INSERT")]
     [InlineData("@name = 'insert'",                          "INSERT")]
     [InlineData("@name like 'GET %'",                        "GET /health,GET /orders")]
@@ -165,6 +221,9 @@ public sealed class SpanQueryTests
     [InlineData("@tr = '00000000000000000000000000000001'",  "INSERT,POST /orders")]
     [InlineData("@t < '2026-08-24T12:00:01.05Z'",            "POST /orders")]
     [InlineData("http.status_code >= 500",                   "POST /orders")]
+    [InlineData("http.status_code = '500'",                  "POST /orders")]
+    [InlineData("http.status_code in [200, 201]",            "GET /orders")]
+    [InlineData("db.system in ['mssql', 'PostgreSQL']",      "INSERT")]
     [InlineData("http.route = '/orders'",                    "GET /orders,POST /orders")]
     [InlineData("['http.route'] = '/health'",                "GET /health")]
     [InlineData("@Properties['http.route'] = '/health'",     "GET /health")]
@@ -415,10 +474,218 @@ public sealed class SpanQueryTests
     [InlineData("select Url from events where @tr in (select @tr from spans where @duration > 10)")]
     public async Task What_the_store_could_not_read_makes_the_answer_partial(string text)
     {
-        var table = await new StatementExecutor(new Events(AllEvents), spans: new Spans(AllSpans, "a file of the traces could not be read"))
-            .ExecuteAsync(AggregationParser.ParseStatement(text), null, null);
+        var table = await RunAsync(text, lacks: "a file of the traces could not be read");
         Assert.Equal("a file of the traces could not be read", table.PartialReason);
         Assert.NotEmpty(table.Rows);
+    }
+
+    // ── In whatever order the spans are shown ─────────────────────────────────
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task A_table_does_not_depend_on_the_order_its_spans_are_shown_in(int seed)
+    {
+        var rng = new Random(seed);
+        // Few instants for many spans, an id that spans of three traces have, some of them at one instant, numbers no double has exactly, and values of
+        // every kind under one name.
+        SpanEvent[] spans = [.. Enumerable.Range(0, 400).Select(i => Span(
+            rng.Next(2) == 0 ? i / 3 % 40 : rng.Next(40), (ulong)(i % 30) + 1, "n" + rng.Next(6), rng.Next(1, 900_000_000) / 1e6, new[] { "Unset", "Ok", "Error" }[rng.Next(3)], id: (ulong)(i / 3) + 1,
+            parent: (ulong)rng.Next(3), service: new[] { "shop", "gate", "" }[rng.Next(3)], attributes:
+            [
+                ("http.route", "/" + rng.Next(5)),
+                ("v", new object[] { rng.Next(50), rng.Next(50) + 0.1, "" + rng.Next(50), "text" + rng.Next(5), rng.Next(2) == 0 }[rng.Next(5)]),
+                ("nought", new[] { 0.0, -0.0 }[rng.Next(2)]),
+                .. rng.Next(3) == 0 ? [] : new (string, object)[] { ("n", rng.Next(1000)) },
+                .. rng.Next(3) == 0 ? [] : new (string, object)[] { ("left", new string('x', rng.Next(4))) },
+                .. rng.Next(3) == 0 ? [] : new (string, object)[] { ("right", new string('x', rng.Next(4))) },
+            ]))];
+
+        foreach (string text in new[]
+        {
+            "select count(*) from spans",
+            "select @service, count(*), p95(@duration), max(@duration), min(@duration), sum(@duration), avg(n) from spans group by @service",
+            "select @name, p50(n), p90(v), min(v), max(v), sum(v), count(v) from spans group by @name order by p50(n) desc",
+            "select v, count(*) from spans group by v limit 200",
+            "select http.route, n, count(*) from spans where n < 100 group by http.route, n limit 500",
+            "select @tr, first(@name), last(@name), first(v where @status = 'Error'), last(@sp) from spans group by @tr limit 100",
+            "select @status, list(@sp where n > 900) as slow from spans group by @status",
+            "select sum(@duration), avg(@duration), sum(v), avg(v), sum(n), p50(nought), max(nought) from spans",
+            "select @service, p90(nought), min(nought) from spans where n < 200 group by @service",
+            "select left, right, count(*) from spans where n < 400 group by left, right limit 100",
+            "select count(*), left, right, @parent from spans group by left, right, @parent order by left limit 100",
+            "select count(left), count(right), count(@parent), count(n where right != null) from spans where has(left) or @parent = null",
+            "select @service, count(where @duration > 450), count(where v = 'text1') from spans group by @service order by @service",
+            "select @name, @sp, v, n from spans order by v limit 50",
+            "select * from spans order by n desc, @t limit 30",
+            "select @sp from spans order by @duration desc, @name limit 400",
+            "select @t, @sp from spans order by @t limit 100",
+        })
+            for (int order = 0; order < 4; order++) Assert.NotEmpty((await RunAsync(text, spans, seed: rng.Next())).Rows);
+    }
+
+    /// <summary>Spans of two traces may have the same id, and some have none. What a table picks among those of one instant is not by the order they are shown in.</summary>
+    [Theory]
+    [InlineData("select first(@name), last(@name), list(@name) from spans", "a|b|[a,b]")]
+    [InlineData("select @name from spans order by @kind",                   "b;a")]
+    [InlineData("select @name from spans order by @kind limit 1",           "b")]
+    public async Task Two_spans_of_one_instant_and_one_id_stand_in_one_order(string text, string rows)
+    {
+        SpanEvent a = Span(1, 1, "a", 1, id: 7), b = Span(1, 2, "b", 2, id: 7);
+        for (int seed = 0; seed < 4; seed++)
+        {
+            Assert.Equal(rows.Split(';'), Rows(await RunAsync(text, [a, b], seed: seed)));
+            Assert.Equal(rows.Split(';'), Rows(await RunAsync(text, [b, a], seed: seed)));
+        }
+    }
+
+    /// <summary>
+    /// Most keys are read off a span's bytes, those too long for it or of another kind by way of an object. Whichever road a part takes, keys are one group
+    /// when the texts of their parts are the same, and when they only read the same one after the other they are not.
+    /// </summary>
+    [Fact]
+    public async Task Keys_off_the_bytes_are_one_group_only_when_each_part_is_the_same()
+    {
+        object?[] parts =
+        [
+            null, "", "\0", "\0\0", "\u0001", "\u0002", "\0\u0002", "\u0001\u0001", "a", "a\u0001", "\u0001a", "\u0002a", "a\0\u0001a", "ż", "日本",
+            7, "7", 7.0, -7, "-7", 0.5, "0.5", true, "true", "True", int.MaxValue,
+        ];
+        // As long as the key's first room, as what is read off the bytes, as one character can count, and a little more: each twice, with another last character.
+        string[] texts = [.. new[] { 120, 250, 256, 260, 511, 512, 513, 65_533, 65_534, 65_535, 70_000 }.SelectMany(static n => new[] { new string('a', n), new string('a', n - 1) + "b" })];
+        (object? G, object? H)[] pairs = [.. from g in parts from h in parts select (g, h), .. texts.Select(static t => ((object?)t, (object?)"b")), .. texts.Select(static t => ((object?)"a", (object?)t))];
+
+        var spans = Enumerable.Range(0, 2 * pairs.Length).Select(i =>
+        {
+            var (g, h) = pairs[i % pairs.Length];
+            return Span(i, 1, "n", 1, id: (ulong)i + 1, attributes: [.. g is null ? [] : new[] { ("G", g) }, .. h is null ? [] : new[] { ("H", h) }]);
+        }).ToArray();
+        var table = await RunAsync("select G, H, count(*) from spans group by G, H limit 1000", spans);
+
+        Assert.Null(table.PartialReason);
+        Assert.Equal(
+            pairs.GroupBy(static p => (FilterScan.TextOf(p.G), FilterScan.TextOf(p.H))).ToDictionary(static g => g.Key, static g => 2L * g.Count()),
+            table.Rows.ToDictionary(static r => ((string?)r[0], (string?)r[1]), static r => (long)r[2]!));
+    }
+
+    [Theory]
+    [InlineData("select count(*) from spans",                             1)]
+    [InlineData("select @name, count(*) from spans group by @name",       1)]
+    [InlineData("select @name from spans order by @duration",             1)]
+    [InlineData("select @name from spans",                                0)]     // the newest first, and no more of them than are asked for
+    [InlineData("select @name, @l from events, spans order by @duration", 0)]
+    [InlineData("select count(*) from events, spans",                     0)]
+    [InlineData("select count(*) from events",                            0)]
+    public async Task What_asks_for_no_order_is_shown_its_spans(string text, int folds)
+    {
+        var spans = new Shown(AllSpans);
+        await RunAsync(AggregationParser.ParseStatement(text), spans);
+        Assert.Equal(folds, spans.Folds);
+    }
+
+    [Theory]
+    [InlineData("select count(*) from spans",                       "the query ran out of time — narrow the window or the filter",                                       "3")]
+    [InlineData("select @tr, count(*) from spans group by @tr",     "the query ran out of time — narrow the window or the filter",                                       null)]
+    [InlineData("select @duration from spans order by @duration",   "the query ran out of time, and only 3 spans were put in order — narrow the window or the filter", null)]
+    public async Task What_was_shown_before_the_time_was_over_is_part_of_an_answer(string text, string reason, string? only)
+    {
+        using var time = new CancellationTokenSource();
+        var spans = new Shown(AllSpans, time: time, after: 3);
+        var table = await RunAsync(AggregationParser.ParseStatement(text), spans, time.Token);
+        Assert.Equal((reason, 3), (table.PartialReason, spans.Rows));
+        Assert.NotEmpty(table.Rows);
+        if (only is not null) Assert.Equal([only], Rows(table));
+    }
+
+    [Fact]
+    public async Task No_more_is_shown_than_a_query_may_read()
+    {
+        var table = AggregationParser.ParseStatement("select count(*) from spans").Groups!;
+        var spans = new Shown(AllSpans);
+        var scan  = await FilterScan.PrepareAsync(new Events([]), null, null, null, default, source: QuerySource.Spans, spans: spans);
+        var count = await new GroupExecutor(scan, 3).ExecuteAsync(table, null, null);
+        Assert.Equal((3L, 4), (count.Scanned, spans.Rows));
+        Assert.Contains("more than 3 spans matched", count.PartialReason);
+
+        var order = AggregationParser.ParseStatement("select @name from spans order by @duration").Rows!;
+        spans = new Shown(AllSpans);
+        scan  = await FilterScan.PrepareAsync(new Events([]), null, null, null, default, source: QuerySource.Spans, spans: spans);
+        var rows = await new SelectExecutor(scan, 2).ExecuteAsync(order, null, null);
+        Assert.Equal((2, 3), (rows.Rows.Count, spans.Rows));
+        Assert.True(rows.Partial);
+
+        // What a subquery finds to be nothing has no spans to show.
+        spans = new Shown(AllSpans);
+        scan  = await FilterScan.PrepareAsync(
+            new Events([]), "@tr in (select @tr from events where A = 1)", null, null, default, source: QuerySource.Spans, spans: spans);
+        Assert.Equal(0, (await new GroupExecutor(scan).ExecuteAsync(table, null, null)).Scanned);
+        Assert.Equal(0, spans.Folds);
+    }
+
+    /// <summary>A table of a million spans keeps a few groups and makes nothing for each span: no text of its key, no box of its number.</summary>
+    [Theory]
+    [InlineData("select count(*) from spans")]
+    [InlineData("select @service, count(*), p95(@duration), sum(@duration), avg(@duration), min(@duration), max(@duration) from spans group by @service")]
+    [InlineData("select http.route, http.status_code, count(*), avg(size), p50(size), max(size), min(http.size) from spans group by http.route, http.status_code")]
+    [InlineData("select plain, count(*) from spans group by plain")]
+    [InlineData("select even, count(http.route), count(@parent), count(@name), count(size), count(missing) from spans group by even")]
+    [InlineData("select count(* where @parent = null), count(* where has(http.route) and http.route != null and missing = null) from spans where has(@name) or has(@parent)")]
+    [InlineData("select @name, @status, @kind, count(where @duration > 5 and @status != 'Error' and size < 100) from spans group by @name, @status, @kind")]
+    [InlineData("select @name, @duration from spans order by @duration desc limit 3")]
+    [InlineData("select @name from spans order by size, http.size desc limit 3")]
+    public void A_span_of_a_known_group_allocates_nothing(string text)
+    {
+        SpanEvent[] spans = [.. Enumerable.Range(0, 40).Select(static i => Span(
+            i, (ulong)i, "n" + i % 3, i + 0.25, i % 2 == 0 ? "Ok" : "Error", parent: (ulong)i % 3, service: i % 4 == 0 ? "" : "shop", attributes:
+            [
+                ("http.route", "/orders/" + i % 5), ("http.status_code", 200 + i % 3), ("size", i * 1.5), ("http.size", 100 + i),
+                ("plain", new string('p', 40 + i % 2)), ("even", i % 2 == 0),
+            ]))];
+        var statement = AggregationParser.ParseStatement(text);
+        var source    = new Again(spans);
+        var scan      = FilterScan.PrepareAsync(new Events([]), null, null, null, default, source: QuerySource.Spans, spans: source).AsTask().GetAwaiter().GetResult();
+        long Run(int times)
+        {
+            source.Times = times;
+            Task run = statement.Groups is { } groups
+                ? new GroupExecutor(scan).ExecuteAsync(groups, null, null)
+                : new SelectExecutor(scan).ExecuteAsync(statement.Rows!, null, null);
+            Assert.True(run.IsCompletedSuccessfully);
+            return run is Task<GroupResult> grouped ? grouped.Result.Scanned : ((Task<SelectResult>)run).Result.Scanned;
+        }
+
+        // A run has its groups and its table to make, whatever it reads. What is asked is what more spans add to that.
+        const int Few = 100, Many = 1_100, More = (Many - Few) * 40;
+        Assert.Equal((40 * Few, 40 * Many), (Run(Few), Run(Many)));
+        long few  = AllocationWindows.Measure(0, _ => Run(Few)).Fewest;
+        var  many = AllocationWindows.Measure(few + More, _ => Run(Many));     // a byte a span; a box is 24
+        Assert.True(many.Fewest < few + More, $"{many} for {40 * Many:N0} spans, {few:N0} B for {40 * Few:N0}");
+    }
+
+    /// <summary>Shows the same spans again and again, at once.</summary>
+    private sealed class Again(SpanEvent[] spans) : ISpanSource
+    {
+        private readonly SpanEvent _row = new();
+
+        public int Times { get; set; }
+
+        public IAsyncEnumerable<SpanEvent> ScanAsync(
+            CompiledFilter filter, IReadOnlyCollection<string>? reads, DateTimeOffset? fromUtc, DateTimeOffset? toUtc, int count,
+            SpanScanReport report, CancellationToken ct) => throw new NotSupportedException();
+
+        public ValueTask FoldAsync(
+            CompiledFilter filter, IReadOnlyCollection<string>? reads, DateTimeOffset? fromUtc, DateTimeOffset? toUtc,
+            Func<SpanEvent, bool> take, SpanScanReport report, CancellationToken ct)
+        {
+            for (int i = 0; i < Times; i++)
+                foreach (var span in spans)
+                    if (!take(_row.Fill(
+                        span.TraceIdHi, span.TraceIdLo, span.SpanId, span.ParentSpanId, (span.Timestamp - DateTimeOffset.UnixEpoch).Ticks * 100,
+                        span.DurationNanos, span.MessageTemplate, span.ServiceName ?? "", span.Status, span.Kind, span.RawProperties)))
+                        return default;
+            return default;
+        }
     }
 
     [Fact]

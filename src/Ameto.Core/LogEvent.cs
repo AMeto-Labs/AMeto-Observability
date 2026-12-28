@@ -311,7 +311,7 @@ public class LogEvent
     }
 
     /// <summary>
-    /// Whether the event carries this key with a non-null value, WITHOUT decoding it —
+    /// Whether the event carries this key with a value that reads as something, WITHOUT decoding it —
     /// for callers that only need to know whether a path can start here. Decoding the
     /// value would materialise a whole nested subtree just to throw it away.
     /// </summary>

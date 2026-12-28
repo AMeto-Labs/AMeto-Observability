@@ -192,6 +192,7 @@ internal sealed class SpanColumnFilter : IDisposable
             }
 
             case TruePredicate:                 return new Durations(wanted ? Interval.Everything : Interval.Everything.Others);
+            case SoughtAttributePredicate sought when wanted: return new Sought(sought);
             case DurationPredicate d:           return new Durations(Wanted(Interval.Of(d.Op, d.Nanos), wanted));
             case StatusPredicate s:             return new Statuses(Wanted(Same(s.Op, (int)s.Value), wanted));
             case KindPredicate k:               return new Kinds(Wanted(Same(k.Op, (int)k.Kind), wanted));
@@ -292,17 +293,23 @@ internal sealed class SpanColumnFilter : IDisposable
         {
             var left = of.RentSet(rows.Length);
             var kept = of.RentSet(rows.Length);
-            rows.CopyTo(left.Span);
-            foreach (var part in parts)
+            try
             {
-                if (RowBits.IsEmpty(left.Span)) break;
-                left.Span.CopyTo(kept.Span);
-                part.Narrow(of, page, kept.Span);
-                for (int w = 0; w < rows.Length; w++) left[w] &= ~kept[w];
+                rows.CopyTo(left.Span);
+                foreach (var part in parts)
+                {
+                    if (RowBits.IsEmpty(left.Span)) break;
+                    left.Span.CopyTo(kept.Span);
+                    part.Narrow(of, page, kept.Span);
+                    for (int w = 0; w < rows.Length; w++) left[w] &= ~kept[w];
+                }
+                for (int w = 0; w < rows.Length; w++) rows[w] &= ~left[w];
             }
-            for (int w = 0; w < rows.Length; w++) rows[w] &= ~left[w];
-            of.ReturnSet(kept);
-            of.ReturnSet(left);
+            finally      // a part may throw: a damaged column, a pattern out of time
+            {
+                of.ReturnSet(kept);
+                of.ReturnSet(left);
+            }
         }
     }
 
@@ -587,6 +594,42 @@ internal sealed class SpanColumnFilter : IDisposable
             PageValueKind.False   => new() { Kind = SpanAttrKind.Boolean },
             _                     => new() { Kind = SpanAttrKind.Null },
         };
+    }
+
+    // ── What another language cannot do without ───────────────────────────────────────
+
+    /// <summary>
+    /// <see cref="SoughtAttributePredicate"/>, asked of the index alone. It has no entry for some of what that language finds, and
+    /// says so (<see cref="SpanPageIndex.Disowns"/>): there its answer is not taken.
+    /// </summary>
+    private sealed class Sought : Node
+    {
+        private readonly ulong?    _key, _within;
+        private readonly double    _least, _greatest;
+        private readonly Compared? _value;
+
+        public Sought(SoughtAttributePredicate sought) : base(Cost.Number)
+        {
+            if (sought.Within is { } within) _within = SpanTerms.Key(Encoding.UTF8.GetBytes(within));
+            if (sought.Key is not { } key) return;
+            _key                = SpanTerms.Key(Encoding.UTF8.GetBytes(key));
+            (_least, _greatest) = (sought.Least, sought.Greatest);
+            if (sought.Value is { } value) _value = Compared.WithAttribute(_key.Value, TraceQLOp.Eq, TraceQLValue.FromString(value), wanted: true);
+        }
+
+        public override bool AsksIndex => true;
+
+        public override bool May(in PageEntry page, SpanPageIndex? index)
+        {
+            if (index is null || (_within is { } within && index.Disowns(SpanTerms.Unfiled(within)))) return true;
+            if (_key is not { } key) return false;
+            if (index.Disowns(SpanTerms.Unfiled(key))) return true;
+            if (_value is not null) return _value.May(index);
+            if (!index.MayHold(key)) return false;
+            return !index.TryRange(key, out double min, out double max) || (min <= _greatest && max >= _least) || index.Disowns(SpanTerms.TextsBesideRange(key));
+        }
+
+        public override void Narrow(SpanColumnFilter of, SpanPage page, Span<ulong> rows) { }
     }
 
     // ── What only a span can answer ─────────────────────────────────────────────

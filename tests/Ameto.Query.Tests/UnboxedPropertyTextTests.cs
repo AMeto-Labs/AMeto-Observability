@@ -16,7 +16,7 @@ namespace Ameto.Query.Tests;
 /// something has materialised it — so what has to be pinned is that they AGREE: same answer
 /// for every predicate, including the last-wins duplicate-key rule that
 /// <c>PropertyProbeTests</c> fixes for the boxing road. Everything the unboxed probe declines
-/// (arrays, nested maps, numbers, values past the scratch ceiling, dotted paths, built-in
+/// (arrays, nested maps, values past the scratch ceiling, paths into a list or a map, built-in
 /// fields) must fall through and behave exactly as before, which is the other half of the
 /// sweep below.</para>
 /// </summary>
@@ -204,6 +204,124 @@ public sealed class UnboxedPropertyTextTests
         Assert.True(present);
         Assert.True(Matches(ev, "dup like '%in-an-array%'"));
         Assert.False(Matches(ev, "dup like '%a-string%'"));
+    }
+
+    // ── any name, any value ───────────────────────────────────────────────────
+
+    /// <summary>
+    /// The two roads over maps no sender should write and some do: a name with dots in it beside a map nested under its first
+    /// part, a key sent twice, an integer no double holds, a text that is no UTF-8, a map cut short.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public void What_a_predicate_answers_off_the_bytes_is_what_it_answers_off_the_dictionary(int seed)
+    {
+        var rng  = new Random(seed);
+        var held = new Dictionary<Type, int>();
+        for (int i = 0; i < 60_000; i++)
+        {
+            byte[] map = SelectFieldReaderTests.Map(rng);
+            if (rng.Next(30) == 0) map = map[..rng.Next(map.Length + 1)];
+            bool isSpan = rng.Next(2) == 0;
+            var  decoded = SelectFieldReaderTests.Row(map, isSpan);
+            _ = decoded.Properties;
+
+            var  node     = Predicate(rng, decoded);
+            bool expected = FilterEvaluator.Matches(node, decoded);
+            Assert.True(expected == FilterEvaluator.Matches(node, SelectFieldReaderTests.Row(map, isSpan)),
+                $"{Said(node)} is {expected} of {(isSpan ? "a span" : "an event")} with {Convert.ToHexString(map)}");
+            if (expected) held[node.GetType()] = held.GetValueOrDefault(node.GetType()) + 1;
+        }
+        Assert.Equal(8, held.Count);
+        Assert.All(held.Values, static n => Assert.InRange(n, 100, 60_000));
+    }
+
+    private static readonly object?[] Literals =
+        [null, "", "x", "X", "get /ORDERS", "get", "12", "12.5", "NaN", "true", "False", "Тест", "a\0b", "3", true, false, 0L, 3L, -1L, 200L, (1L << 53) + 1, long.MaxValue, 0.5, 3.0, 1e300];
+
+    /// <summary>Of a property the row may have, against the value it has there as often as against another.</summary>
+    private static FilterNode Predicate(Random rng, LogEvent row)
+    {
+        string  property = SelectFieldReaderTests.Paths[rng.Next(SelectFieldReaderTests.Paths.Length)];
+        object? own      = FilterEvaluator.ReadProperty(row, property);
+        object? Literal() => own is not (string or long or double or bool) || rng.Next(2) == 0 ? Literals[rng.Next(Literals.Length)]
+                           : own is string text && rng.Next(2) == 0 ? text.ToUpperInvariant() : own;
+        string  Text()
+        {
+            string text = Literal() as string ?? "e";
+            int    from = rng.Next(text.Length + 1);
+            return rng.Next(2) == 0 ? text : text.Substring(from, rng.Next(text.Length - from + 1));
+        }
+        return rng.Next(9) switch
+        {
+            0 => new InNode(property, [.. Enumerable.Range(0, rng.Next(4)).Select(_ => Literal())]),
+            1 => new LikeNode(property, new[] { "%", "", "_" }[rng.Next(3)] + Text() + new[] { "%", "", "_" }[rng.Next(3)]),
+            2 => new StartsWithNode(property, Text(), rng.Next(2) == 0),
+            3 => new ContainsNode(property, Text(), rng.Next(2) == 0),
+            4 => new EndsWithNode(property, Text(), rng.Next(2) == 0),
+            5 => new CompareNode(property, (CompareOp)rng.Next(6), null, rng.Next(2) == 0 ? "b" : null),
+            6 => rng.Next(2) == 0 ? new HasNode(property) : new IsDefinedNode(property),
+            _ => new CompareNode(property, (CompareOp)rng.Next(6), Literal()),
+        };
+    }
+
+    private static string Said(FilterNode node) => node.GetType().Name + " " + string.Join(", ", node.GetType()
+        .GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance)
+        .Select(p => $"{p.Name} {(p.GetValue(node) is object?[] list ? string.Join('|', list) : p.GetValue(node))}")).Replace(PropertyPath.Separator, '/');
+
+    /// <summary>
+    /// Every attribute of the semantic conventions has dots in its name, and a filter of spans asks one of every span there is.
+    /// </summary>
+    [Theory]
+    [InlineData("http.method = 'get'",                 true)]
+    [InlineData("http.method <> 'post'",               true)]
+    [InlineData("http.method > 'z'",                   false)]
+    [InlineData("http.method in ['put', 'GET']",       true)]
+    [InlineData("http.status_code >= 500",             true)]
+    [InlineData("http.status_code = '503'",            true)]    // a number compared with a text is compared as the number it reads as
+    [InlineData("http.status_code < '60'",             false)]
+    [InlineData("build > 12.5",                        true)]    // and a text with a number by its letters
+    [InlineData("build = 12.75",                       true)]
+    [InlineData("http.status_code in [500, 502, 504]", false)]
+    [InlineData("http.status_code in [502, 503]",      true)]
+    [InlineData("http.route like '/orders/%'",         true)]
+    [InlineData("contains(http.route, 'orders')",      true)]
+    [InlineData("startsWith(http.route, '/or')",       true)]
+    [InlineData("endsWith(http.route, '}')",           true)]
+    [InlineData("RequestPath = '/api/v1/users/42'",    true)]
+    [InlineData("db.system = 'mssql'",                 false)]   // not there
+    [InlineData("db.system <> 'mssql'",                true)]
+    [InlineData("db.system in ['mssql', 'oracle']",    false)]
+    [InlineData("db.rows > 5",                         false)]
+    [InlineData("has(http.route)",                     true)]
+    [InlineData("isDefined(http.status_code)",         true)]
+    [InlineData("has(db.system)",                      false)]
+    [InlineData("http.route = null",                   false)]
+    [InlineData("http.route != null",                  true)]
+    [InlineData("http.route > null",                   false)]
+    [InlineData("db.system = null",                    true)]
+    [InlineData("db.system <> null",                   false)]
+    public void A_predicate_over_one_key_makes_nothing_of_the_value(string text, bool expected)
+    {
+        var ev = Event(static (ref MessagePackWriter w) =>
+        {
+            w.WriteMapHeader(5);
+            w.Write("build");            w.Write("12.75");
+            w.Write("http.method");      w.Write("GET");
+            w.Write("http.route");       w.Write("/orders/{id}");
+            w.Write("http.status_code"); w.Write(503);
+            w.Write("RequestPath");      w.Write("/api/v1/users/42");
+        });
+        var filter = CompiledFilter.Compile(text);
+        for (int i = 0; i < 100; i++) Assert.Equal(expected, filter.Matches(ev));
+
+        var evaluating = AllocationWindows.Measure(below: 1, _ => { for (int i = 0; i < 1_000; i++) filter.Matches(ev); });
+
+        Assert.False(ev.PropertiesMaterialised);
+        Assert.True(evaluating.Fewest == 0, $"expected zero allocation over 1000 evaluations, saw {evaluating}");
     }
 
     // ── the numeric road ──────────────────────────────────────────────────────
