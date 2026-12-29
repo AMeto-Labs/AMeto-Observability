@@ -19,6 +19,9 @@
       <button type="button" class="ph-hbtn" [class.done]="copiedKey() === 'message'" aria-label="Copy message" (click)="copyMessage()">
         <lucide-icon [name]="copiedKey() === 'message' ? 'check' : 'copy'" [size]="14" />
       </button>
+      <button type="button" class="ph-hbtn" aria-label="Export event" (click)="exportEvent()">
+        <lucide-icon name="file" [size]="14" />
+      </button>
       <button type="button" class="ph-hbtn" aria-label="Close" (click)="closed.emit()">
         <lucide-icon name="x" [size]="16" />
       </button>
@@ -38,6 +41,9 @@
         (click)="copyMessage()"
         title="Copy message">
         <lucide-icon [name]="copiedKey() === 'message' ? 'check' : 'copy'" [size]="12" />
+      </button>
+      <button class="d-msg-btn" (click)="exportEvent()" title="Export this event">
+        <lucide-icon name="file" [size]="12" />
       </button>
       <button class="d-msg-btn d-msg-close" (click)="closed.emit()" title="Close" aria-label="Close detail">
         <lucide-icon name="x" [size]="13" />

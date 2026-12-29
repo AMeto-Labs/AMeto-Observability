@@ -15,6 +15,7 @@ import { EmptyStateComponent } from '../../shared/components/ui';
 import { BottomSheetComponent } from '../../shared/components/bottom-sheet/bottom-sheet';
 import { EventDto, AggregationDto } from '../../core/models/event.model';
 import { ViewportService } from '../../core/services/viewport.service';
+import { ApiService } from '../../core/services/api.service';
 import { EventsToolbarComponent } from './components/events-toolbar/events-toolbar';
 import { EventsFilterBarComponent } from './components/events-filter-bar/events-filter-bar';
 import { EventsVolumeStripComponent } from './components/events-volume-strip/events-volume-strip';
@@ -162,6 +163,7 @@ export class EventsComponent implements OnInit {
   readonly store = inject(EventsStore);
   readonly prefs = inject(UserPreferencesService);
   readonly viewport = inject(ViewportService);
+  readonly api = inject(ApiService);
 
   private eventsScroll = viewChild<ElementRef<HTMLElement>>('eventsScroll');
   private drawerEl = viewChild<ElementRef<HTMLElement>>('drawerEl');
@@ -725,6 +727,23 @@ export class EventsComponent implements OnInit {
 
   scrollToNewerLogs(): void {
     this.virtualizer.scrollToOffset(0, { behavior: 'auto' });
+  }
+
+  /** Download the ticked events in the chosen format. */
+  exportNow(format: 'json' | 'jsonl' | 'csv'): void {
+    const ids = [...this.store.selectedIds()];
+    this.api.exportEvents(ids, format).subscribe({
+      next: blob => {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `ameto-export-${new Date().toISOString().slice(0, 16).replace(/[:-]/g, '')}.${format === 'jsonl' ? 'json' : format}`;
+        a.click();
+        URL.revokeObjectURL(url);
+        this.store.clearSelection();
+      },
+      error: () => { /* banner could go here; the store already shows errors */ },
+    });
   }
 
   /**

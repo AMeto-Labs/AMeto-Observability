@@ -284,6 +284,19 @@ export class ApiService {
     return this.http.get<string[]>(`/api/events/services?days=${days}`);
   }
 
+  /** One event by its 64-bit Snowflake id (decimal string). */
+  getEvent(id: string): Observable<EventDto> {
+    return this.http.get<EventDto>(`/api/events/${encodeURIComponent(id)}`);
+  }
+
+  /** Export selected events by id: json | jsonl | csv. Returns a blob to download. */
+  exportEvents(ids: string[], format: 'json' | 'jsonl' | 'csv' = 'json'): Observable<Blob> {
+    const p = new URLSearchParams();
+    ids.forEach(id => p.append('ids', id));
+    p.set('format', format);
+    return this.http.get(`/api/events/export?${p.toString()}`, { responseType: 'blob' });
+  }
+
   /**
    * Per-service and per-level event counts bucketed over time (Dashboard "Log events" chart).
    * The backend counts from event headers only, so the whole window is scanned cheaply — there

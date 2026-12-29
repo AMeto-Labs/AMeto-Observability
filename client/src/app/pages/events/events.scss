@@ -160,6 +160,42 @@
   transition: background .1s, color .1s;
 }
 .ev-footer-btn:hover { background: var(--surface-up); color: var(--txt); }
+
+/* Select-all / clear chips in the footer. */
+.ev-footer-select {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-left: 12px;
+  font-size: var(--fs-xs);
+}
+.ev-footer-divider {
+  width: 1px;
+  height: 10px;
+  background: var(--border-sub);
+  margin: 0 4px;
+}
+
+/* Export format buttons: only beside the count when something is ticked. */
+.ev-footer-export {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 12px;
+  font-size: var(--fs-xs);
+}
+.ev-footer-btn--export {
+  padding: 2px 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--txt-muted);
+}
+.ev-footer-btn--export:hover {
+  background: var(--surface-hover);
+  color: var(--txt);
+  border-color: var(--accent);
+}
+
 .ev-footer-live {
   display: flex;
   align-items: center;

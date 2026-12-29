@@ -133,6 +133,17 @@
   margin-right: 8px;
 }
 
+/* The selection checkbox: ahead of the row's address cells, small and quiet. */
+.ev-tick {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  margin: 0 6px 0 4px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+@media (pointer: coarse) { .ev-tick { width: 20px; height: 20px; } }
+
 /* The three cells before the message are its address: quieter than the message, and a half step
    smaller. */
 .ev-ts {
