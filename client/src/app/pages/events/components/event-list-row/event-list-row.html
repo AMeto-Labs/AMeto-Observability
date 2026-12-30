@@ -1,9 +1,4 @@
 @if (event(); as ev) {
-  @if (selectable()) {
-    <input type="checkbox" class="ev-tick"
-           [checked]="ticked()"
-           (click)="onTick($event)" />
-  }
   <div class="ev-main"
        (click)="onRowClick()"
        (contextmenu)="onRowContextMenu($event)"
@@ -13,6 +8,13 @@
        (pointercancel)="onPointerEnd()"
        (pointerleave)="onPointerEnd()">
     <span class="ev-stripe"></span>
+    @if (selectable()) {
+      <!-- Its press is its own: held, it must not open the row's message sheet. -->
+      <input type="checkbox" class="ev-tick" aria-label="Select for export"
+             [checked]="ticked()"
+             (click)="onTick($event)"
+             (pointerdown)="$event.stopPropagation()" />
+    }
     <!-- `display: contents` in the table layouts, so the three cells sit in the row's own flex
          line as before; on a phone it IS the first line — badge, time, service — over the message. -->
     <div class="ev-meta">

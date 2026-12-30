@@ -59,6 +59,9 @@
 }
 /* The widths mirror event-list-row.scss (.ev-ts / .ev-level / .ev-svc): header and rows move together. */
 .ev-h-ts  { width: 80px; flex-shrink: 0; padding-right: 6px; gap: 1px; letter-spacing: 0; font-variant-numeric: normal; }
+/* The room of the row's checkbox and the gap after it (event-list-row.scss, .ev-tick). */
+.ev-h-tick { width: 21px; flex-shrink: 0; }
+@media (pointer: coarse) { .ev-h-tick { width: 28px; } }
 .ev-h-lvl { width: 38px;  flex-shrink: 0; padding-right: 6px; }
 /* A look-around's rows carry a dot after the level badge (event-list-row: .ev-marked). */
 .ev-h-lvl--marked { width: 50px; }

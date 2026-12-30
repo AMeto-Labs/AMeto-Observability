@@ -49,6 +49,7 @@
       @if (!store.aggregation() && !viewport.phone() && store.view() !== 'groups') {
       <div class="events-header">
         <span class="ev-h-stripe"></span>
+        <span class="ev-h-tick"></span>
         <!-- The rows hold the time alone: the day they are of stands here, over them. -->
         <span class="ev-h-col ev-h-ts" title="Local time">{{ topDay() ?? 'TIME' }} <lucide-icon name="arrow-up" [size]="10" /></span>
         <span class="ev-h-col ev-h-lvl" [class.ev-h-lvl--marked]="store.around()?.matches">LVL</span>
@@ -176,7 +177,7 @@
                   (selectRequested)="store.toggleEvent(ev.id)"
                   (filterSelected)="store.applyFilter($event)"
                   (messageActionsRequested)="openMessageSheet(ev)"
-                  (toggled)="store.toggleSelection($event.id)"
+                  (toggled)="store.toggleSelection(ev.id)"
                 />
               }
             </div>
@@ -248,7 +249,7 @@
         @if (!store.aggregation() && store.view() !== 'groups' && store.displayedEvents().length > 0) {
           <div class="ev-footer-select">
             <button class="ev-footer-btn" [class.tb-icon-btn--on]="store.selectedIds().size > 0"
-                    (click)="store.toggleSelectAll()"
+                    (click)="store.selectedIds().size > 0 ? store.clearSelection() : store.toggleSelectAll()"
                     [attr.aria-label]="store.selectedIds().size > 0 ? 'Clear selection' : 'Select all'">
               {{ store.selectedIds().size > 0 ? 'Clear all' : 'Select all' }}
             </button>
@@ -268,13 +269,13 @@
         @if (store.selectedIds().size > 0) {
           <div class="ev-footer-export">
             <button class="ev-footer-btn ev-footer-btn--export" (click)="exportNow('json')">
-              <lucide-icon name="file" [size]="12" />JSON
+              <lucide-icon name="download" [size]="12" />JSON
             </button>
             <button class="ev-footer-btn ev-footer-btn--export" (click)="exportNow('jsonl')">
-              <lucide-icon name="file-text" [size]="12" />JSONL
+              <lucide-icon name="download" [size]="12" />JSONL
             </button>
             <button class="ev-footer-btn ev-footer-btn--export" (click)="exportNow('csv')">
-              <lucide-icon name="file-spreadsheet" [size]="12" />CSV
+              <lucide-icon name="download" [size]="12" />CSV
             </button>
           </div>
         }
