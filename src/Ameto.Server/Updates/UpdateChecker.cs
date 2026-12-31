@@ -544,7 +544,7 @@ public sealed class UpdateChecker(
     /// The file, open at its start and closed to writers for as long as it stays open; null when it
     /// is not the one with this SHA-256.
     /// </summary>
-    private static FileStream? OpenVerified(string path, string expected)
+    internal static FileStream? OpenVerified(string path, string expected)
     {
         var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         try

@@ -15,8 +15,9 @@ namespace Ameto.Mcp.Masking;
 /// A timeout is reported to the caller, which then hides the whole string.</para>
 ///
 /// <para>The bound is a time by the clock, and a thread that a busy machine stops for as long passes it over any text.
-/// So one no longer than <see cref="ShortText"/>, which no pattern takes a fifth of the bound over, is read again: what is
-/// shown of it, and which rows of a table it makes one group with, does not hang on the load of the machine.</para>
+/// So one no longer than <see cref="ShortText"/> is read again: what a pattern does over each character is bounded, and that
+/// many characters are not what the time went on. What is shown of the text, and which rows of a table it makes one group
+/// with, does not hang on the load of the machine.</para>
 /// </summary>
 internal static partial class SensitiveValueDetectors
 {
@@ -48,8 +49,41 @@ internal static partial class SensitiveValueDetectors
     [GeneratedRegex(@"(?<!\d)8[ (\-]{0,2}7\d{2}[ )\-]{0,2}\d{3}[ \-]?\d{2}[ \-]?\d{2}(?!\d)", RegexOptions.CultureInvariant, TimeoutMs)]
     private static partial Regex PhoneNational();
 
-    [GeneratedRegex(@"eyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]*", RegexOptions.CultureInvariant, TimeoutMs)]
-    private static partial Regex Jwt();
+    private static readonly SearchValues<char> JwtPart =
+        SearchValues.Create("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-");
+
+    /// <summary>
+    /// The next token of <c>eyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]*</c> at <paramref name="from"/> or after
+    /// it, which is moved past the token. Not a pattern: that would try each "eyJ" of one unbroken run in its turn, and all of
+    /// them end where the first does. A run is read at most three times here, once as each part of a token.
+    /// </summary>
+    internal static bool NextJwt(ReadOnlySpan<char> text, ref int from, out int start, out int length)
+    {
+        while (text[from..].IndexOf("eyJ", StringComparison.Ordinal) is >= 0 and var ahead)
+        {
+            start = from + ahead;
+            int header = EndOfPart(text, start);
+            if (header - start >= 9 && header < text.Length && text[header] == '.')
+            {
+                int payload = EndOfPart(text, header + 1);
+                if (payload - header > 6 && payload < text.Length && text[payload] == '.')
+                {
+                    from   = EndOfPart(text, payload + 1);
+                    length = from - start;
+                    return true;
+                }
+            }
+            from = header;
+        }
+        start = length = 0;
+        return false;
+
+        static int EndOfPart(ReadOnlySpan<char> text, int at)
+        {
+            int more = text[at..].IndexOfAnyExcept(JwtPart);
+            return more < 0 ? text.Length : at + more;
+        }
+    }
 
     [GeneratedRegex(@"(?<=\b[Bb]earer\s{1,4})[A-Za-z0-9._~+/=\-]{16,}", RegexOptions.CultureInvariant, TimeoutMs)]
     private static partial Regex BearerCredential();
@@ -88,41 +122,60 @@ internal static partial class SensitiveValueDetectors
 
     private static void FindOnce(string text, MaskDetectors enabled, List<Hit> hits)
     {
-
         ReadOnlySpan<char> span = text;
         bool hasDigit = span.ContainsAny(Digits);
+        var  claims   = new Claims(hits);
 
         // The detectors with a check of their own go first: a run of digits that passes one is
         // that thing, and the looser phone pattern must not claim it first.
         if (hasDigit && (enabled & MaskDetectors.CardNumber) != 0)
+        {
+            claims.NextDetector();
             foreach (var m in CardCandidate().EnumerateMatches(span))
-                if (IsCardNumber(span.Slice(m.Index, m.Length))) Claim(hits, m.Index, m.Length, MaskDetectors.CardNumber);
+                if (IsCardNumber(span.Slice(m.Index, m.Length))) claims.Add(m.Index, m.Length, MaskDetectors.CardNumber);
+        }
 
         if (hasDigit && (enabled & MaskDetectors.Iin) != 0)
+        {
+            claims.NextDetector();
             foreach (var m in TwelveDigits().EnumerateMatches(span))
-                if (IsIin(span.Slice(m.Index, m.Length))) Claim(hits, m.Index, m.Length, MaskDetectors.Iin);
+                if (IsIin(span.Slice(m.Index, m.Length))) claims.Add(m.Index, m.Length, MaskDetectors.Iin);
+        }
 
         if (hasDigit && (enabled & MaskDetectors.Iban) != 0)
+        {
+            claims.NextDetector();
             foreach (var m in IbanCandidate().EnumerateMatches(span))
-                if (IsIban(span.Slice(m.Index, m.Length))) Claim(hits, m.Index, m.Length, MaskDetectors.Iban);
+                if (IsIban(span.Slice(m.Index, m.Length))) claims.Add(m.Index, m.Length, MaskDetectors.Iban);
+        }
 
         if ((enabled & MaskDetectors.Secret) != 0)
         {
-            if (span.Contains("eyJ", StringComparison.Ordinal))
-                foreach (var m in Jwt().EnumerateMatches(span)) Claim(hits, m.Index, m.Length, MaskDetectors.Secret);
+            claims.NextDetector();
+            for (int from = 0; NextJwt(span, ref from, out int start, out int length); ) claims.Add(start, length, MaskDetectors.Secret);
             if (span.Contains("earer", StringComparison.Ordinal))
-                foreach (var m in BearerCredential().EnumerateMatches(span)) Claim(hits, m.Index, m.Length, MaskDetectors.Secret);
+            {
+                claims.NextDetector();
+                foreach (var m in BearerCredential().EnumerateMatches(span)) claims.Add(m.Index, m.Length, MaskDetectors.Secret);
+            }
         }
 
         if ((enabled & MaskDetectors.Email) != 0 && span.Contains('@'))
-            foreach (var m in Email().EnumerateMatches(span)) Claim(hits, m.Index, m.Length, MaskDetectors.Email);
+        {
+            claims.NextDetector();
+            foreach (var m in Email().EnumerateMatches(span)) claims.Add(m.Index, m.Length, MaskDetectors.Email);
+        }
 
         if (hasDigit && (enabled & MaskDetectors.Phone) != 0)
         {
             if (span.Contains('+'))
+            {
+                claims.NextDetector();
                 foreach (var m in PhoneInternational().EnumerateMatches(span))
-                    if (CountDigits(span.Slice(m.Index, m.Length)) is >= 10 and <= 15) Claim(hits, m.Index, m.Length, MaskDetectors.Phone);
-            foreach (var m in PhoneNational().EnumerateMatches(span)) Claim(hits, m.Index, m.Length, MaskDetectors.Phone);
+                    if (CountDigits(span.Slice(m.Index, m.Length)) is >= 10 and <= 15) claims.Add(m.Index, m.Length, MaskDetectors.Phone);
+            }
+            claims.NextDetector();
+            foreach (var m in PhoneNational().EnumerateMatches(span)) claims.Add(m.Index, m.Length, MaskDetectors.Phone);
         }
 
         if (hits.Count > 1) hits.Sort(static (a, b) => a.Start.CompareTo(b.Start));
@@ -226,11 +279,27 @@ internal static partial class SensitiveValueDetectors
         return remainder == 1;
     }
 
-    private static void Claim(List<Hit> hits, int start, int length, MaskDetectors kind)
+    /// <summary>
+    /// Puts what the detectors find among <paramref name="hits"/>, but for what an earlier one has a part of. A detector's own
+    /// finds come in the order of the text, so each is held against those of the earlier ones once, going along with them.
+    /// </summary>
+    internal struct Claims(List<Hit> hits)
     {
-        foreach (var h in hits)
-            if (start < h.Start + h.Length && h.Start < start + length) return;   // an earlier detector has it
-        hits.Add(new Hit(start, length, kind));
+        private int _earlier, _at;
+
+        /// <summary>From here on the finds are another detector's.</summary>
+        public void NextDetector()
+        {
+            if (hits.Count > _earlier) hits.Sort(static (a, b) => a.Start.CompareTo(b.Start));
+            (_earlier, _at) = (hits.Count, 0);
+        }
+
+        public void Add(int start, int length, MaskDetectors kind)
+        {
+            while (_at < _earlier && hits[_at].Start + hits[_at].Length <= start) _at++;
+            if (_at < _earlier && hits[_at].Start < start + length) return;   // an earlier detector has it
+            hits.Add(new Hit(start, length, kind));
+        }
     }
 
     private static int CountDigits(ReadOnlySpan<char> text)

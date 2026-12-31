@@ -31,10 +31,14 @@ internal static partial class DocumentPath
         public string Of(string property) => OfJson(property, Steps);
     }
 
-    /// <summary>One step of a location path: <c>text()</c>, an attribute or an element by its name, <c>*</c>, and a position after it.</summary>
+    /// <summary>
+    /// One step of a location path: <c>text()</c>, an attribute or an element by its name, <c>*</c>, and a position after it.
+    /// With no bound on its time: it stops at the next slash and reads what is before it a few times at the most, and a thread
+    /// that a busy machine stops would pass a bound over any path, and fail a query that has nothing wrong with it.
+    /// </summary>
     [GeneratedRegex(
         """\G(?<sep>//?)?((?<text>text\(\s*\))|(?<at>@)?(\*\s*\[\s*local-name\(\s*\)\s*=\s*('(?<local>[^']+)'|"(?<local>[^"]+)")\s*\]|(?<any>\*)|(?<name>[\p{L}_][\p{L}\p{N}_.\-]*)))(\s*\[\s*\d+\s*\])?(?=/|$)""",
-        RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture, matchTimeoutMilliseconds: 200)]
+        RegexOptions.CultureInvariant | RegexOptions.ExplicitCapture, Timeout.Infinite)]
     private static partial Regex Step();
 
     /// <summary>
