@@ -31,7 +31,7 @@ public sealed partial class TraceStorageEngine : ISpanFold
         if (services.IsNone) return;   // no service can answer it: nothing to read
 
         using var view = TakeView();
-        _searchSnapshotTakenForTest?.Invoke();
+        _searchSnapshotTakenForTest?.Invoke(ct);
 
         long traces = view.Runs.Flushing.Length + view.Runs.Hot.Length;
         foreach (var file in view.Files) traces += file.CutTraces;

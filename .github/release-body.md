@@ -1,4 +1,4 @@
-## Upgrading from 1.0.7.177 or earlier
+## Upgrading from 1.0.7.179 or earlier
 
 **Traces recorded by those releases are set aside, not read or converted**: trace files have a new format. The first
 start after the upgrade renames each older one to `*.old` and leaves it on disk. The trace list, searches, statistics,
