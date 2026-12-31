@@ -15,9 +15,8 @@ namespace Ameto.Metrics.Storage;
 /// </summary>
 internal static class MetricReader
 {
-    /// <summary>Largest block this reader will decompress. The same ceiling SpanReader uses, and
-    /// for the same reason: nothing on disk bounds what an LZ4 payload claims to expand to. The
-    /// writer keeps every section it writes at or under it (<c>MetricWriter</c>).</summary>
+    /// <summary>Largest block this reader will decompress: nothing on disk bounds what an LZ4 payload
+    /// claims to expand to. The writer keeps every section it writes at or under it (<c>MetricWriter</c>).</summary>
     internal const int MaxBlockBytes = 64 * 1024 * 1024;
 
     /// <summary>
@@ -46,7 +45,7 @@ internal static class MetricReader
     /// the collector could not hand that back as fast as the next chunk asked for it, and the rewrite
     /// failed with an OutOfMemoryException with its own chunk well inside the budget. With one scratch
     /// the rewrite holds the largest source's two buffers for its whole length — a fixed cost, outside
-    /// the chunk budget as a trace pass's read buffers are outside its own — and churns nothing.
+    /// the chunk budget — and churns nothing.
     /// Never pooled, never shared between rewrites; grown, never shrunk; dropped with the rewrite.
     /// </summary>
     internal sealed class ReadScratch

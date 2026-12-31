@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 using Ameto.Alerts;
 using MessagePack;
+using Microsoft.Extensions.Logging.Abstractions;
 using Ameto.Testing;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
@@ -111,6 +112,44 @@ public sealed class SpanAggregationTests
         // An array is complex, and its content is nowhere in the answer.
         var complex = agg.Groups.Single(g => g.Key[0].Kind == SpanKeyKind.Complex);
         Assert.Null(complex.Key[0].Text);
+    }
+
+    /// <summary>
+    /// A file hands over those attributes alone that the reader says it looks at. The groups are the same wherever the
+    /// spans are.
+    /// </summary>
+    [Theory]
+    [InlineData(".k")]
+    [InlineData("service", ".k", ".other")]
+    public async Task Spans_in_a_file_are_grouped_as_they_were_in_memory(params string[] keys)
+    {
+        string dir = Directory.CreateDirectory(Path.Combine(Path.GetTempPath(), "ameto-span-groups-" + Guid.NewGuid().ToString("N"))).FullName;
+        try
+        {
+            using var engine = new TraceStorageEngine(dir, NullLogger<TraceStorageEngine>.Instance);
+            engine.LoadColdSegments();
+            for (int i = 1; i <= 60; i++)
+                Assert.True(engine.WriteSpan(new SpanIngestItem
+                {
+                    TraceId = new TraceId(7, (ulong)i), SpanId = new SpanId((ulong)i), StartTimeUnixNano = (To.ToUnixTimeMilliseconds() - i * 10L) * 1_000_000L,
+                    DurationNanos = 1_000_000, Name = "op", ServiceName = i % 2 == 0 ? "shop" : "bank", Kind = SpanKind.Server,
+                    AttributesBytes = i % 5 == 0 ? [] : Blob(("k", $"value {i % 3}"), ("other", (long)(i % 2)), ("more", "nobody asks")),
+                }));
+
+            var inMemory = await Groups();
+            engine.FlushHotTier();
+            Assert.Equal((1, 0), (engine.ColdSegmentCountForTest, engine.HotSpansForTest.Count));
+            Assert.Equal(inMemory, await Groups());
+            Assert.Equal(keys.Length == 1 ? 4 : 8, inMemory.Count);
+            Assert.Contains(inMemory, static group => group.Contains("V:value 2", StringComparison.Ordinal));
+
+            async Task<List<string>> Groups()
+            {
+                var agg = await TraceQLExecutor.AggregateAsync(engine, TraceQLParser.Parse("{}"), From, To, keys.Select(SpanGroupKey.Parse).ToArray(), 1_000, 1_000, CancellationToken.None);
+                return [.. agg.Groups.Select(static g => $"{string.Join(", ", Parts(g))}: {g.Count}").Order(StringComparer.Ordinal)];
+            }
+        }
+        finally { TestDataDirectory.Delete(dir); }
     }
 
     [Fact]

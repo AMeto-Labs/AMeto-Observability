@@ -84,9 +84,12 @@ public sealed class TraceSpanSourceTests : IDisposable
         AttributesBytes = s.AttributesBytes,
     }, new SpanEvent());
 
+    /// <summary>The attributes <see cref="Text"/> reads.</summary>
+    private static readonly string[] OfText = ["http.route", "http.status_code"];
+
     private static string Text(SpanEvent s) =>
         $"{s.TraceIdLo}/{s.SpanId}<{s.ParentSpanId} {s.Timestamp.UtcTicks} {s.DurationNanos} {s.MessageTemplate} {s.ServiceName} {s.Status} {s.Kind} " +
-        $"{FilterEvaluator.ReadProperty(s, "http.route")} {FilterEvaluator.ReadProperty(s, "http.status_code")}";
+        $"{FilterEvaluator.ReadProperty(s, OfText[0])} {FilterEvaluator.ReadProperty(s, OfText[1])}";
 
     private static CompiledFilter Filter(string? where)
     {
@@ -96,11 +99,11 @@ public sealed class TraceSpanSourceTests : IDisposable
 
     private static async Task<(List<SpanEvent> Spans, string? Partial)> ScanAsync(
         ITraceProvider store, string? where, DateTimeOffset? from = null, DateTimeOffset? to = null, int count = int.MaxValue,
-        int page = TraceSpanSource.PageSpans, CancellationToken ct = default)
+        int page = TraceSpanSource.PageSpans, IReadOnlyCollection<string>? reads = null, CancellationToken ct = default)
     {
         var report = new SpanScanReport();
         var spans  = new List<SpanEvent>();
-        await foreach (var span in new TraceSpanSource(store, page).ScanAsync(Filter(where), from, to, count, report, ct)) spans.Add(span);
+        await foreach (var span in new TraceSpanSource(store, page).ScanAsync(Filter(where), reads, from, to, count, report, ct)) spans.Add(span);
         return (spans, report.PartialReason);
     }
 
@@ -180,6 +183,8 @@ public sealed class TraceSpanSourceTests : IDisposable
                 Assert.Null(partial);
                 for (int i = 1; i < spans.Count; i++) Assert.True(spans[i].Timestamp <= spans[i - 1].Timestamp, "newest first");
             }
+            // For a reader that says what it reads, the same.
+            Assert.Equal(expected, (await ScanAsync(e, where, from, to, reads: OfText)).Spans.Select(Text).Order(StringComparer.Ordinal));
         }
         if (where is null) Assert.Equal(Count, (await ScanAsync(e, null)).Spans.Count);
     }
@@ -199,6 +204,29 @@ public sealed class TraceSpanSourceTests : IDisposable
             var some = (await ScanAsync(e, null, count: count, page: page)).Spans;
             Assert.Equal(all[..count].ConvertAll(static s => s.Timestamp), some.ConvertAll(static s => s.Timestamp));
             Assert.Equal(count, some.Select(static s => s.SpanId).Distinct().Count());
+        }
+    }
+
+    /// <summary>A span out of a file has of its attributes those that are read, and what the filter alone looked at is not among them.</summary>
+    [Fact]
+    public async Task A_span_comes_with_the_attributes_that_are_read()
+    {
+        var e = Engine("read");
+        for (int i = 0; i < 300; i++) e.WriteSpan(Item(i));
+        Flush(e);
+
+        Assert.Equal("http.route", await KeysOf(["http.route", "@name", "@service", "nowhere"]));
+        Assert.Equal("cache.hit, http.status_code", await KeysOf(["cache.hit", "http.status_code", "http.status_code"]));
+        Assert.Equal("", await KeysOf(["@name", "@duration"]));
+        Assert.Equal("", await KeysOf([]));
+        Assert.Equal("cache.hit, http.route, http.status_code", await KeysOf(null));
+        Assert.Equal("cache.hit, http.route, http.status_code", await KeysOf([.. Enumerable.Range(0, 40).Select(static i => $"key {i}")]));   // too many to tell apart
+
+        async Task<string> KeysOf(string[]? reads)
+        {
+            var spans = (await ScanAsync(e, "cache.hit = true", reads: reads)).Spans;
+            Assert.InRange(spans.Count, 100, 150);
+            return Assert.Single(spans.Select(static s => string.Join(", ", s.Properties is { } map ? map.Keys.Order(StringComparer.Ordinal) : [])).Distinct());
         }
     }
 
@@ -230,7 +258,7 @@ public sealed class TraceSpanSourceTests : IDisposable
     /// <summary>The first pages are short, and an instant that does not go into one is read with the longest.</summary>
     [Theory]
     [InlineData(3_000)]    // the first page, twice over, and more
-    [InlineData(10_000)]   // the longest page, twice over
+    [InlineData(2 * TraceSpanSource.PageSpans)]
     public async Task An_instant_that_a_short_page_cuts_is_read_whole(int count)
     {
         var e = Engine("crowd");
@@ -269,12 +297,12 @@ public sealed class TraceSpanSourceTests : IDisposable
         var old = Assert.Single(e.ColdSegmentsForTest);
         for (int i = 3_000; i < 3_020; i++) e.WriteSpan(Item(i));
 
-        e._scanSegmentOpeningForTest = s => { if (ReferenceEquals(s, old)) throw new UnauthorizedAccessException("held"); };
+        old.ReadingForTest = static _ => throw new UnauthorizedAccessException("held");
         var (spans, partial) = await ScanAsync(e, null);
         Assert.Equal(20, spans.Count);
         Assert.Contains("could not be opened just now", partial);
 
-        e._scanSegmentOpeningForTest = s => { if (ReferenceEquals(s, old)) throw new InvalidDataException("damaged"); };
+        old.ReadingForTest = static _ => throw new InvalidDataException("damaged");
         (spans, partial) = await ScanAsync(e, null);
         Assert.Equal(20, spans.Count);
         Assert.Contains("cannot be read", partial);
@@ -292,6 +320,7 @@ public sealed class TraceSpanSourceTests : IDisposable
         var e = Engine("trace");
         for (int i = 0; i < 3; i++) e.WriteSpan(Item(i));
         Flush(e);
+        var file = Assert.Single(e.ColdSegmentsForTest);
         for (int i = 3; i < 5; i++) e.WriteSpan(Item(i));
 
         var (spans, partial) = await ScanAsync(e, trace);
@@ -303,7 +332,7 @@ public sealed class TraceSpanSourceTests : IDisposable
             (new InvalidDataException("damaged"),     "cannot be read"),
         })
         {
-            e._traceSegmentOpeningForTest = _ => throw fault;
+            file.ReadingForTest = _ => throw fault;
             (spans, partial) = await ScanAsync(e, trace);
             Assert.Equal(2, spans.Count);
             Assert.Contains(said, partial);
@@ -414,7 +443,7 @@ public sealed class TraceSpanSourceTests : IDisposable
 
         using var time = new CancellationTokenSource();
         int taken = 0;
-        await foreach (var _ in new TraceSpanSource(e, 10).ScanAsync(Filter(null), null, null, int.MaxValue, new SpanScanReport(), time.Token))
+        await foreach (var _ in new TraceSpanSource(e, 10).ScanAsync(Filter(null), null, null, null, int.MaxValue, new SpanScanReport(), time.Token))
             if (++taken == 5) await time.CancelAsync();
         Assert.InRange(taken, 5, 30);   // the page it was in, and no other
     }
@@ -431,7 +460,7 @@ public sealed class TraceSpanSourceTests : IDisposable
         using var time = new CancellationTokenSource();
         int found = 0;
         var pages = new Pages(e) { Found = () => { if (++found == 20) time.Cancel(); } };
-        await foreach (var _ in new TraceSpanSource(pages).ScanAsync(Filter("@duration >= 0"), null, null, int.MaxValue, new SpanScanReport(), time.Token)) { }
+        await foreach (var _ in new TraceSpanSource(pages).ScanAsync(Filter("@duration >= 0"), null, null, null, int.MaxValue, new SpanScanReport(), time.Token)) { }
         Assert.Equal(20, found);
         Assert.Equal(time.Token, Assert.Single(pages.Scans).Stop);
     }
@@ -454,7 +483,7 @@ public sealed class TraceSpanSourceTests : IDisposable
     [Fact]
     public async Task A_page_is_as_long_as_its_spans_are_small()
     {
-        Assert.Equal(TraceSpanSource.PageSpans, TraceSpanSource.NextPage(700, TraceSpanSource.PageSpans));
+        Assert.Equal(TraceSpanSource.PageSpans, TraceSpanSource.NextPage(TraceSpanSource.PageBytes / TraceSpanSource.PageSpans, TraceSpanSource.PageSpans));
         Assert.Equal(TraceSpanSource.PageBytes / 20_000, TraceSpanSource.NextPage(20_000, TraceSpanSource.PageSpans));
         Assert.Equal(TraceSpanSource.ShortestPage, TraceSpanSource.NextPage(4_000_000, TraceSpanSource.PageSpans));
         Assert.Equal(7, TraceSpanSource.NextPage(4_000_000, 7));

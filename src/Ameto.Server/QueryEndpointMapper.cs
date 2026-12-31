@@ -130,7 +130,7 @@ public static class QueryEndpointMapper
                     if (reads == QuerySource.Spans)
                     {
                         var all = SpansOf(traces)!.ScanAsync(
-                            CompiledFilter.Compile(null), since, null, FieldSample, new SpanScanReport(), deadline.Token);
+                            CompiledFilter.Compile(null), reads: null, since, null, FieldSample, new SpanScanReport(), deadline.Token);
                         await foreach (var span in all) sample.Add(span);
                     }
                     else

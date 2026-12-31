@@ -117,7 +117,10 @@ internal sealed class SpanSegmentStore : IDisposable
 
     // ── The store ────────────────────────────────────────────────────
 
-    /// <summary>A store without files: they are found by <see cref="Load"/>. Files nobody finished writing are deleted.</summary>
+    /// <summary>
+    /// A store without files: they are found by <see cref="Load"/>. Files nobody finished writing are deleted, but for those an
+    /// earlier version may have finished (<see cref="EarlierFiles.MayBeWhole"/>).
+    /// </summary>
     /// <param name="stopping">The server stops: nothing waits any more, and what the next start would do as well is left to it.</param>
     public SpanSegmentStore(string directory, SpanStringPools? pools, UnreadableRegionLog unreadable, ILogger logger, TimeProvider? clock = null, CancellationToken stopping = default)
     {
@@ -127,7 +130,16 @@ internal sealed class SpanSegmentStore : IDisposable
         _logger     = logger;
         _clock      = clock ?? TimeProvider.System;
         _stopping   = stopping;
-        foreach (string path in Directory.GetFiles(directory, SegmentFormat.NameStart + "*" + Unfinished)) Delete(path);
+        try
+        {
+            foreach (string path in Directory.GetFiles(directory, SegmentFormat.NameStart + "*" + Unfinished))
+                if (!EarlierFiles.MayBeWhole(path)) Delete(path);
+        }
+        catch (Exception fault) when (fault is IOException or UnauthorizedAccessException)
+        {
+            // No reason for a server not to start: they are in nobody's way.
+            _logger.LogWarning(fault, "It could not be looked for span segments nobody finished writing in {Directory}. The next start looks again", directory);
+        }
     }
 
     public void Dispose()
@@ -334,11 +346,12 @@ internal sealed class SpanSegmentStore : IDisposable
     /// after waits for the end of it. Then those that others stand for are deleted, and those of
     /// earlier versions set aside: there may be thousands, and <see cref="Loaded"/> does not wait for that.
     /// </summary>
-    public void Load()
+    /// <param name="ct">Who called it is to end: what is left to delete or to set aside then is left to the next start.</param>
+    public void Load(CancellationToken ct = default)
     {
         if (Interlocked.Exchange(ref _loadBegun, 1) == 0) Find();
         else _loaded.Task.Wait();
-        lock (_work) Tidy();
+        lock (_work) Tidy(ct);
     }
 
     private void Find()
@@ -348,15 +361,17 @@ internal sealed class SpanSegmentStore : IDisposable
     }
 
     /// <summary>Does what a search for the files has left to do.</summary>
-    private void Tidy()
+    private void Tidy(CancellationToken ct = default)
     {
-        if (_isTidy || _stopping.IsCancellationRequested) return;
+        if (_isTidy || IsStopping(ct)) return;
         foreach (string path in _replacedFiles) Delete(path);
         _replacedFiles.Clear();
-        SetAside(_earlierFiles);
+        SetAside(_earlierFiles, ct);
         _earlierFiles.Clear();
         _isTidy = true;
     }
+
+    private bool IsStopping(CancellationToken ct) => _stopping.IsCancellationRequested || ct.IsCancellationRequested;
 
     private void FindFiles()
     {
@@ -567,7 +582,8 @@ internal sealed class SpanSegmentStore : IDisposable
     }
 
     /// <summary>Asks again for all that was refused and is due: files that did not open, deletions, names.</summary>
-    public void Retry()
+    /// <param name="ct">As for <see cref="Load"/>.</param>
+    public void Retry(CancellationToken ct = default)
     {
         lock (_work)
         {
@@ -613,11 +629,15 @@ internal sealed class SpanSegmentStore : IDisposable
             }
             _earlierFiles.AddRange(earlier);
             _isTidy &= _replacedFiles.Count == 0 && _earlierFiles.Count == 0;
-            Tidy();
+            Tidy(ct);
 
             KeyValuePair<string, Refused>[] refused;
             lock (_refused) refused = [.. _refused.Where(r => r.Value.Tries.IsDue(now))];
-            foreach (var (path, what) in refused) Do(path, what.MoveTo);
+            foreach (var (path, what) in refused)
+            {
+                if (IsStopping(ct)) break;
+                Do(path, what.MoveTo);
+            }
             Settle();
         }
     }
@@ -688,23 +708,31 @@ internal sealed class SpanSegmentStore : IDisposable
     /// Gives segments of earlier versions, and all that lies beside them, the ending that says so. What
     /// lies beside them is looked for when there is no segment either: a start before this one may have
     /// come no further.
+    ///
+    /// <para>It is SAID FIRST. Said when all is done it was not said at all by a start that was ended before that, or whose
+    /// renames were refused and went through later: and the next one finds none any more to say it of.</para>
     /// </summary>
-    private void SetAside(List<string> segments)
+    private void SetAside(List<string> segments, CancellationToken ct)
     {
-        int  count = 0;
-        long bytes = 0;
         try
         {
+            if (segments.Count > 0)
+            {
+                long bytes = 0;
+                foreach (string path in segments) bytes += new FileInfo(path) is { Exists: true } file ? file.Length : 0;
+                _logger.LogWarning(
+                    "{Count} span segments ({Bytes:N0} bytes) were written by an earlier version of the server, whose format is not read any more. They are set aside as "
+                  + "*.trc.old: their traces are not shown, retention deletes them when their term is over, and to go back to that version take the ending .old off again",
+                    segments.Count, bytes);
+            }
             foreach (string path in segments)
             {
-                if (_stopping.IsCancellationRequested) break;
-                if (!Do(path, path + EarlierFiles.Mark)) continue;
-                count++;
-                bytes += new FileInfo(path + EarlierFiles.Mark) is { Exists: true } file ? file.Length : 0;
+                if (IsStopping(ct)) return;
+                Do(path, path + EarlierFiles.Mark);
             }
             foreach (string path in EarlierFiles.ToKeep(_directory))
             {
-                if (_stopping.IsCancellationRequested) break;
+                if (IsStopping(ct)) return;
                 Do(path, path + EarlierFiles.Mark);
             }
             foreach (string path in EarlierFiles.ToDelete(_directory)) Delete(path);
@@ -713,11 +741,6 @@ internal sealed class SpanSegmentStore : IDisposable
         {
             _logger.LogWarning(fault, "Not all files of an earlier version could be set aside. The next start tries again");
         }
-        if (count > 0)
-            _logger.LogWarning(
-                "{Count} span segments ({Bytes:N0} bytes) were written by an earlier version of the server, whose format is not read any more. They are set aside as "
-              + "*.trc.old: their traces are not shown, retention deletes them when their term is over, and to go back to that version take the ending .old off again",
-                count, bytes);
     }
 
     /// <summary>

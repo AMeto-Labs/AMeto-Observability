@@ -10,7 +10,7 @@ namespace Ameto.Storage.Tests;
 
 /// <summary>
 /// A METRIC REWRITE IS BOUNDED BY BYTES, CLIPPED AT THE RETENTION CUTOFF, AND TAKES ITS TURN WITH
-/// THE TRACE COMPACTION PASS (#125).
+/// THE MERGE OF TRACE FILES (#125).
 ///
 /// <para>A chunk of a compaction, merge or rollup used to end at 512 series and at nothing else, so
 /// it weighed whatever those series' histories weighed: on the 512 MB stand one FiveMin chunk of a
@@ -254,7 +254,7 @@ public sealed class MetricRewriteBudgetTests : IDisposable
     /// <summary>
     /// Neither a chunk nor the planning walk before it runs while the trace side holds the gate: the
     /// walk inflates every source's whole block (#125 review F4), so a plan cut while the gate was
-    /// held means a source was read beside a trace pass.
+    /// held means a source was read beside a merge of trace files.
     /// </summary>
     [Theory]
     [InlineData("one pass")]       // 10 series: the headers show it fits one chunk
@@ -295,12 +295,11 @@ public sealed class MetricRewriteBudgetTests : IDisposable
     }
 
     [Fact]
-    public async Task A_trace_compaction_pass_waits_its_turn_while_a_metric_chunk_holds_the_gate()
+    public async Task A_merge_of_trace_files_waits_its_turn_while_a_metric_chunk_holds_the_gate()
     {
         var gate = new BackgroundRewriteGate();
         using var traces = new TraceStorageEngine(Sub("traces"), NullLogger<TraceStorageEngine>.Instance,
-                                                  writeSegmentFormatV4: false, indexEnabled: true, options: null, pools: null,
-                                                  rewriteGate: gate);
+                                                  options: null, pools: null, rewriteGate: gate);
         ulong span = 1;
         for (int s = 0; s < 3; s++)
         {
@@ -317,17 +316,17 @@ public sealed class MetricRewriteBudgetTests : IDisposable
         }
         Assert.Equal(3, traces.ColdSegmentCountForTest);
 
-        Task compaction;
+        Task<int> merge;
         using (var holder = new GateHolder(gate))
         {
             await holder.Held;
-            compaction = Task.Run(traces.CompactSmallSegments);
-            await Task.WhenAny(compaction, Task.Delay(500));
-            Assert.False(compaction.IsCompleted, "a trace compaction pass ran while a metric chunk held the gate");
+            merge = Task.Run(() => traces.CompactSmallSegments());
+            await Task.WhenAny(merge, Task.Delay(500));
+            Assert.False(merge.IsCompleted, "trace files were merged while a metric chunk held the gate");
             Assert.Equal(3, traces.ColdSegmentCountForTest);
         }
 
-        await compaction.WaitAsync(TimeSpan.FromSeconds(60));
+        Assert.Equal(1, await merge.WaitAsync(TimeSpan.FromSeconds(60)));
         Assert.Equal(1, traces.ColdSegmentCountForTest);
     }
 }

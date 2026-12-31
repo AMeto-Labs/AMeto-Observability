@@ -14,10 +14,11 @@ namespace Ameto.Tracing.Ingestion;
 /// Now a refusal is counted, and at most one warning per second carries the counts since the last
 /// one. <see cref="RefusedSpans"/> and <see cref="RefusedRequests"/> keep the lifetime totals.</para>
 ///
-/// <para><b>NO BATCH-LEVEL PRE-CHECK.</b> A batch used to be refused WHOLE when the ring was 90 %
+/// <para><b>NO BATCH-LEVEL PRE-CHECK OF THE ROOM.</b> A batch used to be refused WHOLE when the ring was 90 %
 /// full. That bought nothing: a batch admitted at 89 % enqueued until <c>TryEnqueue</c> failed anyway,
 /// and a batch refused at 90 % dropped spans the ring had room for. The per-item result is the
-/// decision now — the caller already reports <c>accepted</c> against the batch size.</para>
+/// decision now — the caller already reports <c>accepted</c> against the batch size. (While the store takes
+/// nothing at all the ring refuses a batch from its first span on: <see cref="SpanRingBuffer.IsHeldUp"/>.)</para>
 ///
 /// <para><b>A BATCH LANDS AS A PREFIX, WHICHEVER DOOR IT CAME THROUGH.</b> The item door stops at
 /// the first span the ring refuses; the raw sink does the same by refusing every span of a batch
@@ -220,6 +221,6 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
     }
 
     [LoggerMessage(Level = LogLevel.Warning,
-        Message = "Span ring buffer full: refused {RefusedSpans} span(s) from {RefusedRequests} request(s) since the last warning — the drainer is behind, or the trace store is refusing writes (see the SpanDrainer errors)")]
+        Message = "Refused {RefusedSpans} span(s) from {RefusedRequests} request(s) since the last warning: the span ring is full because the drainer is behind, or the trace store is refusing writes (see the SpanDrainer errors)")]
     private static partial void LogRingFull(ILogger logger, long refusedSpans, long refusedRequests);
 }

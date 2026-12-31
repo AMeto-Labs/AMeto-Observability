@@ -13,13 +13,11 @@ namespace Ameto.Tracing.Storage;
 /// Mirrors <c>Ameto.Storage.WriteAheadLog</c> (logs tier) in structure and intent.
 ///
 /// <para>Why it exists: durability for the hot tier used to be provided by writing a
-/// <c>.trc</c> segment every 30 seconds regardless of how few spans had arrived. On a
-/// low-traffic instance that produced a full segment — sort, LZ4-HC of the blocks and the
-/// trace index, four index structures, plus a <c>.stats</c> sidecar — for a handful of
-/// spans, roughly 5 800 files a day, which the hourly compaction then rewrote over and
-/// over because a merged file stays under the compaction threshold for hours. Appending
-/// to this log is a single span copy into an mmap page, so the segment write is now free
-/// to wait until a batch is actually worth a file.</para>
+/// <c>.trc</c> file every 30 seconds regardless of how few spans had arrived: on a
+/// low-traffic instance roughly 5 800 files a day of a handful of spans each, all to be
+/// merged afterwards. Appending
+/// to this log is a single span copy into an mmap page, so the file is free
+/// to wait until a batch is actually worth one.</para>
 ///
 /// Format (v3):
 /// <code>
@@ -316,10 +314,9 @@ internal sealed unsafe partial class SpanWriteAheadLog : IDisposable
     ///
     /// <para><b>ROLLING BACK is not symmetric.</b> A release older than v3 treats a v3 log as a
     /// foreign file (any version but its own) and re-initialises it in place. That costs nothing
-    /// only after a CLEAN stop whose final flush FINISHED — one that logged neither of
-    /// <c>TraceStorageEngine.DisposeCoreAsync</c>'s Errors, "The final span flush did not finish
-    /// within {Budget}s — the WAL replays the tier on the next start" and "Final span flush failed
-    /// — the WAL replays the tier next start". A stop that logged either left the tier in this log,
+    /// only after a CLEAN stop whose final flush WROTE ALL THERE WAS — one that logged no Error with
+    /// "final span flush" in it: the teardown of <c>TraceStorageEngine</c> has one for a flush that did not finish
+    /// within its budget, one for a flush that failed and one for spans a flush could not write. A stop that logged any left spans in this log,
     /// and so does an UNCLEAN stop; either way the spans the log held and no segment did are lost
     /// by the rollback. Operators are told so, with the text to search for, in
     /// docs/CONFIGURATION.md ("Upgrading and rolling back").</para>

@@ -84,6 +84,11 @@ public sealed class QueryRequest
     /// across many executions (the live tail). Optional; see <see cref="IPreparedFilter"/>.
     /// </summary>
     public IPreparedFilter?   Prepared    { get; init; }
+    /// <summary>
+    /// The properties the caller looks at of the events it is given, as a filter names them; null, any of them. A
+    /// source may leave out the others. What <see cref="Filter"/> looks at is the source's own affair and not named here.
+    /// </summary>
+    public IReadOnlyCollection<string>? PropertiesRead { get; init; }
 }
 
 public enum QueryDirection

@@ -719,8 +719,8 @@ public static class AlertEndpointMapper
         // a metric store's Degraded — and a log store's, unless all it waits for is an interrupted
         // merge's output, which its maintenance decides once it can read it (commits it whole, or sets
         // it aside torn) or finds it gone; a trace store's ends once its background retries have read or
-        // settled what its load could not (#183), tried 10 s to 10 min apart — unless its load failed
-        // as a whole; a window of a file it settled is read in part from then on. No time can be
+        // settled what its load could not (#183), a directory it could not list included, tried 10 s to
+        // 10 min apart; a window of a file it settled is read in part from then on. No time can be
         // promised, so none is.
         if (availability == QueryAvailability.Loading)
             ctx.Response.Headers.RetryAfter = "5";
@@ -732,10 +732,10 @@ public static class AlertEndpointMapper
                     $"The {source} store is still loading its data, so the rule cannot be previewed yet. Try again in a moment.",
                 QueryAvailability.Degraded when rule.Source == AlertSource.Trace =>
                     "The trace store could not load all of its data at startup, so the rule's value would be partial "
-                  + "and rules over it are not evaluated. If it left files behind that it could not read, it tries them "
-                  + "again in the background, and its rules are evaluated again once none is left to try, with no restart "
-                  + "— a window that held a file it settled as damaged or gone is read in part from then on, and said so; if "
-                  + "its startup read failed as a whole, only a restart ends it (see Ameto:Alerts:EvaluateOnDegradedStore).",
+                  + "and rules over it are not evaluated. What it could not read it tries again in the background, and "
+                  + "its rules are evaluated again once nothing is left to try, with no restart — a window that held a "
+                  + "file it settled as damaged or gone is read in part from then on, and said so (see "
+                  + "Ameto:Alerts:EvaluateOnDegradedStore).",
                 QueryAvailability.Degraded when rule.Source == AlertSource.Log =>
                     "The log store could not load all of its data at startup, so the rule's value would be partial: "
                   + "rules over it are not evaluated until the server restarts — unless all it waits for is the output "

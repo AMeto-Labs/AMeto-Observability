@@ -58,13 +58,12 @@ public enum QueryAvailability : byte
     /// merge interrupted before the start, which it could not read then and which holds the only copy
     /// of some events — a background maintenance pass reads it again and decides it: commits it
     /// whole, sets it aside torn, or finds it gone; either way the store is <see cref="Available"/>.
-    /// The trace store tries the files it left behind again in the background, at intervals of ten
-    /// seconds doubling to ten minutes, and is <see cref="Available"/> once none is left to try (#183):
-    /// read, or settled as something no retry reads — a newer format at the first look; damage or no
-    /// file only when two looks at least ten seconds apart agree — or passed by retention. A settled
-    /// file is not read: its reads report the window it claims unreadable until a restart or until
-    /// retention passes it. A scan that failed as a whole is repaired, in every store, only by a
-    /// restart.
+    /// The trace store tries what it left behind again in the background — a directory it could not
+    /// list, a file it could not reach — at intervals of ten seconds doubling to ten minutes, and is
+    /// <see cref="Available"/> once nothing is left to try (#183): read, or found to be a file that is
+    /// damaged, gone or of a newer format, or passed by retention. Such a file does not keep it Degraded,
+    /// but the window its name claims is reported unreadable, by every read of it, for as long as the
+    /// file is not read. In the other stores a scan that failed as a whole is repaired only by a restart.
     ///
     /// <para>A file whose BYTES are bad is not this: one deleted or set aside as unreadable, with a
     /// log line of its own, is the store's data from then on, not a load left unfinished.</para>

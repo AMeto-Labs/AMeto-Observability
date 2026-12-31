@@ -1675,13 +1675,12 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// <para>A Degraded line says what Loading's need not: how it ends — a metric store's at a restart;
     /// a log store's at a restart too, unless all it waits for is an interrupted merge's output, which
     /// its maintenance decides once it can read it — commits it whole, or sets it aside torn — or finds
-    /// it gone; a trace store's once its background retries have read or settled the files its load left
-    /// behind (#183) — if that is why it is Degraded: a load that failed as a whole also ends at a
-    /// restart, and the evaluator cannot tell the two apart, so the line says both — and the setting
-    /// that evaluates the rules anyway. A trace file settled as damaged or gone is not read: the
-    /// window it claims is read in part from then on, and said so (<see cref="AlertReading.UnreadData"/>),
-    /// so the line does not call the store whole. The trace store's line is in the past tense: held
-    /// for up to a minute, it can be said after the store has become Available.</para>
+    /// it gone; a trace store's once its background retries have read or settled what its load could
+    /// not (#183) — and the setting that evaluates the rules anyway. A trace file settled as damaged
+    /// or gone is not read: the window it claims is read in part from then on, and said so
+    /// (<see cref="AlertReading.UnreadData"/>), so the line does not call the store whole. The trace
+    /// store's line is in the past tense: held for up to a minute, it can be said after the store has
+    /// become Available.</para>
     /// </summary>
     private void FlushUnavailableWarnings()
     {
@@ -1701,11 +1700,10 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             if (why == QueryAvailability.Degraded && source == AlertSource.Trace)
                 _logger.LogWarning(
                     "Alert rule {Rule} was not evaluated: the {Source} store was {Availability} (its startup "
-                  + "read did not reach everything on disk. If it left files behind that it could not read, "
-                  + "it tries them again in the background, and once none is left to try its rules are "
-                  + "evaluated again, with no restart — a window that held a file it settled as damaged or "
-                  + "gone is read in part from then on, and said so; if it failed as a whole, it stays "
-                  + "partial until a restart), so its "
+                  + "read did not reach everything on disk. What it could not read it tries again in the "
+                  + "background, and once nothing is left to try its rules are evaluated again, with no "
+                  + "restart — a window that held a file it settled as damaged or gone is read in part from "
+                  + "then on, and said so), so its "
                   + "answer would have been {Answer}, not a value — {Skipped} rule evaluation(s) skipped for "
                   + "this reason since the last such line. Rules keep their state and nothing is sent; set "
                   + "Ameto:Alerts:EvaluateOnDegradedStore to evaluate them on what the store has instead. "

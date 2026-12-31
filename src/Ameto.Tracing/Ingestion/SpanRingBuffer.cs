@@ -129,6 +129,8 @@ internal sealed unsafe class SpanRingBuffer : IDisposable
     private long _refusedForBytes;
     private long _refusedNoSlot;
     private long _refusedNoArena;
+    private long _refusedHeldUp;
+    private volatile bool _isHeldUp;
 
     private int  _disposed;
     private int  _producersInside;
@@ -144,6 +146,7 @@ internal sealed unsafe class SpanRingBuffer : IDisposable
         public int             Chunk;   // -1 = none
         public int             Used;
         public bool            LastRefusalNeverFits;   // the last refusal was a span heavier than the whole ring (#138)
+        public bool            IsTurnedAway;           // the batch began while the ring was held up
     }
 
     [ThreadStatic] private static ProducerState t_producer;
@@ -213,9 +216,19 @@ internal sealed unsafe class SpanRingBuffer : IDisposable
     /// <summary>Spans refused because no arena chunk could be had (exhausted, or its pages could not be committed).</summary>
     public long RefusedNoArena => Interlocked.Read(ref _refusedNoArena);
 
+    /// <summary>Spans refused because the store was taking none (<see cref="IsHeldUp"/>).</summary>
+    public long RefusedHeldUp => Interlocked.Read(ref _refusedHeldUp);
+
     /// <summary>
-    /// Whether the calling thread's last refusal was FOR ROOM — slots, arena, or a byte budget spent
-    /// by spans in flight, all of which a retry finds freer as the drainer works — rather than for a
+    /// The store takes nothing, and that is no hiccup: whoever begins a batch is told to come back later, room or not. What is in the
+    /// ring has been acknowledged and is in no log yet. Filled to the brim behind a store that refuses, it would be so many spans that
+    /// a server killed then loses, and that nobody sends again. The drainer says so, and takes it back.
+    /// </summary>
+    public bool IsHeldUp { get => _isHeldUp; set => _isHeldUp = value; }
+
+    /// <summary>
+    /// Whether the calling thread's last refusal was FOR ROOM — slots, arena, a byte budget spent
+    /// by spans in flight, or a ring held up, all of which a retry finds better as the drainer works — rather than for a
     /// span heavier than <see cref="MaxBytes"/> on its own, which no retry fits (#138). Set as
     /// <see cref="TryEnqueueRaw"/> refuses; read on the refusing thread, right after the refusal — it
     /// answers for the ring this thread last produced into, and <see cref="EndBatch"/> resets it.
@@ -278,7 +291,7 @@ internal sealed unsafe class SpanRingBuffer : IDisposable
     /// <summary>
     /// Takes one span. <paramref name="fields"/> supplies ids, times, kind, status and HTTP status;
     /// the payload fields are the ring's own. False when refused — by bytes, by slots, or for want
-    /// of an arena chunk; <see cref="LastRefusalWasForRoom"/> then says whether a retry could fit
+    /// of an arena chunk, or because the store takes nothing (<see cref="IsHeldUp"/>); <see cref="LastRefusalWasForRoom"/> then says whether a retry could fit
     /// it. The calling thread must end its batch with <see cref="EndBatch"/>.
     /// </summary>
     public bool TryEnqueueRaw(
@@ -290,6 +303,12 @@ internal sealed unsafe class SpanRingBuffer : IDisposable
         if (st.Owner != this) return false;                              // disposed
 
         int payload = nameUtf8.Length + serviceUtf8.Length + attributes.Length;
+        if (st.IsTurnedAway)
+        {
+            Interlocked.Increment(ref _refusedHeldUp);
+            st.LastRefusalNeverFits = payload > _maxBytes;
+            return false;
+        }
 
         // 1. BYTES FIRST, as a strict bound: reserve, then check, and give back on refusal. A span
         //    heavier than the whole budget is refused the same way, but no retry fits it, and the
@@ -448,7 +467,9 @@ internal sealed unsafe class SpanRingBuffer : IDisposable
         ref var st = ref t_producer;
         if (st.Owner == this) return ref st;
         if (st.Owner is { } other) other.CloseBatch(ref st);             // a batch left open on another ring
-        st = new ProducerState { Chunk = -1 };
+        // Asked once for the whole batch: one that has begun goes on, and one that is turned away is so to its last span. A part of a
+        // batch that is taken makes the rest rejected for good: only a batch refused whole is sent again.
+        st = new ProducerState { Chunk = -1, IsTurnedAway = _isHeldUp };
 
         Interlocked.Increment(ref _producersInside);
         if (Volatile.Read(ref _disposed) != 0) { Interlocked.Decrement(ref _producersInside); return ref st; }

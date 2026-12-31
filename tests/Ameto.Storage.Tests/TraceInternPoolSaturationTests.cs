@@ -88,7 +88,7 @@ public sealed class TraceInternPoolSaturationTests : IDisposable
     {
         var pools = new SpanStringPools(maxNames: 1_024, maxServices: 1);
         using var ring   = new SpanRingBuffer(capacity: 256, maxBytes: 4 * 1024 * 1024, pools);
-        using var engine = new TraceStorageEngine(_root, NullLogger<TraceStorageEngine>.Instance, false, true, null, pools);
+        using var engine = new TraceStorageEngine(_root, NullLogger<TraceStorageEngine>.Instance, null, pools);
         var sink    = new SpanIngestionEndpoint(ring, NullLogger<SpanIngestionEndpoint>.Instance);
         var drainer = new SpanDrainer(ring, engine, NullLogger<SpanDrainer>.Instance, startLoop: false);
 

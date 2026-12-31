@@ -81,23 +81,21 @@ public sealed class TraceHotTierProbe : IDisposable
 
     /// <summary>
     /// WHAT THE FIRST TRACE-LIST PAGE OVER A FRESH TIER COSTS, and the reason the number belongs in
-    /// this file rather than in the query lens: every byte of it is allocated INSIDE
-    /// <c>_lock.EnterReadLock()</c>, which the drainer's <c>WriteSpan</c> has to wait out, and what
-    /// it leaves behind is attached to the tier for the rest of the tier's life.
+    /// this file rather than in the query lens: what it leaves behind is attached to the tier for
+    /// the rest of the tier's life.
     ///
-    /// <para><c>MergeSpanInto</c> asks the first root span of every trace for two HTTP attributes.
+    /// <para>The list has an outline of every trace, which asks the trace's root span for two HTTP attributes.
     /// While the hot tier inflated every span on ingest that ask was a dictionary probe; once the
     /// tier holds the blob, reaching it through <c>SpanRecord.Attributes</c> makes it the FIRST
-    /// touch of that blob and the lazy decode runs under the read lock — a <c>Dictionary</c>, eight
+    /// touch of that blob and the lazy decode runs — a <c>Dictionary</c>, eight
     /// key strings and eight boxes per root span, memoised onto the record. At the 50 000-span
     /// threshold and ten spans a trace that is 5 000 decodes and 9,0 MB the tier never gives back,
     /// on the first page after every flush, i.e. twice a second at 100 k spans/s.</para>
     ///
-    /// <para>ALLOCATED IS THE ASSERTION, retained is printed beside it. Every byte of the
-    /// allocation is spent while the read lock is held, and it is counted PER THREAD — the
+    /// <para>ALLOCATED IS THE ASSERTION, retained is printed beside it. It is counted PER THREAD — the
     /// process-wide counter carries xUnit's own output drain, measured at 6 288 B per printed line
     /// on a thread of its own, and this class prints twenty-odd lines before this test runs.
-    /// Reverting <c>MergeSpanInto</c> to <c>GetAttr(s.Attributes, …)</c> fails it at 2 023 B per
+    /// Reading them by <c>GetAttr(s.Attributes, …)</c> failed it at 2 023 B per
     /// root span against 623. The retained figure says the same thing louder (1 888 against 498)
     /// but cannot be gated here; the comment on it says why.</para>
     ///
@@ -171,7 +169,7 @@ public sealed class TraceHotTierProbe : IDisposable
         // the same value again with DOTNET_PROCESSOR_COUNT=2. The checks below are what make that
         // claim checkable: the figure is only the whole page if the page completed SYNCHRONOUSLY,
         // which holds here by construction — this tier is hot-only, nothing has been flushed, so
-        // GetTraceListAsync never reaches its `await foreach` over SpanReader.SearchAsync. Thread
+        // GetTraceListAsync has no file to wait for. Thread
         // identity would be the wrong question: a page that yields can resume on the thread it
         // left and pass such a check with half its work billed elsewhere.
         long allocBefore = GC.GetAllocatedBytesForCurrentThread();
@@ -214,7 +212,7 @@ public sealed class TraceHotTierProbe : IDisposable
         _out.WriteLine("");
         _out.WriteLine($"TRACE LIST  GetTraceListAsync(100) over a {PageSpans:N0}-span hot tier "
                      + $"({Roots:N0} traces, {rows} rows)");
-        _out.WriteLine($"  wall        {sw.Elapsed.TotalMilliseconds,10:N1} ms   INSIDE the engine read lock");
+        _out.WriteLine($"  wall        {sw.Elapsed.TotalMilliseconds,10:N1} ms");
         _out.WriteLine($"  allocated   {allocated / 1048576.0,10:N1} MB   {allocated / Roots,8:N0} B/root span");
         _out.WriteLine($"  LEFT ON THE TIER {retained / 1048576.0,5:N1} MB   {retained / Roots,8:N0} B/root span");
         _out.WriteLine($"  at 50 000 spans  {retained / (double)Roots * (50_000 / SpansPerTrace) / 1048576.0,6:N1} MB "
@@ -231,10 +229,10 @@ public sealed class TraceHotTierProbe : IDisposable
         Assert.All(paths,   static p => Assert.Equal("/api/v1/tenants/{tenantId}/payments", p));
         Assert.All(methods, static m => Assert.Equal(string.Empty, m));
 
-        // THE ALLOCATION GATE. Every byte of it is allocated while the read lock is held. Measured
+        // THE ALLOCATION GATE. Measured
         // on this machine, Release: 527 B per root span over an attribute-less tier of this shape
-        // (the page's own MergedTrace, service set and summary rows — the floor), 623 B for the
-        // blob scan, 2 023 B when MergeSpanInto reaches the same two keys through
+        // (what the page makes of each trace, and its rows — the floor), 623 B for the
+        // blob scan, 2 023 B when the list reaches the same two keys through
         // SpanRecord.Attributes. The decoded map is all of the difference.
         Assert.True(ranHere1 && ranHere2,
             "a trace-list page did not complete synchronously, so the per-thread figures above are "
@@ -262,8 +260,8 @@ public sealed class TraceHotTierProbe : IDisposable
         // again. A best-of-N over repeated pages — which is right for the sibling, whose defect is
         // rebuilt per page — would read a later page here and see nothing at all.
         Assert.True(allocated / Roots < 1_000,
-            $"a trace-list page allocated {allocated / Roots:N0} B per root span — MergeSpanInto is "
-            + "decoding whole attribute maps under the engine read lock again");
+            $"a trace-list page allocated {allocated / Roots:N0} B per root span — it is "
+            + "decoding whole attribute maps again");
 
         // AND WHAT IT LEAVES BEHIND, PRINTED AND NOT ASSERTED. This is the half that outlives the
         // request — a decode is memoised on the record, so a tier listed once stays that much
@@ -314,7 +312,7 @@ public sealed class TraceHotTierProbe : IDisposable
     /// <summary>
     /// THE BLOB SCAN ANSWERS WHAT THE DICTIONARY ANSWERED — every map shape, not just the one the
     /// probe above lists. The probe measures the saving; this measures nothing and is the reason
-    /// the saving is allowed to be taken: <c>MergeSpanInto</c> stopped asking
+    /// the saving is allowed to be taken: the list stopped asking
     /// <c>SpanRecord.Attributes</c> for the row's HTTP method and path and now walks the msgpack
     /// blob for both, so every rule the dictionary probe got for free has to be reproduced by hand
     /// — key order, first-key-present-with-a-non-null-value, last copy of a duplicated key wins,
@@ -349,7 +347,7 @@ public sealed class TraceHotTierProbe : IDisposable
             {
                 TraceId           = new TraceId((ulong)(i + 1), 0xA11CE),   // High indexes the shape back
                 SpanId            = new SpanId((ulong)(i + 1)),
-                ParentSpanId      = default,                     // root: the only span MergeSpanInto asks
+                ParentSpanId      = default,                     // root: the only span the list asks
                 StartTimeUnixNano = baseNano + i * 1_000_000L,
                 DurationNanos     = 5_000_000L,
                 Name              = "GET /payments",
@@ -385,7 +383,7 @@ public sealed class TraceHotTierProbe : IDisposable
     /// THE TWO SEMCONV KEY LISTS ARE DISJOINT, and this is where that is held — not in a static
     /// field initializer.
     ///
-    /// <para><c>TraceStorageEngine.HttpKeysUtf8</c> is the method list and the path list end to
+    /// <para><c>HttpSemconvKeys.HttpKeysUtf8</c> is the method list and the path list end to
     /// end, walked ONCE per root span, and <c>SpanAttributeBlob.FindValues</c> stops comparing a
     /// key at its first match. A key present in both lists would therefore be found at its first
     /// rank only and the second list would read it as absent — the method or the path would go
@@ -393,7 +391,7 @@ public sealed class TraceHotTierProbe : IDisposable
     ///
     /// <para>The check used to be a <c>throw</c> inside <c>Utf8Keys</c>, which runs as part of
     /// <c>HttpKeysUtf8</c>'s initializer: a TypeInitializationException that takes
-    /// <c>TraceStorageEngine</c> out for the life of the process — no ingest, no query, no trace
+    /// the type out for the life of the process — no trace
     /// list — over two constants that cannot change after a build. Add "url.path" to
     /// <c>HttpSemconvKeys.MethodKeys</c> and this fails naming the key and both its ranks, at
     /// build time, instead of a server failing to answer at run time.</para>
@@ -417,7 +415,7 @@ public sealed class TraceHotTierProbe : IDisposable
 
     /// <summary>
     /// THE TWO LISTS ARE WALKED END TO END, SO IT IS THEIR SUM THAT IS BOUNDED — and nothing but
-    /// this test says so. <c>TraceStorageEngine.HttpKeysUtf8</c> is <c>MethodKeys</c> followed by
+    /// this test says so. <c>HttpSemconvKeys.HttpKeysUtf8</c> is <c>MethodKeys</c> followed by
     /// <c>PathKeys</c> in ONE array, handed to <c>SpanAttributeBlob.FindValues</c> for every root
     /// span of the trace list, and <c>FindValues</c> opens with
     /// <c>ArgumentOutOfRangeException.ThrowIfGreaterThan(keysUtf8.Length, MaxKeyAlternatives)</c>.
@@ -427,8 +425,8 @@ public sealed class TraceHotTierProbe : IDisposable
     /// <para>WHERE THE EIGHTH KEY WOULD LAND. Nothing about adding one looks dangerous — it is a
     /// string literal in a list of string literals, the build stays green, the disjointness test
     /// above stays green, and every unit test that builds a <c>SpanRecord</c> from a DICTIONARY
-    /// never reaches <c>FindValues</c> at all. The throw arrives at run time, from inside
-    /// <c>_lock.EnterReadLock()</c>, on every page of the trace list — the endpoint the whole list
+    /// never reaches <c>FindValues</c> at all. The throw arrives at run time,
+    /// on every page of the trace list — the endpoint the whole list
     /// screen is built on — for any trace with an unflushed root span carrying attribute bytes.
     /// A one-line list edit, and the trace list stops answering.</para>
     ///
@@ -454,14 +452,14 @@ public sealed class TraceHotTierProbe : IDisposable
             + "array the callers pass as their slot span, so it is the only edit needed, and its "
             + "own ceiling is 32 because FindValues returns one found-bit per rank in an int. "
             + "DO NOT ship this unraised: FindValues throws ArgumentOutOfRangeException above the "
-            + "limit, under the engine read lock, on every trace-list page that has an unflushed "
+            + "limit, on every trace-list page that has an unflushed "
             + "root span with attribute bytes.");
     }
 
     private static string Quote(string s) => s.Length == 0 ? "(empty)" : "\"" + s + "\"";
 
     /// <summary>What a dictionary probe of the same key list would have returned. The four lines
-    /// <c>TraceStorageEngine.GetAttr</c> still runs for a span that carries no blob.</summary>
+    /// <c>HttpSemconvKeys.GetAttr</c> still runs for a span that carries no blob.</summary>
     private static string Oracle(byte[] blob, string[] keys)
     {
         var attrs = blob.Length == 0 ? null : SpanAttributeBlob.Decode(blob);

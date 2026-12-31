@@ -32,9 +32,6 @@ public sealed partial class TraceDiagnostics
     /// <summary>Bytes the hot tier may hold before a flush is forced (<c>Traces:HotTierMaxBytes</c>, effective).</summary>
     public long HotTierBudgetBytes => _engine.HotTierBudgetBytes;
 
-    /// <summary>What one compaction pass may hold (<c>Traces:MergeBudgetBytes</c>, effective).</summary>
-    public long MergeBudgetBytes => _engine.MergeBudgetBytes;
-
     /// <summary>Slots in the ingest ring (<c>Traces:RingCapacity</c>, effective).</summary>
     public int RingCapacity => _ring.Capacity;
 
@@ -56,6 +53,9 @@ public sealed partial class TraceDiagnostics
     /// </summary>
     public long RingRefusedNoArena => _ring.RefusedNoArena;
 
+    /// <summary>Spans refused because the trace store was taking none, room in the ring or not.</summary>
+    public long RingRefusedHeldUp => _ring.RefusedHeldUp;
+
     /// <summary>Span-name strings built outside the (full) name pool since the process started.</summary>
     public long UnpooledSpanNames => _ring.Pools.UnpooledNames;
 
@@ -72,15 +72,13 @@ public sealed partial class TraceDiagnostics
     internal static void LogBudgets(ILogger logger, TraceStorageEngine engine, SpanRingBuffer ring)
     {
         var budgets = MemoryBudgets.Current();
-        LogBudgetsCore(logger, engine.HotTierBudgetBytes, engine.MergeBudgetBytes,
-                       TraceStorageEngine.CompactionThresholdBytesFor(engine.MergeBudgetBytes),
-                       ring.Capacity, ring.MaxBytes, budgets.ManagedLimitBytes / 1048576);
+        LogBudgetsCore(logger, engine.HotTierBudgetBytes, ring.Capacity, ring.MaxBytes, budgets.ManagedLimitBytes / 1048576);
     }
 
     [LoggerMessage(Level = Microsoft.Extensions.Logging.LogLevel.Information,
-        Message = "Trace budgets: hot tier {HotTierBytes} B or 50 000 spans (a flush is forced at either), compaction pass "
-                + "{MergeBytes} B (segments under {CandidateBytes} B merge), ingest ring {RingSlots} slots holding at most "
-                + "{RingMaxBytes} B of payload; derived from a {ManagedLimitMB} MB managed-heap limit, explicit Ameto:Traces values win")]
-    private static partial void LogBudgetsCore(ILogger logger, long hotTierBytes, long mergeBytes, long candidateBytes,
-                                               int ringSlots, long ringMaxBytes, long managedLimitMB);
+        Message = "Trace budgets: hot tier {HotTierBytes} B or 50 000 spans (a flush is forced at either), ingest ring "
+                + "{RingSlots} slots holding at most {RingMaxBytes} B of payload; derived from a {ManagedLimitMB} MB "
+                + "managed-heap limit, explicit Ameto:Traces values win")]
+    private static partial void LogBudgetsCore(ILogger logger, long hotTierBytes, int ringSlots, long ringMaxBytes,
+                                               long managedLimitMB);
 }

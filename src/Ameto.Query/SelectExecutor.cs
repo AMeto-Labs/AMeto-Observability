@@ -94,6 +94,7 @@ public sealed class SelectExecutor(
             // the read goes on past the budget for the rows it has counted, and ends itself (KeysOffColumns.Full).
             Count     = keys is not null ? int.MaxValue : (sorted ? scanBudget : query.Limit) + 1,
             Direction = direction,
+            PropertiesRead = QueryReads.By(query),
         };
 
         bool cancelled = false;

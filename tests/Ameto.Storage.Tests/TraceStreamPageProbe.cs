@@ -20,7 +20,7 @@ namespace Ameto.Storage.Tests;
 /// figure).</para>
 ///
 /// <para>PRINTED, NOT ASSERTED. Per page: the spans in the page's window, the unflushed spans the
-/// engine read for it (its start index lets it skip the rest), the rows, the bytes this thread
+/// engine read for it (its start index lets a search skip the rest; a list looks at them all), the rows, the bytes this thread
 /// allocated (the SMALLEST of <see cref="Repeats"/> calls — a GC inside the window can only add)
 /// and the wall time (their median). The numbers in the commit bodies are Release's, over the
 /// 49 000-span tier; the suite runs this in Debug on a tenth of it.</para>
@@ -94,8 +94,8 @@ public sealed class TraceStreamPageProbe : IDisposable
         // What the engine read for the page just fetched: every fetch below makes one hot pass.
         int read = -1;
         engine._hotSearchVisitedForTest = n => read = n;
-        engine._listHotVisitedForTest   = n => read = n;
-        Func<int> lastRead = () => read;
+        Func<int> lastRead  = () => read;
+        Func<int> wholeTier = static () => Spans;   // a list looks at every unflushed span, whatever its window
 
         long[] starts = new long[corpus.Length];
         for (int i = 0; i < corpus.Length; i++) starts[i] = corpus[i].StartTimeUnixNano;
@@ -104,12 +104,12 @@ public sealed class TraceStreamPageProbe : IDisposable
         var errors    = TraceQLParser.Parse("{ status = error }");           // a status hint: one span in seven
 
         // Warm every path on the first page, so no measured call is jitting.
-        Walk(starts, lastRead, (to, n) => ListPage(engine, to, n), ListPageRows, measure: false);
+        Walk(starts, wholeTier, (to, n) => ListPage(engine, to, n), ListPageRows, measure: false);
         Walk(starts, lastRead, (to, n) => QlPage(engine, everySpan, to, n), QlPageRows, measure: false);
         Walk(starts, lastRead, (to, n) => QlPage(engine, errors, to, n), QlPageRows, measure: false);
         Walk(starts, lastRead, (to, n) => SearchPage(engine, to, n, null), QlPageRows * 10, measure: false);
 
-        var list   = Walk(starts, lastRead, (to, n) => ListPage(engine, to, n), ListPageRows, measure: true);
+        var list   = Walk(starts, wholeTier, (to, n) => ListPage(engine, to, n), ListPageRows, measure: true);
         var all    = Walk(starts, lastRead, (to, n) => QlPage(engine, everySpan, to, n), QlPageRows, measure: true);
         var err    = Walk(starts, lastRead, (to, n) => QlPage(engine, errors, to, n), QlPageRows, measure: true);
         var search = Walk(starts, lastRead, (to, n) => SearchPage(engine, to, n, null), QlPageRows * 10, measure: true);
