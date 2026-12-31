@@ -429,13 +429,35 @@ public sealed class OtlpTraceMoreTests
     [InlineData("""{ "droppedEventsCount": -5, "droppedLinksCount": "-7", "status": { "message": "" } }""", null, 0, 0, 0)]
     public void What_is_not_of_its_kind_in_json_is_passed_by(string members, string? status, int events, int links, int leftOut)
     {
-        string start = Json(new())[..^"]}]}]}".Length], end = "]}]}]}";
-        foreach (string json in new[] { start[..^1] + "," + members.Trim()[1..^1] + "}" + end, JsonOf("{" + members.Trim()[1..^1] + "," + Json(new())[(JsonOf().Length - end.Length + 1)..^end.Length]) })
+        foreach (string json in WithMembers(members))
         {
             var kept = SpanMoreSample.Of(Read(Encoding.UTF8.GetBytes(json), isProto: false).More);
             Assert.Equal((status, events, links, 0L, (long)leftOut, 0L, 0L), (kept.Status, kept.Events.Count, kept.Links.Count, kept.LeftOutEvents, kept.LeftOutLinks, kept.DroppedEvents, kept.DroppedLinks));
             Assert.All(kept.Events, static e => Assert.Equal((null, 0), (e.At, e.Attributes.Length)));
         }
+    }
+
+    [Theory]
+    [InlineData("""{ "attributes": {}, "name": "late" }""")]
+    [InlineData("""{ "attributes": { "name": "early", "attributes": [{ "key": "a", "value": { "stringValue": "b" } }] }, "name": "late" }""")]
+    [InlineData("""{ "attributes": "none", "timeUnixNano": [{}], "name": "late" }""")]
+    [InlineData("""{ "attributes": [[], 5, { "key": {}, "value": [] }], "name": "late" }""")]
+    public void What_comes_after_it_in_json_is_read(string sent)
+    {
+        foreach (string json in WithMembers($$"""{ "events": [{{sent}}, { "name": "next" }], "status": { "message": "no" } }"""))
+        {
+            var kept = SpanMoreSample.Of(Read(Encoding.UTF8.GetBytes(json), isProto: false).More);
+            Assert.Equal("no", kept.Status);
+            Assert.Equal([(null, "late", 0), (null, "next", 0)], kept.Events.Select(static e => (e.At, e.Name, e.Attributes.Length)));
+        }
+    }
+
+    /// <summary>A request with one span that has these members too: behind those every span has, and in front of them.</summary>
+    private static string[] WithMembers(string members)
+    {
+        const string End = "]}]}]}";
+        string span = Json(new())[(JsonOf().Length - End.Length)..^End.Length];
+        return [JsonOf(span[..^1] + "," + members.Trim()[1..^1] + "}"), JsonOf("{" + members.Trim()[1..^1] + "," + span[1..])];
     }
 
     [Fact]
