@@ -673,6 +673,7 @@ describe('a row of a look-around', () => {
     await mount({ mark: true });
     const level = el.querySelector('.ev-level')!;
     expect(Array.from(level.children).map(c => c.className)).toEqual(['ev-lvl-badge', 'ev-dot on']);
+    expect(el.querySelectorAll('.ev-dot')).toHaveLength(1);
     expect(level.querySelector('.ev-dot')!.getAttribute('title')).toBe('Matches your filter');
     expect(el.classList.contains('ev-marked')).toBe(true);
 

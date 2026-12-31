@@ -1835,10 +1835,7 @@ export class TracesComponent implements OnInit, OnDestroy {
         this.traceAnswers.update(n => n + 1);
         this.traceGap.set(gap);
         const all = spansAfterReading(spans, gap, before);
-        if (all === before) {   // nothing new, but for a graph that lacked some
-          if (this.graphGap()) this.traceReads.update(n => n + 1);
-          return;
-        }
+        if (all === before) return;   // nothing new
         this.traceSpans.set(all);
         if (shown) {
           const selected = this.selectedSpan()?.spanId;
