@@ -195,6 +195,16 @@
   }
   .ev-footer-btn ::ng-deep svg { width: 13px; height: 13px; }
   .ev-footer-btn-txt { display: none; }
+  /* Words, not arrows: as wide as they are. With rows ticked they take the counter's and the arrows' place. */
+  .ev-footer-btn--text { width: auto; padding: 0 6px; white-space: nowrap; }
+  .ev-footer-btn--export { height: 22px; }
+  .ev-footer-btn--export lucide-icon { display: none; }
+  .ev-footer-select, .ev-footer-export { margin-left: 0; }
+  .ev-footer-export { gap: 2px; }
+  .events-footer.has-ticks .ev-footer-count,
+  .events-footer.has-ticks .ev-footer-legend,
+  .events-footer.has-ticks .ev-footer-nav { display: none; }
+  .events-footer.has-ticks .ev-footer-select { margin-right: auto; }
   .events-footer.is-live .ev-footer-nav { display: none; }
   .events-footer.is-live .ev-footer-count { margin-right: auto; }
   .ev-footer-live {

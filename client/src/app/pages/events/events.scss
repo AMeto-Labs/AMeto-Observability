@@ -21,6 +21,7 @@
 }
 
 .events-list-wrap {
+  --event-field-width: 160px;
   flex: 1;
   position: relative;
   overflow: hidden;
@@ -39,13 +40,36 @@
   flex-shrink: 0;
   border-bottom: 1px solid var(--border);
   background: var(--surface);
-  padding-right: 4px;
+  position: relative;
+}
+.ev-h-viewport { flex: 1; min-width: 0; overflow: hidden; scrollbar-gutter: stable; }
+.ev-h-track { display: flex; align-items: center; }
+/* Anchor the last cell's controls to the header even during horizontal scrolling. */
+.ev-h-col:last-child { position: static; padding-right: 58px; }
+.ev-h-actions {
+  top: 0;
+  height: 100%;
+  position: absolute;
+  right: 4px;
+  display: flex;
+  align-items: center;
+  background: var(--surface);
+}
+.ev-h-field {
+  display: block;
+  padding-right: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-transform: none;
 }
 .ev-h-stripe {
   width: 10px; /* the row's 2px stripe + its 8px margin-right */
   flex-shrink: 0;
 }
 .ev-h-col {
+  position: relative;
+  height: 21px;
+  min-width: 0;
   font-size: var(--fs-2xs);
   font-weight: var(--fw-semibold);
   letter-spacing: var(--ls-caps);
@@ -57,20 +81,33 @@
   gap: 3px;
   font-family: var(--font-ui);
 }
-/* The widths mirror event-list-row.scss (.ev-ts / .ev-level / .ev-svc): header and rows move together. */
-.ev-h-ts  { width: 80px; flex-shrink: 0; padding-right: 6px; gap: 1px; letter-spacing: 0; font-variant-numeric: normal; }
+.ev-h-ts { display: flex; align-items: center; gap: 1px; letter-spacing: 0; font-variant-numeric: normal; }
+.ev-grip {
+  position: absolute;
+  right: 0;
+  inset-block: 0;
+  width: 9px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+}
+.ev-grip::before {
+  content: '';
+  position: absolute;
+  inset: 4px 3px 4px auto;
+  width: 1px;
+  background: var(--border);
+}
+.ev-grip:is(:hover, :focus-visible, :active)::before { background: var(--accent); width: 2px; }
 /* The room of the row's checkbox and the gap after it (event-list-row.scss, .ev-tick). */
 .ev-h-tick { width: 21px; flex-shrink: 0; }
 @media (pointer: coarse) { .ev-h-tick { width: 28px; } }
-.ev-h-lvl { width: 38px;  flex-shrink: 0; padding-right: 6px; }
-/* A look-around's rows carry a dot after the level badge (event-list-row: .ev-marked). */
-.ev-h-lvl--marked { width: 50px; }
-/* --svc-col is set on .events-list-wrap from the longest service name (EventsComponent.svcColWidth). */
-.ev-h-svc { width: var(--svc-col, 140px); flex-shrink: 0; padding-right: 10px; }
-.ev-h-msg { flex: 1; min-width: 0; }
 /* 20px tall rather than --icon-btn: it is the one icon button inside the 22px header row, and a 24px
    button would overhang the row by a pixel on each side — over its border and the first log row. */
-.ev-h-wrap-btn { margin-left: auto; opacity: 0.5; height: 20px; }
+.tb-icon-btn.ev-h-wrap-btn { opacity: 0.5; height: 20px; }
 .ev-h-wrap-btn:hover, .ev-h-wrap-btn.tb-icon-btn--on { opacity: 1; }
 
 /* Wrap-toggle icon button (only tb-icon-btn user left in the shell). */
@@ -93,9 +130,10 @@
 /* ── Virtual list ────────────────────────────────────────────────── */
 .events-list {
   flex: 1;
-  overflow-y: auto;
-  overflow-x: hidden;
+  overflow: auto;
+  scrollbar-gutter: stable;
   font-family: var(--font-log);
+  font-weight: var(--fw-log);
   font-size: var(--log-font-size);
   line-height: var(--log-line-height);
   letter-spacing: var(--log-letter-spacing);
@@ -164,7 +202,7 @@
 }
 .ev-footer-btn:hover { background: var(--surface-up); color: var(--txt); }
 
-/* Select-all / clear chips in the footer. */
+/* Select all, or the count of what is ticked and Clear all. */
 .ev-footer-select {
   display: flex;
   align-items: center;
@@ -172,12 +210,7 @@
   margin-left: 12px;
   font-size: var(--fs-xs);
 }
-.ev-footer-divider {
-  width: 1px;
-  height: 10px;
-  background: var(--border-sub);
-  margin: 0 4px;
-}
+.ev-footer-ticked { color: var(--txt); white-space: nowrap; }
 
 /* Export format buttons: only beside the count when something is ticked. */
 .ev-footer-export {

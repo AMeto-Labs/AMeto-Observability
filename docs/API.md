@@ -31,7 +31,7 @@ Use **JWT Bearer**. Obtain a token via `POST /api/auth/login`, then:
 Authorization: Bearer <token>
 ```
 
-SSE endpoints (`GET /api/events`, `GET /api/events/live`) take `?ticket=<ticket>` instead, because browsers cannot set `Authorization` headers on `EventSource`: `POST /api/auth/sse-ticket` (with the bearer token) returns a single-use ticket.
+SSE endpoints (`GET /api/events`, `GET /api/events/live`) also take `?ticket=<ticket>` in its place, because browsers cannot set `Authorization` headers on `EventSource`: `POST /api/auth/sse-ticket` (with the bearer token) returns a single-use ticket.
 
 ---
 
@@ -298,6 +298,16 @@ before its gzip trailer is `INVALID_ARGUMENT` (3), not a shorter message.
 
 ## Query
 
+### `GET /api/events/{id}` and `POST /api/events/export`
+
+**Auth:** as `GET /api/events`.
+
+`GET /api/events/{id}?t=<@t>` returns one event as JSON. `t`, the event's own `@t`, is required: the event is read out of its millisecond. `404` when it is not stored.
+
+`POST /api/events/export` takes `{ "events": [{ "id": "…", "t": "…" }], "format": "json" }`, with the format `json` (the default), `jsonl` or `csv` and at most 2,000 events, and returns them as a file, newest first. The `X-Ameto-Exported` header says how many of them it holds: events deleted by now are left out. `404` when none is stored.
+
+---
+
 ### `GET /api/events` (SSE stream)
 
 **Auth:** JWT Bearer (or `?access_token=`).
@@ -313,7 +323,7 @@ before its gzip trailer is `INVALID_ARGUMENT` (3), not a shorter message.
 | `afterTs` | long | *(none)* | Timestamp ticks paired with `afterId`. |
 | `levels` | string | *(all)* | Comma-separated level filter, e.g. `Error,Fatal`. |
 
-**Response:** `Content-Type: text/event-stream`. Each frame: `data: <json>\n\n`. Ends with `event: done\ndata: {}\n\n`.
+**Response:** `Content-Type: text/event-stream`. Each frame: `data: <json>\n\n`. Ends with `event: done\ndata: {}\n\n`. With `Accept-Encoding: gzip` the stream is compressed (`Content-Encoding: gzip`), and still arrives row by row.
 
 Event JSON:
 ```json

@@ -6,7 +6,7 @@ import { format } from 'date-fns';
 
 import { ApiService } from '../../../core/services/api.service';
 import { LatencyServiceDto, TraceStatsDto } from '../../../core/models/span.model';
-import { serviceColor } from '../../../shared/utils/service-color';
+import { chartServiceColor } from '../../../shared/utils/service-color';
 import {
   BreakdownTab, ChartBar, LegendItem, SectionFailure, SectionState, StatTile, StatsSectionComponent, sectionFailure,
 } from '../components/stats-section/stats-section';
@@ -147,7 +147,7 @@ export class StatsTracesSectionComponent {
     return [
       { label: 'Traces', value: fmtCount(s?.totalTraces ?? 0), muted: !has },
       { label: 'Spans stored', value: fmtCount(store?.spans), muted: !store },
-      { label: 'Error rate', value: has ? fmtPct(s!.errorRate) : '—', muted: !has },
+      { label: 'Error rate', value: has ? fmtPct(s!.errorRate) : '-', muted: !has, hasErrors: has && s!.errorRate > 0 },
       { label: 'Segments', value: fmtCount(store?.segments), muted: !store },
       { label: 'P95 latency', value: has ? fmtMs(s!.p95LatencyMs) : '—', muted: !has },
       { label: 'On disk', value: fmtBytes(store?.fileBytes), muted: !store },
@@ -209,7 +209,7 @@ export class StatsTracesSectionComponent {
       return {
         key: l.service,
         name: l.service,
-        color: serviceColor(l.service),
+        color: chartServiceColor(l.service),
         barPct: (l.spanCount / top) * 100,
         cols: [
           { text: fmtMs(l.p95Ms) },
