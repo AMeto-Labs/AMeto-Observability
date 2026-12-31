@@ -385,6 +385,9 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         return records;
     }
 
+    /// <summary>Test hook: what the live tier's spans lie in, by a reference that does not hold it.</summary>
+    internal WeakReference HotRowsForTest { get { _lock.EnterReadLock(); try { return new(_live.View.Spans.Rows); } finally { _lock.ExitReadLock(); } } }
+
     /// <summary>Test hook: what the live tier weighs.</summary>
     internal long HotBytesForTest { get { _lock.EnterReadLock(); try { return _live.Bytes; } finally { _lock.ExitReadLock(); } } }
 
@@ -444,8 +447,8 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
 
         Directory.CreateDirectory(dataDir);
 
-        // The log first of all: it is what keeps a second server off the directory, and the store deletes
-        // what a flush has begun and not finished: that of a server that runs, too.
+        // The log first of all: it is what keeps a second server off the directory (SpanLogMark), and the store
+        // deletes what a flush has begun and not finished: that of a server that runs, too.
         try { _log = SpanLog.Open(dataDir, logger); }
         catch (Exception ex) { throw NotStarted(ex); }
         try
@@ -780,7 +783,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     // ── A FLUSH THAT CANNOT START IS SAID, AT MOST ONCE A MINUTE ─────────────────
     //
     // The write path swallows it (see WriteBatch) because the batch must go on; the operator must
-    // still hear it, and under load every hold past the threshold retries — ten thousand warnings a
+    // still hear it, and under load every frame past the threshold retries — hundreds of warnings a
     // second would bury the one line that matters. The ingest endpoint's pool warning is the model.
 
     /// <summary>The shortest gap between two "could not start a flush" warnings.</summary>
@@ -808,7 +811,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
 
     [LoggerMessage(Level = Microsoft.Extensions.Logging.LogLevel.Error,
         Message = "Could not start a hot-tier flush ({Failures} failed start(s) since the last warning) — the spans "
-                + "stay in the hot tier and in the span WAL, the batch carries on, and the next write hold or due check retries")]
+                + "stay in the hot tier and in the span WAL, the batch carries on, and the next write or due check retries")]
     private static partial void LogFlushStartFailed(ILogger logger, Exception ex, long failures);
 
     /// <summary>

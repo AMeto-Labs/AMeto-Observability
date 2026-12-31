@@ -195,8 +195,11 @@ order by p95 desc
   `@parent` where a row has them, and the attributes.
 - Plain words are looked for in the span's name and in its attributes: `from spans where checkout`.
 - The time window is that of the spans' start.
-- `@tr = '…'` reads that trace alone. Conditions on `@service`, `@status` and `@duration`, and
-  `@parent = null`, joined to the rest by `and`, let the store pass over what cannot match.
+- `@tr = '…'` reads that trace alone. What a span must have to match lets the store pass over those that lack it,
+  unread: a value of `@service`, `@name`, `@status` or `@kind`, a range of `@duration`, `@parent = null`, and of an
+  attribute its value, a range of numbers, or that there is one (`http.route = '/orders'`, `size > 500`,
+  `has(order.id)`). Of conditions joined by `and` one such is enough, joined by `or` each has to be one, and under
+  `not` none is.
 - A file of the traces that cannot be read is said in `partialReason`, for `@tr = '…'` too: a trace read by its id
   may then have more spans than are shown, or have some where none is.
 - The Query page, `GET /api/query` and the MCP tool `logs_query` answer a query of the spans. A live tail, an

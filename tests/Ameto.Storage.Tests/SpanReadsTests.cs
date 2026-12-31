@@ -290,7 +290,7 @@ public sealed class SpanReadsTests(ITestOutputHelper log) : IDisposable
             else
             {
                 full++;
-                Assert.True(taken.Count >= most / 4 * 3 * 15 / 16, $"{what}: {taken.Count} taken");
+                Assert.True(taken.Count >= (int)(31L * most / 32) - most / 16, $"{what}: {taken.Count} taken");
                 foreach (string one in taken) Assert.True(expected.Remove(one), what);
             }
             Assert.True(said.Values.All(static times => times.Count == 1 || times.TrueForAll(static may => may)), what);

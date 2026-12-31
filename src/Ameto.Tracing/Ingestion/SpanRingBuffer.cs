@@ -52,7 +52,7 @@ namespace Ameto.Tracing.Ingestion;
 /// <para><b>What the arena is NOT</b>: the storage behind anything a reader holds. The drainer
 /// copies each blob out and turns each name and service into a pool string before it releases the
 /// batch (<c>TraceStorageEngine.WriteRaw</c>), so a chunk can be reused the instant its last span
-/// is drained while every lock-free reader keeps walking managed records.</para>
+/// is drained while every lock-free reader keeps walking the rows of the tier.</para>
 /// </summary>
 internal sealed unsafe class SpanRingBuffer : IDisposable
 {

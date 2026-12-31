@@ -78,7 +78,7 @@ internal sealed class SpanRows
     /// What it all weighs, about, and what is there once is counted once: a row for each span and the attributes that are its own; those of a
     /// resource for all the spans that came from there together. A name or a service is a string of a pool, one for all that have it, and
     /// counts for nothing. One the pool had no room for is the span's alone, and counts for what it is. So does what was left of a piece
-    /// when another was begun: of spans with 9 KB each it is a seventh.
+    /// when another was begun: a fifth of it at most, of spans with a little over 13 KB each.
     /// <c>TraceHotTierProbe</c> weighs a tier: of ordinary spans, eight attributes in 375 bytes and nothing to share, 455 B each.
     /// </summary>
     public long Bytes { get; private set; }
