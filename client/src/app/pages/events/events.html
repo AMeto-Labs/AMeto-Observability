@@ -42,24 +42,55 @@
         </div>
       }
     }
-    <div class="events-list-wrap" [style.--svc-col]="svcCol()">
+    <div class="events-list-wrap" [style]="sizing().styles">
       <!-- Column headers — for the EVENT list. An aggregation's columns are whatever its
            query asked for, so it brings its own header; the phone's two-line rows have no
            columns to head. -->
       @if (!store.aggregation() && !viewport.phone() && store.view() !== 'groups') {
-      <div class="events-header">
-        <span class="ev-h-stripe"></span>
-        <!-- The rows hold the time alone: the day they are of stands here, over them. -->
-        <span class="ev-h-col ev-h-ts" title="Local time">{{ topDay() ?? 'TIME' }} <lucide-icon name="arrow-up" [size]="10" /></span>
-        <span class="ev-h-col ev-h-lvl" [class.ev-h-lvl--marked]="store.around()?.matches">LVL</span>
-        <span class="ev-h-col ev-h-svc">SERVICE</span>
-        <span class="ev-h-col ev-h-msg">
-          MESSAGE
-          <button class="ev-h-wrap-btn tb-icon-btn" [class.tb-icon-btn--on]="store.wrapMessages()" (click)="store.toggleWrap()" title="Wrap messages">
-            <lucide-icon name="text-wrap" [size]="13" [strokeWidth]="1.5" />
-          </button>
-        </span>
-      </div>
+        <div class="events-header">
+          <div class="ev-h-viewport" #columnHeader (scroll)="onHeaderScroll($event)">
+            <div class="ev-h-track" [style.min-width]="sizing().min">
+              <span class="ev-h-stripe"></span>
+              <span class="ev-h-tick"></span>
+              @if (markAlone()) { <span class="ev-h-mark"></span> }
+              <!-- Keep the picker mounted when a different field becomes the last column. -->
+              @for (column of columns().ordered; track column.headerKey) {
+                <div #cell class="ev-h-col" [style.flex]="column.flex" [class.ev-h-msg]="column.id === 'message'">
+                  @switch (column.id) {
+                    @case ('time') {
+                      <span class="ev-h-ts" title="Local time">{{ topDay() ?? 'TIME' }} <lucide-icon name="arrow-up" [size]="10" /></span>
+                    }
+                    @case ('level') { <span>LVL</span> }
+                    @case ('service') { <span>SERVICE</span> }
+                    @case ('message') { <span>MESSAGE</span> }
+                    @default { <span class="ev-h-field" [title]="column.label">{{ column.label }}</span> }
+                  }
+                  @if ($last) {
+                    <div class="ev-h-actions">
+                      <app-event-columns />
+                      @if (columns().message) {
+                        <button class="ev-h-wrap-btn tb-icon-btn" [class.tb-icon-btn--on]="store.wrapMessages()" (click)="store.toggleWrap()" title="Wrap messages">
+                          <lucide-icon name="text-wrap" [size]="13" [strokeWidth]="1.5" />
+                        </button>
+                      }
+                    </div>
+                  } @else {
+                    <button type="button" class="ev-grip" [attr.aria-label]="'Resize ' + column.label"
+                            title="Drag to resize. Double-click to reset"
+                            (pointerdown)="beginColumnResize($event, column.id, cell)"
+                            (pointermove)="resizeColumn($event)"
+                            (pointerup)="resizeColumn($event, true)"
+                            (lostpointercapture)="cancelColumnResize($event)"
+                            (keydown.arrowleft)="stepColumn($event, column.id, cell, -10)"
+                            (keydown.arrowright)="stepColumn($event, column.id, cell, 10)"
+                            (dblclick)="store.setColumnWidth(column.id, null)"
+                            (keydown.enter)="store.setColumnWidth(column.id, null)"></button>
+                  }
+                </div>
+              }
+            </div>
+          </div>
+        </div>
       }
 
       @if (store.loading() || store.groupsState() === 'loading') {
@@ -73,6 +104,14 @@
                appear, so a plain loadEvents() answered "the live tail stopped" by throwing away
                every live row still on screen. -->
           <button class="err-retry" (click)="store.retry()">Retry</button>
+        </div>
+      }
+      @if (exportError(); as why) {
+        <!-- Its own banner: the list is whole, so there is nothing for Retry to load again. -->
+        <div class="error-banner" role="alert">
+          <lucide-icon name="circle-alert" [size]="14" />
+          {{ why }}
+          <button class="err-retry" (click)="exportError.set(null)">Dismiss</button>
         </div>
       }
 
@@ -150,7 +189,7 @@
             <span class="ev-day-date">{{ day }}</span><span class="ev-day-rule"></span>
           </div>
         }
-        <div [style.height.px]="virtualizer.getTotalSize()" style="position:relative">
+        <div [style.min-width]="sizing().min" [style.height.px]="virtualizer.getTotalSize()" style="position:relative">
           @for (vRow of virtualizer.getVirtualItems(); track vRow.key) {
             @let item = listItems()[vRow.index];
             <div #evRowEl class="ev-vrow"
@@ -163,9 +202,10 @@
               } @else if (asEvent(item); as ev) {
                 <app-event-list-row
                   [event]="ev"
+                  [columns]="columns()"
                   [selected]="ev.id === store.selectedId() || ev.id === lastViewedMark()"
-                  [ticked]="store.selectedIds().has(ev.id)"
-                  [selectable]="!store.aggregation() && store.view() !== 'groups'"
+                  [ticked]="store.ticked().has(ev.id)"
+                  [selectable]="true"
                   [wrap]="store.wrapMessages()"
                   [phone]="viewport.phone()"
                   [dateless]="true"
@@ -176,7 +216,7 @@
                   (selectRequested)="store.toggleEvent(ev.id)"
                   (filterSelected)="store.applyFilter($event)"
                   (messageActionsRequested)="openMessageSheet(ev)"
-                  (toggled)="store.toggleSelection($event.id)"
+                  (toggled)="store.toggleSelection(ev)"
                 />
               }
             </div>
@@ -217,7 +257,8 @@
       <!-- Footer. On a phone (design canvas, "Телефон — история") the Older / Newer pair is a
            pair of arrows, shown outside live only: in a tail "Jump to live" is the way up, and
            the way down chases a tail that is running away. -->
-      <div class="events-footer" [class.is-live]="store.live()">
+      <div class="events-footer" [class.is-live]="store.live()" [class.has-ticks]="store.ticked().size > 0"
+           [class.ticked-most]="tickedMost()">
         <!-- During a tail the old line read "Showing 200 of 200 events" for ever — both halves
              are the same capped array — so the one number on screen was a constant, and a user
              on a busy stand had no way to know they were seeing a fraction of the stream. -->
@@ -244,37 +285,32 @@
             <lucide-icon name="arrow-up" [size]="12" /><span class="ev-footer-btn-txt">Newer logs</span>
           </button>
         </div>
-        <!-- Selection controls: tick every row, or clear. Hidden outside a plain event list. -->
-        @if (!store.aggregation() && store.view() !== 'groups' && store.displayedEvents().length > 0) {
+        <!-- Selection controls: tick every row shown, or clear whatever is ticked. -->
+        @if (store.ticked().size > 0) {
           <div class="ev-footer-select">
-            <button class="ev-footer-btn" [class.tb-icon-btn--on]="store.selectedIds().size > 0"
-                    (click)="store.toggleSelectAll()"
-                    [attr.aria-label]="store.selectedIds().size > 0 ? 'Clear selection' : 'Select all'">
-              {{ store.selectedIds().size > 0 ? 'Clear all' : 'Select all' }}
-            </button>
-            @if (store.selectedIds().size > 0) {
-              <span class="ev-footer-divider"></span>
-              <button class="ev-footer-btn" (click)="store.clearSelection()" aria-label="Clear selection">
-                × {{ store.selectedIds().size }}
-              </button>
-            }
+            <span class="ev-footer-ticked">{{ tickedNote() }}</span>
+            <button class="ev-footer-btn ev-footer-btn--text" (click)="store.clearSelection()">Clear all</button>
+          </div>
+        } @else if (store.displayedEvents().length > 0) {
+          <div class="ev-footer-select">
+            <button class="ev-footer-btn ev-footer-btn--text" (click)="store.selectAll()">Select all</button>
           </div>
         }
         <button class="ev-footer-live" [class.live-on]="store.live()"
                 [disabled]="!!store.tailless()" (click)="jumpToLive()">
           {{ store.live() ? 'Jump to live' : 'Go live' }} <lucide-icon name="arrow-right" [size]="12" />
         </button>
-        <!-- Export dropdown: only when something is ticked. -->
-        @if (store.selectedIds().size > 0) {
+        <!-- Export buttons: only when something is ticked. -->
+        @if (store.ticked().size > 0) {
           <div class="ev-footer-export">
-            <button class="ev-footer-btn ev-footer-btn--export" (click)="exportNow('json')">
-              <lucide-icon name="file" [size]="12" />JSON
+            <button class="ev-footer-btn ev-footer-btn--text ev-footer-btn--export" [disabled]="exporting()" (click)="exportNow('json')">
+              <lucide-icon name="download" [size]="12" />JSON
             </button>
-            <button class="ev-footer-btn ev-footer-btn--export" (click)="exportNow('jsonl')">
-              <lucide-icon name="file-text" [size]="12" />JSONL
+            <button class="ev-footer-btn ev-footer-btn--text ev-footer-btn--export" [disabled]="exporting()" (click)="exportNow('jsonl')">
+              <lucide-icon name="download" [size]="12" />JSONL
             </button>
-            <button class="ev-footer-btn ev-footer-btn--export" (click)="exportNow('csv')">
-              <lucide-icon name="file-spreadsheet" [size]="12" />CSV
+            <button class="ev-footer-btn ev-footer-btn--text ev-footer-btn--export" [disabled]="exporting()" (click)="exportNow('csv')">
+              <lucide-icon name="download" [size]="12" />CSV
             </button>
           </div>
         }

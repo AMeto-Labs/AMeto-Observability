@@ -20,6 +20,7 @@ import {
   volumeBucketSeconds, zoomMinutes,
   VOLUME_LIVE_WINDOW_MS, VOLUME_LIVE_BUCKET_S, VOLUME_LIVE_EVERY_MS,
 } from './events-volume.util';
+import { COLUMN_KEY, DEFAULT_COLUMNS, loadColumns, WIDTH_KEY, ColumnWidths, clampWidth, loadWidths } from './event-columns';
 import { QUICK_RANGE_LABELS } from '../../../shared/utils/time-range';
 
 /** Page sizes offered next to the event counter — also the whitelist for the `size` URL param. */
@@ -191,6 +192,8 @@ interface EventsState {
   /** Rows the buffer cap has discarded on this tail. A tail that drops must say so. */
   liveDropped: number;
   pageSize: number;
+  columns: readonly string[];
+  columnWidths: ColumnWidths;
   wrapMessages: boolean;
   quickSearch: string;
   backendServices: string[];
@@ -268,13 +271,19 @@ interface EventsState {
   centerOn: { id: string; seq: number } | null;
   /** Changes each time "Back to results" puts the list back: the page puts the reader back in it. */
   aroundReturn: number;
-  /** Ids of events the reader has ticked for export — shared empty set reused by identity. */
-  selectedIds: ReadonlySet<string>;
+  /**
+   * The events ticked for export: `@t` by id. The time is kept with the id because the server finds
+   * an event by both, and a tail may have dropped the row by the time it is exported.
+   */
+  ticked: ReadonlyMap<string, string>;
 }
+
+/** The most events one export takes: `EventExportEndpointMapper.MaxEvents`. No more than that can be ticked. */
+export const EXPORT_MAX = 2000;
 
 /** Shared empty selection, reused by identity so a patch that clears selection writes
  *  the same reference back and row bindings that read it are not invalidated. */
-const EMPTY_SELECTED: ReadonlySet<string> = new Set<string>();
+const NONE_TICKED: ReadonlyMap<string, string> = new Map<string, string>();
 
 /**
  * What the phone's filter sheet applies in one go: the time range, the level and service
@@ -318,6 +327,8 @@ export const EventsStore = signalStore(
     liveReceived: 0,
     liveDropped: 0,
     pageSize: 50,
+    columns: DEFAULT_COLUMNS,
+    columnWidths: {},
     wrapMessages: false,
     quickSearch: '',
     backendServices: [],
@@ -345,7 +356,7 @@ export const EventsStore = signalStore(
     around: null,
     centerOn: null,
     aroundReturn: 0,
-    selectedIds: EMPTY_SELECTED,
+    ticked: NONE_TICKED,
   })),
 
   withComputed((store) => {
@@ -466,18 +477,6 @@ export const EventsStore = signalStore(
       return counts;
     });
 
-    /** The events the reader has ticked, held by value from the loaded list. */
-    const selectedEvents = computed<EventDto[]>(() => {
-      const want = store.selectedIds();
-      if (want.size === 0) return [];
-      const out: EventDto[] = [];
-      for (const ev of store.events()) if (want.has(ev.id)) out.push(ev);
-      return out;
-    });
-
-    /** How many events are ticked — the number on the export button. */
-    const selectedCount = computed(() => store.selectedIds().size);
-
     /**
      * How many events the applied query matches in the range — the N of "Showing 50 of N" — or
      * the loaded rows while there is no count. Never less than what is on the page: a count that
@@ -584,7 +583,6 @@ export const EventsStore = signalStore(
       levelsLabel, serviceLabel, rangeLabel,
       customFromValid, customToValid, canSearch, knownPropPaths, selectedEvent,
       isAggregation, tailless, restrictionCount,
-      selectedEvents, selectedCount,
     };
   }),
 
@@ -617,7 +615,8 @@ export const EventsStore = signalStore(
     let volumeKey = '';
     /** What "Back to results" puts back; null outside a look-around. */
     let aroundSaved: {
-      events: EventDto[]; hasMore: boolean; hasNewer: boolean; reload: boolean; error: string | null;
+      events: EventDto[]; ticked: ReadonlyMap<string, string>;
+      hasMore: boolean; hasNewer: boolean; reload: boolean; error: string | null;
       selectedId: string | null; selectedEventPinned: EventDto | null; selectedEvent: EventDto | null;
       volume: EventCountsFrameDto | null; volumeState: VolumeState; volumeError: string;
       volumeLevels: readonly string[] | null; volumeKey: string; volumeAt: number;
@@ -869,6 +868,9 @@ export const EventsStore = signalStore(
         to: store.customTo() || null,
         levels: null,
         size: store.pageSize() === 50 ? null : String(store.pageSize()),
+        cols: store.columns() === DEFAULT_COLUMNS && !Object.keys(store.columnWidths()).length
+          ? null : JSON.stringify(store.columns()),
+        widths: Object.keys(store.columnWidths()).length ? JSON.stringify(store.columnWidths()) : null,
         wrap: store.wrapMessages() ? '1' : null,
         view: store.view() === 'groups' ? 'groups' : null,
         new: store.view() === 'groups' && store.groupsNewOnly() ? '1' : null,
@@ -1123,8 +1125,8 @@ export const EventsStore = signalStore(
         clearNew();
         liveWasRunning = false;
         patchState(store, {
-          loading: false, error: null, events: [], aggregation: null, hasMore: false,
-          selectedId: null, selectedEventPinned: null, hasNewer: false, loadingNewer: false,
+          loading: false, error: null, events: [], ticked: NONE_TICKED, aggregation: null, hasMore: false,
+          selectedId: null, selectedEventPinned: null, hasNewer: false, loadingNewer: false, loadingMore: false,
         });
         refreshVolume();
         loadGroups();
@@ -1165,9 +1167,10 @@ export const EventsStore = signalStore(
       liveWasRunning = false;
 
       patchState(store, {
-        loading: true, error: null, events: [], aggregation: null, hasMore: true,
+        loading: true, error: null, events: [], ticked: NONE_TICKED, aggregation: null, hasMore: true,
         selectedId: null, selectedEventPinned: null,
-        hasNewer: top !== undefined, loadingNewer: false,
+        // An older page still on its way was cancelled above, and nothing else would take its flag down.
+        hasNewer: top !== undefined, loadingNewer: false, loadingMore: false,
       });
 
       const acc: EventDto[] = [];
@@ -1231,8 +1234,8 @@ export const EventsStore = signalStore(
       // which the tail endpoint refuses by design.
       liveWasRunning = false;
       patchState(store, {
-        loading: true, error: null, events: [], aggregation: null, hasMore: false,
-        selectedId: null, selectedEventPinned: null, hasNewer: false, loadingNewer: false,
+        loading: true, error: null, events: [], ticked: NONE_TICKED, aggregation: null, hasMore: false,
+        selectedId: null, selectedEventPinned: null, hasNewer: false, loadingNewer: false, loadingMore: false,
       });
 
       querySub = api.aggregate({
@@ -1429,7 +1432,7 @@ export const EventsStore = signalStore(
         // A read still out is cancelled below, so what it had not delivered is read again on
         // the way back — the whole list where its first page was the one in flight.
         aroundSaved = {
-          events: store.events(), hasMore: store.hasMore(), hasNewer: store.hasNewer(),
+          events: store.events(), ticked: store.ticked(), hasMore: store.hasMore(), hasNewer: store.hasNewer(),
           reload: store.loading(), error: store.error(),
           selectedId: store.selectedId(), selectedEventPinned: store.selectedEventPinned(),
           selectedEvent: store.selectedEvent(),
@@ -1482,7 +1485,7 @@ export const EventsStore = signalStore(
       const cursor = { afterId: anchor.id, afterTs: isoToDotNetUtcTicksString(anchor['@t']) };
 
       patchState(store, {
-        events: [anchor], loading: true, error: null,
+        events: [anchor], ticked: NONE_TICKED, loading: true, error: null,
         around: { ...around, matches: null, hasLater: false, hasEarlier: false, loadingLater: false, loadingEarlier: false },
       });
 
@@ -1655,7 +1658,7 @@ export const EventsStore = signalStore(
       volumeAt = saved.volumeAt;
       patchState(store, {
         around: null,
-        events: saved.events, hasMore: saved.hasMore, hasNewer: saved.hasNewer,
+        events: saved.events, ticked: saved.ticked, hasMore: saved.hasMore, hasNewer: saved.hasNewer,
         loading: false, loadingMore: false, loadingNewer: false, error: saved.error,
         selectedId: saved.selectedId, selectedEventPinned: saved.selectedEventPinned,
         volume: saved.volume, volumeState: saved.volumeState, volumeError: saved.volumeError,
@@ -1884,7 +1887,7 @@ export const EventsStore = signalStore(
         // And below an emptied list there may be anything: what was known of the old one's end
         // (a short page, a look-around's fifty) says nothing of the rows under the tail's.
         ...(continues ? {} : {
-          events: [], selectedId: null, selectedEventPinned: null, liveFollow: true, hasMore: true,
+          events: [], ticked: NONE_TICKED, selectedId: null, selectedEventPinned: null, liveFollow: true, hasMore: true,
         }),
       });
 
@@ -2146,27 +2149,35 @@ export const EventsStore = signalStore(
       selectEvent(store.selectedId() === id ? null : id);
     }
 
-    /** Tick or untick one event for export. */
-    function toggleSelection(id: string): void {
-      const had = new Set(store.selectedIds());
-      if (had.has(id)) had.delete(id);
-      else                            had.add(id);
-      patchState(store, { selectedIds: had });
+    /** Tick or untick one event for export. With {@link EXPORT_MAX} ticked no other can be. */
+    function toggleSelection(ev: EventDto): void {
+      const ticked = new Map(store.ticked());
+      if (!ticked.delete(ev.id)) {
+        if (ticked.size >= EXPORT_MAX) return;
+        ticked.set(ev.id, ev['@t']);
+      }
+      patchState(store, { ticked });
     }
 
-    /** Tick every loaded event, or clear the lot when all are already ticked. */
-    function toggleSelectAll(): void {
-      const had = store.selectedIds();
-      const all = new Set(store.events().map(e => e.id));
-      if (had.size === all.size && [...all].every(id => had.has(id)))
-        patchState(store, { selectedIds: EMPTY_SELECTED });
-      else                            patchState(store, { selectedIds: all });
+    /** Tick every event the list shows, the first {@link EXPORT_MAX} of them: not the rows a service draft or the quick search hides. */
+    function selectAll(): void {
+      patchState(store, { ticked: new Map(store.displayedEvents().slice(0, EXPORT_MAX).map(e => [e.id, e['@t']])) });
+    }
+
+    /** Clears the ticks of these events. */
+    function untick(ids: readonly string[]): void {
+      const without = (ticked: ReadonlyMap<string, string>) => {
+        const left = new Map(ticked);
+        for (const id of ids) left.delete(id);
+        return left;
+      };
+      patchState(store, { ticked: without(store.ticked()) });
+      if (aroundSaved) aroundSaved.ticked = without(aroundSaved.ticked);   // or they would be back with the results
     }
 
     /** Clear every tick. */
     function clearSelection(): void {
-      if (store.selectedIds().size === 0) return;
-      patchState(store, { selectedIds: EMPTY_SELECTED });
+      patchState(store, { ticked: NONE_TICKED });
     }
 
     /** Flips wrap mode and remembers it — in the URL and in localStorage (see WRAP_KEY). */
@@ -2174,6 +2185,33 @@ export const EventsStore = signalStore(
       const on = !store.wrapMessages();
       patchState(store, { wrapMessages: on });
       saveWrap(on);
+      syncRoute();
+    }
+
+    function setColumns(columns: readonly string[], widths = store.columnWidths()): void {
+      if (!columns.length) return;
+      patchState(store, { columns, columnWidths: widths });
+      try {
+        localStorage.setItem(COLUMN_KEY, JSON.stringify(columns));
+        localStorage.setItem(WIDTH_KEY, JSON.stringify(widths));
+      } catch { /* private mode */ }
+      syncRoute();
+    }
+
+    function setColumnWidth(id: string, width: number | null): void {
+      if (!store.columns().includes(id)) return;
+      const widths = { ...store.columnWidths() };
+      if (width === null) delete widths[id];
+      else if (Number.isFinite(width)) widths[id] = clampWidth(id, width);
+      else return;
+      patchState(store, { columnWidths: widths });
+      try {
+        // This width alone is the reader's own: the columns and the other widths may be a shared link's.
+        const own: Record<string, number> = { ...loadWidths(null) };
+        delete own[id];
+        if (id in widths) own[id] = widths[id];
+        localStorage.setItem(WIDTH_KEY, JSON.stringify(own));
+      } catch { /* private mode */ }
       syncRoute();
     }
 
@@ -2271,6 +2309,8 @@ export const EventsStore = signalStore(
       const patch: Partial<EventsState> = {
         filterInput: urlFilter, filter: urlFilter, timePreset,
         // The link's own wrap wins; without one, the page comes back the way it was left.
+        columns: loadColumns(qp.get('cols')),
+        columnWidths: loadWidths(qp.get('widths') ?? (qp.get('cols') != null ? '{}' : null)),
         wrapMessages: urlWrap === null ? loadWrap() : urlWrap === '1',
         view: urlGroups ? 'groups' : 'events',
         groupsNewOnly: urlGroups && qp.get('new') === '1',
@@ -2282,7 +2322,7 @@ export const EventsStore = signalStore(
       if (urlLevels) {
         // Legacy: old URLs carried a separate `levels=` param. Apply it only when the
         // filter has no @l clause yet (avoids a duplicate clause on reload).
-        const alreadyInFilter = /@l\s*(=|in)/i.test(urlFilter);
+        const alreadyInFilter = /@l\s*(=|<>|!=|(not\s+)?in\b)/i.test(urlFilter);
         if (!alreadyInFilter) {
           const lvlSet = new Set(urlLevels.split(',').filter(Boolean));
           if (lvlSet.size < LEVELS.length) {
@@ -2364,7 +2404,13 @@ export const EventsStore = signalStore(
       onTimeRangeBound,
       selectEvent,
       toggleEvent,
+      toggleSelection,
+      selectAll,
+      untick,
+      clearSelection,
       toggleWrap,
+      setColumns,
+      setColumnWidth,
       syncUrl: syncRoute,
       toggleSignalsPanel,
       openFilterSheet,

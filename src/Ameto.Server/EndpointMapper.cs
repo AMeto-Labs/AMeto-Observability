@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Linq;
 using System.Text.Json;
 using Ameto.Core;
 using Ameto.Ingestion;
@@ -167,12 +166,13 @@ public static class EndpointMapper
                 if (QueryEndpointMapper.Closed(QuerySource.Events | alsoReads, storage, traces) is { } closed) return closed;
 
                 ctx.Response.ContentType = "text/event-stream";
-                ctx.Response.Headers.CacheControl = "no-cache";
+                ctx.Response.Headers.CacheControl = "no-store";   // log rows are not kept in the browser's cache
                 ctx.Response.Headers.Connection   = "keep-alive";
+                using var packed = GzipResponseStream.For(ctx);
                 await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
 
                 using var deadline = guard.StartDeadline(ctx.RequestAborted);
-                using var sse      = new SseJsonWriter(ctx.Response.Body);
+                using var sse      = new SseJsonWriter(packed ?? ctx.Response.Body);
                 try
                 {
                     // Straight from the event: no DTO, no reflection resolver, no
@@ -238,165 +238,6 @@ public static class EndpointMapper
             return Results.Empty;
         }).RequireAuthorization(AuthServiceExtensions.PolicyViewLogs);
 
-        // ── Single event: GET /api/events/{id} ────────────────────────────────
-        // Returns one event by its 64-bit Snowflake EventId (decimal string), as CLEF JSON.
-        app.MapGet("/api/events/{id}", async (
-            HttpContext     ctx,
-            IQueryExecutor  executor,
-            StorageEngine   storage,
-            QueryGuard      guard,
-            string          id) =>
-        {
-            if (!ulong.TryParse(id, out var raw))
-                return Results.BadRequest(new { error = $"'{id}' is not a valid event id." });
-
-            var filter = $"@id = {raw}";
-            if (!TryCompileFilter(filter, out string? filterError))
-                return Results.BadRequest(new { error = filterError });
-
-            var request = new QueryRequest
-            {
-                Filter    = filter,
-                Count     = 1,
-                Direction = QueryDirection.Backward,
-            };
-
-            QueryGuard.Lease? lease;
-            QueryGuard.Claim? claim = null;
-            try { lease = await guard.TryEnterAsync(ctx.RequestAborted, out claim); }
-            catch (Exception e)
-            {
-                claim?.Abandon();
-                if (e is OperationCanceledException) return Results.Empty;
-                throw;
-            }
-            if (lease is null) return Refused(ctx);
-
-            using (lease)
-            {
-                if (LogStoreGate.IsClosed(storage)) return LogStoreGate.Closed;
-                using var deadline = guard.StartDeadline(ctx.RequestAborted);
-                try
-                {
-                    var found = await executor.ExecuteAsync(request, deadline.Token)
-                        .FirstOrDefaultAsync(ctx.RequestAborted);
-                    if (found is null)
-                        return Results.Json(new { error = "Event not found." }, statusCode: StatusCodes.Status404NotFound);
-
-                    ctx.Response.ContentType = "application/json; charset=utf-8";
-                    var writer = new Utf8JsonWriter(ctx.Response.BodyWriter);
-                    await using (writer.ConfigureAwait(false))
-                    {
-                        LogEventJsonWriter.Write(writer, found);
-                        await writer.FlushAsync(ctx.RequestAborted);
-                    }
-                    await ctx.Response.BodyWriter.FlushAsync(ctx.RequestAborted);
-                    return Results.Empty;
-                }
-                catch (OperationCanceledException) when (deadline.TimedOut) { return TimedOutJson(guard); }
-                catch (OperationCanceledException) { return Results.Empty; }
-                catch (ObjectDisposedException) when (LogStoreGate.IsClosed(storage)) { return LogStoreGate.Closed; }
-            }
-        }).RequireAuthorization(AuthServiceExtensions.PolicyViewLogs);
-
-        // ── Export: GET /api/events/export ────────────────────────────────────
-        // Exports selected events by id in json / jsonl / csv.
-        //   ids   — comma-separated event ids (decimal)
-        //   format — json | jsonl | csv  (default json)
-        app.MapGet("/api/events/export", async (
-            HttpContext     ctx,
-            IQueryExecutor  executor,
-            StorageEngine   storage,
-            QueryGuard      guard,
-            string?         ids,
-            string?         format) =>
-        {
-            if (string.IsNullOrWhiteSpace(ids))
-                return Results.BadRequest(new { error = "ids is required." });
-
-            var idList = ids.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                .Where(s => ulong.TryParse(s, out _))
-                .ToList();
-            if (idList.Count == 0)
-                return Results.BadRequest(new { error = "No valid event ids in 'ids'." });
-
-            var fmt = (format ?? "json").ToLowerInvariant();
-            if (fmt is not "json" and not "jsonl" and not "csv")
-                return Results.BadRequest(new { error = "format must be json, jsonl or csv." });
-
-            var filter = string.Join(" or ", idList.Select(raw => $"@id = {raw}"));
-            if (!TryCompileFilter(filter, out string? filterError))
-                return Results.BadRequest(new { error = filterError });
-
-            var request = new QueryRequest
-            {
-                Filter    = filter,
-                Count     = idList.Count,
-                Direction = QueryDirection.Backward,
-            };
-
-            QueryGuard.Lease? lease;
-            QueryGuard.Claim? claim = null;
-            try { lease = await guard.TryEnterAsync(ctx.RequestAborted, out claim); }
-            catch (Exception e)
-            {
-                claim?.Abandon();
-                if (e is OperationCanceledException) return Results.Empty;
-                throw;
-            }
-            if (lease is null) return Refused(ctx);
-
-            using (lease)
-            {
-                if (LogStoreGate.IsClosed(storage)) return LogStoreGate.Closed;
-                using var deadline = guard.StartDeadline(ctx.RequestAborted);
-                var results = new List<LogEvent>();
-                try
-                {
-                    await foreach (var ev in executor.ExecuteAsync(request, deadline.Token))
-                        results.Add(ev);
-                }
-                catch (ObjectDisposedException) when (LogStoreGate.IsClosed(storage))
-                {
-                    await LogStoreGate.Closed.ExecuteAsync(ctx);
-                    return Results.Empty;
-                }
-                catch (OperationCanceledException) when (deadline.TimedOut) { return TimedOutJson(guard); }
-                catch (OperationCanceledException) { return Results.Empty; }
-
-                if (fmt == "csv")
-                {
-                    ctx.Response.ContentType = "text/csv; charset=utf-8";
-                    await using var writer = new StreamWriter(ctx.Response.Body, leaveOpen: true);
-                    writer.WriteLine("\"@t\",\"@mt\",\"@l\",\"@service\",\"id\",\"props\"");
-                    foreach (var ev in results)
-                    {
-                        var props = ev.Properties is { } p
-                            ? $"\"{string.Join("; ", p.Select(kv => $"{kv.Key}={kv.Value}"))}\""
-                            : "\"\"";
-                        writer.WriteLine($"\"{ev.Timestamp:O}\",\"{ev.MessageTemplate}\",\"{ev.Level}\",\"{ev.ServiceName ?? ""}\",{ev.Id.RawValue},{props}");
-                    }
-                    await writer.FlushAsync(ctx.RequestAborted);
-                    return Results.Empty;
-                }
-
-                ctx.Response.ContentType = fmt == "jsonl" ? "application/jsonl; charset=utf-8" : "application/json; charset=utf-8";
-                var json = new Utf8JsonWriter(ctx.Response.BodyWriter);
-                await using (json.ConfigureAwait(false))
-                {
-                    if (fmt == "json")
-                        json.WriteStartArray();
-                    foreach (var ev in results)
-                        LogEventJsonWriter.Write(json, ev);
-                    if (fmt == "json")
-                        json.WriteEndArray();
-                    await json.FlushAsync(ctx.RequestAborted);
-                }
-                await ctx.Response.BodyWriter.FlushAsync(ctx.RequestAborted);
-                return Results.Empty;
-            }
-        }).RequireAuthorization(AuthServiceExtensions.PolicyViewLogs);
-
         // ── Aggregation: GET /api/events/aggregate ────────────────────────────
         // `select count(*) where @l = 'Error' group by @service limit 20`.
         //
@@ -444,7 +285,7 @@ public static class EndpointMapper
 
             var now     = DateTimeOffset.UtcNow;
             var toBound = toUtc   ?? now;
-            var fromBnd = fromUtc ?? toBound.AddDays(-1);
+            var fromBnd = fromUtc ?? QueryWindow.DayBefore(toBound);
 
             using (lease)
             {
@@ -657,7 +498,7 @@ public static class EndpointMapper
 
             var now     = DateTimeOffset.UtcNow;
             var toUtc   = toParsed   ?? now;
-            var fromUtc = fromParsed ?? toUtc.AddDays(-1);
+            var fromUtc = fromParsed ?? QueryWindow.DayBefore(toUtc);
             // Rejected rather than silently swapped, like every other query endpoint: a
             // chart that quietly answers a different question than the one asked is the
             // harder bug to notice.
@@ -798,7 +639,7 @@ public static class EndpointMapper
             // two ends. A caller that draws it beside a list sends the list's own bounds.
             var now     = DateTimeOffset.UtcNow;
             var toUtc   = toParsed   ?? now;
-            var fromUtc = fromParsed ?? toUtc.AddDays(-1);
+            var fromUtc = fromParsed ?? QueryWindow.DayBefore(toUtc);
             if (fromUtc > toUtc)
                 return Results.BadRequest(new { error = "'from' is later than 'to'." });
 
@@ -999,7 +840,7 @@ public static class EndpointMapper
             // so it is compiled once and carried on each request (the executor checks the
             // text matches before trusting it); the deadline's linked source and timer are
             // re-armed per poll instead of rebuilt — a tail polls up to ten times a second.
-            var prepared = Ameto.Query.Filtering.CompiledFilter.Compile(filter);
+            var prepared = KeptForATail(filter);
             using var deadline = guard.StartDeadline(ctx.RequestAborted);
             deadline.Disarm();
 
@@ -1623,6 +1464,16 @@ public static class EndpointMapper
             sse,
             $"Search exceeded its {guard.Timeout.TotalSeconds:0}s budget — narrow the time range or the filter. Results shown are partial.",
             ctx);
+
+    /// <summary>
+    /// A live tail's filter, compiled once for all its polls. Null for one that compares <c>@t</c> to a
+    /// literal: a time without a date is of the day it is read on, so each poll compiles that one.
+    /// </summary>
+    internal static Ameto.Query.Filtering.CompiledFilter? KeptForATail(string? filter)
+    {
+        var compiled = Ameto.Query.Filtering.CompiledFilter.Compile(filter);
+        return compiled.ComparesTheTimeToALiteral ? null : compiled;
+    }
 
     /// <summary>503 with Retry-After: the server is at its search limit right now.</summary>
     internal static IResult Refused(HttpContext ctx)

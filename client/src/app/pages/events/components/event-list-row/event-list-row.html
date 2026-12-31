@@ -1,9 +1,4 @@
 @if (event(); as ev) {
-  @if (selectable()) {
-    <input type="checkbox" class="ev-tick"
-           [checked]="ticked()"
-           (click)="onTick($event)" />
-  }
   <div class="ev-main"
        (click)="onRowClick()"
        (contextmenu)="onRowContextMenu($event)"
@@ -13,31 +8,54 @@
        (pointercancel)="onPointerEnd()"
        (pointerleave)="onPointerEnd()">
     <span class="ev-stripe"></span>
-    <!-- `display: contents` in the table layouts, so the three cells sit in the row's own flex
-         line as before; on a phone it IS the first line — badge, time, service — over the message. -->
+    @if (selectable()) {
+      <!-- Its press is its own: held, it must not open the row's message sheet. -->
+      <input type="checkbox" class="ev-tick" aria-label="Select for export"
+             [checked]="ticked()"
+             (click)="onTick($event)"
+             (pointerdown)="$event.stopPropagation()" />
+    }
+    @if (mark() !== null && !columns().level) {
+      <span class="ev-dot alone" [class.on]="mark()" [attr.title]="mark() ? 'Matches your filter' : null"></span>
+    }
     <div class="ev-meta">
-      <span class="ev-ts" [title]="ev['@t']"
-        ><span class="ev-ts-date">{{ ev['@t'] | date: 'yyyy-MM-dd' }} </span
-        ><span class="ev-ts-time">{{ ev['@t'] | date: 'HH:mm:ss.SSS' }}</span
-      ></span>
-      <span class="ev-level">
-        <span class="ev-lvl-badge">{{ levelShort() }}</span>
-        @if (mark() !== null) {
-          <span class="ev-dot" [class.on]="mark()" [attr.title]="mark() ? 'Matches your filter' : null"></span>
+      @for (column of columns().ordered; track column.id) {
+        @switch (column.id) {
+          @case ('time') {
+            <span class="ev-ts" [style.flex]="column.flex" [title]="ev['@t']"
+              ><span class="ev-ts-date">{{ ev['@t'] | date: 'yyyy-MM-dd' }} </span
+              ><span class="ev-ts-time">{{ ev['@t'] | date: 'HH:mm:ss.SSS' }}</span
+            ></span>
+          }
+          @case ('level') {
+            <span class="ev-level" [style.flex]="column.flex">
+              <span class="ev-lvl-badge">{{ levelShort() }}</span>
+              @if (mark() !== null) {
+                <span class="ev-dot" [class.on]="mark()" [attr.title]="mark() ? 'Matches your filter' : null"></span>
+              }
+            </span>
+          }
+          @case ('service') {
+            <span class="ev-svc" [style.flex]="column.flex" [title]="service()">
+              @if (service()) { <span class="ev-svc-name">{{ service() }}</span> }
+            </span>
+          }
+          @case ('message') {
+            @if (!phone()) {
+              <span class="ev-msg" [style.flex]="column.flex" [innerHTML]="renderedHtml()" (contextmenu)="openMessageMenu($event)"></span>
+            }
+          }
+          @default {
+            @let text = cells().get(column.id) ?? '';
+            <span class="ev-field" [style.flex]="column.flex" [title]="text">{{ text }}</span>
+          }
         }
-      </span>
-      <!-- Always there, empty or not: the message column starts in the same place on every row. -->
-      <span class="ev-svc" [title]="service()">
-        @if (service()) {
-          <span class="ev-svc-name">{{ service() }}</span>
-        }
-      </span>
-      <!-- The phone: at the end of the first line, over the message. -->
-      @if (anchor() && phone()) {
-        <span class="ev-anchor-tag">anchor</span>
       }
+      @if (anchor() && phone()) { <span class="ev-anchor-tag">anchor</span> }
     </div>
-    <span class="ev-msg" [innerHTML]="renderedHtml()" (contextmenu)="openMessageMenu($event)"></span>
+    @if (phone()) {
+      <span class="ev-msg" [innerHTML]="renderedHtml()" (contextmenu)="openMessageMenu($event)"></span>
+    }
     @if (anchor() && !phone()) {
       <span class="ev-anchor-tag">anchor</span>
     }

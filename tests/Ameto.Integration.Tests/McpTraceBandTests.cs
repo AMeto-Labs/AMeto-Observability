@@ -28,6 +28,9 @@ public sealed class McpTraceBandTests(Host host) : IClassFixture<Host>
     /// more than a page asks its filter about. A match lies among the others above T and one under
     /// T, 8 s down, and one half an hour under; two a call. So the first call ends on the match at T,
     /// and the second goes on from it to half an hour down, a page at a time.
+    /// <para>The file is of pages of its own, a part of a second each, and a page of the search is as
+    /// many of those as its budget takes. It is asked for what is not called "noise": which of its
+    /// pages have a "match" the file says itself, and none of the others would be read.</para>
     /// </summary>
     [Theory]
     [InlineData(false, 200)]
@@ -50,14 +53,20 @@ public sealed class McpTraceBandTests(Host host) : IClassFixture<Host>
         var under = One(service, "match", t - 8_000 * Ms - Ms / 2);
         var far   = One(service, "match", t - 1_800 * Sec);
         McpTraceTesting.Write(host, [.. Noise(service, t - 10 * Sec, 12_001), above, under, far]);
-        if (othersStored) engine.FlushHotTier();
+        if (othersStored)
+        {
+            var size = engine.StoreForTest.PageSize;
+            engine.StoreForTest.PageSize = size with { Rows = 500 };
+            try     { engine.FlushHotTier(); }
+            finally { engine.StoreForTest.PageSize = size; }
+        }
 
         host.Engine.Budget(service, 1_000);
 
         var (_, key) = await McpTraceTesting.ProfileAsync(admin, "under a crowd", [service]);
         await using var client = await McpTesting.ConnectAsync(host, key);
         var answers = await ReadOutAsync(client,
-            [("from", Iso(t - 7_200 * Sec)), ("to", Iso(t + 60 * Sec)), ("filter", "{ name = \"match\" }"), ("limit", 2)],
+            [("from", Iso(t - 7_200 * Sec)), ("to", Iso(t + 60 * Sec)), ("filter", othersStored ? "{ name != \"noise\" }" : "{ name = \"match\" }"), ("limit", 2)],
             static answer => Assert.True(!answer.Contains("note:", StringComparison.Ordinal), answer), calls: 4);
         Assert.Equal([.. new[] { above, atT, under, far }.Select(static s => s.Trace.ToString())], answers.SelectMany(Refs));
         Assert.EndsWith("\nend of results\n", answers[^1]);

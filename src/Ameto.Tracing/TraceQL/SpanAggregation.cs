@@ -161,9 +161,6 @@ public static partial class TraceQLExecutor
         if (limits.Stop.IsCancellationRequested) ct.ThrowIfCancellationRequested();
         long toNano = SpanScan.NanosOf(to);
 
-        bool withAttributes = false;
-        foreach (var k in groupBy) withAttributes |= k.Field == SpanGroupField.Attribute;
-
         var folder    = new SpanGroupFolder(groupBy);
         var scanFloor = new SpanScanFloor();
         var scan      = new SpanScan
@@ -174,8 +171,8 @@ public static partial class TraceQLExecutor
             Limit          = spanLimit,
             Budget         = limits.Budget > 0 ? limits.Budget : AggregateBudget,
             Stop           = limits.Stop,
-            // The filter reads the attributes inside the scan; a span handed over needs them only for a key.
-            WithAttributes = withAttributes,
+            // The filter reads its attributes inside the scan; of a span handed over only the keys are.
+            AttributesRead = SpanAttributeKeys.Of([.. groupBy.Where(static k => k.Field == SpanGroupField.Attribute).Select(static k => k.Attribute!)]),
             // A budget shared with the query's other asks; none — the scan makes one of its own.
             Evaluator      = matches is null ? null : new SpanPredicateEvaluator(predicate, matches),
         };
@@ -825,7 +822,7 @@ public sealed class SpanAggregation
     /// <summary>
     /// The spans the read asked its filter about (<see cref="SpanScanFloor.Examined"/>): in the window, of a service
     /// the filter could select, let through by its hints — status, HTTP status code, duration, a root — whatever
-    /// the filter answered: what its budget counts.
+    /// the filter answered: what its budget counts. None of a page whose index rules it out.
     /// </summary>
     public int  SpansExamined { get; }
 

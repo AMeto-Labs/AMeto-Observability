@@ -11,6 +11,7 @@ body {
   background: var(--bg-main);
   color: var(--text-primary);
   font-family: var(--font-ui);
+  font-weight: var(--fw-regular);
   font-size: var(--fs-sm);
   line-height: var(--lh-base);
   /* Inter's figures are proportional by default — a "1" is a third narrower than a "0", so
@@ -115,9 +116,11 @@ lucide-icon {
 .msg-val-num {
   font-family: var(--font-log);
 }
+.msg-str,
+.msg-num { font-weight: 450; }
 .msg-str { color: var(--msg-str); }
 .msg-num { color: var(--msg-num); }
-.msg-key { color: var(--msg-key); font-style: italic; }
+.msg-key { color: var(--msg-key); }
 .msg-val { color: var(--msg-val); }
 .msg-val-num { color: var(--msg-val-num); }
 
@@ -141,7 +144,7 @@ lucide-icon {
 }
 
 .ex-trace {
-  color: var(--error);
+  color: #FF9292;
   white-space: pre-wrap;
   font-size: var(--fs-xs);
   margin-top: 8px;

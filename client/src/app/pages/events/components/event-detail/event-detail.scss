@@ -5,6 +5,7 @@
   min-height: 0;
   overflow: hidden;
   font-family: var(--font-log);
+  font-weight: var(--fw-log);
   font-size: var(--log-font-size);
   line-height: var(--log-line-height);
   letter-spacing: var(--log-letter-spacing);
@@ -37,13 +38,14 @@
   position: relative;
   flex-shrink: 0;
   margin: var(--section-pad) var(--section-pad) 2px;
-  padding: 8px 76px 8px 10px; /* right room for expand + copy + close: three --ctl-h-sm buttons, two 4px gaps, the 6px inset */
+  padding: 8px calc(4 * var(--ctl-h-sm) + 20px) 8px 10px; /* right room for expand + copy + export + close: four buttons, three 4px gaps, the 6px inset */
   background: var(--bg);
   border: 1px solid var(--border-sub);
   border-left: 3px solid var(--sev, var(--accent));
   border-radius: 7px;
   overflow: hidden;
 }
+.d-export-err { margin: 4px var(--section-pad); color: var(--lvl-e-text); font-size: var(--fs-sm); }
 /* The message in the list row's colours, its structured values as JSON. */
 .d-message-text {
   color: var(--msg-tmpl);
@@ -312,13 +314,11 @@
 .d-prop-v {
   min-width: 0;
   color: var(--txt);
-  /* A value reads like the log line it came from — the log font, a half-step under the
-     drawer text; the raw event (JSON tab) is the one place it turns into code. */
   font-family: var(--font-log);
-  font-size: var(--fs-dense);
+  font-size: var(--log-font-size);
   line-height: var(--lh-base);
   word-break: break-all;
-  padding-top: 1px; /* likewise for the 11.5px value's first line */
+  padding-top: 1px;
   /* Expanded structured values (arrays/objects of long JSON) render a tree wider
      than this fixed column; each row truncates itself with an ellipsis (see
      json-viewer one-line mode), so clip here without a scrollbar — the tree never
@@ -368,7 +368,7 @@
 .exc-head { color: var(--lvl-e); font-weight: var(--fw-semibold); }
 .exc-type { color: var(--lvl-e); }
 .exc-msg { color: var(--txt); font-weight: var(--fw-regular); }
-.exc-stack { white-space: pre-wrap; word-break: break-word; font-family: var(--font-code); font-size: var(--fs-dense); color: var(--txt-muted); margin: 4px 0; padding: 6px 10px; background: var(--bg); border-radius: 4px; border-left: 2px solid var(--border); }
+.exc-stack { white-space: pre-wrap; word-break: break-word; font-family: var(--font-code); font-size: var(--fs-sm); color: var(--txt-muted); margin: 4px 0; padding: 6px 10px; background: var(--bg); border-radius: 4px; border-left: 2px solid var(--border); }
 .exc-inner-label { color: var(--txt-muted); font-style: italic; margin-top: 4px; }
 
 /* ── JSON tab ────────────────────────────────────────────────────── */
@@ -415,14 +415,13 @@
 .ev-json-body {
   padding: 10px 12px;
   overflow: auto;
-  /* The raw event is code: IBM Plex Mono at 12px matches Inter at 11.5 by x-height. */
   font-family: var(--font-code);
   font-size: var(--fs-sm);
   line-height: var(--lh-body);
 }
 
 /* ── Trace waterfall ─────────────────────────────────────────────── */
-.tr-block--wf { padding-bottom: 0; }
+.tr-block--wf { padding-bottom: 0; outline: none; }
 .tr-wf-loading {
   font-size: var(--fs-2xs);
   color: var(--txt-muted);

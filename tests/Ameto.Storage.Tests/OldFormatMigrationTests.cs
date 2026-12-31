@@ -2108,7 +2108,8 @@ public sealed class OldFormatMigrationTests : IDisposable
     public async Task While_the_kept_copies_cannot_be_listed_no_log_file_goes_for_the_limit(bool directory)
     {
         OldFormatSegmentFile.Write(SegDir, 7, Node, 5, Rows(0, 200));
-        await using var engine = await StartAsync();
+        var log = new LimitLog();
+        await using var engine = await StartAsync(log);
         await AllPassesAsync(engine);
         engine._volumeAvailableBytes = static _ => 1_000_000;
         engine._volumeTotalBytes     = static _ => 1L << 40;
@@ -2119,15 +2120,60 @@ public sealed class OldFormatMigrationTests : IDisposable
         try
         {
             Assert.Null(await engine.EnforceStorageLimitAsync(limit, now, CancellationToken.None));
+            Assert.Null(await engine.EnforceStorageLimitAsync(limit, now, CancellationToken.None));
             Assert.Single(Directory.GetFiles(SegDir, "*.migrated"));
             Assert.Single(engine.ListSegments());
+            // Said once for both passes: a limit that does nothing is not to do it in silence.
+            Assert.Contains(SegDir, Assert.Single(log.Warnings, static w => w.Contains("could not be listed", StringComparison.Ordinal)), StringComparison.Ordinal);
         }
         finally { StorageEngine.ListFailsForTest.Value = null; }
 
         var run = Assert.IsType<StorageLimitRun>(await engine.EnforceStorageLimitAsync(limit, now, CancellationToken.None));
+        // Listed once in between, a failure is a new one and is said at once. More is asked for than the pass before has just freed.
+        var more = new StorageLimitSettings(true, StorageLimitSettings.MaxBytes, 1L << 30);
+        StorageEngine.ListFailsForTest.Value = static _ => true;
+        try { Assert.Null(await engine.EnforceStorageLimitAsync(more, now, CancellationToken.None)); }
+        finally { StorageEngine.ListFailsForTest.Value = null; }
+        Assert.Equal(2, log.Warnings.Count(static w => w.Contains("could not be listed", StringComparison.Ordinal)));
         Assert.Equal(0, run.RemovedFiles);
         Assert.Empty(Directory.GetFiles(SegDir, "*.migrated"));
         Assert.Single(engine.ListSegments());
+    }
+
+    /// <summary>
+    /// An old file or one set aside that does not answer for its length is left out of the count, and
+    /// the pass goes on: only a kept copy makes the list unknown.
+    /// </summary>
+    [Fact]
+    public async Task A_file_that_is_no_kept_copy_and_does_not_answer_for_its_length_stops_no_pass()
+    {
+        OldFormatSegmentFile.Write(SegDir, 7, Node, 5, Rows(0, 200));
+        await using var engine = await StartAsync();
+        await AllPassesAsync(engine);
+        File.WriteAllBytes(Path.Combine(SegDir, "a.seg.old"), new byte[100]);
+        File.WriteAllBytes(Path.Combine(SegDir, "b.seg.corrupt"), new byte[100]);
+        engine._volumeAvailableBytes = static _ => 1_000_000;
+        engine._volumeTotalBytes     = static _ => 1L << 40;
+        var limit = new StorageLimitSettings(true, StorageLimitSettings.MaxBytes, 1_000_001);
+
+        StorageEngine.ListFailsForTest.Value = static path => path.EndsWith("a.seg.old", StringComparison.Ordinal) || path.EndsWith("b.seg.corrupt", StringComparison.Ordinal);
+        try
+        {
+            Assert.IsType<StorageLimitRun>(await engine.EnforceStorageLimitAsync(limit, DateTimeOffset.UtcNow.AddDays(2), CancellationToken.None));
+            Assert.Empty(Directory.GetFiles(SegDir, "*.migrated"));   // the need is met by the copy
+        }
+        finally { StorageEngine.ListFailsForTest.Value = null; }
+    }
+
+    private sealed class LimitLog : ILogger<StorageEngine>
+    {
+        public List<string> Warnings { get; } = [];
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel level) => true;
+        public void Log<TState>(Microsoft.Extensions.Logging.LogLevel level, Microsoft.Extensions.Logging.EventId id, TState state, Exception? error, Func<TState, Exception?, string> format)
+        {
+            if (level == Microsoft.Extensions.Logging.LogLevel.Warning) lock (Warnings) Warnings.Add(format(state, error));
+        }
     }
 
     /// <summary>The service asks the storage limit in force before each file: while it is passed none is written, and once it holds the file is.</summary>

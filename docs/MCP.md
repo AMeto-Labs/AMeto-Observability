@@ -335,7 +335,7 @@ recent events of the window and lists the 60 most frequent properties.
 | `traces_fields` | The attributes found in recent spans: how often, which type, sample values, whether hidden — marked as `logs_fields` marks a property. Says whether span names are hidden, and ends with a TraceQL reference. |
 
 They read through the trace engine's own interfaces — the TraceQL executor of the Traces page, the
-span search, the per-service sidecars — and differ from the page in what they do with the result:
+span search, the counts by service — and differ from the page in what they do with the result:
 narrow it to the spans the profile sees, hide what the rules hide, and write it short. A log
 event's `@tr` is a trace id `traces_get` takes, and a tree ends with the `logs_search` filter for
 the trace's events when the profile is offered that tool.
@@ -552,33 +552,15 @@ logs of this trace: logs_search with filter @tr = '4bf92f3577b34da6a3ce929d0e0e4
   above where the page met it; and one whose loss only a page of an earlier call met. The store
   does not yet say whether a read was whole.
 - **`traces_overview`** counts, by service, the spans that started in the window, as the Traces
-  page's statistics do (`spanRead` of `GET /api/traces/stats`, see [API.md](API.md#traces)): a
-  stored segment inside the window from the totals kept with it, its sidecar; one an edge of the
-  window cuts by its blocks — a block inside the window from the sidecar's totals of that block,
-  the block an edge falls in span by span —; and the spans not yet written to a segment by their
-  start. The answer says what its counts by service vouch for: that they are exact — each span
-  counted started in the window, and the whole window was read —; or how many of the spans counted
-  for the services it shows may have started outside the window, where the store counted a
-  segment or a block of one whole across an edge (a segment an earlier release wrote, a block past
-  what one read decompresses, or one whose spans would not read, or read and are not the ones its
-  sidecar describes), and — to a profile that sees every service, since they are the read's over
-  every service — between which instants; and that a part of the window could not be read (a
-  stored file lost or unreadable, or the store not yet done loading its disk after a start), the
-  spans there missing from the counts, not estimated — but a block an edge cuts whose spans would
-  not read, or read and are not the ones its sidecar describes, is counted whole, among the spans
-  that may have started outside. An overview whose time ran out before the store had read the
-  window counts nothing, and says that the spans were not counted — not that there were none. The
-  calls between services are added up from the totals kept with every stored segment that
-  overlaps the window, whole, and the answer says so when it shows a call. How far outside is the
-  time one segment covers. The store writes the spans it holds to a segment once the oldest of
-  them is five minutes old and there are at least 500 (`HotTierFlushAge`), at once when its
-  memory budget fills, and after an hour whatever their number: so a segment of the last hour
-  covers a few minutes on a busy server and up to an hour on a quiet one. Segments older than an
-  hour (`CompactionMinAge`) are merged in the background, and a merged segment covers up to a day
-  — so an hour's window a day back may count a whole day's calls
-  ([Traces options](CONFIGURATION.md#traces-options-ametotraces)). The calls of spans not yet
-  written to a segment are the window's own, and the number of traces counts the traces that
-  start in the window.
+  page's statistics do (`spanRead` of `GET /api/traces/stats`, see [API.md](API.md#traces)): each by
+  its own start, wherever it is stored. The answer says what its counts by service vouch for: that
+  they are exact — each span counted started in the window, and the whole window was read —, or
+  that a part of the window could not be read (a stored file lost or unreadable, or the store not
+  yet done loading its disk after a start), the spans there missing from the counts, not
+  estimated. An overview whose time ran out before the store had read the window counts nothing,
+  and says that the spans were not counted — not that there were none. The calls between services
+  are the window's too — those whose called span started in it —, and the number of traces counts
+  the traces that start in the window.
 - **`traces_get`** writes every span on a line — its id, service, kind, offset from the trace's
   start, duration, status and name — indented by depth, and then attributes: with `auto` (the
   default) the root's and the failed spans' first, then the others' while the budget lasts; with

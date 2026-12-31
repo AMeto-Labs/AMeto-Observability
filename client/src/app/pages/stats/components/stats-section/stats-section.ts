@@ -12,6 +12,7 @@ export interface StatTile {
   value: string;
   /** A dash or a zero drawn quieter than a figure. */
   muted?: boolean;
+  hasErrors?: boolean;
 }
 
 export interface ChartSegment { color: string; weight: number; }

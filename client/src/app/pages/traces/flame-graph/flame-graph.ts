@@ -1,11 +1,12 @@
 import {
-  Component, input, signal, computed, inject, OnChanges, SimpleChanges,
+  Component, input, output, signal, computed, inject, OnChanges, OnDestroy, SimpleChanges,
   ChangeDetectionStrategy, ChangeDetectorRef,
 } from '@angular/core';
 import { LucideAngularModule } from 'lucide-angular';
 import { Subscription } from 'rxjs';
 import { ApiService } from '../../../core/services/api.service';
-import { serviceColor } from '../../../shared/utils/service-color';
+import { TRACE_GAP_HEADER, TraceGap, traceGapOf } from '../../../core/models/span.model';
+import { chartServiceColor } from '../../../shared/utils/service-color';
 
 export interface FlamegraphNode {
   spanId:    string;
@@ -389,7 +390,7 @@ export const CUT_NOTE = 'cut here — its deeper spans are not drawn';
     }
   `],
 })
-export class FlamegraphComponent implements OnChanges {
+export class FlamegraphComponent implements OnChanges, OnDestroy {
   readonly traceId = input<string | null>(null);
   /** Counts the reads of the trace's spans after the first: one more, and the graph is read again. */
   readonly reads = input(0);
@@ -397,6 +398,9 @@ export class FlamegraphComponent implements OnChanges {
   readonly extent = input('');
 
   private api = inject(ApiService);
+  /** Why the graph may lack spans; null — it was read whole. It is read apart from the card's spans, and may lack what they do not. */
+  readonly gap = output<TraceGap | null>();
+
   private cdr = inject(ChangeDetectorRef);
   private sub: Subscription | null = null;
 
@@ -517,17 +521,21 @@ export class FlamegraphComponent implements OnChanges {
     }
   }
 
+  ngOnDestroy(): void { this.sub?.unsubscribe(); }
+
   private load(traceId: string) {
     this.loading.set(true);
     this.error.set('');
     this.sub = this.api.getFlamegraph(traceId).subscribe({
-      next: node => {
-        this.root.set(node);
+      next: ({ root, gap }) => {
+        this.root.set(root);
+        this.gap.emit(gap);
         this.loading.set(false);
         this.cdr.markForCheck();
       },
       error: err => {
         this.error.set(err?.error?.message ?? 'Failed to load flamegraph');
+        this.gap.emit(traceGapOf(err?.headers?.get(TRACE_GAP_HEADER)));
         this.loading.set(false);
         this.cdr.markForCheck();
       },
@@ -605,7 +613,7 @@ export class FlamegraphComponent implements OnChanges {
   barColor(n: FlamegraphNode): string {
     if (n.noRoot) return 'var(--bg-elevated)';
     if (n.status === 'Error') return 'var(--error)';
-    return serviceColor(n.service);
+    return chartServiceColor(n.service);
   }
 
   // ── Helpers ───────────────────────────────────────────────────────────────

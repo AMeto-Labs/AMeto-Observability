@@ -5,9 +5,9 @@ namespace Ameto.Core;
 /// file may not describe more entries than the file had bytes to hold them.
 ///
 /// <para>This exists because the rule kept being restated in prose and applied to one site at a
-/// time. Four review rounds fixed the reported instance and left its twin one file over: the
-/// <c>.stats</c> count was bounded with a measurement written into its comment while
-/// <c>ServiceGraphSidecar</c>'s identical shape measured the same 4 GB and went untouched; then the
+/// time. Four review rounds fixed the reported instance and left its twin one file over: one
+/// count was bounded with a measurement written into its comment while
+/// an identical shape measured the same 4 GB and went untouched; then the
 /// counts were all bounded while every block LENGTH stayed on a 64 MB constant, which a one-byte
 /// flip turned into 64 MB rented out of a 3.5 KB file, eight ways in parallel on the 512 MB server
 /// this branch exists to keep alive.</para>
@@ -74,7 +74,7 @@ public static class FileBounds
 
     /// <summary>
     /// The same question as <see cref="RequireCountFits"/>, asked where the answer is not an
-    /// exception. A sidecar that will not parse returns false so the caller's own classification
+    /// exception. A part of a file that will not parse returns false so the caller's own classification
     /// stays intact, and that is a legitimate shape — but written out by hand it is the rule
     /// living in a second place, which is how the divisor in this very class went wrong in one
     /// copy and not the other.

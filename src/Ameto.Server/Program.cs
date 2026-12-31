@@ -190,34 +190,10 @@ if (enableAlerts && (!enableMetrics || !enableTracing))
 // The alert rules store and evaluator are registered BELOW tracing, metrics and replication —
 // see the block after AddAmetoReplication for why the position is the point.
 
-// Set when Ameto:Traces:IndexBackfill is not one of the three names; reported once the logger
-// exists, because a setting that quietly did the opposite of what was typed is worth saying aloud.
-string? unknownBackfillValue = null;
-
 // Distributed tracing
 if (enableTracing)
 {
-    // An unrecognised value falls back to the default rather than failing the start: this is a
-    // performance switch, and no setting of it can make an answer wrong — an unindexed segment is
-    // read the way every segment was read before the index existed.
-    // MATCHED BY NAME RATHER THAN Enum.TryParse, which accepts more than the three documented
-    // values: any integer string becomes that numeric value whether or not it is defined, and a
-    // comma-separated list parses as flags even though this enum has none. And a real typo —
-    // "Offf" — silently became Idle, the mode that does the MOST work, with nothing said about it.
-    string configured = serverOptions.Traces.IndexBackfill?.Trim() ?? "";
-    var backfillMode = configured.ToLowerInvariant() switch
-    {
-        "off"   => TraceIndexBackfillMode.Off,
-        "idle"  => TraceIndexBackfillMode.Idle,
-        "eager" => TraceIndexBackfillMode.Eager,
-        _       => TraceIndexBackfillMode.Idle,
-    };
-    if (!string.Equals(configured, backfillMode.ToString(), StringComparison.OrdinalIgnoreCase))
-        unknownBackfillValue = configured;
-
-    builder.Services.AddAmetoTracing(serverOptions.DataDirectory, backfillMode,
-                                     serverOptions.Traces.SegmentFormatV4,
-                                     serverOptions.Traces.IndexEnabled);
+    builder.Services.AddAmetoTracing(serverOptions.DataDirectory);
     // The spans of a query the AI endpoint runs; /api/query makes its own (QueryEndpointMapper.SpansOf).
     builder.Services.AddSingleton<Ameto.Query.ISpanSource>(
         static sp => new Ameto.Server.TraceSpanSource(sp.GetRequiredService<Ameto.Tracing.ITraceProvider>()));
@@ -315,6 +291,11 @@ var app = builder.Build();
     logger.LogInformation("Limits: {Limits}", limits.Summary);
     foreach (string warning in limits.Warnings)
         logger.LogWarning("{Warning}", warning);
+    var removed = RemovedSettings.StillIn(AmetoSection);
+    if (removed.Count > 0)
+        logger.LogWarning(
+            "The configuration has settings of earlier releases that nothing reads any more: {Settings}. They have no effect and can be taken out.",
+            string.Join(", ", removed));
 }
 
 // ── Middleware ─────────────────────────────────────────────────────────────────
@@ -359,7 +340,7 @@ if (serverOptions.OtlpGrpcPort > 0)
 //
 // A list none of whose entries can be used trusts NOBODY: the middleware is left out, because
 // handed two empty lists it would trust every source. The entries are named at startup.
-var trustedProxies = TrustedProxies.Read(AmetoSection.GetSection(nameof(ServerOptions.KnownProxies)));
+var trustedProxies = TrustedProxies.Read(AmetoSection.GetSection("KnownProxies"));
 if (serverOptions.TrustForwardedHeaders && (trustedProxies.HasUsableEntry || trustedProxies.TrustsAnySource))
 {
     var fwd = new Microsoft.AspNetCore.Builder.ForwardedHeadersOptions
@@ -458,6 +439,7 @@ app.MapSearchHistoryEndpoints();
 app.MapAmetoEndpoints();
 app.MapQueryEndpoints();
 app.MapEventGroupsEndpoints();
+app.MapEventExportEndpoints();
 app.MapSavedQueryEndpoints();
 if (enableAlerts)
     app.MapAlertEndpoints();
@@ -508,10 +490,6 @@ app.Lifetime.ApplicationStarted.Register(() =>
                        ?.Addresses;
     logger.LogInformation("Ameto version: {Version}", UpdateChecker.CurrentVersion);
     logger.LogInformation("Content root: {ContentRoot}", app.Environment.ContentRootPath);
-    if (unknownBackfillValue is not null)
-        logger.LogWarning(
-            "Ameto:Traces:IndexBackfill is {Value}, which is not Off, Idle or Eager — using Idle. "
-          + "Idle does MORE work than Off, so a typo here does not mean less", unknownBackfillValue);
     if (!basePath.IsRoot)
         logger.LogInformation(
             "Base path: {BasePath} — the UI and every endpoint also answer under this prefix. " +
@@ -525,6 +503,14 @@ app.Lifetime.ApplicationStarted.Register(() =>
         logger.LogWarning(
             "TrustForwardedHeaders is on with no Ameto:KnownProxies — any client can spoof its " +
             "scheme/host/IP. List your reverse-proxy IP(s) in Ameto:KnownProxies to restrict trust.");
+    if (serverOptions.TrustForwardedHeaders && trustedProxies.HasUsableEntry)
+        logger.LogInformation("X-Forwarded-* headers are taken from Ameto:KnownProxies: {Entries}",
+            string.Join(", ", trustedProxies.Addresses.Select(static a => a.ToString()).Concat(trustedProxies.Networks.Select(static n => n.ToString()))));
+    if (serverOptions.TrustForwardedHeaders && trustedProxies.WithoutZone.Count > 0)
+        logger.LogWarning(
+            "Ameto:KnownProxies has link-local addresses without a zone, and no source matches them: {Entries}. " +
+            "Write the zone as well, as in fe80::1%3.",
+            string.Join(", ", trustedProxies.WithoutZone));
     if (serverOptions.TrustForwardedHeaders && trustedProxies.Rejected.Count > 0)
         logger.LogWarning(
             "Ameto:KnownProxies has entries that are neither an IP address nor a network such as " +

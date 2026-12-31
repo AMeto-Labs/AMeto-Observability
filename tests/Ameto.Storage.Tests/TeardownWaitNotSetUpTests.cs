@@ -168,7 +168,7 @@ public sealed class TeardownWaitNotSetUpTests : IDisposable
     {
         var pools = new SpanStringPools();
         using var ring   = new SpanRingBuffer(capacity: 1_024, maxBytes: 8 * 1024 * 1024, pools);
-        using var engine = new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance, false, true, null, pools);
+        using var engine = new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance, null, pools);
 
         var inFinalDrain = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var letGo  = new ManualResetEventSlim(false);
@@ -246,11 +246,11 @@ public sealed class TeardownWaitNotSetUpTests : IDisposable
             }), "setup: the live engine refused a span");
         engine.FlushHotTier();
         engine.LoadColdSegments();
-        Assert.True(engine.ColdSegmentCountForTest > 0, "setup: the walk needs a cold segment to park before");
+        var file = Assert.Single(engine.ColdSegmentsForTest);   // the walk needs one to park in
 
         var parked       = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var letGo  = new ManualResetEventSlim(false);
-        engine._beforeColdSegmentRead = _ =>
+        file.ReadingForTest = _ =>
         {
             parked.TrySetResult();
             letGo.Wait(HangGuard);
@@ -332,7 +332,7 @@ public sealed class TeardownWaitNotSetUpTests : IDisposable
         bool leftTheCompaction;
         try
         {
-            compaction = Task.Run(engine.CompactSmallSegments);
+            compaction = Task.Run(() => engine.CompactSmallSegments());
             await wedged.Task.WaitAsync(HangGuard);
             dispose = Task.Run(() =>
             {

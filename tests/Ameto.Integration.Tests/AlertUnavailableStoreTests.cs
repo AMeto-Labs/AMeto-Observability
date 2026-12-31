@@ -230,10 +230,10 @@ public sealed class AlertUnavailableStoreTests : IAsyncLifetime
     /// line, is reported Degraded at once — in the Loading slot it would wait out that minute and
     /// then be called "Loading", which says "wait" about a store that waiting may not mend. The line
     /// says how its Degraded ends, which differs by store (#183): a metric (or log) store's at a
-    /// restart; a trace store's by its own background retries, unless its load failed as a whole —
-    /// and that one in the past tense, since a line held for a minute can be said after the trace
-    /// store has become whole. Each names the setting that evaluates anyway, and is said again a
-    /// minute later with the skips held back in between.
+    /// restart; a trace store's by its own background retries — and that one in the past tense, since
+    /// a line held for a minute can be said after the trace store has become whole. Each names the
+    /// setting that evaluates anyway, and is said again a minute later with the skips held back in
+    /// between.
     /// </summary>
     [Fact]
     public async Task A_store_whose_load_ends_degraded_is_reported_degraded_at_once_and_once_a_minute()
@@ -256,10 +256,9 @@ public sealed class AlertUnavailableStoreTests : IAsyncLifetime
         Assert.Single(_log.Lines, l => l.Message.Contains("Trace store is Loading"));
         var line = Assert.Single(_log.Lines, l => l.Message.Contains("Trace store was Degraded"));
         Assert.Equal(LogLevel.Warning, line.Level);
-        Assert.Contains("If it left files behind that it could not read, it tries them again in the background, "
-                      + "and once none is left to try its rules are evaluated again, with no restart — a window that "
-                      + "held a file it settled as damaged or gone is read in part from then on, and said so", line.Message);
-        Assert.Contains("if it failed as a whole, it stays partial until a restart", line.Message);
+        Assert.Contains("What it could not read it tries again in the background, and once nothing is left to try "
+                      + "its rules are evaluated again, with no restart — a window that held a file it settled as "
+                      + "damaged or gone is read in part from then on, and said so)", line.Message);
         Assert.DoesNotContain("whole again", line.Message);   // a settled file is not read again: Available is not "whole"
         Assert.Contains("Ameto:Alerts:EvaluateOnDegradedStore", line.Message);
         Assert.Contains("— 1 rule evaluation(s) skipped", line.Message);

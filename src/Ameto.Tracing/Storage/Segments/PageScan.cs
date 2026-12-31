@@ -80,6 +80,7 @@ internal sealed class PageScan : IDisposable
         if (asked == 0) return;
         _run.Examined += asked;
         _filter.Narrow(page, rows);
+        _run.Selected += RowBits.Count(rows);
 
         _maps?.Start(page);
         var ids    = page.Ids;

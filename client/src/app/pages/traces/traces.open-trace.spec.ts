@@ -69,7 +69,7 @@ describe('the open trace', () => {
       getTrace:         (id: string) => ask(asked.spans)(id).pipe(map(spans => ({ spans, gap: null }))),
       getTraceLogs:     ((id: string, from: string, to: string) => { asked.windows.push([from, to]); return ask(asked.logs)(id); }) as any,
       getServiceGraph:  () => NEVER as any,
-      getFlamegraph:    ask(asked.graph) as any,
+      getFlamegraph:    (id: string) => ask(asked.graph)(id).pipe(map(root => ({ root, gap: null }))) as any,
     };
     TestBed.configureTestingModule({
       imports: [TracesComponent],

@@ -1,7 +1,7 @@
 import {
   Component, computed, signal, inject, HostListener,
   input, output, ChangeDetectionStrategy, effect, untracked,
-  viewChild, TemplateRef, ViewContainerRef,
+  viewChild, TemplateRef, ViewContainerRef, linkedSignal,
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { forkJoin, of } from 'rxjs';
@@ -19,6 +19,7 @@ import { ApiService } from '../../../../core/services/api.service';
 import { renderMessageHtml } from '../../../../shared/utils/clef-renderer';
 import { serviceColor } from '../../../../shared/utils/service-color';
 import { copyToClipboard } from '../../../../shared/utils/clipboard';
+import { downloadBlob } from '../../../../shared/utils/download';
 import { gapNote, noSpansGapNote, spansAfterReading } from '../../../../shared/utils/trace-gap';
 import { ReadAgainComponent } from '../../../../shared/components/read-again/read-again';
 import { JsonViewerComponent } from '../../../../shared/components/json-viewer/json-viewer';
@@ -230,6 +231,8 @@ export class EventDetailComponent {
   // ── Local state ───────────────────────────────────────────────────────
   detailTab  = signal<'overview' | 'message' | 'json' | 'exception' | 'trace' | 'metrics'>('overview');
   jsonSearch = signal('');
+  /** Why the export of this event failed; another event starts without it. */
+  exportError = linkedSignal<string, string | null>({ source: () => this.event().id, computation: () => null });
   /** Full rendered-message modal (the hero clamps to 2 lines). */
   messageModalOpen = signal(false);
   /** Full property-value modal (opened from the property menu — for one-line-clamped props). */
@@ -252,6 +255,10 @@ export class EventDetailComponent {
   readonly traceSpansLoading = signal(false);
   /** Why the trace may have spans that are not shown; null — it was read whole. */
   readonly traceGap          = signal<TraceGap | null>(null);
+  /** There are no spans to show because the read failed, not because the trace has none. */
+  readonly traceUnread       = signal(false);
+  /** Counts the answers: the same words after another read are said to a screen reader again. */
+  readonly traceAnswers      = signal(0);
   readonly gapNote           = gapNote;
   readonly noSpansGapNote    = noSpansGapNote;
   readonly selectedWfSpan    = signal<SpanDto | null>(null);
@@ -451,15 +458,21 @@ export class EventDetailComponent {
     const before = this.traceSpans();
     this.traceSubRef?.unsubscribe();
     this.traceSpansLoading.set(true);
+    this.traceUnread.set(false);
     this.traceSubRef = this.api.getTrace(tid).subscribe({
       next: ({ spans, gap }) => {
         this.traceSpansLoading.set(false);
+        this.traceAnswers.update(n => n + 1);
         this.traceGap.set(gap);
         const all = spansAfterReading(spans, gap, before), selected = this.selectedWfSpan()?.spanId;
         this.traceSpans.set(all);
         this.selectedWfSpan.set(all.find(s => s.spanId === selected) ?? null);
       },
-      error: () => this.traceSpansLoading.set(false),
+      error: () => {
+        this.traceSpansLoading.set(false);
+        this.traceAnswers.update(n => n + 1);
+        this.traceUnread.set(!before.length && !this.traceGap());
+      },
     });
   }
 
@@ -1061,17 +1074,12 @@ export class EventDetailComponent {
 
   /** Download this one event as JSON. */
   exportEvent(): void {
-    this.api.exportEvents([this.event().id], 'json').subscribe({
-      next: blob => {
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `ameto-${this.event().id}.json`;
-        a.click();
-        URL.revokeObjectURL(url);
-        this.menuType.set(null);
-      },
-      error: () => {},
+    const { id, '@t': t } = this.event();
+    this.exportError.set(null);
+    this.api.exportEvents([{ id, t }], 'json').subscribe({
+      next: ({ blob }) => downloadBlob(blob, `ameto-${id}.json`),
+      // Said of the event it was asked for, not of the one opened since.
+      error: (e: Error) => { if (this.event().id === id) this.exportError.set(e.message); },
     });
   }
 

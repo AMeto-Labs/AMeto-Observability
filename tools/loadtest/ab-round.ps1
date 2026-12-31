@@ -655,7 +655,8 @@ try {
             Start-Sleep -Milliseconds 1000
             if ($server2.HasExited) { throw "Server died while compacting (code $($server2.ExitCode))" }
             Add-Sample 'compaction'
-            $fin = Select-String -Path $log2 -Pattern 'Compaction run finished: (\d+) pass\(es\), (\d+) cold segments remain' | Select-Object -First 1
+            # The first wording of each pattern is of the releases before span format v5, the second of those since.
+            $fin = Select-String -Path $log2 -Pattern '(?:Compaction run finished:|Merged span segments) (\d+) (?:pass\(es\),|time\(s\); there are) (\d+) (?:cold segments remain|now)' | Select-Object -First 1
             if ($fin) { break }
         }
         $finishedAt = Get-Date
@@ -665,9 +666,9 @@ try {
         $cs | Export-Csv -Path (Join-Path $roundDir 'samples-compaction.csv') -NoTypeInformation
         # The segment count from the restart's own load line: /api/diagnostics walks the directory
         # at most every 45 s, so its count can predate the load.
-        $loaded = Select-String -Path $log2 -Pattern 'Loaded (\d+) cold span segments' | Select-Object -First 1
+        $loaded = Select-String -Path $log2 -Pattern 'Loaded (\d+) (?:cold )?span segments' | Select-Object -First 1
         $segBefore = if ($loaded) { [int]$loaded.Matches[0].Groups[1].Value } else { $null }
-        $merged = @(Select-String -Path $log2 -Pattern 'Compacted (\d+) small segments.*\((\d+) spans\)')
+        $merged = @(Select-String -Path $log2 -Pattern '(?:Compacted (?=\d+ small)|Merged (?=\d+ span))(\d+) (?:small|span) segments.*[( ](\d+) spans')
         $rewritten = [long](($merged | ForEach-Object { [long]$_.Matches[0].Groups[2].Value } | Measure-Object -Sum).Sum)
         $cAlloc = [long]$dC1.managedTotalAllocated - [long]$dC0.managedTotalAllocated
         $cgc = Get-GcDelta $dC0 $dC1
@@ -731,7 +732,7 @@ finally {
         $result.logRamPressureWarnings      = @(Select-String -Path $stdout -SimpleMatch 'RAM pressure: system memory').Count
         $result.logWarnOrWorse              = @(Select-String -Path $stdout -Pattern '^(warn|fail|crit):').Count
         $result.logTraceFlushes             = @(Select-String -Path $stdout -Pattern 'Flushed \d+ spans').Count
-        $result.logTraceMergesDuringLoad    = @(Select-String -Path $stdout -Pattern 'Compacted \d+ small segments').Count
+        $result.logTraceMergesDuringLoad    = @(Select-String -Path $stdout -Pattern '(?:Compacted \d+ small|Merged \d+ span) segments').Count
     }
     $result.finishedAt = (Get-Date).ToString('o')
     $result | ConvertTo-Json -Depth 6 | Set-Content -Path (Join-Path $roundDir 'result.json') -Encoding utf8

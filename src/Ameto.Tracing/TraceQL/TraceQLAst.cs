@@ -195,7 +195,7 @@ public sealed class AttributePredicate(string key, TraceQLOp op, TraceQLValue va
     ///
     /// <para>Nothing here allocates. A string attribute is compared as UTF-8 decoded into the
     /// stack; a number met by a string query is formatted into the stack with the same INVARIANT
-    /// text the boxed path uses and the block bloom hashes (#86); and a value no dictionary could
+    /// text the boxed path uses and a page's index knows it by (#86); and a value no dictionary could
     /// hold answers null exactly as the boxed path's <c>null</c> does.</para>
     /// </summary>
     internal static bool? CompareAttr(in SpanAttrValue v, TraceQLOp op, in TraceQLValue qv)
@@ -264,9 +264,9 @@ public sealed class AttributePredicate(string key, TraceQLOp op, TraceQLValue va
                                   queryText, StringComparison.OrdinalIgnoreCase);
 
         // THE INVARIANT TEXT, NOT THE AMBIENT CULTURE'S — issue #86. `{ .ratio = "0.375" }` has one
-        // answer whatever locale the server was started under, and it is the answer the block
-        // bloom promises (SpanBloom hashes exactly this text): under ru-KZ the culture's text was
-        // "0,375", so the evaluator and a bloom written on another box disagreed, and a server that
+        // answer whatever locale the server was started under, and it is the answer the index of a
+        // page is made by: under ru-KZ the culture's text was
+        // "0,375", so the evaluator and an index written on another box disagreed, and a server that
         // moved between locales answered the same query differently for fresh and flushed spans.
         // The same text the boxed path below produces, written into the stack instead of the heap.
         var inv = System.Globalization.CultureInfo.InvariantCulture;
@@ -287,7 +287,7 @@ public sealed class AttributePredicate(string key, TraceQLOp op, TraceQLValue va
     /// one whose blob would not decode.
     ///
     /// <para>ASKED AS A FLUSH WILL STORE IT, because the same span is asked the same question before
-    /// and after its flush. <c>SpanWriter.WriteAttributes</c> writes <c>int</c>/<c>short</c>/<c>byte</c>
+    /// and after its flush. <see cref="SpanAttributeBlob.Write"/> writes <c>int</c>/<c>short</c>/<c>byte</c>
     /// as a msgpack integer, <c>float</c> as a double, and every type msgpack has no encoding for
     /// (<c>sbyte</c>, <c>uint</c>, <c>ulong</c>, <c>decimal</c>, <c>DateTime</c>…) as its invariant text
     /// (<see cref="SpanAttributeBlob.InvariantText"/>); the reader then boxes back only long, double,
@@ -867,7 +867,7 @@ public sealed class RegexPredicate : SpanPredicate
         if (v.Kind == SpanAttrKind.Boolean)
             return Answer(v.Boolean ? bool.TrueString : bool.FalseString);
 
-        // The INVARIANT text (#86), the one = compares a quoted string with and the block bloom hashes.
+        // The INVARIANT text (#86), the one = compares a quoted string with and a page's index knows it by.
         var inv = System.Globalization.CultureInfo.InvariantCulture;
         bool ok = v.Kind == SpanAttrKind.Integer
             ? v.Integer.TryFormat(stack, out int len, default, inv)

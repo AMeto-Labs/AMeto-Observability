@@ -166,7 +166,8 @@ public sealed class TraceQLMatchBudgetTests
         TraceStorageEngine? engine = null;
         try
         {
-            var spans = Many(60, i => Span(i));
+            // Each of a name of its own: a pattern is matched with each text of a page once, and not with each span.
+            var spans = Many(60, i => Span(i, name: $"GET /order{i:D2}"));
             ITraceProvider provider = new Spans(spans);
             if (store != "search")
             {
@@ -487,13 +488,13 @@ public sealed class TraceQLMatchBudgetTests
         return spans;
     }
 
-    private static SpanRecord Span(ulong id, byte[]? blob = null) => new()
+    private static SpanRecord Span(ulong id, byte[]? blob = null, string name = "GET /orders") => new()
     {
         TraceId           = new TraceId(0xB0D6E7, id),
         SpanId            = new SpanId(id),
         StartTimeUnixNano = BaseNano + (long)id * 1_000_000L,
         DurationNanos     = 5_000_000,
-        Name              = "GET /orders",
+        Name              = name,
         ServiceName       = "checkout",
         Kind              = SpanKind.Server,
         Status            = SpanStatusCode.Ok,

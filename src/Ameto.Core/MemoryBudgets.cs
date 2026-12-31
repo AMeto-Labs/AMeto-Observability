@@ -108,27 +108,24 @@ public readonly struct MemoryBudgets
     public const long TraceHotTierCapBytes = 27L * 1000 * 1000;
 
     /// <summary>
-    /// One trace compaction pass's working set — <c>CompactOnePass</c>'s <c>allSpans</c> at
-    /// <c>MaxSpansPerPass</c> = 120 000, at what a span read back out of a segment now weighs.
+    /// The most one chunk of a metric rewrite holds decoded, on a host with room for it
+    /// (<c>MetricsOptions.RewriteBudgetBytes</c>). It was cut for a trace compaction that read
+    /// 120 000 spans of 607 B back at once.
     ///
-    /// <para>128 MB was calibrated on 1 740 B retained a span, which made a full pass
-    /// <b>199 MB</b> measured — the figure that OOM'd the 512 MB stand, and the reason the
-    /// ceiling was deliberately set BELOW a whole pass. WP2's <c>SpanReader</c> yields the blob,
-    /// and <c>TraceCompactionMemoryProbe</c> measures <b>607 B/span retained</b>: a full pass is
-    /// 69 MB. So 128 MB no longer bounds anything a pass can do — it would admit 221 000 spans,
-    /// 1.8x the pass the planner actually builds.</para>
-    ///
-    /// <para>120 000 x 607 B = 72.8 MB, rounded UP to 73 MB so that a host large enough for the
-    /// cap still affords a whole pass rather than 98 % of one. Pinned to ± 10 % of
-    /// <c>MaxSpansPerPass</c> in <c>MetricBudgetWiringTests</c> alongside the tier.</para>
+    /// <para>The merge of trace files has no budget, because what it holds does not grow with the
+    /// spans it merges: a page that is full enough is copied as it lies, of the small ones two are
+    /// in hand, and of the traces that lie in several files it has the ids, as many as its plan lets
+    /// it. A merge of a million spans took 7 MB of heap, and one of the heaviest spans there
+    /// can be 50 MB. It takes turns with the metric rewrites all the same
+    /// (<see cref="BackgroundRewriteGate"/>).</para>
     /// </summary>
-    public const long TraceMergeCapBytes = 73L * 1000 * 1000;
+    public const long RewriteCapBytes = 73L * 1000 * 1000;
 
     // ── The shares, when that is the smaller number ──
     //
     // THE MANAGED CUT, RE-MADE ONCE FOR THE WHOLE ROUND. These fractions were cut for the log
     // path alone — 0.30 builds + 0.15 index cache + 0.10 parked buffers = 0.55 — and then the
-    // metric tier, the trace tier and the trace merge pass were appended beside them at 0.05 +
+    // metric tier, the trace tier and the background rewrite were appended beside them at 0.05 +
     // 0.05 + 0.06. Six shares of 0.71 leave a 384 MB heap 0.29 of itself for every query, every
     // ASP.NET request and the slack the GC needs to collect in at all, which is not a heap that
     // can collect. The re-cut made the logs shares 0.25 + 0.12 + 0.05 and the six together 0.58,
@@ -255,11 +252,10 @@ public readonly struct MemoryBudgets
     public const double TraceHotTierFraction = 0.05;
 
     /// <summary>
-    /// Share of the MANAGED-HEAP limit one trace compaction pass may hold. Larger than a tier's
-    /// share because a pass reads whole segments back; still a fraction, because 199 MB of it on
-    /// a 384 MB heap limit is how the traces OOM happened.
+    /// Share of the MANAGED-HEAP limit one background rewrite may hold. Larger than a tier's
+    /// share because a rewrite reads files back.
     /// </summary>
-    public const double TraceMergeFraction = 0.06;
+    public const double RewriteFraction = 0.06;
 
     /// <summary>
     /// Share of the MANAGED-HEAP limit the filters' regex cache may hold: the share the cache of
@@ -336,14 +332,15 @@ public readonly struct MemoryBudgets
     /// avoid. A host too small for this floor has a file-count problem, not a memory one.
     /// </summary>
     private const long MinMetricHotTierBytes    =  4L * 1000 * 1000;
-    private const long MinTraceHotTierBytes     =  8L * 1024 * 1024;
-    private const long MinTraceMergeBytes       = 16L * 1024 * 1024;
+    /// <summary>The least the span hot tier is given.</summary>
+    public const long MinTraceHotTierBytes      =  8L * 1024 * 1024;
+    private const long MinRewriteBytes          = 16L * 1024 * 1024;
     /// <summary>A heap whose share is under this is too small for a tier of text at all; the tier keeps this much.</summary>
     private const long MinLogOwnTextBytes       =  8L * 1024 * 1024;
 
     private MemoryBudgets(
         long managedLimit, long physicalLimit, long managed, long native, long ingestBuffers,
-        long metricHotTier, long traceHotTier, long traceMerge, long regexCache, long logOwnText)
+        long metricHotTier, long traceHotTier, long rewrite, long regexCache, long logOwnText)
     {
         ManagedLimitBytes     = managedLimit;
         PhysicalLimitBytes    = physicalLimit;
@@ -352,7 +349,7 @@ public readonly struct MemoryBudgets
         IngestBufferBytes     = ingestBuffers;
         MetricHotTierBytes    = metricHotTier;
         TraceHotTierBytes     = traceHotTier;
-        TraceMergeBytes       = traceMerge;
+        RewriteBytes          = rewrite;
         RegexCacheBytes       = regexCache;
         LogOwnTextBytes       = logOwnText;
     }
@@ -388,8 +385,8 @@ public readonly struct MemoryBudgets
     /// <summary>Ceiling on the trace hot tier between flushes. Consumed by WP8.</summary>
     public long TraceHotTierBytes { get; }
 
-    /// <summary>Ceiling on one trace compaction pass's working set. Consumed by WP8.</summary>
-    public long TraceMergeBytes { get; }
+    /// <summary>Ceiling on one chunk of a metric rewrite, unless its own option says another. See <see cref="RewriteCapBytes"/>.</summary>
+    public long RewriteBytes { get; }
 
     /// <summary>Default budget for the filters' regex cache. See <see cref="RegexCacheFraction"/>.</summary>
     public long RegexCacheBytes { get; }
@@ -407,12 +404,12 @@ public readonly struct MemoryBudgets
     /// than "fixed ceilings".
     ///
     /// <para><b>It has to name every budget a host can cut, and it named three of nine.</b> The
-    /// metric tier, the trace tier and the trace merge pass were added to this struct without
+    /// metric tier, the trace tier and the background rewrite were added to this struct without
     /// being added here. <b>That did not give a wrong answer, and the reason is a coincidence
     /// worth removing:</b> every managed share is taken of the same base, so the budget cut
     /// FIRST and capped LAST is whichever cap is the largest multiple of its own fraction — the
     /// index builds, at 640 MB / 0.25 = 2 560 MB of managed limit, against 610 MB for the metric
-    /// tier, 515 MB for the trace tier and 1 160 MB for the merge pass. Any host small enough to
+    /// tier, 515 MB for the trace tier and 1 160 MB for the rewrite. Any host small enough to
     /// have a tier cut therefore had its build budget cut too, and the three-term form agreed
     /// with this one on every host that exists. It was one fraction change away from not, on a
     /// line whose reader is an operator asking why this install behaves unlike the last one.</para>
@@ -427,7 +424,7 @@ public readonly struct MemoryBudgets
         NativeTierBytes    < NativeTierCapBytes    ||
         MetricHotTierBytes < MetricHotTierCapBytes ||
         TraceHotTierBytes  < TraceHotTierCapBytes  ||
-        TraceMergeBytes    < TraceMergeCapBytes    ||
+        RewriteBytes       < RewriteCapBytes       ||
         RegexCacheBytes    < RegexCacheCapBytes;
 
     /// <summary>
@@ -456,7 +453,7 @@ public readonly struct MemoryBudgets
             Share(managedBase,  IngestBufferFraction, IngestBufferCapBytes, MinIngestBufferBytes),
             Share(managedBase,  MetricHotTierFraction, MetricHotTierCapBytes, MinMetricHotTierBytes),
             Share(managedBase,  TraceHotTierFraction,  TraceHotTierCapBytes,  MinTraceHotTierBytes),
-            Share(managedBase,  TraceMergeFraction,    TraceMergeCapBytes,    MinTraceMergeBytes),
+            Share(managedBase,  RewriteFraction,       RewriteCapBytes,       MinRewriteBytes),
             Share(managedBase,  RegexCacheFraction,    RegexCacheCapBytes,    MinRegexCacheBytes),
             Share(managedBase,  LogOwnTextFraction,    long.MaxValue,         MinLogOwnTextBytes));
 

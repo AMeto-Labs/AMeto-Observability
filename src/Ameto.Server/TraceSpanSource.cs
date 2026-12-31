@@ -17,7 +17,7 @@ namespace Ameto.Server;
 /// <param name="page">The most spans of one page. Every page opens the files of its part of the window anew, which is what a short one costs.</param>
 internal sealed class TraceSpanSource(ITraceProvider traces, int page = TraceSpanSource.PageSpans) : ISpanSource
 {
-    public const int PageSpans = 5_000;
+    public const int PageSpans = 20_000;
 
     /// <summary>
     /// What the attributes and the names of a page may take, about: a span with a body of a request in it takes tens of
@@ -31,15 +31,20 @@ internal sealed class TraceSpanSource(ITraceProvider traces, int page = TraceSpa
     private const string OneTime  = "more spans start at one instant than are read at a time, and not all of them are here";
 
     public IAsyncEnumerable<SpanEvent> ScanAsync(
-        CompiledFilter filter, DateTimeOffset? fromUtc, DateTimeOffset? toUtc, int count, SpanScanReport report, CancellationToken ct)
+        CompiledFilter filter, IReadOnlyCollection<string>? reads, DateTimeOffset? fromUtc, DateTimeOffset? toUtc, int count,
+        SpanScanReport report, CancellationToken ct)
     {
         long from = Math.Max(fromUtc?.UtcTicks ?? 0, filter.MinTimestampTicks ?? 0);
         long to   = Math.Min(toUtc?.UtcTicks ?? DateTime.MaxValue.Ticks, filter.MaxTimestampTicks ?? DateTime.MaxValue.Ticks);
         var  bounds = SpanBounds.Of(filter);
         return bounds.Trace is { } trace
             ? OneTraceAsync(new TraceId(trace.Hi, trace.Lo), filter, from, to, report, ct)
-            : PagesAsync(filter, bounds, NanoOf(from), NanoOf(to, last: true), count, report, ct);
+            : PagesAsync(filter, KeysOf(reads), bounds, NanoOf(from), NanoOf(to, last: true), count, report, ct);
     }
+
+    /// <summary>The attributes that are read for these properties. The rest of a span's need not be put together for it.</summary>
+    private static SpanAttributeKeys? KeysOf(IReadOnlyCollection<string>? properties) =>
+        SpanFields.AttributesOf(properties) is { } keys ? SpanAttributeKeys.Of(keys) : null;
 
     /// <summary>The first nanosecond of a tick, or the last. What is out of the reach of the store's clock is at the end of it.</summary>
     private static long NanoOf(long ticks, bool last = false)
@@ -49,7 +54,7 @@ internal sealed class TraceSpanSource(ITraceProvider traces, int page = TraceSpa
     }
 
     private async IAsyncEnumerable<SpanEvent> PagesAsync(
-        CompiledFilter filter, SpanBounds bounds, long from, long to, int count, SpanScanReport report, [EnumeratorCancellation] CancellationToken ct)
+        CompiledFilter filter, SpanAttributeKeys? keys, SpanBounds bounds, long from, long to, int count, SpanScanReport report, [EnumeratorCancellation] CancellationToken ct)
     {
         var predicate = PredicateOf(filter, bounds, ct);
         int size      = Math.Min(page, FirstPage);
@@ -115,12 +120,13 @@ internal sealed class TraceSpanSource(ITraceProvider traces, int page = TraceSpa
 
         SpanScan Page(long first, long last, int limit) => new()
         {
-            FromNano  = first,
-            ToNano    = last,
-            Predicate = predicate,
-            Limit     = limit,
-            Budget    = int.MaxValue,   // the query has its own: the spans it takes, and its time
-            Stop      = ct,             // softly: what was read by then is handed over
+            FromNano       = first,
+            ToNano         = last,
+            Predicate      = predicate,
+            Limit          = limit,
+            Budget         = int.MaxValue,   // the query has its own: the spans it takes, and its time
+            Stop           = ct,             // softly: what was read by then is handed over
+            AttributesRead = keys,
         };
     }
 
@@ -160,7 +166,7 @@ internal sealed class TraceSpanSource(ITraceProvider traces, int page = TraceSpa
     /// <summary>The filter as the store takes one: what lets it step over spans unread, and then the filter itself.</summary>
     private static SpanPredicate PredicateOf(CompiledFilter filter, SpanBounds bounds, CancellationToken ct)
     {
-        SpanPredicate all = new Asked(filter, ct);
+        SpanPredicate all = filter.IsMatchAll ? TruePredicate.Instance : new Asked(filter, ct);
         if (bounds.RootOnly)                       all = new AndPredicate(new RootSpanPredicate(true), all);
         if (bounds.LeastDuration is { } least)     all = new AndPredicate(new DurationPredicate(TraceQLOp.Gte, least), all);
         if (bounds.GreatestDuration is { } most)   all = new AndPredicate(new DurationPredicate(TraceQLOp.Lte, most), all);
@@ -193,6 +199,8 @@ internal sealed class TraceSpanSource(ITraceProvider traces, int page = TraceSpa
     private sealed class Asked(CompiledFilter filter, CancellationToken ct) : SpanPredicate
     {
         private readonly SpanEvent _row = new();
+
+        public override SpanAttributeKeys? AttributesRead { get; } = KeysOf(filter.PropertiesRead);
 
         public override bool? Evaluate(SpanRecord span) => !ct.IsCancellationRequested && filter.Matches(RowOf(span, _row));
     }

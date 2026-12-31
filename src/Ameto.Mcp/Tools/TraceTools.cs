@@ -12,7 +12,7 @@ namespace Ameto.Mcp.Tools;
 
 /// <summary>
 /// The built-in trace tools. Each reads through the trace engine's own interfaces — the TraceQL
-/// executor the Traces page runs, the span search, the per-service sidecars — and differs from the
+/// executor the Traces page runs, the span search, the counts by service — and differs from the
 /// page only in what it does with the result: narrows it to the spans the profile sees, hides what
 /// the traces rules hide, and writes it in as few characters as carry the meaning.
 ///
@@ -187,10 +187,9 @@ internal sealed class TraceTools
         TraceVolume? volume = null;
         try
         {
-            // The spans that started in the window, by service, and what the read vouches for: each
-            // span placed by its own start where the store can, a segment or a block of one counted
-            // whole across an edge where it cannot, a part of the window it could not read — the
-            // read the Traces page's statistics make (TraceStatsRead).
+            // The spans that started in the window, by service, and what the read vouches for: that
+            // each was placed by its own start, or how many could not be, and a part of the window it
+            // could not read — the read the Traces page's statistics make (TraceStatsRead).
             if (_stats is not null) read = await _stats.GetWindowStatsAsync(from, to, ct).ConfigureAwait(false);
             if (_graph is not null) graph = await _graph.GetServiceGraphAsync(from, to, ct).ConfigureAwait(false);
 
@@ -201,7 +200,9 @@ internal sealed class TraceTools
         }
         catch (OperationCanceledException) when (call.TimedOut()) { }
 
-        var rows = (read?.Services ?? []).Where(s => Shown(s.ServiceName)).OrderByDescending(static s => s.SpanCount).ToList();
+        // Of as many spans, by name: in the order the store counted them in, they would tell of the services it met between them.
+        var rows = (read?.Services ?? []).Where(s => Shown(s.ServiceName))
+                                         .OrderByDescending(static s => s.SpanCount).ThenBy(static s => s.ServiceName, StringComparer.Ordinal).ToList();
         long spans   = rows.Sum(static s => (long)s.SpanCount);
         long errors  = rows.Sum(static s => (long)s.ErrorCount);
         // How many of the spans counted for the services shown may have started outside the window:
@@ -212,7 +213,8 @@ internal sealed class TraceTools
         // does not see would name that service, and its numbers are made of that service's spans.
         var edges = (graph?.Edges ?? []).Where(e => FilterGuard.MaySee(profile, e.From) && FilterGuard.MaySee(profile, e.To)
                                                   && (service is null || Shown(e.From) || Shown(e.To)))
-                                         .OrderByDescending(static e => e.CallCount).ToList();
+                                         .OrderByDescending(static e => e.CallCount)
+                                         .ThenBy(static e => e.From, StringComparer.Ordinal).ThenBy(static e => e.To, StringComparer.Ordinal).ToList();
 
         // A call whose time ran out in the read of the window counted no span: its head shows no
         // count, and its answer says the spans were not counted — never "no spans", which only a
@@ -236,15 +238,6 @@ internal sealed class TraceTools
         // service: said only to a profile that sees them all, as the number of traces is — to one
         // that sees some, they would tell when a span of a service it does not see may have started.
         if (read is not null) NoteSpanRead(sb, read, outside, bounds: profile.Services.Count == 0);
-        // The engine adds up a stored segment's calls between services whole when it overlaps the
-        // window — its .svcgraph sidecar cannot be cut —: a short window may say more than it held.
-        // How much more is the time a segment covers: the hot tier is written after five minutes
-        // with 500 spans (HotTierFlushAge), else after an hour (MaxHotAge), and compaction merges
-        // segments older than an hour (CompactionMinAge) into ones that cover up to a day (the
-        // 24 h window of SelectStreamingBatch and SelectCompactionBatch). Said when calls are shown.
-        // The number of traces is not among them: it counts the traces that start in the window.
-        if (edges.Count > 0)
-            sb.Append("note: the calls from one service to another include whole stored segments that overlap the window, so they may hold calls from outside it: a segment holds a few minutes of a busy server's spans, up to an hour of a quiet server's, and up to a day once small segments are merged.\n");
         NoteAvailability(sb, state);
         if (call.TimedOut()) sb.Append("note: the overview ran out of its time budget; what is missing below was not counted. Narrow the window.\n");
 
@@ -300,9 +293,7 @@ internal sealed class TraceTools
     /// read —, or how many of the spans counted for the services shown (<paramref name="outside"/>)
     /// may have started outside it, and — when <paramref name="bounds"/>: the instants are the
     /// read's over every service — between which instants, and that a part of it could not be read,
-    /// its spans not counted — but for a block an edge cuts whose spans would not read, or read and
-    /// are not the ones its sidecar describes: that block is counted whole, its spans among those
-    /// that may have started outside.
+    /// its spans not counted.
     /// </summary>
     private static void NoteSpanRead(StringBuilder sb, TraceStatsRead read, long outside, bool bounds)
     {
@@ -324,10 +315,10 @@ internal sealed class TraceTools
                   .Append(DateTimeOffset.FromUnixTimeMilliseconds(fromMs).UtcDateTime.ToString(StampMs, CultureInfo.InvariantCulture))
                   .Append(" and ").Append(coveredTo.UtcDateTime.ToString(StampMs, CultureInfo.InvariantCulture)).Append(" UTC");
             }
-            sb.Append(": the store counted a stored segment, or a block of one, whole across an edge of the window, where it could not place its spans one by one.\n");
+            sb.Append(": the store counted a part of its spans whole across an edge of the window, where it could not place them one by one.\n");
         }
         if (read.Unreadable)
-            sb.Append("note: a part of the window could not be read (a stored file lost or unreadable, or not yet loaded after a start): the spans there are missing from the counts by service, not estimated — but a stored block an edge of the window cuts, whose spans would not read or read other than the totals kept with it say, is counted whole, among the spans that may have started outside the window.\n");
+            sb.Append("note: a part of the window could not be read (a stored file lost or unreadable, or not yet loaded after a start): the spans there are missing from the counts by service, not estimated.\n");
     }
 
     // ── traces_search ─────────────────────────────────────────────────────────
@@ -1790,7 +1781,7 @@ internal sealed class TraceTools
         if (services.Count > 0)
         {
             sb.Append("services in these spans: ");
-            sb.AppendJoin(" · ", services.OrderByDescending(static s => s.Value).Select(static s => $"{s.Key} {s.Value}"));
+            sb.AppendJoin(" · ", services.OrderByDescending(static s => s.Value).ThenBy(static s => s.Key, StringComparer.Ordinal).Select(static s => $"{s.Key} {s.Value}"));
             sb.Append('\n');
         }
 

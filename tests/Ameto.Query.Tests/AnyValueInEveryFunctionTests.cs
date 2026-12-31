@@ -87,6 +87,40 @@ public sealed class AnyValueInEveryFunctionTests
         Assert.Contains(Values, v => set.Matches(Event(v)));
     }
 
+    /// <summary>
+    /// A filter says which properties it looks at (<see cref="CompiledFilter.PropertiesRead"/>), and is asked of spans that may have no
+    /// others. Of such a one it answers what it answers of the whole.
+    /// </summary>
+    [Fact]
+    public void A_filter_looks_at_no_property_but_those_it_names()
+    {
+        var apart = new List<string>();
+        int held  = 0;
+        foreach (string text in (string[])[.. Filters, "p.k = 'one name'", "p.k.k = 'one name'", "p[%].k = 5", "other = 'some text' and p = 5", "concat(q, r) = 'xy'"])
+        {
+            var filter = CompiledFilter.Compile(text);
+            foreach (object? value in Values)
+            {
+                var  whole = Span(("p", "before"), ("other", "some text"), ("p", value), ("p.k", "one name"), ("q", "x"), ("p.k.k", "one name"), ("r", "y"));
+                bool holds = filter.Matches(whole);
+                if (holds) held++;
+                if (holds != filter.Matches(NarrowedSpan.To(whole, filter.PropertiesRead))) apart.Add($"{text} on {Show(value)}: {holds} of the whole");
+            }
+        }
+        Assert.True(apart.Count == 0, string.Join("\n", apart));
+        Assert.True(held > 500, $"only {held} held");
+    }
+
+    private static SpanEvent Span(params (string Key, object? Value)[] attributes)
+    {
+        var buffer = new ArrayBufferWriter<byte>(256);
+        var w      = new MessagePackWriter(buffer);
+        w.WriteMapHeader(attributes.Length);
+        foreach (var (key, value) in attributes) { w.Write(key); Write(ref w, value); }
+        w.Flush();
+        return new SpanEvent().Fill(1, 2, 3, 4, 1_788_000_000_000_000_000, 5_000_000, "GET /orders", "shop", "Ok", "Server", buffer.WrittenMemory);
+    }
+
     /// <summary>The list above has every predicate of a property there is: one added to the language is one to add to it.</summary>
     [Fact]
     public void Every_predicate_is_asked()

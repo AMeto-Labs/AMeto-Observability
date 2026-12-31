@@ -6,7 +6,7 @@ import { format } from 'date-fns';
 
 import { ApiService } from '../../../core/services/api.service';
 import { MetricStatsDto } from '../../../core/models/metric.model';
-import { seriesColor } from '../../../shared/utils/series-palette';
+import { chartSeriesColor } from '../../../shared/utils/service-color';
 import {
   BreakdownTab, ChartBar, ChartSegment, SectionFailure, SectionState, StatTile, StatsSectionComponent, sectionFailure,
 } from '../components/stats-section/stats-section';
@@ -16,7 +16,7 @@ import {
 } from '../stats-range.util';
 import { fmtBytes, fmtCount, fmtDateMs, fmtPct } from '../stats-format.util';
 
-/** The Metrics page's series palette, by rank: the chart's columns and the rows' badges share it. */
+/** The chart and breakdown share the same colour per rank. */
 const OTHER_COLOR = 'var(--txt-dim)';
 /**
  * How many metrics keep a colour and a row; the server answers ten, and the ones past this fold
@@ -137,7 +137,7 @@ export class StatsMetricsSectionComponent {
       d.byMetric.forEach((m, rank) => {
         const v = m.points[i] ?? 0;
         if (v <= 0) return;
-        if (rank < TOP_METRICS) segments.push({ color: seriesColor(rank), weight: v });
+        if (rank < TOP_METRICS) segments.push({ color: chartSeriesColor(rank), weight: v });
         else other += v;
       });
       if (other > 0) segments.push({ color: OTHER_COLOR, weight: other });
@@ -184,7 +184,7 @@ export class StatsMetricsSectionComponent {
       key: m.name,
       name: m.name,
       badge: KIND_LETTER[m.kind] ?? '?',
-      badgeColor: seriesColor(rank),
+      badgeColor: chartSeriesColor(rank),
       barPct: (m.bytes / top) * 100,
       cols: [{ text: fmtBytes(m.bytes) }, { text: fmtCount(m.series), muted: true }],
     }));

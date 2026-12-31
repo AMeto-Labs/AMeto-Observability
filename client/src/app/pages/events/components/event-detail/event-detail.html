@@ -20,7 +20,7 @@
         <lucide-icon [name]="copiedKey() === 'message' ? 'check' : 'copy'" [size]="14" />
       </button>
       <button type="button" class="ph-hbtn" aria-label="Export event" (click)="exportEvent()">
-        <lucide-icon name="file" [size]="14" />
+        <lucide-icon name="download" [size]="14" />
       </button>
       <button type="button" class="ph-hbtn" aria-label="Close" (click)="closed.emit()">
         <lucide-icon name="x" [size]="16" />
@@ -43,13 +43,16 @@
         <lucide-icon [name]="copiedKey() === 'message' ? 'check' : 'copy'" [size]="12" />
       </button>
       <button class="d-msg-btn" (click)="exportEvent()" title="Export this event">
-        <lucide-icon name="file" [size]="12" />
+        <lucide-icon name="download" [size]="12" />
       </button>
       <button class="d-msg-btn d-msg-close" (click)="closed.emit()" title="Close" aria-label="Close detail">
         <lucide-icon name="x" [size]="13" />
       </button>
     </div>
   </div>
+  @if (exportError(); as why) {
+    <div class="d-export-err" role="alert">{{ why }}</div>
+  }
 
   <!-- ── Tabs ───────────────────────────────────────────────────────── -->
   <nav class="ev-tabs">
@@ -235,7 +238,7 @@
 
           <!-- ── Trace waterfall ──────────────────────────────────── -->
           @if (traceId()) {
-            <div class="tr-block tr-block--wf">
+            <div class="tr-block tr-block--wf" data-read-again-home tabindex="-1">
               <div class="tr-block-label tr-block-label--wf">
                 <span class="tr-block-label-text">
                   Trace waterfall
@@ -256,9 +259,9 @@
                 <div class="tr-gap" [class.none]="!traceSpans().length">
                   @if (traceSpans().length) {
                     <lucide-icon name="alert-circle" [size]="12" />
-                    <span role="status">{{ gapNote(gap) }}</span>
+                    <span role="status">@for (n of [traceAnswers()]; track n) {<span>{{ gapNote(gap) }}</span>}</span>
                   } @else {
-                    <span role="status">{{ noSpansGapNote(gap) }}</span>
+                    <span role="status">@for (n of [traceAnswers()]; track n) {<span>{{ noSpansGapNote(gap) }}</span>}</span>
                   }
                   @if (gap === 'retry') { <app-read-again [busy]="traceSpansLoading()" (again)="readTraceAgain()" /> }
                 </div>
@@ -273,7 +276,7 @@
               }
 
               @if (!traceSpansLoading() && traceSpans().length === 0 && !traceGap() && lastFetchedTid()) {
-                <div class="tr-empty">No spans found for this trace.</div>
+                <div class="tr-empty">{{ traceUnread() ? 'The trace could not be read.' : 'No spans found for this trace.' }}</div>
               }
 
               @if (traceSpans().length > 0) {

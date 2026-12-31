@@ -275,9 +275,7 @@ public sealed class TraceAggregateLockProbe : IDisposable
     private static readonly Aggregate[] Aggregates = [Aggregate.Stats, Aggregate.Graph, Aggregate.Volume, Aggregate.List];
 
     /// <summary>
-    /// One call of an aggregate. <paramref name="k"/> moves the window's end by k ms so that no call
-    /// is served from the memo — the probe prices the pass, not the cache — and the window still
-    /// covers every span.
+    /// One call of an aggregate, over a window that covers every span; <paramref name="k"/> moves its end by k ms.
     /// </summary>
     private static void Call(TraceStorageEngine engine, Aggregate which, int k)
     {
@@ -285,7 +283,7 @@ public sealed class TraceAggregateLockProbe : IDisposable
         var to   = Base.AddDays(1).AddMilliseconds(k);
         switch (which)
         {
-            case Aggregate.Stats:  engine.GetAggregateStatsAsync(from, to).GetAwaiter().GetResult(); break;
+            case Aggregate.Stats:  engine.GetWindowStatsAsync(from, to).GetAwaiter().GetResult(); break;
             case Aggregate.Graph:  engine.GetServiceGraphAsync(from, to).GetAwaiter().GetResult(); break;
             case Aggregate.Volume: engine.GetTraceVolumeAsync(from, to, 20).GetAwaiter().GetResult(); break;
             case Aggregate.List:
@@ -429,10 +427,10 @@ public sealed class TraceAggregateLockProbe : IDisposable
 
 /// <summary>
 /// TS#6, PINNED. The four aggregate reads take the read lock only to capture what they will read —
-/// the cold array and the unflushed spans as two runs of immutable records — and do their passes
+/// the list of files and the unflushed spans as two runs of immutable records — and do their passes
 /// after releasing it. Judged at a seam INSIDE each pass: from there a writer must be able to take
 /// the write lock at once, and whatever the writer and a flush then do, the pass must count exactly
-/// the spans it captured. Plus the memo, and the allocation the pass no longer makes per span.
+/// the spans it captured. Plus the allocation the pass no longer makes per span.
 /// </summary>
 public sealed class TraceAggregateLockTests : IDisposable
 {
@@ -444,7 +442,7 @@ public sealed class TraceAggregateLockTests : IDisposable
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "ameto-agglock-" + Guid.NewGuid().ToString("N"));
 
     public TraceAggregateLockTests() => Directory.CreateDirectory(_dir);
-    public void Dispose() { try { Directory.Delete(_dir, true); } catch { } }
+    public void Dispose() => TestDataDirectory.Delete(_dir);
 
     private TraceStorageEngine NewEngine(int spans)
     {
@@ -470,14 +468,13 @@ public sealed class TraceAggregateLockTests : IDisposable
     /// writer cannot get in.
     /// </summary>
     [Theory]
-    [InlineData("GetAggregateStatsAsync")]
+    [InlineData("GetWindowStatsAsync")]
     [InlineData("GetServiceGraphAsync")]
     [InlineData("GetTraceVolumeAsync")]
     [InlineData("GetTraceListAsync")]
     public async Task An_aggregate_pass_runs_with_the_lock_free_and_counts_what_it_captured(string aggregate)
     {
         using var engine = NewEngine(1_000);
-        engine._aggregateMemoTicks = 0;
 
         using var parked  = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
@@ -492,7 +489,7 @@ public sealed class TraceAggregateLockTests : IDisposable
 
         Task<long> call = aggregate switch
         {
-            "GetAggregateStatsAsync" => Task.Run(async () => SpanTotal(await engine.GetAggregateStatsAsync(From, To))),
+            "GetWindowStatsAsync" => Task.Run(async () => SpanTotal((await engine.GetWindowStatsAsync(From, To)).Services)),
             "GetServiceGraphAsync"   => Task.Run(async () => (long)(await engine.GetServiceGraphAsync(From, To)).Edges.Length),
             "GetTraceVolumeAsync"    => Task.Run(async () => (long)(await engine.GetTraceVolumeAsync(From, To, 20)).TotalTraces),
             _                        => Task.Run(async () => (long)(await engine.GetTraceListAsync(From, To, null, null, null, null, null, 1_000)).Rows.Count),
@@ -520,7 +517,7 @@ public sealed class TraceAggregateLockTests : IDisposable
         Assert.True(writerGotIn, $"a writer could not take the lock while {aggregate} was mid-pass");
         long expected = aggregate switch
         {
-            "GetAggregateStatsAsync" => 1_000,
+            "GetWindowStatsAsync" => 1_000,
             "GetServiceGraphAsync"   => 2,                       // gateway->billing, gateway->ledger
             _                        => 100,                     // traces: ten spans each
         };
@@ -528,53 +525,20 @@ public sealed class TraceAggregateLockTests : IDisposable
 
         // And after the flush the same window sees everything, once: 1 300 spans, cold and hot.
         engine._aggregatePassForTest = null;
-        Assert.Equal(1_300, SpanTotal(await engine.GetAggregateStatsAsync(From, To)));
-    }
-
-    /// <summary>
-    /// A REPEATED AGGREGATE IS SERVED FROM THE MEMO, AND NOT ONE SPAN LATER. The same window twice is
-    /// the same result object; one more span, or a flush, is a new key and a recount; an expired memo
-    /// recounts. A memo keyed on the window alone fails the second half, none at all the first.
-    /// </summary>
-    [Fact]
-    public async Task A_repeated_aggregate_is_memoised_until_anything_it_read_changes()
-    {
-        using var engine = NewEngine(1_000);
-        engine._aggregateMemoTicks = System.Diagnostics.Stopwatch.Frequency * 60;   // no expiry inside the test
-
-        var first  = await engine.GetAggregateStatsAsync(From, To);
-        var second = await engine.GetAggregateStatsAsync(From, To);
-        Assert.Same(first, second);
-        var graph1 = await engine.GetServiceGraphAsync(From, To);
-        Assert.Same(graph1, await engine.GetServiceGraphAsync(From, To));
-
-        Assert.Equal(1, engine.WriteSpans(TraceAggregateLockProbe.Corpus(1_000, 1, services: 3)));
-        var afterWrite = await engine.GetAggregateStatsAsync(From, To);
-        Assert.NotSame(first, afterWrite);
-        Assert.Equal(1_001, SpanTotal(afterWrite));
-        Assert.NotSame(graph1, await engine.GetServiceGraphAsync(From, To));
-
-        engine.FlushHotTier();
-        var afterFlush = await engine.GetAggregateStatsAsync(From, To);
-        Assert.NotSame(afterWrite, afterFlush);
-        Assert.Equal(1_001, SpanTotal(afterFlush));                               // now from the sidecar
-
-        engine._aggregateMemoTicks = 0;
-        Assert.NotSame(afterFlush, await engine.GetAggregateStatsAsync(From, To));
+        Assert.Equal(1_300, SpanTotal((await engine.GetWindowStatsAsync(From, To)).Services));
     }
 
     /// <summary>
     /// THE STATS PASS ALLOCATES PER SERVICE, NOT PER SPAN. 10 000 hot spans in three services: the
     /// pass used to allocate a uint[19] (100 B) for every one of them, about a megabyte a call,
     /// inside the read lock. Now it is three accumulators and a result list. Counted on this thread
-    /// only, and with the memo off so the pass really runs.
+    /// only.
     /// </summary>
     [Fact]
     public async Task The_stats_pass_allocates_per_service_not_per_span()
     {
         using var engine = NewEngine(10_000);
-        engine._aggregateMemoTicks = 0;
-        await engine.GetAggregateStatsAsync(From, To);                              // warm
+        await engine.GetWindowStatsAsync(From, To);                                 // warm
 
         // Read in up to five windows, the fewest held to the bound (AllocationWindows). The pass
         // makes small allocations of its own (1 760-1 936 B measured), so a collection's suspension
@@ -583,7 +547,7 @@ public sealed class TraceAggregateLockTests : IDisposable
         IReadOnlyList<ServiceSegmentStats> stats = [];
 #pragma warning disable xUnit1031 // synchronous ON PURPOSE: the per-thread counter must see the whole call
         var passes = AllocationWindows.Measure(below: 16 * 1024,
-            _ => stats = engine.GetAggregateStatsAsync(From, To).GetAwaiter().GetResult());
+            _ => stats = engine.GetWindowStatsAsync(From, To).GetAwaiter().GetResult().Services);
 #pragma warning restore xUnit1031
 
         Assert.Equal(10_000, SpanTotal(stats));

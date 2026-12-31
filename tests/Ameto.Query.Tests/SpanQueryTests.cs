@@ -34,19 +34,21 @@ public sealed class SpanQueryTests
         }
     }
 
+    /// <summary>Hands over no more of a span than it has to: of its attributes those the filter, and then the reader, said they look at.</summary>
     private sealed class Spans(IReadOnlyList<SpanEvent> spans, string? lacks = null) : ISpanSource
     {
         public int Scans { get; private set; }
 
         public async IAsyncEnumerable<SpanEvent> ScanAsync(
-            CompiledFilter filter, DateTimeOffset? fromUtc, DateTimeOffset? toUtc, int count, SpanScanReport report, [EnumeratorCancellation] CancellationToken ct)
+            CompiledFilter filter, IReadOnlyCollection<string>? reads, DateTimeOffset? fromUtc, DateTimeOffset? toUtc, int count,
+            SpanScanReport report, [EnumeratorCancellation] CancellationToken ct)
         {
             Scans++;
             if (lacks is not null) report.Lacks(lacks);
-            foreach (var span in spans.Where(filter.Matches).OrderByDescending(static s => s.Timestamp).Take(count))
+            foreach (var span in spans.Where(s => filter.Matches(NarrowedSpan.To(s, filter.PropertiesRead))).OrderByDescending(static s => s.Timestamp).Take(count))
             {
                 if (ct.IsCancellationRequested) yield break;
-                yield return span;
+                yield return NarrowedSpan.To(span, reads);
                 await Task.Yield();
             }
         }
@@ -441,7 +443,8 @@ public sealed class SpanQueryTests
     private sealed class Expiring(IReadOnlyList<SpanEvent> spans, CancellationTokenSource time) : ISpanSource
     {
         public async IAsyncEnumerable<SpanEvent> ScanAsync(
-            CompiledFilter filter, DateTimeOffset? fromUtc, DateTimeOffset? toUtc, int count, SpanScanReport report, [EnumeratorCancellation] CancellationToken ct)
+            CompiledFilter filter, IReadOnlyCollection<string>? reads, DateTimeOffset? fromUtc, DateTimeOffset? toUtc, int count,
+            SpanScanReport report, [EnumeratorCancellation] CancellationToken ct)
         {
             yield return spans[^1];
             await time.CancelAsync();

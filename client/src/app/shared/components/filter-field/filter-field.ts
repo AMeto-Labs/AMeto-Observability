@@ -1,9 +1,10 @@
 import {
-  ChangeDetectionStrategy, Component, ElementRef, computed, effect, inject, input, model, output, signal, viewChild,
+  ChangeDetectionStrategy, Component, ElementRef, Injector, afterNextRender, computed, effect, inject, input, model, output, signal, viewChild,
 } from '@angular/core';
 import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
 
 import { highlightFilterExpression } from '../../utils/filter-highlight';
+import type { ScopedSearchHistory } from '../../../core/services/search-history.service';
 import { currentPrefix } from '../../utils/filter-prefix';
 
 /** The most candidates the popup lists. */
@@ -29,12 +30,31 @@ const MAX_SHOWN = 40;
 })
 export class FilterFieldComponent {
   private readonly sanitizer = inject(DomSanitizer);
+  private readonly injector = inject(Injector);
+  private readonly popup = viewChild<ElementRef<HTMLElement>>('popup');
   private readonly area = viewChild.required<ElementRef<HTMLTextAreaElement>>('area');
 
   /** The expression. */
   readonly value = model<string>('');
   /** Every candidate for the suggestion popup; filtered by the identifier under the caret. */
   readonly suggestions = input<readonly string[]>([]);
+  readonly history = input<ScopedSearchHistory>();
+  private readonly historyFilter = signal('');
+  readonly options = computed(() => {
+    const history = this.history();
+    const items: { text: string; group: string }[] = [];
+    if (history && this.open() && !this.phone()) {
+      const filter = this.historyFilter();
+      for (const text of history.pinned()) {
+        if (text.toLowerCase().includes(filter)) items.push({ text, group: 'Pinned' });
+      }
+      for (const text of history.recent()) {
+        if (text.toLowerCase().includes(filter)) items.push({ text, group: 'Recent' });
+      }
+    }
+    for (const text of this.matches()) items.push({ text, group: 'Suggestions' });
+    return items;
+  });
   readonly placeholder = input('');
   readonly label = input('Filter expression');
   /** The phone's field: no popup, the host's strip instead; Enter submits and blurs. */
@@ -55,8 +75,19 @@ export class FilterFieldComponent {
 
   /** The popup — or, on a phone, the host's strip — is showing {@link matches}. */
   readonly open = signal(false);
-  /** The highlighted candidate. */
-  readonly index = signal(0);
+  /** The candidate moved to, by the arrows or the mouse; null until then. */
+  private readonly moved = signal<number | null>(null);
+  /**
+   * The highlighted candidate; -1 for none. A search of the history takes the place of the whole
+   * text, so with text in the field one is taken only when it was moved to: Enter and Tab start
+   * from the word being typed, or from nothing.
+   */
+  readonly index = computed(() => {
+    const moved = this.moved();
+    if (moved !== null) return moved;
+    if (!this.history() || this.phone() || !this.value().trim()) return 0;
+    return this.prefix() ? this.options().findIndex(o => o.group === 'Suggestions') : -1;
+  });
   /** The identifier under the caret: what {@link matches} are filtered by. */
   readonly prefix = signal('');
 
@@ -98,13 +129,14 @@ export class FilterFieldComponent {
       // The strip opens by itself while an identifier is being typed, and goes when it is done.
       const prefix = currentPrefix(value, caret);
       this.prefix.set(prefix);
-      this.index.set(0);
+      this.moveTo(null);
       this.open.set(prefix.length > 0);
       return;
     }
     if (this.open()) {
+      this.historyFilter.set(value.trim().toLowerCase());
       this.prefix.set(currentPrefix(value, caret));
-      this.index.set(0);
+      this.restart();
     }
   }
 
@@ -112,7 +144,14 @@ export class FilterFieldComponent {
   onKeydown(e: KeyboardEvent): void {
     // Off, it neither suggests nor submits: Enter would run the very filter that is set aside.
     if (this.off()) { if (e.key === 'Enter') e.preventDefault(); return; }
-    if (e.ctrlKey && e.code === 'Space') { e.preventDefault(); this.openAtCaret(); return; }
+    if (e.ctrlKey && (e.code === 'Space' || e.key === ' ')) {
+      e.preventDefault();
+      if (!e.repeat) {
+        this.historyFilter.set('');
+        this.openAtCaret();
+      }
+      return;
+    }
 
     // The phone's keyboard has a Search key and no arrows: Enter submits whatever the strip is
     // showing (a chip is a tap away), and Escape puts the keyboard down.
@@ -129,26 +168,27 @@ export class FilterFieldComponent {
     }
 
     if (this.open()) {
-      const items = this.matches();
+      const items = this.options();
       if (e.key === 'ArrowDown') {
         e.preventDefault();
-        if (items.length) this.index.update(i => (i + 1) % items.length);
+        if (items.length) this.moveSelection(1, items.length);
         return;
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault();
-        if (items.length) this.index.update(i => (i - 1 + items.length) % items.length);
+        if (items.length) this.moveSelection(-1, items.length);
         return;
       }
       if (e.key === 'Escape') { e.preventDefault(); this.close(); return; }
       if (e.key === 'Enter' || e.key === 'Tab') {
         const pick = items[this.index()];
-        if (pick) { e.preventDefault(); this.applySuggestion(pick); return; }
+        if (pick) { e.preventDefault(); this.accept(pick); return; }
       }
     }
 
     if (e.key === 'Enter' && !e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
       e.preventDefault();
+      this.close();
       this.submitted.emit();
     }
   }
@@ -160,7 +200,41 @@ export class FilterFieldComponent {
     this.focusChange.emit(false);
   }
 
-  /** Splices a candidate over the identifier under the caret, and keeps the focus. */
+  /** Moves to a candidate; null for back to the first. */
+  moveTo(index: number | null): void { this.moved.set(index); }
+
+  /** Starts from the first candidate, and shows it: it may stand under a long history. */
+  private restart(): void {
+    this.moveTo(null);
+    afterNextRender(() => this.reveal(), { injector: this.injector });
+  }
+
+  private moveSelection(delta: number, count: number): void {
+    const i = this.index();
+    this.moveTo(i < 0 ? (delta > 0 ? 0 : count - 1) : (i + delta + count) % count);
+    this.reveal();
+  }
+
+  /** Scrolls the popup to the highlighted candidate. */
+  private reveal(): void {
+    const popup = this.popup()?.nativeElement;
+    if (!popup) return;
+    const item = popup.querySelectorAll<HTMLElement>('.suggest-item')[this.index()];
+    if (!item) return;
+    if (this.index() === 0) popup.scrollTop = 0;
+    else if (item.offsetTop < popup.scrollTop) popup.scrollTop = item.offsetTop;
+    else if (item.offsetTop + item.offsetHeight > popup.scrollTop + popup.clientHeight) {
+      popup.scrollTop = item.offsetTop + item.offsetHeight - popup.clientHeight;
+    }
+  }
+
+  accept(item: { text: string; group: string }): void {
+    if (item.group === 'Suggestions') return this.applySuggestion(item.text);
+    const el = this.area().nativeElement;
+    el.setSelectionRange(0, el.value.length);
+    this.insertText(item.text);
+  }
+
   applySuggestion(item: string): void {
     const el = this.area().nativeElement;
     const caret = el.selectionStart ?? el.value.length;
@@ -200,7 +274,7 @@ export class FilterFieldComponent {
     const el = this.area().nativeElement;
     const caret = el.selectionStart ?? el.value.length;
     this.prefix.set(currentPrefix(el.value, caret));
-    this.index.set(0);
     this.open.set(true);
+    this.restart();
   }
 }

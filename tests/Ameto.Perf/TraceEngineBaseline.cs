@@ -13,6 +13,7 @@ using Ameto.Server;
 using Ameto.Tracing;
 using Ameto.Tracing.Ingestion;
 using Ameto.Tracing.Storage;
+using Ameto.Tracing.Storage.Segments;
 using Ameto.Tracing.TraceQL;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -27,9 +28,11 @@ namespace Ameto.Perf;
 /// <code>
 ///   dotnet run -c Release --project tests/Ameto.Perf -- trace-baseline --spans 1000000 --out result.json
 ///   … --hours 24          how much time the spans are spread over
+///   … --many-services     twenty services more, and some four hundred attribute keys
 ///   … --corpus spans.bin  makes the corpus there, or reads the one that is there, whatever --spans, --hours and --seed say
 ///   … --against earlier.json     also compares the answers, and exits 1 when one differs or was asked in one of the two only
-///   … --merge-every 12    merges after every twelfth flush, as a running server does, not once at the end
+///   … --merge-every 12    asks for merges after every twelfth flush, as a running server does each minute, not once at the end
+///   … --only "from spans" asks only the reads whose name has that in it
 ///   … --keep folder       leaves the files there, for a prototype that wants the same spans
 ///   … --pin 2             see <see cref="LogEngineBaseline.Pin"/>
 /// </code>
@@ -77,7 +80,7 @@ internal static class TraceEngineBaseline
             string bodies = Arg("--corpus") ?? Path.Combine(dir, "corpus.bin");
             var    corpus = File.Exists(bodies)
                 ? JsonSerializer.Deserialize<Corpus>(File.ReadAllText(bodies + ".json"))!
-                : MakeCorpus(bodies, spans, seed, hours);
+                : MakeCorpus(bodies, spans, seed, hours, args.Contains("--many-services"));
             // What making the corpus left behind is not the engine's.
             GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
 
@@ -88,7 +91,7 @@ internal static class TraceEngineBaseline
                               $"{new FileInfo(bodies).Length / (double)s.Spans:F0} B of OTLP a span; the longest trace has {s.LongestTraceSpans:N0}");
 
             string data   = Path.Combine(Arg("--keep") ?? dir, "traces");
-            var    result = await MeasureAsync(data, bodies, corpus, flushSpans, mergeEvery, rounds);
+            var    result = await MeasureAsync(data, bodies, corpus, flushSpans, mergeEvery, rounds, Arg("--only") ?? "");
             if (Arg("--out") is { } outFile)
                 await File.WriteAllTextAsync(outFile, JsonSerializer.Serialize(result, new JsonSerializerOptions { WriteIndented = true }));
             return Arg("--against") is { } before ? Compare(before, result) : 0;
@@ -99,14 +102,14 @@ internal static class TraceEngineBaseline
         }
     }
 
-    private static Corpus MakeCorpus(string bodies, int spans, int seed, double hours)
+    private static Corpus MakeCorpus(string bodies, int spans, int seed, double hours, bool manyServices)
     {
         // The newest span sits at the last UTC midnight: inside every retention, and aligned the
         // same way on any day, so what is cut by the clock is cut alike from run to run.
         long day    = 86_400_000L * Ms;
         long newest = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * Ms / day * day;
         var  made   = SpanCorpus.Write(bodies, spans, seed, DateTimeOffset.FromUnixTimeMilliseconds(newest / Ms),
-                                       TimeSpan.FromHours(hours), exportEvery: TimeSpan.FromSeconds(5));
+                                       TimeSpan.FromHours(hours), exportEvery: TimeSpan.FromSeconds(5), manyServices);
         var corpus = new Corpus(seed, hours, newest, made);
         File.WriteAllText(bodies + ".json", JsonSerializer.Serialize(corpus));
         return corpus;
@@ -148,32 +151,31 @@ internal static class TraceEngineBaseline
 
     // ── The run ──────────────────────────────────────────────────────────────
 
-    private static readonly TracesOptions s_options = new() { CompactionMinAge = TimeSpan.Zero };
+    private static readonly TracesOptions s_options = new();
 
     private static TraceStorageEngine Open(string data, SpanStringPools pools)
     {
-        var engine = new TraceStorageEngine(data, NullLogger<TraceStorageEngine>.Instance,
-                                            writeSegmentFormatV4: false, indexEnabled: true, s_options, pools);
+        var engine = new TraceStorageEngine(data, NullLogger<TraceStorageEngine>.Instance, s_options, pools);
         engine.LoadColdSegments();
         return engine;
     }
 
     private static async Task<Result> MeasureAsync(
-        string data, string bodies, Corpus corpus, int flushSpans, int mergeEvery, int rounds)
+        string data, string bodies, Corpus corpus, int flushSpans, int mergeEvery, int rounds, string only)
     {
         int count = corpus.Samples.Spans;
-        LogEngineBaseline.Meter ingest = new("ingest"), flush = new("flush"), merge = new("merge"), index = new("index");
+        LogEngineBaseline.Meter ingest = new("ingest"), flush = new("flush"), merge = new("merge");
         long flushedBytes = 0, mergedBytes = 0;
         int  flushes = 0, merges = 0;
         var  known = new HashSet<string>();
         Weight afterFlush, afterMerge;
 
-        // What appeared in the folder since the last look, side files and all.
+        // The files that appeared since the last look. What a merge made in between and merged again is not seen.
         long Appeared()
         {
             long bytes = 0;
-            foreach (var f in new DirectoryInfo(data).EnumerateFiles("*", SearchOption.AllDirectories))
-                if (f.Extension is ".trc" or ".stats" or ".svcgraph" or ".tracesum" or ".tix" && known.Add(f.FullName)) bytes += f.Length;
+            foreach (var f in new DirectoryInfo(data).EnumerateFiles("*" + SegmentFormat.Extension))
+                if (known.Add(f.FullName)) bytes += f.Length;
             return bytes;
         }
 
@@ -184,12 +186,8 @@ internal static class TraceEngineBaseline
             void Merge()
             {
                 merge.Start();
-                engine.CompactSmallSegments();
+                merges += engine.CompactSmallSegments();
                 merge.Stop();
-                merges += engine.LastCompactionPassesForTest;
-                index.Start();
-                while (engine.CompactIndexOnce()) { }
-                index.Stop();
                 mergedBytes += Appeared();
             }
 
@@ -238,22 +236,22 @@ internal static class TraceEngineBaseline
             var stored = engine.GetStoreStats();
             if (stored.Spans != count || stored.HotSpans != 0)
                 throw new InvalidOperationException($"{count} spans sent, {stored.Spans} stored, {stored.HotSpans} not flushed");
-            afterFlush = Weigh(data, count);
+            afterFlush = Weigh(engine, count);
 
             // ── merge, as far as it goes ─────────────────────────────────────
             Merge();
-            afterMerge = Weigh(data, count);
+            afterMerge = Weigh(engine, count);
             if (engine.GetStoreStats().Spans != count) throw new InvalidOperationException("a merge lost or doubled spans");
         }
         finally { await engine.DisposeAsync(); }
 
         Console.WriteLine();
         Console.WriteLine($"{"phase",-8} {"CPU µs/sp",10} {"wall ms",9} {"alloc B/sp",11} {"gen0/1/2",12} {"GC pause ms",12} {"peak private MB",16}");
-        var phases = new[] { ingest, flush, merge, index }.Select(m => m.Report(count)).ToArray();
+        var phases = new[] { ingest, flush, merge }.Select(m => m.Report(count)).ToArray();
         Console.WriteLine($"flushes {flushes}, merges {merges}; written to disk: flush {flushedBytes / MB:F1} MB + merge {mergedBytes / MB:F1} MB = " +
                           $"{(flushedBytes + mergedBytes) / (double)afterMerge.Total:F2}x of the final size");
         Console.WriteLine();
-        Console.WriteLine($"{"size, B/span",-12} {"files",6} {"total",8} {"spans",8} {"tr.index",9} {"services",9} {"blooms",8} {".stats",8} {".svcgraph",10} {".tracesum",10} {".tix",8}");
+        Console.WriteLine($"{"size, B/span",-12} {"files",6} {"pages",6} {"total",8} {"spans",8} {"indexes",8} {"figures",8} {"by trace",9} {"by time",8} {"cut",8} {"rest",8}");
         afterFlush.Print("after flush");
         afterMerge.Print("after merge");
 
@@ -274,44 +272,42 @@ internal static class TraceEngineBaseline
             Console.WriteLine($"opened in {atRest.OpenMs:F0} ms; at rest the open store holds {atRest.HeapBytes / MB:F1} MB of heap, " +
                               $"{atRest.PrivateBytes / MB:F1} MB of private memory");
 
-            var queries = await QueriesAsync(engine, corpus, rounds);
+            var queries = await QueriesAsync(engine, corpus, rounds, only);
             return new Result(RuntimeInformation.FrameworkDescription, Environment.ProcessorCount, corpus, flushSpans, mergeEvery,
                               phases, flushes, merges, flushedBytes, mergedBytes, afterFlush, afterMerge, atRest, queries);
         }
         finally { await engine.DisposeAsync(); }
     }
 
-    /// <summary>The files as they lie: a segment split at the offsets of its footer, and beside it every file kept for it.</summary>
-    private static Weight Weigh(string data, int count)
+    /// <summary>The files as they lie, by what their parts are for. The log of what is not flushed is empty here, and is not weighed.</summary>
+    private static Weight Weigh(TraceStorageEngine engine, int count)
     {
-        long spans = 0, traceIndex = 0, services = 0, blooms = 0, stats = 0, graph = 0, summary = 0, index = 0, other = 0;
-        int  files = 0;
-        Span<byte> footer = stackalloc byte[28];
-        foreach (var f in new DirectoryInfo(data).EnumerateFiles("*", SearchOption.AllDirectories))
+        var  files = engine.ColdSegmentsForTest;
+        long spans = 0, indexes = 0, figures = 0, outlines = 0, total = 0;
+        foreach (var file in files)
         {
-            switch (f.Extension)
+            total += file.FileBytes;
+            foreach (ref readonly var page in file.Pages.AsSpan())
             {
-                case ".trc":
-                    files++;
-                    using (var h = File.OpenHandle(f.FullName))
-                        RandomAccess.Read(h, footer, f.Length - footer.Length);
-                    long atTraces   = BinaryPrimitives.ReadInt64LittleEndian(footer);
-                    long atServices = BinaryPrimitives.ReadInt64LittleEndian(footer[8..]);
-                    long atBlooms   = BinaryPrimitives.ReadInt64LittleEndian(footer[16..]);
-                    spans      += atTraces;
-                    traceIndex += atServices - atTraces;
-                    services   += atBlooms - atServices;
-                    blooms     += f.Length - atBlooms;
-                    break;
-                case ".stats":    stats   += f.Length; break;
-                case ".svcgraph": graph   += f.Length; break;
-                case ".tracesum": summary += f.Length; break;
-                case ".tix":      index   += f.Length; break;
-                case ".wal":      break;                         // the log of what is not flushed: preallocated, and empty here
-                default:          other   += f.Length; break;
+                spans   += page.Length;
+                indexes += page.IndexLength;
+                figures += page.FiguresLength;
             }
+            foreach (ref readonly var block in file.Outlines.AsSpan()) outlines += block.Length;
         }
-        return new Weight(files, count, spans, traceIndex, services, blooms, stats, graph, summary, index, other);
+        long Of(params ReadOnlySpan<SegmentPart> parts)
+        {
+            long bytes = 0;
+            foreach (var file in files)
+                foreach (var part in parts) bytes += file.PlaceOf(part).Length;
+            return bytes;
+        }
+        return new Weight(files.Length, files.Sum(static f => f.Pages.Length), count, total, spans,
+                          Indexes: indexes,
+                          Figures: figures + Of(SegmentPart.Figures, SegmentPart.LateCalls),
+                          ByTrace: Of(SegmentPart.Directory, SegmentPart.DirectoryBlocks),
+                          ByTime:  Of(SegmentPart.Grid),
+                          Cut:     outlines + Of(SegmentPart.Outlines));
     }
 
     // ── The reads ────────────────────────────────────────────────────────────
@@ -321,17 +317,16 @@ internal static class TraceEngineBaseline
     /// remembered for a second is not what is timed.</param>
     private sealed record Question(string Name, string Text, Func<TraceStorageEngine, int, Answer?, Task<int>> Ask);
 
-    private static async Task<QueryResult[]> QueriesAsync(TraceStorageEngine engine, Corpus corpus, int rounds)
+    private static async Task<QueryResult[]> QueriesAsync(TraceStorageEngine engine, Corpus corpus, int rounds, string only)
     {
-        int blocks = 0;
-        engine._scanBlockDecodedForTest  = _ => blocks++;
-        engine._traceBlockDecodedForTest = _ => blocks++;
+        int reads = 0;
+        foreach (var file in engine.ColdSegmentsForTest) file.ReadingForTest = _ => reads++;
 
         Console.WriteLine();
-        Console.WriteLine($"{"read",-32} {"rows",7} {"ms",9} {"CPU ms",9} {"alloc KB",10} {"blocks",7}  asked");
+        Console.WriteLine($"{"read",-32} {"rows",7} {"ms",9} {"CPU ms",9} {"alloc KB",10} {"reads",7}  asked");
         var results = new List<QueryResult>();
         int round = 0;
-        foreach (var q in Questions(corpus))
+        foreach (var q in Questions(corpus).Where(q => q.Name.Contains(only, StringComparison.Ordinal)))
         {
             // The answer first, outside the window: it also warms the JIT and the page cache.
             var answer = new Answer(corpus.NewestNano);
@@ -341,7 +336,7 @@ internal static class TraceEngineBaseline
             // and a read of one millisecond would read as nothing or as a step.
             GC.Collect();
             GC.WaitForPendingFinalizers();
-            blocks = 0;
+            reads = 0;
             var    times = new List<double>();
             long   a0    = GC.GetTotalAllocatedBytes(precise: true);
             double c0    = Environment.CpuUsage.TotalTime.TotalMilliseconds;
@@ -355,9 +350,9 @@ internal static class TraceEngineBaseline
             double cpu   = (Environment.CpuUsage.TotalTime.TotalMilliseconds - c0) / times.Count;
             long   alloc = (GC.GetTotalAllocatedBytes(precise: true) - a0) / times.Count;
 
-            var r = new QueryResult(q.Name, q.Text, rows, answer.Sha(), LogEngineBaseline.Median([.. times]), cpu, alloc, blocks / times.Count, answer.Partial);
+            var r = new QueryResult(q.Name, q.Text, rows, answer.Sha(), LogEngineBaseline.Median([.. times]), cpu, alloc, reads / times.Count, answer.Partial);
             results.Add(r);
-            Console.WriteLine($"{r.Name,-32} {r.Rows,7:N0} {r.Ms,9:F2} {r.CpuMs,9:F2} {r.AllocatedBytes / 1024.0,10:N0} {r.Blocks,7:N0}  {r.Text}" +
+            Console.WriteLine($"{r.Name,-32} {r.Rows,7:N0} {r.Ms,9:F2} {r.CpuMs,9:F2} {r.AllocatedBytes / 1024.0,10:N0} {r.Reads,7:N0}  {r.Text}" +
                               (r.Partial is null ? "" : $"   [in part: {r.Partial}]"));
         }
         Console.WriteLine($"{"all of them",-32} {"",7} {results.Sum(static r => r.Ms),9:F0} {results.Sum(static r => r.CpuMs),9:F0} {results.Sum(static r => r.AllocatedBytes) / 1024.0,10:N0}");
@@ -636,21 +631,19 @@ internal static class TraceEngineBaseline
     private sealed record AtRest(double OpenMs, long HeapBytes, long PrivateBytes);
 
     private sealed record Weight(
-        int Files, int SpanCount, long Spans, long TraceIndex, long Services, long Blooms,
-        long Stats, long Graph, long Summary, long Index, long Other)
+        int Files, int Pages, int SpanCount, long Total, long Spans, long Indexes, long Figures, long ByTrace, long ByTime, long Cut)
     {
-        public long Total => Spans + TraceIndex + Services + Blooms + Stats + Graph + Summary + Index + Other;
-
         public void Print(string name)
         {
-            string Each(long bytes) => (bytes / (double)SpanCount).ToString("F1", CultureInfo.InvariantCulture);
-            Console.WriteLine($"{name,-12} {Files,6} {Each(Total),8} {Each(Spans),8} {Each(TraceIndex),9} {Each(Services),9} {Each(Blooms),8} " +
-                              $"{Each(Stats),8} {Each(Graph),10} {Each(Summary),10} {Each(Index),8}");
+            string Each(long bytes) => (bytes / (double)SpanCount).ToString("F2", CultureInfo.InvariantCulture);
+            Console.WriteLine($"{name,-12} {Files,6} {Pages,6} {Each(Total),8} {Each(Spans),8} {Each(Indexes),8} {Each(Figures),8} {Each(ByTrace),9} " +
+                              $"{Each(ByTime),8} {Each(Cut),8} {Each(Total - Spans - Indexes - Figures - ByTrace - ByTime - Cut),8}");
         }
     }
 
+    /// <param name="Reads">Parts of files read, a page of spans being one.</param>
     private sealed record QueryResult(
-        string Name, string Text, int Rows, string Answer, double Ms, double CpuMs, long AllocatedBytes, int Blocks, string? Partial);
+        string Name, string Text, int Rows, string Answer, double Ms, double CpuMs, long AllocatedBytes, int Reads, string? Partial);
 
     private sealed record Result(
         string Runtime, int Cores, Corpus Corpus, int FlushSpans, int MergeEvery, LogEngineBaseline.Phase[] Phases,

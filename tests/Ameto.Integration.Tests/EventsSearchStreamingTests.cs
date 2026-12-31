@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.IO.Compression;
 using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
@@ -67,6 +68,9 @@ public sealed class EventsSearchStreamingTests : IClassFixture<EventsSearchStrea
         /// <summary>One entry per wait: true when the client had the burst's last row before it ended.</summary>
         public ConcurrentQueue<bool> SeenDuringWait { get; } = new();
 
+        /// <summary>Forgets the search before: each test is a client that has seen nothing.</summary>
+        public void Reset() { _seen.Clear(); SeenDuringWait.Clear(); }
+
         /// <summary>Called by the test for every row frame it reads.</summary>
         public void ClientSaw(string template) => Signal(template).TrySetResult();
 
@@ -115,22 +119,32 @@ public sealed class EventsSearchStreamingTests : IClassFixture<EventsSearchStrea
     /// HTTP, through the real handler, reading the stream as a client does. Each burst's second
     /// row can only reach the client in time if the handler sends while the scan waits; with rows
     /// written one by one in the handler's own loop it waits out the whole gap, and the last one
-    /// waits for <c>done</c>.
+    /// waits for <c>done</c>. The same of a compressed stream: what is sent can be read then, and
+    /// not when the packer has enough.
     /// </summary>
-    [Fact]
-    public async Task A_sparse_search_shows_each_row_before_the_scans_next_wait_ends()
+    [Theory]
+    [InlineData(null)]
+    [InlineData("gzip, deflate, br")]
+    public async Task A_sparse_search_shows_each_row_before_the_scans_next_wait_ends(string? acceptEncoding)
     {
+        _factory.Scan.Reset();
         // The token is the search's alone: it starts once the host has answered a request, so the
         // class's host start and its first request do not spend it (#115).
         using var client   = await _factory.CreateReadyClientAsync();
         using var cts      = new CancellationTokenSource(TimeSpan.FromSeconds(30));
         using var request  = new HttpRequestMessage(HttpMethod.Get, $"/api/events?count={ProbeCount}");
+        if (acceptEncoding is not null) request.Headers.Add("Accept-Encoding", acceptEncoding);
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cts.Token);
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal("text/event-stream", response.Content.Headers.ContentType?.MediaType);
 
-        using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(cts.Token));
+        Assert.Equal(acceptEncoding is null ? [] : ["gzip"], response.Content.Headers.ContentEncoding);
+        Assert.Contains("Accept-Encoding", response.Headers.Vary);
+        Assert.True(response.Headers.CacheControl?.NoStore);
+
+        var body = await response.Content.ReadAsStreamAsync(cts.Token);
+        using var reader = new StreamReader(acceptEncoding is null ? body : new GZipStream(body, CompressionMode.Decompress));
         var    rows   = new List<string>();
         string? ending = null;
         while (await reader.ReadLineAsync(cts.Token) is { } line)

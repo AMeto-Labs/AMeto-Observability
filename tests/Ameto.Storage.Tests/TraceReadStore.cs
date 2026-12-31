@@ -2,6 +2,8 @@ using System.Buffers;
 using Ameto.Testing;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
+using Ameto.Tracing.Storage.Segments;
+using Ameto.Tracing.TraceQL;
 using MessagePack;
 using Microsoft.Extensions.Logging.Abstractions;
 
@@ -24,23 +26,19 @@ internal sealed class TraceReadStore : IDisposable
     }
 
     /// <summary>A store that has finished loading: one still loading says so of every trace.</summary>
-    public TraceStorageEngine Engine(string name = "store", bool index = true, bool load = true, bool v4 = false)
+    /// <param name="page">How many rows its files have a page.</param>
+    /// <param name="lost">The time of a file that is gone when the store looks for it.</param>
+    public TraceStorageEngine Engine(string name = "store", bool load = true, int page = 500, (long From, long To)? lost = null, TimeProvider? clock = null)
     {
         string dir = Path.Combine(_dir, name);
         Directory.CreateDirectory(dir);
-        var e = new TraceStorageEngine(dir, NullLogger<TraceStorageEngine>.Instance, writeSegmentFormatV4: v4, indexEnabled: index);
+        var e = new TraceStorageEngine(dir, NullLogger<TraceStorageEngine>.Instance, options: null, pools: null, clock: clock);
         _engines.Add(e);
+        e.StoreForTest.PageSize = new PageSize(page, 1 << 20);
+        if (lost is var (from, to))
+            e.StoreForTest.ListFiles = path => [.. Directory.GetFiles(path, "*.trc"), Path.Combine(path, $"spans-{from}-{to}-1-{Guid.NewGuid():N}.trc")];
         if (load) e.LoadColdSegments();
         return e;
-    }
-
-    /// <summary>A store over one segment of the legacy format.</summary>
-    public TraceStorageEngine Legacy(IList<SpanRecord> spans)
-    {
-        string dir = Path.Combine(_dir, "legacy");
-        Directory.CreateDirectory(dir);
-        SpanFormatV3Tests.WriteV2File(Path.Combine(dir, "spans-legacy.trc"), spans);
-        return Engine("legacy");
     }
 
     /// <summary>The i-th trace: an id with both halves its own, as a producer of 128-bit ids makes them.</summary>
@@ -63,18 +61,57 @@ internal sealed class TraceReadStore : IDisposable
         e.WaitForFlushForTest();
     }
 
-    /// <summary>The segments' files, the oldest spans first.</summary>
-    public static string[] Files(TraceStorageEngine e) =>
-        [.. e.ColdSegmentsForTest.OrderBy(s => s.MinStartNano).Select(s => s.FilePath)];
+    /// <summary>The segments, the oldest spans first.</summary>
+    public static SpanSegment[] Files(TraceStorageEngine e) => [.. e.ColdSegmentsForTest.OrderBy(static s => s.Facts.Starts.From)];
 
-    /// <summary>Holds a file so that nothing else can open it.</summary>
-    public static FileStream Hold(string file) => new(file, FileMode.Open, FileAccess.Read, FileShare.None);
-
-    /// <summary>Cuts a segment in half: its footer, and with it every index, is gone.</summary>
-    public static void Damage(string file)
+    /// <summary>What a read of the file at <paramref name="offset"/> meets until the return value is disposed of: a refusal of the moment.</summary>
+    public static IDisposable Refuse(SpanSegment file, long offset)
     {
-        using var fs = new FileStream(file, FileMode.Open, FileAccess.Write);
-        fs.SetLength(fs.Length / 2);
+        file.ReadingForTest = asked => { if (asked == offset) throw new IOException("not now"); };
+        return new Undo(() => file.ReadingForTest = null);
+    }
+
+    /// <summary>What a scan of all the store gives for the filter, all of it.</summary>
+    public static IEnumerable<SpanRecord> Scan(TraceStorageEngine e, SpanPredicate predicate) => e.ScanSpansAsync(
+        new SpanScan { FromNano = long.MinValue, ToNano = long.MaxValue, Predicate = predicate, Limit = 1_000_000, Budget = int.MaxValue }, new SpanScanFloor()).ToBlockingEnumerable();
+
+    /// <summary>How many spans of the store the filter selects as its files let it be asked, how many of all there are, each asked about, and how many pages the first read.</summary>
+    public static (int Found, int Truth, int Pages) Selects(TraceStorageEngine e, SpanPredicate predicate)
+    {
+        int truth = Scan(e, TruePredicate.Instance).Count(s => predicate.Evaluate(s) == true), pages = 0;
+        e._pageReadForTest = _ => pages++;
+        int found = Scan(e, predicate).Count();
+        e._pageReadForTest = null;
+        return (found, truth, pages);
+    }
+
+    /// <summary>The same of every read of the file.</summary>
+    public static IDisposable Refuse(SpanSegment file)
+    {
+        file.ReadingForTest = static _ => throw new IOException("not now");
+        return new Undo(() => file.ReadingForTest = null);
+    }
+
+    private sealed class Undo(Action undo) : IDisposable { public void Dispose() => undo(); }
+
+    /// <summary>Changes a byte of a page where it lies, under the store that has the file open.</summary>
+    public static void Damage(SpanSegment file, int page = 0)
+    {
+        using var stream = new FileStream(file.FilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
+        stream.Position = file.Pages[page].Offset + 9;
+        int was = stream.ReadByte();
+        stream.Position--;
+        stream.WriteByte((byte)(was ^ 0x55));
+    }
+
+    /// <summary>Holds that nobody has the file but the store: once retention takes it from there, its handle is closed and the disk has the room.</summary>
+    public static async Task AssertLetGoAsync(TraceStorageEngine e, SpanSegment file)
+    {
+        Assert.True(file.TryHold());                                   // the store has it
+        file.LetGo();
+        await e.PruneAsync(TimeSpan.FromMilliseconds(1));
+        Assert.False(file.TryHold(), "somebody still holds the file");
+        Assert.False(File.Exists(file.FilePath));
     }
 
     /// <summary>Makes a segment one of a format this build does not know: the version, after the magic.</summary>

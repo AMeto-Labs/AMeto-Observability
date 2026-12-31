@@ -10,9 +10,9 @@ namespace Ameto.Integration.Tests;
 
 /// <summary>
 /// A value in an OTLP/JSON trace body is ONE value of the span's attribute map, whatever it holds (the second reading of
-/// #222). The map's header counts pairs, and <c>SpanBloom.TryAddBlob</c> turns a map that does not read to its last byte
-/// away, after which <c>SpanWriter</c> stores nil: one value of none, or of two, and the span lost EVERY attribute, with
-/// the request answered 200 — a resource attribute, and every span of its block did.
+/// #222). The map's header counts pairs, and a map that does not read to its last byte gives no value of any key: one
+/// value of none, or of two, and the span loses EVERY attribute, with the request answered 200 — by a resource attribute,
+/// every span of its block does.
 ///
 /// <para><c>{"arrayValue":{}}</c> is such a body and a lawful one: proto3 JSON leaves an empty repeated field out. So is
 /// <c>{"doubleValue":"NaN"}</c>, JSON having no number for it, and that one refused the whole request.</para>
@@ -132,9 +132,8 @@ public sealed class OtlpTraceJsonValueTests : IDisposable
                 Assert.Equal(expected, Text(span.AttributesBytes));
             }
 
-            // What the store holds: SpanWriter puts nil for a map that does not read.
-            string path = SpanWriter.Write(Directory.CreateDirectory(Path.Combine(_dir, Guid.NewGuid().ToString("N"))).FullName, spans).FilePath;
-            var back = SpanReader.ReadAll(path).ToList();
+            // What the store holds: the values lie in columns there, and the map is put together of them.
+            var back = SpanFiles.Read(SpanFiles.Write(Directory.CreateDirectory(Path.Combine(_dir, Guid.NewGuid().ToString("N"))).FullName, spans));
             Assert.Equal(2, back.Count);
             foreach (var span in back)
             {

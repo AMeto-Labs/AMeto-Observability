@@ -306,7 +306,7 @@
       }
     </div>
 
-    <div class="stat-card stat-error">
+    <div class="stat-card" [class.stat-error]="st && st.errorRate > 0">
       <div class="stat-info">
         <span class="stat-label">Error rate</span>
         <span class="stat-value">{{ st ? fmtStat(st.errorRate, 'pct') : '—' }}</span>
@@ -314,7 +314,7 @@
       @if (st) {
         <svg class="sparkline" viewBox="0 0 80 28" preserveAspectRatio="none">
           <polyline [attr.points]="sparkline(st.errorSparkline)"
-                    fill="none" stroke="var(--error)" stroke-width="1.5" stroke-linejoin="round" />
+                    fill="none" [attr.stroke]="st.errorRate > 0 ? 'var(--error)' : 'var(--txt-dim)'" stroke-width="1.5" stroke-linejoin="round" />
         </svg>
       }
     </div>
@@ -341,7 +341,7 @@
       @if (st) {
         <svg class="sparkline" viewBox="0 0 80 28" preserveAspectRatio="none">
           <polyline [attr.points]="sparkline(st.totalSparkline)"
-                    fill="none" stroke="var(--success)" stroke-width="1.5" stroke-linejoin="round" />
+                    fill="none" stroke="var(--row-svc)" stroke-width="1.5" stroke-linejoin="round" />
         </svg>
       }
     </div>
@@ -509,10 +509,7 @@
                       <!-- Service chips -->
                       <div class="trace-svc-chips">
                         @for (svc of traceServicesLabel(trace); track svc) {
-                          <span class="trace-svc-chip"
-                                [style.background]="'color-mix(in srgb, ' + svcColor(svc) + ' 9%, var(--bg-main))'"
-                                [style.color]="svcColor(svc)"
-                                [style.border-color]="svcColor(svc) + '44'">
+                          <span class="trace-svc-chip">
                             {{ svc }}
                           </span>
                         }
@@ -533,7 +530,7 @@
     <!-- Right: trace detail panel. `has-span` lets the phone stylesheet leave room under the
          waterfall for the span sheet that then covers its bottom. -->
     @if (selectedTraceId()) {
-      <div class="trace-detail-panel" [class.has-span]="selectedSpan()">
+      <div class="trace-detail-panel" [class.has-span]="selectedSpan()" data-read-again-home tabindex="-1">
 
         @if (traceLoading()) {
           <div class="panel-empty">
@@ -568,10 +565,10 @@
 
           <!-- Above the tabs: they are of the trace, whichever of them is open. The gap first: a root
                that was not received may be in the file that was not read. -->
-          @if (traceSpans().length && traceGap(); as gap) {
+          @if (traceSpans().length && shownGap(); as gap) {
             <div class="detail-note gap">
               <lucide-icon name="alert-circle" [size]="12" />
-              <span role="status">{{ gapNote(gap) }}</span>
+              <span role="status">@for (n of [traceAnswers()]; track n) {<span>{{ gapNote(gap) }}</span>}</span>
               @if (gap === 'retry') { <app-read-again [busy]="traceReading()" (again)="readTraceAgain()" /> }
             </div>
           }
@@ -595,7 +592,7 @@
           <!-- ── No spans: one sentence, whichever tab is open ─────────────── -->
           @if (!traceSpans().length) {
             <div class="panel-empty no-spans">
-              <span role="status">{{ noSpansNote() }}</span>
+              <span role="status">@for (n of [traceAnswers()]; track n) {<span>{{ noSpansNote() }}</span>}</span>
               @if (traceGap() === 'retry') { <app-read-again [busy]="traceReading()" (again)="readTraceAgain()" /> }
             </div>
 
@@ -826,7 +823,7 @@
 
           <!-- ── Flamegraph ───────────────────────────────────────────────── -->
           } @else if (activeTraceTab === 'flamegraph') {
-            <app-flame-graph class="fg-host" [traceId]="selectedTraceId()" [reads]="traceReads()"
+            <app-flame-graph class="fg-host" [traceId]="selectedTraceId()" [reads]="traceReads()" (gap)="graphGap.set($event)"
                              [extent]="extentLabel()" />
 
           <!-- ── Details tab ──────────────────────────────────────────────── -->
@@ -848,10 +845,7 @@
                 <span class="di-k">Services</span>
                 <span class="di-v svc-chips">
                   @for (svc of uniqueServices(); track svc) {
-                    <span class="svc-chip"
-                          [style.background]="'color-mix(in srgb, ' + svcColor(svc) + ' 9%, var(--bg-main))'"
-                          [style.color]="svcColor(svc)"
-                          [style.border-color]="svcColor(svc) + '55'">
+                    <span class="svc-chip">
                       {{ svc }}
                     </span>
                   }

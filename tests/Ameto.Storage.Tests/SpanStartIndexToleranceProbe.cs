@@ -7,8 +7,7 @@ namespace Ameto.Storage.Tests;
 
 /// <summary>
 /// WHAT THE START INDEX'S TOLERANCE AND CAP COST AND BUY (#127): for arrival orders a hot tier sees,
-/// how many spans each tolerance lists as outliers, and how many spans a TraceQL page and a list page
-/// then read. The tolerance is how far outside its block's range a start may lie and still widen
+/// how many spans each tolerance lists as outliers, and how many spans a TraceQL page then reads. The tolerance is how far outside its block's range a start may lie and still widen
 /// it; a span past it is listed instead, and a reader reads it on its own.
 ///
 /// <para>PRINTED, NOT ASSERTED. The arrival orders:</para>
@@ -25,7 +24,7 @@ namespace Ameto.Storage.Tests;
 ///   <item>a slow producer: a span every three seconds.</item>
 /// </list>
 /// <para>For each: the outliers listed; the spans a TraceQL stream (2 000 a page, no filter) reads,
-/// on page 0 and the most on pages 1-5; and the spans a list page ten seconds deep reads.</para>
+/// on page 0 and the most on pages 1-5.</para>
 /// </summary>
 public sealed class SpanStartIndexToleranceProbe : IDisposable
 {
@@ -33,12 +32,10 @@ public sealed class SpanStartIndexToleranceProbe : IDisposable
     // ships with against none (#128 review F5). The numbers in the commit bodies are Release's.
 #if DEBUG
     private const int  Spans = 5_000;
-    private const long Deep  = 1_000_000_000L;    // the list page's depth below the newest on-time span
     private static readonly long[] Tolerances = [SpanStartIndex.ToleranceNanos, long.MaxValue];
     private static readonly int[]  Runs       = [SpanStartIndex.ShiftAfter, int.MaxValue];
 #else
     private const int  Spans = 49_000;
-    private const long Deep  = 10_000_000_000L;
     private static readonly long[] Tolerances = [500_000_000L, 1_000_000_000L, 2_000_000_000L, 5_000_000_000L, 10_000_000_000L, long.MaxValue];   // the last: every span widens its block, as before #127
     private static readonly int[]  Runs       = [2, 3, 4, 8, 16, int.MaxValue];
 #endif
@@ -78,18 +75,17 @@ public sealed class SpanStartIndexToleranceProbe : IDisposable
 
         _out.WriteLine($"START INDEX OUTLIERS AND READS by tolerance, {Spans:N0} spans; cap {SpanStartIndex.MaxOutliers:N0}");
         _out.WriteLine("  outliers = spans listed; traceql = spans a TraceQL page (2 000, no filter) read on page 0 / the most on pages 1-5;");
-        _out.WriteLine("  list = spans a list page ten seconds below the newest on-time span read / the spans in its window;");
         _out.WriteLine("  KB / us = TraceQL page 0's engine call: this thread's bytes, the least of 5, and its median time; tolerance - = none (before #127)");
         _out.WriteLine("");
-        _out.WriteLine($"  {"arrival order",-26} {"tolerance",9} {"outliers",9} {"traceql p0",11} {"p1-5 max",9} {"list",7} {"window",7} {"p0 KB",7} {"p0 us",7}");
+        _out.WriteLine($"  {"arrival order",-26} {"tolerance",9} {"outliers",9} {"traceql p0",11} {"p1-5 max",9} {"p0 KB",7} {"p0 us",7}");
         foreach (var (name, items) in shapes)
         {
             foreach (long tolerance in Tolerances)
             {
                 SpanStartIndex.ShapeForTest = (tolerance, SpanStartIndex.MaxOutliers, SpanStartIndex.ShiftAfter);
-                var (outliers, page0, deeper, list, window, kb, us) = Measure(items);
+                var (outliers, page0, deeper, kb, us) = Measure(items);
                 string tol = tolerance == long.MaxValue ? "-" : $"{tolerance / 1e9:0.#}s";
-                _out.WriteLine($"  {name,-26} {tol,9} {outliers,9:N0} {page0,11:N0} {deeper,9:N0} {list,7:N0} {window,7:N0} {kb,7:N0} {us,7:N0}");
+                _out.WriteLine($"  {name,-26} {tol,9} {outliers,9:N0} {page0,11:N0} {deeper,9:N0} {kb,7:N0} {us,7:N0}");
             }
             SpanStartIndex.ShapeForTest = null;
             _out.WriteLine("");
@@ -116,15 +112,15 @@ public sealed class SpanStartIndexToleranceProbe : IDisposable
             ("exporters (5 s batches)",   Exporters(corpus)),
         };
         _out.WriteLine($"START INDEX OUTLIERS AND READS by the run that makes a new level, {Spans:N0} spans; tolerance {SpanStartIndex.ToleranceNanos / 1e9:0.#} s");
-        _out.WriteLine($"  {"arrival order",-26} {"run",5} {"outliers",9} {"traceql p0",11} {"p1-5 max",9} {"list",7} {"window",7}");
+        _out.WriteLine($"  {"arrival order",-26} {"run",5} {"outliers",9} {"traceql p0",11} {"p1-5 max",9}");
         foreach (var (name, items) in shapes)
         {
             foreach (int run in Runs)
             {
                 SpanStartIndex.ShapeForTest = (SpanStartIndex.ToleranceNanos, SpanStartIndex.MaxOutliers, run);
-                var (outliers, page0, deeper, list, window, _, _) = Measure(items);
+                var (outliers, page0, deeper, _, _) = Measure(items);
                 string r = run == int.MaxValue ? "-" : run.ToString();
-                _out.WriteLine($"  {name,-26} {r,5} {outliers,9:N0} {page0,11:N0} {deeper,9:N0} {list,7:N0} {window,7:N0}");
+                _out.WriteLine($"  {name,-26} {r,5} {outliers,9:N0} {page0,11:N0} {deeper,9:N0}");
             }
             SpanStartIndex.ShapeForTest = null;
             _out.WriteLine("");
@@ -145,7 +141,7 @@ public sealed class SpanStartIndexToleranceProbe : IDisposable
     private static SpanIngestItem[] Gaps(SpanIngestItem[] corpus) =>
         [.. corpus.Select((s, i) => At(s, s.StartTimeUnixNano + i / 10_000 * 60_000_000_000L))];
 
-    private (int Outliers, int Page0, int Deeper, int List, int Window, double Kb, double Us) Measure(SpanIngestItem[] items)
+    private (int Outliers, int Page0, int Deeper, double Kb, double Us) Measure(SpanIngestItem[] items)
     {
         string dir = Path.Combine(_dir, Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
@@ -155,7 +151,6 @@ public sealed class SpanStartIndexToleranceProbe : IDisposable
 
         int visited = 0;
         engine._hotSearchVisitedForTest = n => visited = n;
-        engine._listHotVisitedForTest   = n => visited = n;
 
         int page0 = 0, deeper = 0;
         long cursor = To.ToUnixTimeMilliseconds() * 1_000_000L;
@@ -167,13 +162,6 @@ public sealed class SpanStartIndexToleranceProbe : IDisposable
             if (got.Count < 2_000) break;
             cursor = got.Min(static s => s.StartTimeUnixNano);
         }
-
-        // Deep below the newest on-time start (ten seconds in Release), whatever runs ahead of it.
-        long ceiling = Base.ToUnixTimeMilliseconds() * 1_000_000L + (Spans - 1) * 1_000_000L - Deep;
-        engine.GetTraceListAsync(From, DateTimeOffset.FromUnixTimeMilliseconds(ceiling / 1_000_000L), null, null, null, null, null, 500)
-              .GetAwaiter().GetResult();
-        int window = items.Count(s => s.StartTimeUnixNano <= ceiling);
-        int list   = visited;
 
         // Page 0's engine call alone, warm: the least bytes and the median time of five.
         long best = long.MaxValue; var us = new double[5];
@@ -189,7 +177,7 @@ public sealed class SpanStartIndexToleranceProbe : IDisposable
             best  = Math.Min(best, GC.GetAllocatedBytesForCurrentThread() - a0);
         }
         Array.Sort(us);
-        return (engine.HotOutliersForTest, page0, deeper, list, window, best / 1024.0, us[2]);
+        return (engine.HotOutliersForTest, page0, deeper, best / 1024.0, us[2]);
     }
 
     private static SpanIngestItem At(SpanIngestItem s, long start) => new()

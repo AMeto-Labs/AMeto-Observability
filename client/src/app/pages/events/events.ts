@@ -15,19 +15,22 @@ import { EmptyStateComponent } from '../../shared/components/ui';
 import { BottomSheetComponent } from '../../shared/components/bottom-sheet/bottom-sheet';
 import { EventDto, AggregationDto } from '../../core/models/event.model';
 import { ViewportService } from '../../core/services/viewport.service';
-import { ApiService } from '../../core/services/api.service';
+import { ApiService, ExportFormat } from '../../core/services/api.service';
+import { downloadBlob } from '../../shared/utils/download';
 import { EventsToolbarComponent } from './components/events-toolbar/events-toolbar';
 import { EventsFilterBarComponent } from './components/events-filter-bar/events-filter-bar';
 import { EventsVolumeStripComponent } from './components/events-volume-strip/events-volume-strip';
 import { EventsAroundBannerComponent } from './components/events-around-banner/events-around-banner';
 import { EventsFilterSheetComponent } from './components/events-filter-sheet/events-filter-sheet';
+import { EventColumnsComponent } from './components/event-columns/event-columns';
+import { clampWidth, columnLayout, STANDARD_LAYOUT } from './store/event-columns';
 import { EventListRowComponent } from './components/event-list-row/event-list-row';
 import { EventDetailComponent } from './components/event-detail/event-detail';
 import { MessageActionSheetComponent } from './components/message-action-sheet/message-action-sheet';
 import { AggregationTableComponent, aggRowSummary } from './components/aggregation-table/aggregation-table';
 import { EventsGroupsComponent } from './components/events-groups/events-groups';
 import { SignalsPanelComponent } from './signals-panel/signals-panel';
-import { AROUND_PAGE, EventsStore } from './store/events.store';
+import { AROUND_PAGE, EXPORT_MAX, EventsStore } from './store/events.store';
 import { fmtFull, fmtShort } from './store/events-volume.util';
 import { UserPreferencesService } from '../../core/services/user-preferences.service';
 
@@ -149,7 +152,7 @@ export function withDaySeparators(rows: readonly EventDto[], named: string): Lis
     LucideAngularModule, EmptyStateComponent, BottomSheetComponent,
     EventsToolbarComponent, EventsFilterBarComponent, EventsFilterSheetComponent, EventsVolumeStripComponent,
     EventsAroundBannerComponent,
-    EventListRowComponent, EventDetailComponent, MessageActionSheetComponent, SignalsPanelComponent,
+    EventColumnsComponent, EventListRowComponent, EventDetailComponent, MessageActionSheetComponent, SignalsPanelComponent,
     AggregationTableComponent, EventsGroupsComponent,
   ],
   templateUrl: './events.html',
@@ -163,7 +166,72 @@ export class EventsComponent implements OnInit {
   readonly store = inject(EventsStore);
   readonly prefs = inject(UserPreferencesService);
   readonly viewport = inject(ViewportService);
-  readonly api = inject(ApiService);
+  private readonly api = inject(ApiService);
+
+  readonly columns = computed(() => this.viewport.phone() ? STANDARD_LAYOUT : columnLayout(this.store.columns()));
+  private readonly resizing = signal<{ id: string; pointer: number; start: number; original: number; width: number } | null>(null);
+  /** The look-around's dots with no level badge to stand after: they have a place of their own before the columns. */
+  readonly markAlone = computed(() => !!this.store.around()?.matches && !this.columns().level);
+  readonly sizing = computed(() => {
+    const styles: Record<string, string> = {};
+    if (this.viewport.phone()) return { styles, min: null };
+    const drag = this.resizing();
+    const widths = this.store.columnWidths();
+    const marked = !!this.store.around()?.matches;
+    let total = 10 + (this.viewport.coarse() ? 28 : 21) + 8 + (this.markAlone() ? 12 : 0);
+    const { ordered } = this.columns();
+    ordered.forEach(({ id }, index) => {
+      const width = drag?.id === id ? drag.width : widths[id];
+      const minLevel = marked ? 50 : 38;
+      // The final column shares its header with the actions and fills the remaining row.
+      // Keep its saved width for when it moves back between other columns.
+      if (index === ordered.length - 1) {
+        styles['--ev-flex-' + index] = '1 1 0px';
+        total += clampWidth(id, 0) + 58;
+        return;
+      }
+      const px = id === 'level' ? Math.max(minLevel, width ?? 0) :
+        width ?? (id === 'time' ? 88 : id === 'service' ? parseFloat(this.svcCol()) : id === 'message' ? 360 : 160);
+      styles['--ev-flex-' + index] = '0 0 ' + px + 'px';
+      total += px;
+    });
+    return { styles, min: total + 'px' };
+  });
+
+  beginColumnResize(e: PointerEvent, id: string, cell: HTMLElement): void {
+    if (e.button !== 0 || !e.isPrimary) return;
+    e.preventDefault();
+    const original = cell.offsetWidth;
+    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    this.resizing.set({ id, pointer: e.pointerId, start: e.clientX, original, width: original });
+  }
+
+  resizeColumn(e: PointerEvent, finish = false): void {
+    const drag = this.resizing();
+    if (!drag || drag.pointer !== e.pointerId) return;
+    const width = clampWidth(drag.id, drag.original + e.clientX - drag.start);
+    if (finish) {
+      this.resizing.set(null);
+      if (width !== drag.original) this.store.setColumnWidth(drag.id, width);
+    } else if (width !== drag.width) {
+      this.resizing.set({ ...drag, width });
+    }
+  }
+
+  cancelColumnResize(e: PointerEvent): void {
+    if (this.resizing()?.pointer === e.pointerId) this.resizing.set(null);
+  }
+
+  stepColumn(e: Event, id: string, cell: HTMLElement, delta: number): void {
+    e.preventDefault();
+    this.store.setColumnWidth(id, cell.offsetWidth + delta);
+  }
+
+  private readonly columnHeader = viewChild<ElementRef<HTMLElement>>('columnHeader');
+
+  readonly exporting = signal(false);
+  /** Why the last export failed, or what it lacks; null when there is nothing to say, or it was dismissed. */
+  readonly exportError = signal<string | null>(null);
 
   private eventsScroll = viewChild<ElementRef<HTMLElement>>('eventsScroll');
   private drawerEl = viewChild<ElementRef<HTMLElement>>('drawerEl');
@@ -207,7 +275,7 @@ export class EventsComponent implements OnInit {
   private measureCtx?: CanvasRenderingContext2D | null;
   private readonly fontsReady = signal(false);
 
-  /** A service name's width in the row's font: --fs-meta (10.5px) in --font-log, what .ev-svc-name renders at. */
+  /** Match the desktop .ev-svc-name font when sizing the service column. */
   private textWidth(name: string): number {
     let w = this.nameWidths.get(name);
     if (w !== undefined) return w;
@@ -218,8 +286,9 @@ export class EventsComponent implements OnInit {
       // Read from the same token the row's name is set in, so a change to the scale cannot leave
       // the measured column and the rendered name at different sizes. No stylesheet (a test
       // host): the token's value.
-      const size = root.getPropertyValue('--fs-meta').trim() || '10.5px';
-      if (this.measureCtx) this.measureCtx.font = `${size} ${family || 'sans-serif'}`;
+      const size = root.getPropertyValue('--fs-xs').trim() || '11px';
+      const weight = root.getPropertyValue('--fw-log').trim() || '400';
+      if (this.measureCtx) this.measureCtx.font = `${weight} ${size} ${family || 'sans-serif'}`;
     }
     // No canvas (a test host): a generous per-character guess rather than nothing.
     w = this.measureCtx ? this.measureCtx.measureText(name).width : name.length * 7;
@@ -498,6 +567,8 @@ export class EventsComponent implements OnInit {
     // entirely.
     effect(() => {
       this.store.wrapMessages();
+      this.columns();
+      this.store.columnWidths();
       this.viewport.phone();
       untracked(() => {
         const v = this.virtualizer;
@@ -693,8 +764,26 @@ export class EventsComponent implements OnInit {
     return `${aggRowSummary(agg)} · ${agg.scanned.toLocaleString()} events read`;
   }
 
+  /** Where the list last put its header, and which: the groups or a table take it away, and another comes back. */
+  private headerAt: { header: HTMLElement; left: number } | null = null;
+
+  /**
+   * The header has no scrollbar, but Tab to a grip past its edge scrolls it: the rows go with it. Its
+   * scrolls after the list's own are told by where the list put it, for the list may be further by now.
+   */
+  onHeaderScroll(e: Event): void {
+    const header = e.target as HTMLElement, left = header.scrollLeft;
+    if (this.headerAt?.header === header && this.headerAt.left === left) return;
+    this.headerAt = { header, left };
+    const list = this.eventsScroll()?.nativeElement;
+    if (list) list.scrollLeft = left;
+  }
+
   onEventsScroll(e: Event): void {
     const el = e.target as HTMLElement;
+    const header = this.columnHeader()?.nativeElement;
+    if (header && header.scrollLeft !== el.scrollLeft) header.scrollLeft = el.scrollLeft;
+    this.headerAt = header ? { header, left: header.scrollLeft } : null;
     // A repeat set with the same value is free (signal equality), which matters because the
     // anchor path writes the real scrollTop from the library's own after-render pass, and that
     // fires a scroll event of its own.
@@ -729,20 +818,33 @@ export class EventsComponent implements OnInit {
     this.virtualizer.scrollToOffset(0, { behavior: 'auto' });
   }
 
+  /** As many events are ticked as an export takes. */
+  readonly tickedMost = computed(() => this.store.ticked().size >= EXPORT_MAX);
+  /** How many are, and that no more can be where that is so. */
+  readonly tickedNote = computed(() => {
+    const n = this.store.ticked().size;
+    return !this.tickedMost() ? `${n} selected` : `${n.toLocaleString('en-US')} selected, the most an export takes`;
+  });
+
   /** Download the ticked events in the chosen format. */
-  exportNow(format: 'json' | 'jsonl' | 'csv'): void {
-    const ids = [...this.store.selectedIds()];
-    this.api.exportEvents(ids, format).subscribe({
-      next: blob => {
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `ameto-export-${new Date().toISOString().slice(0, 16).replace(/[:-]/g, '')}.${format === 'jsonl' ? 'json' : format}`;
-        a.click();
-        URL.revokeObjectURL(url);
-        this.store.clearSelection();
+  exportNow(format: ExportFormat): void {
+    if (this.exporting()) return;
+    const events = [...this.store.ticked()].map(([id, t]) => ({ id, t }));
+    this.exporting.set(true);
+    this.exportError.set(null);
+    this.api.exportEvents(events, format).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
+      next: ({ blob, count }) => {
+        this.exporting.set(false);
+        downloadBlob(blob, `ameto-export-${new Date().toISOString().slice(0, 16).replace(/[:-]/g, '')}.${format}`);
+        // Not the ones ticked while it was being made.
+        this.store.untick(events.map(e => e.id));
+        if (count < events.length)
+          this.exportError.set(`Exported ${count} of ${events.length} events. The others are no longer stored.`);
       },
-      error: () => { /* banner could go here; the store already shows errors */ },
+      error: (e: Error) => {
+        this.exporting.set(false);
+        this.exportError.set(e.message);
+      },
     });
   }
 

@@ -32,45 +32,15 @@ Ameto:
 
   # ── Traces ───────────────────────────────────────────────────────────────────
   Traces:
-    # Opening a trace has to find which segment holds it, and a trace id carries no time
-    # bounds — so before the trace-id index every segment was consulted, and consulting one
-    # meant reading and inflating its whole trace index (38% of the .trc). Measured on 168
-    # segments: 9 MB read and 12 MB inflated to return five spans.
-    #
-    # Segments written from now on are indexed as they are flushed, at no cost worth naming.
-    # This setting is only about the segments you ALREADY have:
-    #
-    #   Idle   (default) one segment at a time with a pause between. A week of hourly
-    #          segments finishes in a few minutes and never competes with a query.
-    #   Eager  as fast as the disk allows. Choose it if you want the fast path now and have
-    #          the headroom — indexing a segment reads that same 38%, once.
-    #   Off    leave existing segments alone.
-    #
-    # No value here can make an answer wrong. An unindexed segment is read exactly the way
-    # every segment was read before the index existed; the only difference is speed. An
-    # unrecognised value falls back to Idle rather than failing the start.
-    IndexBackfill: Idle
-    #
-    # How long the hot tier accumulates before the periodic check writes it as a segment (once it
-    # holds 500 spans). The byte budget, the 50 000-span cap and the one-hour bound still flush at
-    # once. "00:00:00" = the old cadence: a ~3 000-span segment every 30 s at 100 spans/s.
+    # Spans gather in memory — each of them durable in traces/spans.wal the moment it is taken —
+    # and are written to a file together. How long they gather before the periodic check writes
+    # them (once there are 500). The byte budget, the 50 000-span cap and the one-hour bound still
+    # write at once. "00:00:00" = a file every 30 s at 100 spans/s.
     # HotTierFlushAge: "00:05:00"
     #
-    # Cold segments are merged by STREAMING them: a k-way merge that holds a block per source,
-    # not every span of every source, so even a 512 MB container merges full flushes (~4 into
-    # one segment at its derived 24 MB pass budget). false = the old materialising merge.
-    # StreamingCompaction: true
-    #
-    # What one merge may hold in memory. Unset = min(73 MB, 6% of the managed-heap limit),
-    # ~24 MB in a 512 MB container. A streaming merge spends it on side state, not on the
-    # spans it merges, so raising it buys LARGER merged segments (fewer files), not a bigger
-    # read: ~14 full flushes per merged segment at 48 MB, against ~4 at the derived 24 MB.
-    # MergeBudgetBytes: 48000000
-    #
-    # Segments whose newest span is younger than this are left as they were flushed. Latency,
-    # error-rate and trace alert windows are answered from each segment's whole-segment stats,
-    # so the newest hour stays flush-sized and those windows stay as exact as they were.
-    # CompactionMinAge: "01:00:00"
+    # Bytes they may take before a file is written whatever their age. Unset = min(27 MB, 5% of
+    # the managed-heap limit): ~20 MB in a 512 MB container.
+    # HotTierMaxBytes: 27000000
 
   # ── Metrics ──────────────────────────────────────────────────────────────────
   # Every ceiling here is a quantity of BYTES or of objects, and the ones left unset derive
@@ -97,10 +67,10 @@ Ameto:
     # always been, so it can only make the file smaller, never larger. Set it to pre-size the log.
     # WalInitialBytes: 8388608
     #
-    # What one chunk of a background rewrite (compaction, merge, rollup) may hold. Unset = the
-    # trace compaction pass's share, min(73 MB, 6% of the managed-heap limit), never below 16 MiB —
-    # 24.2 MB in a 512 MB container — taken IN TURN with the trace pass, never beside it. A metric heavier than
-    # this is rewritten in more, smaller chunks: more files, the same points.
+    # What one chunk of a background rewrite (compaction, merge, rollup) may hold. Unset =
+    # min(73 MB, 6% of the managed-heap limit), never below 16 MiB —
+    # 24.2 MB in a 512 MB container — taken IN TURN with the merges of trace files, never beside
+    # them. A metric heavier than this is rewritten in more, smaller chunks: more files, the same points.
     # RewriteBudgetBytes: 24159191
     #
     # Flush a non-empty tier at least this often whatever its size. Matches the rollup's own

@@ -8,8 +8,7 @@ import { ScopedSearchHistory, SearchHistoryService } from '../../../core/service
  * always looked on the Events page, now shared by all three signal pages.
  *
  * Section only: no panel chrome, no header, no close button. The host owns the
- * surrounding panel and decides when to mount this; mounting under `@if` is what
- * makes every open reload (the reload lives in {@link ngOnInit}).
+ * surrounding panel. Hosts that already load history on entry disable loadOnOpen.
  */
 @Component({
   selector: 'app-search-history',
@@ -23,6 +22,7 @@ export class SearchHistoryComponent implements OnInit {
 
   /** Which page's history to show — each scope keeps its own list. */
   readonly scope = input.required<SearchScope>();
+  readonly loadOnOpen = input(true);
   /**
    * Row text for a query. Default is the raw query; Metrics passes a compact
    * formatter so a long PromQL expression stays readable in one line. The tooltip
@@ -40,7 +40,7 @@ export class SearchHistoryComponent implements OnInit {
 
   ngOnInit(): void {
     this.history = this.historyService.forScope(this.scope());
-    this.history.load();
+    if (this.loadOnOpen()) this.history.load();
   }
 
   apply(query: string): void {

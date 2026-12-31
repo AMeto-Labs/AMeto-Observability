@@ -2,6 +2,7 @@ using System.Buffers;
 using Ameto.Testing;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
+using Ameto.Tracing.Storage.Segments;
 using Ameto.Tracing.TraceQL;
 using MessagePack;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -15,7 +16,7 @@ namespace Ameto.Storage.Tests;
 /// service the filter can select that its hints let through, and no other — and every selected span above the
 /// floor it reports is handed over, once.
 /// Each fact is one guarantee of the scan, asked of the unflushed spans and of a segment where the two read
-/// differently; each is broken on purpose once, in the mutation table of the Д1 report.
+/// differently.
 /// </summary>
 public sealed class SpanScanTests : IDisposable
 {
@@ -96,6 +97,64 @@ public sealed class SpanScanTests : IDisposable
     }
 
     /// <summary>
+    /// SPANS OF ONE INSTANT COME BY THEIR IDS, the greater first, and not as they were met: from memory in the order they came in, from
+    /// a file in the order a flush lays them, the longer first. A page of three has all six of the instant.
+    /// </summary>
+    [Fact]
+    public async Task Spans_of_one_instant_come_in_one_order_wherever_they_lie()
+    {
+        long at = BaseNano + 500 * Ms;
+        (ulong Trace, ulong Id, long Duration)[] given = [(1, 7, 30), (2, 9, 10), (2, 3, 20), (1, 9, 40), (3, 5, 90), (3, 1, 50)];
+        (ulong, ulong)[] sorted = [(2, 9), (1, 9), (1, 7), (3, 5), (2, 3), (3, 1)];
+        foreach (string how in new[] { "as they came", "the other way round", "in a file", "in two files", "in a file and in memory" })
+        {
+            var e = Engine($"one order, {how}");
+            foreach (var (n, (trace, id, duration)) in (how == "the other way round" ? given.Reverse() : given).Index())
+            {
+                e.WriteSpan(new SpanIngestItem
+                {
+                    TraceId = new TraceId(0xD2, trace), SpanId = new SpanId(id), ParentSpanId = new SpanId(100), StartTimeUnixNano = at, DurationNanos = duration * Ms,
+                    Name = "op", ServiceName = "checkout", Kind = SpanKind.Server, Status = SpanStatusCode.Ok, AttributesBytes = [],
+                });
+                if (n == 2 && how is "in two files" or "in a file and in memory") Flush(e);
+            }
+            if (how is "in a file" or "in two files") Flush(e);
+
+            var (spans, floor) = await Scan(e, "{}", BaseNano, BaseNano + 1_000 * Ms, limit: 3);
+            Assert.True(sorted.SequenceEqual(spans.Select(static s => (s.TraceId.Low, s.SpanId.RawValue))), how);
+            Assert.False(floor.InstantCut, how);
+        }
+    }
+
+    /// <summary>The row of a search shows a trace's root by the rule there is everywhere, and of a trace whose root was not selected its first span by the same: the earliest, the longest of those, the one with the lowest id.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task The_row_of_a_search_shows_the_same_span_whichever_was_met_first(bool roots)
+    {
+        long at = BaseNano + 500 * Ms;
+        (ulong Id, long Start, long Duration)[] given = [(2, at + Ms, 900), (3, at, 20), (6, at, 40), (4, at, 40), (5, at, 40), (1, at, 30)];
+        if (roots) given = [.. given, (7, at - Ms, 10)];          // the earliest is no root: the trace stands where it is, and shows its root
+        foreach (bool flush in new[] { false, true })
+        foreach (bool backwards in new[] { false, true })
+        {
+            var e = Engine($"one row, {roots} {flush} {backwards}");
+            foreach (var (id, start, duration) in backwards ? given.Reverse() : given)
+                e.WriteSpan(new SpanIngestItem
+                {
+                    TraceId = new TraceId(0xD2, 1), SpanId = new SpanId(id), ParentSpanId = roots && id != 7 ? default : new SpanId(100), StartTimeUnixNano = start, DurationNanos = duration * Ms,
+                    Name = "op", ServiceName = "checkout", Kind = SpanKind.Server, Status = SpanStatusCode.Ok, AttributesBytes = [],
+                });
+            if (flush) Flush(e);
+
+            var page = await TraceQLExecutor.ExecuteAsync(e, TraceQLParser.Parse("{}"), Base, Base.AddSeconds(10), 20, CancellationToken.None);
+            var row  = Assert.Single(page.Rows);
+            Assert.Equal((new SpanId(4).ToString(), at, 40 * Ms, given.Length), (row.SpanId, row.StartTimeUnixNano, row.DurationNanos, row.SpanCount));
+            Assert.Equal((roots ? true : null, given.Min(static s => s.Start)), (row.HasRoot, row.PlaceNano));
+        }
+    }
+
+    /// <summary>
     /// AN INSTANT OF MORE THAN TWICE THE LIMIT IS CUT, AND SAID. Twenty thousand matches at one nanosecond — a batch
     /// an exporter stamped with one time — under a limit of ten: the scan holds the limit and as many again, the
     /// five newer spans and fifteen of the instant, not the twenty thousand; its floor is the instant, its stop
@@ -115,20 +174,20 @@ public sealed class SpanScanTests : IDisposable
         for (int i = 0; i < 20_000; i++) Write(e, ++id, instant);             // 31 to 20 030, at one nanosecond
         for (int i = 1; i <= 5; i++)     Write(e, ++id, instant + i);         // newer: 20 031 to 20 035
         if (flush) Flush(e);
-        var decoded = new List<uint>();
-        e._scanBlockDecodedForTest = decoded.Add;
+        var read = new List<int>();
+        e._pageReadForTest = read.Add;
         long to = BaseNano + 2_000 * Ms;
 
         var (first, floor) = await Scan(e, "{}", BaseNano, to, limit: 10);
-        e._scanBlockDecodedForTest = null;
+        e._pageReadForTest = null;
 
         Assert.Equal(20, first.Count);
         Assert.Equal([20_035UL, 20_034UL, 20_033UL, 20_032UL, 20_031UL], first.Take(5).Select(s => s.SpanId.RawValue));
         Assert.All(first.Skip(5), s => Assert.Equal(instant, s.StartTimeUnixNano));
         Assert.Equal(20, first.Select(s => s.SpanId.RawValue).Distinct().Count());
         Assert.Equal((SpanScanStop.Limit, instant, true, 20L), (floor.StopCause, floor.StopFloorNano, floor.InstantCut, floor.Selected));
-        Assert.True(floor.Examined < 200, $"{floor.Examined} spans asked about: the read went on past the cut");
-        if (flush) Assert.Equal([4u], decoded);   // the newest of five blocks, and no other
+        if (flush) Assert.Single(read);            // the newest page, and no other
+        else Assert.True(floor.Examined < 200, $"{floor.Examined} spans asked about: the read went on past the cut");
 
         var (all, pages) = await PageAll(e, "{}", BaseNano, to, limit: 10, budget: SpanScan.DefaultBudget);
         Assert.Equal(50, all.Count);   // the twenty of the cut page, then the thirty older ones
@@ -293,6 +352,29 @@ public sealed class SpanScanTests : IDisposable
         Assert.Equal(SpanScanStop.None, pages[^1].StopCause);
     }
 
+    /// <summary>A scan that finds nothing goes on until its budget is spent and no further, over spans no file has yet as over pages: what is below is for the next one.</summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_scan_that_finds_nothing_ends_where_its_budget_is_spent(bool flush)
+    {
+        const int Parts = 4, PerPart = 2_000, Budget = 1_000;
+        var e = Engine($"spent-{flush}");
+        for (int part = 0; part < Parts; part++)
+        {
+            for (int i = 0; i < PerPart; i++) Write(e, (ulong)(part * PerPart + i + 1), BaseNano + (part * PerPart + i) * Ms, name: "GET /");
+            if (flush) Flush(e);
+        }
+
+        // No index can tell that every span of a page has the name.
+        var (spans, floor) = await Scan(e, "{ name != \"GET /\" }", BaseNano, BaseNano + Parts * PerPart * Ms, limit: 10, budget: Budget);
+
+        Assert.Empty(spans);
+        Assert.Equal(SpanScanStop.Budget, floor.StopCause);
+        Assert.InRange(floor.Examined, Budget, PerPart);
+        Assert.InRange(floor.StopFloorNano, BaseNano + (Parts - 1) * PerPart * Ms - Ms, BaseNano + Parts * PerPart * Ms - Budget * Ms);
+    }
+
     /// <summary>
     /// The budget counts the spans of the services the filter can select: another service's spans, ten to
     /// one or none, are stepped over before they are counted, and a budget of exactly the own spans reads
@@ -310,12 +392,13 @@ public sealed class SpanScanTests : IDisposable
         ulong id = 0;
         for (int i = 0; i < Own; i++)
         {
-            Write(e, ++id, BaseNano + i * 10 * Ms, service: "own");
+            Write(e, ++id, BaseNano + i * 10 * Ms, service: "own", attrs: Attrs((i % 2 == 0 ? "a" : "b", 1)));
             for (int f = 0; f < foreignPerOwn; f++) Write(e, ++id, BaseNano + i * 10 * Ms + (f + 1) * 1_000, service: "foreign");
         }
         if (flush) Flush(e);
 
-        var (spans, floor) = await Scan(e, "{ service = \"own\" && name = \"none\" }", BaseNano, BaseNano + Own * 10 * Ms,
+        // Each half of the filter is there, so that no index says at once that nothing is to be found; no span has both.
+        var (spans, floor) = await Scan(e, "{ service = \"own\" && .a = 1 && .b = 1 }", BaseNano, BaseNano + Own * 10 * Ms,
                                         limit: 10, budget: Own);
 
         Assert.Empty(spans);
@@ -327,26 +410,17 @@ public sealed class SpanScanTests : IDisposable
     /// <c>status = error</c> — over five thousand spans with twenty errors spread through them, under a budget of
     /// a thousand: the hints turn the rest away before the filter is asked, so the page holds every one of the
     /// twenty traces, as the search before the scan did. Counted before the hints, the budget ran out on the
-    /// newest thousand spans and the page held four — unflushed, in a segment, and in a legacy one alike.
+    /// newest thousand spans and the page held four — unflushed and in a segment alike.
     /// </summary>
     [Theory]
-    [InlineData("hot")]
-    [InlineData("segment")]
-    [InlineData("legacy")]
-    public async Task A_page_whose_filter_its_hints_express_whole_reads_past_its_budget_every_trace_it_selects(string source)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_page_whose_filter_its_hints_express_whole_reads_past_its_budget_every_trace_it_selects(bool flush)
     {
         const int N = 5_000, Every = 250;
-        var spans = Enumerable.Range(0, N)
-            .Select(i => Span((ulong)(i + 1), BaseNano + i * Ms, status: i % Every == Every - 1 ? SpanStatusCode.Error : SpanStatusCode.Ok))
-            .ToList();
-        TraceStorageEngine e;
-        if (source == "legacy") e = Legacy($"hinted-{source}", spans);
-        else
-        {
-            e = Engine($"hinted-{source}");
-            foreach (var s in spans) Write(e, s.SpanId.RawValue, s.StartTimeUnixNano, status: s.Status);
-            if (source == "segment") Flush(e);
-        }
+        var e = Engine($"hinted-{flush}");
+        for (int i = 0; i < N; i++) Write(e, (ulong)(i + 1), BaseNano + i * Ms, status: i % Every == Every - 1 ? SpanStatusCode.Error : SpanStatusCode.Ok);
+        if (flush) Flush(e);
         var from = DateTimeOffset.FromUnixTimeMilliseconds(BaseNano / Ms);
 
         var page = await TraceQLExecutor.ExecuteAsync(e, TraceQLParser.Parse("{ status = error }"), from, from.AddMilliseconds(N),
@@ -354,6 +428,49 @@ public sealed class SpanScanTests : IDisposable
 
         Assert.Equal(N / Every, page.Rows.Count);
         Assert.Equal((false, (long)(N / Every)), (page.Capped, page.SpansExamined));
+    }
+
+    /// <summary>
+    /// WHAT A SCAN HAS PASSED is what it asked about above its floor. A page is asked about whole, and what it has below the floor will be
+    /// asked about again by the scan that goes on from there: a caller that counts how deep it has come does not count it twice.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task What_a_scan_has_passed_is_what_it_asked_about_above_its_floor(bool flush)
+    {
+        const int N = 2_000;
+        var e = Engine($"passed-{flush}");
+        for (int i = 0; i < N; i++)
+            Write(e, (ulong)(i + 1), BaseNano + i * Ms, attrs: Attrs(i % 4 == 0 ? ("a", 1) : ("b", i == 1 ? 7 : 1)));
+        if (flush) Flush(e);
+        Task<(List<SpanRecord> Spans, SpanScanFloor Floor)> Newest(string query, int limit, int budget = 100_000) =>
+            Scan(e, query, BaseNano, BaseNano + N * Ms, limit, budget);
+
+        // Every span is selected: exactly those handed over, however many were asked about with them.
+        var (spans, floor) = await Newest("{}", limit: 30);
+        Assert.Equal((30, 30L), (spans.Count, floor.Passed));
+        Assert.True(flush ? floor.Examined == N : floor.Examined > 30, $"{floor.Examined} asked about");
+
+        // One in four is: four times as many, give or take where the last block or page was cut.
+        (spans, floor) = await Newest("{ .a = 1 }", limit: 30);
+        Assert.Equal(30, spans.Count);
+        Assert.InRange(floor.Passed, 110, 130);
+        Assert.True(floor.Examined >= floor.Passed);
+
+        // To the window's end, or with nothing found before the budget was spent: all that was asked about.
+        (_, floor) = await Newest("{}", limit: 2 * N);
+        Assert.Equal((SpanScanStop.None, (long)N, (long)N), (floor.StopCause, floor.Examined, floor.Passed));
+
+        // A span that is there twice is asked about twice and handed over once: the window's end was still reached.
+        Write(e, 1, BaseNano, attrs: Attrs(("a", 1)));
+        if (flush) Flush(e);
+        (spans, floor) = await Newest("{}", limit: 2 * N);
+        Assert.Equal((N, (long)N + 1, (long)N + 1), (spans.Count, floor.Examined, floor.Passed));
+        if (flush) return;
+        (spans, floor) = await Newest("{ .b = 7 }", limit: 30, budget: 500);
+        Assert.Equal((0, SpanScanStop.Budget, floor.Examined), (spans.Count, floor.StopCause, floor.Passed));
+        Assert.InRange(floor.Passed, 500, 1_000);
     }
 
     // ── The services a filter can select ────────────────────────────────────────
@@ -415,12 +532,9 @@ public sealed class SpanScanTests : IDisposable
         return (scope, ops);
     }
 
-    /// <summary>
-    /// A segment holding none of the services the filter can select is not opened at all: the services it
-    /// lists say so before its file is touched.
-    /// </summary>
+    /// <summary>A page holding none of the services the filter can select is not read at all.</summary>
     [Fact]
-    public async Task A_segment_of_none_of_the_filter_s_services_is_not_opened()
+    public async Task A_page_of_none_of_the_filter_s_services_is_not_read()
     {
         var e = Engine("other-services");
         for (int i = 0; i < 100; i++) Write(e, (ulong)(i + 1), BaseNano + i * Ms, service: "checkout");
@@ -428,13 +542,12 @@ public sealed class SpanScanTests : IDisposable
         for (int i = 0; i < 100; i++) Write(e, (ulong)(i + 101), BaseNano + (i + 100) * Ms, service: "billing");
         Flush(e);
         Assert.Equal(2, e.ColdSegmentCountForTest);
-        var opened = new List<string>();
-        e._beforeColdSegmentRead = s => opened.Add(string.Join(",", s.Services));
+        int read = 0;
+        e._pageReadForTest = _ => read++;
 
-        var (spans, _) = await Scan(e, "{ service = \"checkout\" }", BaseNano, BaseNano + 1_000 * Ms, limit: 1_000);
+        var (spans, floor) = await Scan(e, "{ service = \"checkout\" }", BaseNano, BaseNano + 1_000 * Ms, limit: 1_000);
 
-        Assert.Equal(100, spans.Count);
-        Assert.Equal(["checkout"], opened);
+        Assert.Equal((100, 1, 100L), (spans.Count, read, floor.Examined));
     }
 
     // ── The soft stop ───────────────────────────────────────────────────────────
@@ -469,10 +582,9 @@ public sealed class SpanScanTests : IDisposable
         long to = BaseNano + 200_000 * Ms;
 
         using var cts = new CancellationTokenSource();
-        int opened = 0;
-        e._beforeScanSegmentOpenForTest = _ => { if (++opened == 2) cts.Cancel(); };
+        e._pageReadForTest = _ => cts.Cancel();
         var (spans, floor) = await Scan(e, "{ name = \"pick\" }", BaseNano, to, limit: 1_000, stop: cts.Token);
-        e._beforeScanSegmentOpenForTest = null;
+        e._pageReadForTest = null;
 
         var (whole, _) = await Scan(e, "{ name = \"pick\" }", BaseNano, to, limit: 1_000);
         Assert.Equal(SpanScanStop.Time, floor.StopCause);
@@ -518,9 +630,10 @@ public sealed class SpanScanTests : IDisposable
     [Fact]
     public async Task An_aggregation_whose_time_is_up_before_it_reads_still_says_what_the_store_cannot_read()
     {
-        var e = Engine("agg-stop-entry-lost");
+        var e = Engine("agg-stop-entry-lost", load: false);
+        e.StoreForTest.ListFiles = static directory => [Path.Combine(directory, $"spans-{BaseNano + 100 * Ms}-{BaseNano + 200 * Ms}-10-{Guid.NewGuid():N}.trc")];   // a file that is gone
+        e.LoadColdSegments();
         for (int i = 0; i < 10; i++) Write(e, (ulong)(i + 1), BaseNano + i * Ms);
-        e.RecordVanishedForTest(BaseNano + 100 * Ms, BaseNano + 200 * Ms);   // a segment lost on an earlier request
         using var stop = new CancellationTokenSource();
         stop.Cancel();
         var from = DateTimeOffset.FromUnixTimeMilliseconds(BaseNano / Ms);
@@ -555,11 +668,10 @@ public sealed class SpanScanTests : IDisposable
         var to   = from.AddSeconds(200);
 
         using var stop = new CancellationTokenSource();
-        int opened = 0;
-        e._beforeScanSegmentOpenForTest = _ => { if (++opened == 2) stop.Cancel(); };
+        e._pageReadForTest = _ => stop.Cancel();
         var agg = await TraceQLExecutor.AggregateAsync(e, TruePredicate.Instance, from, to, [SpanGroupKey.Parse("name")],
                                                        1_000, 100, new SpanScanLimits(0, stop.Token), CancellationToken.None);
-        e._beforeScanSegmentOpenForTest = null;
+        e._pageReadForTest = null;
 
         Assert.Equal((SpanScanStop.Time, 100, true), (agg.StopCause, agg.SpansMatched, agg.Truncated));
         Assert.Equal(["op0:25", "op1:25", "op2:25", "op3:25"], agg.Groups.Select(g => $"{g.Key[0].Text}:{g.Count}").Order());
@@ -591,71 +703,25 @@ public sealed class SpanScanTests : IDisposable
         Assert.Equal(BaseNano + 89 * Ms, limited.StopFloorNano);
     }
 
-    // ── Segments that will not read ─────────────────────────────────────────────
-
-    /// <summary>
-    /// The middle of three segments will not open: held by another process — ask again, its top is the
-    /// floor's (<see cref="SpanScanFloor.RetryAboveNano"/>) — or damaged — its top is said
-    /// (<see cref="SpanScanFloor.UnreadableAboveNano"/>), and no floor is held. Either way the walk goes on
-    /// below it: the oldest segment is read whole.
-    /// </summary>
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task A_segment_that_will_not_open_has_its_height_said_and_the_walk_goes_on_below_it(bool damaged)
-    {
-        var e = Engine($"fault-{damaged}");
-        var tops = new long[3];
-        for (int seg = 0; seg < 3; seg++)
-        {
-            for (int i = 0; i < 50; i++) Write(e, (ulong)(seg * 1_000 + i + 1), BaseNano + (seg * 60_000 + i * 10) * Ms);
-            tops[seg] = BaseNano + (seg * 60_000 + 490) * Ms;
-            Flush(e);
-        }
-        string middle = e.ColdSegmentsForTest.Single(s => s.MaxStartNano == tops[1]).FilePath;
-
-        List<SpanRecord> spans;
-        SpanScanFloor    floor;
-        if (damaged)
-        {
-            using (var fs = new FileStream(middle, FileMode.Open, FileAccess.Write)) fs.SetLength(fs.Length / 2);
-            (spans, floor) = await Scan(e, "{}", BaseNano, BaseNano + 200_000 * Ms, limit: 1_000);
-        }
-        else
-        {
-            using var held = new FileStream(middle, FileMode.Open, FileAccess.Read, FileShare.None);
-            (spans, floor) = await Scan(e, "{}", BaseNano, BaseNano + 200_000 * Ms, limit: 1_000);
-        }
-
-        Assert.Equal(100, spans.Count);
-        Assert.DoesNotContain(spans, s => s.SpanId.RawValue is > 1_000 and < 2_000);
-        Assert.Equal((SpanScanStop.None, long.MinValue), (floor.StopCause, floor.StopFloorNano));
-        if (damaged)
-            Assert.Equal((true, (long?)tops[1], (long?)null, long.MinValue),
-                         (floor.Unreadable, floor.UnreadableAboveNano, floor.RetryAboveNano, floor.FloorNano));
-        else
-            Assert.Equal((false, (long?)null, (long?)tops[1], tops[1], SpanScanStop.Fault),
-                         (floor.Unreadable, floor.UnreadableAboveNano, floor.RetryAboveNano, floor.FloorNano, floor.StoppedBy));
-    }
-
     // ── What is handed over ─────────────────────────────────────────────────────
 
     /// <summary>
-    /// Every row of a segment is read into one draft record before the filter is asked; what is handed over
-    /// is a record of its own, whole — its attributes too, unless the caller said it needs none. Two full
-    /// blocks: the older is unpacked over the newer one's buffer, so a map kept as a slice of it would read
-    /// the other block's bytes.
+    /// What is handed over is a record of its own, whole — its attributes too, unless the caller said it needs
+    /// none. Two pages: the older is unpacked over the newer one's buffer, so a map kept as a slice of it would
+    /// read the other page's bytes.
     /// </summary>
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task Every_span_handed_over_is_a_record_of_its_own_and_whole(bool withAttributes)
     {
-        const int N = 2 * SpanWriter.BlockSize;
+        const int N = 1_000;
         var e = Engine($"draft-{withAttributes}");
+        e.StoreForTest.PageSize = new PageSize(N / 2, 1 << 20);
         for (int i = 0; i < N; i++)
             Write(e, (ulong)(i + 1), BaseNano + i * Ms, name: $"op-{i % 17}", service: $"svc-{i % 5}", attrs: Attrs(("i", i)));
         Flush(e);
+        Assert.Equal(2, Assert.Single(e.ColdSegmentsForTest).Pages.Length);
 
         var (spans, _) = await Scan(e, "{ .i >= 0 }", BaseNano, BaseNano + 10_000 * Ms, limit: 10_000, withAttributes: withAttributes);
 
@@ -670,144 +736,29 @@ public sealed class SpanScanTests : IDisposable
         }
     }
 
-    // ── The order a segment says ────────────────────────────────────────────────
-
-    [Fact]
-    public void A_flush_says_its_spans_are_in_start_order()
-    {
-        var e = Engine("flag-flush");
-        for (int i = 0; i < 100; i++) Write(e, (ulong)(i + 1), BaseNano + (100 - i) * Ms);   // written newest first: the flush sorts
-        Flush(e);
-        Assert.Equal(SpanWriter.SortedByStartFlag, FlagsOf(e.ColdSegmentsForTest.Single().FilePath));
-    }
+    // ── What of a segment is read ───────────────────────────────────────────────
 
     /// <summary>
-    /// A file whose spans are not in start order is not said to be — the writer checks every one — and is read
-    /// whole, and right. Its newest spans but one are in its FIRST block: read newest block first, as a sorted
-    /// file is, its three newest would be the newest one and two old ones.
+    /// A segment is read from the newest page its window reaches, down, and no further than is asked for: ten
+    /// spans of the newest of three pages are one page unpacked; a top inside the middle page, that page alone.
     /// </summary>
     [Fact]
-    public async Task A_file_out_of_start_order_is_not_said_to_be_in_it_and_is_read_whole_and_right()
-    {
-        var e = OutOfOrder("flag-unsorted", static _ => "GET /");
-
-        var (three, _) = await Scan(e, "{}", BaseNano, BaseNano + 10_000 * Ms, limit: 3);
-        Assert.Equal([5_000UL, 4_999UL, 4_998UL], three.Select(s => s.SpanId.RawValue));
-        var (all, _) = await Scan(e, "{}", BaseNano, BaseNano + 10_000 * Ms, limit: 10_000);
-        Assert.Equal(Enumerable.Range(1, OutOfOrderSpans).Reverse().Select(i => (ulong)i), all.Select(s => s.SpanId.RawValue));
-    }
-
-    /// <summary>
-    /// A file read whole is read to its window, to the nanosecond, and hands over what the filter selects and
-    /// nothing else: a filter the hints cannot express, every tenth span its match, and a window whose edges lie
-    /// one nanosecond inside two matches' starts.
-    /// </summary>
-    [Fact]
-    public async Task A_file_read_whole_hands_over_only_the_matches_inside_its_window()
-    {
-        var e = OutOfOrder("whole-window", static i => i % 10 == 0 ? "pay" : "GET /");
-
-        // From 1 000 ms + 1 ns to 2 000 ms − 1 ns: the matches at 1 000 and 2 000 ms lie a nanosecond outside.
-        var (got, floor) = await Scan(e, "{ name = \"pay\" || name = \"refund\" }",
-                                      BaseNano + 1_000 * Ms + 1, BaseNano + 2_000 * Ms - 1, limit: 1_000);
-
-        Assert.Equal(Enumerable.Range(101, 99).Reverse().Select(k => (ulong)(k * 10 + 1)), got.Select(s => s.SpanId.RawValue));
-        Assert.Equal((SpanScanStop.None, 999L), (floor.StopCause, floor.Examined));
-    }
-
-    /// <summary>
-    /// A file read whole and stopped part-way answers for none of it: nothing in a file out of start order says
-    /// where its newest rows are, so the floor stands at its top, and the rows it did read are not handed over.
-    /// </summary>
-    [Fact]
-    public async Task A_file_read_whole_and_stopped_part_way_answers_for_none_of_it()
-    {
-        var e = OutOfOrder("whole-stopped", static _ => "GET /");
-        using var stop = new CancellationTokenSource();
-        e._scanBlockDecodedForTest = b => { if (b == 0) stop.Cancel(); };   // its first block read, then the stop
-
-        var (spans, floor) = await Scan(e, "{}", BaseNano, BaseNano + 10_000 * Ms, limit: 10_000, stop: stop.Token);
-
-        Assert.Empty(spans);
-        Assert.Equal((SpanScanStop.Time, BaseNano + (OutOfOrderSpans - 1) * Ms), (floor.StopCause, floor.StopFloorNano));
-    }
-
-    /// <summary>
-    /// A legacy v2 segment — a map per row, each row read whole: the filter and the services it can select hold
-    /// there as they do on v3. Only the selected spans are handed over, and only the filter's service is examined.
-    /// </summary>
-    [Fact]
-    public async Task A_legacy_segment_hands_over_only_what_the_filter_selects_and_examines_only_its_services()
-    {
-        string dir = Path.Combine(_dir, "legacy-v2");
-        Directory.CreateDirectory(dir);
-        // Two services, row by row; every twentieth span — one of checkout's — is named "pay".
-        var spans = Enumerable.Range(0, 2_000)
-            .Select(i => Span((ulong)(i + 1), BaseNano + i * Ms, name: i % 20 == 0 ? "pay" : "GET /",
-                              service: i % 2 == 0 ? "checkout" : "other"))
-            .ToList();
-        SpanFormatV3Tests.WriteV2File(Path.Combine(dir, "spans-legacy.trc"), spans);
-        var e = new TraceStorageEngine(dir, NullLogger<TraceStorageEngine>.Instance);
-        _engines.Add(e);
-        e.LoadColdSegments();
-        Assert.Equal(2, e.ColdSegmentsForTest.Single().FormatVersion);
-
-        var (got, floor) = await Scan(e, "{ service = \"checkout\" && (name = \"pay\" || name = \"refund\") }",
-                                      BaseNano + 500 * Ms, BaseNano + 1_499 * Ms, limit: 1_000);
-
-        Assert.Equal(Enumerable.Range(25, 50).Reverse().Select(k => (ulong)(k * 20 + 1)), got.Select(s => s.SpanId.RawValue));
-        Assert.Equal(500L, floor.Examined);   // checkout's 500 spans of the window, and none of other's
-    }
-
-    /// <summary>The spans of <see cref="OutOfOrder"/>'s file.</summary>
-    private const int OutOfOrderSpans = 5_000;
-
-    /// <summary>
-    /// An engine over one file of <see cref="OutOfOrderSpans"/> spans, one a millisecond, each named by
-    /// <paramref name="nameOf"/>, written out of start order: the oldest first and the newest last, a believable
-    /// range; between them the newer ones but the newest — the FIRST block — then the older ones.
-    /// </summary>
-    private TraceStorageEngine OutOfOrder(string name, Func<int, string> nameOf)
-    {
-        string dir = Path.Combine(_dir, name);
-        Directory.CreateDirectory(dir);
-        const int N = OutOfOrderSpans;
-        var spans = Enumerable.Range(0, N).Select(i => Span((ulong)(i + 1), BaseNano + i * Ms, nameOf(i))).ToList();
-        var order = new List<int> { 0 };
-        order.AddRange(Enumerable.Range(N - 4_095, 4_094));
-        order.AddRange(Enumerable.Range(1, N - 4_096));
-        order.Add(N - 1);
-        var info = SpanWriter.WriteInGivenOrderForTest(dir, spans, [.. order]);
-        Assert.Equal(0, FlagsOf(info.FilePath));
-
-        var e = new TraceStorageEngine(dir, NullLogger<TraceStorageEngine>.Instance);
-        _engines.Add(e);
-        e.LoadColdSegments();
-        Assert.Equal(1, e.ColdSegmentCountForTest);
-        return e;
-    }
-
-    /// <summary>
-    /// A sorted segment is read from the newest block its window reaches, down, and no further than the page
-    /// needs: ten spans of the newest of three blocks are one block unpacked; a top inside the middle block,
-    /// that block alone.
-    /// </summary>
-    [Fact]
-    public async Task A_sorted_segment_is_read_from_its_newest_block_down_and_no_further_than_the_page_needs()
+    public async Task A_segment_is_read_from_its_newest_page_down_and_no_further_than_is_asked_for()
     {
         var e = Engine("newest-first");
+        e.StoreForTest.PageSize = new PageSize(4_096, 1 << 20);
         for (int i = 0; i < 12_000; i++) Write(e, (ulong)(i + 1), BaseNano + i * Ms);
         Flush(e);
-        var decoded = new List<uint>();
-        e._scanBlockDecodedForTest = decoded.Add;
+        var read = new List<int>();
+        e._pageReadForTest = read.Add;
 
         var (newest, _) = await Scan(e, "{}", BaseNano, BaseNano + 20_000 * Ms, limit: 10);
-        Assert.Equal([2u], decoded);
+        Assert.Equal([2], read);
         Assert.Equal(Enumerable.Range(11_991, 10).Reverse().Select(i => (ulong)i), newest.Select(s => s.SpanId.RawValue));
 
-        decoded.Clear();
+        read.Clear();
         var (middle, _) = await Scan(e, "{}", BaseNano, BaseNano + 5_000 * Ms, limit: 10);
-        Assert.Equal([1u], decoded);
+        Assert.Equal([1], read);
         Assert.Equal(Enumerable.Range(4_992, 10).Reverse().Select(i => (ulong)i), middle.Select(s => s.SpanId.RawValue));
     }
 
@@ -828,6 +779,15 @@ public sealed class SpanScanTests : IDisposable
 
         Assert.Equal([10UL, 9UL, 8UL, 7UL, 6UL], got.Select(s => s.SpanId.RawValue));
         Assert.Equal((SpanScanStop.Limit, spans[5].StartTimeUnixNano, 5L), (floor.StopCause, floor.StopFloorNano, floor.Selected));
+    }
+
+    /// <summary>The scan over a search hands spans of one instant over as the store's own does, by their ids.</summary>
+    [Fact]
+    public async Task A_scan_over_a_search_puts_spans_of_one_instant_in_the_same_order()
+    {
+        var spans = new[] { 3, 9, 1, 7, 5 }.Select(id => Span((ulong)id, BaseNano)).ToArray();
+        var (got, _) = await Scan(new SearchOnly(spans), "{}", BaseNano, BaseNano, limit: 5);
+        Assert.Equal([9UL, 7UL, 5UL, 3UL, 1UL], got.Select(s => s.SpanId.RawValue));
     }
 
     /// <summary>
@@ -851,13 +811,35 @@ public sealed class SpanScanTests : IDisposable
     // ── One span in two places ──────────────────────────────────────────────────
 
     /// <summary>
-    /// A SPAN MET IN TWO PLACES AT ONCE IS HANDED OVER ONCE, and counted once: a flush that lands between the
-    /// capture of the unflushed spans and the taking of the segments puts its spans in both; a merge's output
-    /// beside an input a crash left behind — two segments of the same spans; a log replayed into the tier of
-    /// spans a segment already holds. Both copies are asked about; one is handed over.
+    /// AN ID USED AGAIN BY AN OLDER SPAN IS A COPY, as one of a span sent twice is: the scan holds a span of that trace
+    /// and id, and shows it. It is not one match more than there was room for, and no floor is held for it.
     /// </summary>
     [Theory]
-    [InlineData("flush-between-captures")]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task An_id_used_again_by_an_older_span_is_not_one_match_more(bool flush)
+    {
+        var e = Engine($"used-again-{flush}");
+        for (int i = 1; i <= 10; i++) Write(e, (ulong)i, BaseNano + (100 + i) * Ms);
+        Write(e, 7, BaseNano + Ms);
+        if (flush) Flush(e);
+
+        var (spans, floor) = await Scan(e, "{}", BaseNano, BaseNano + 1_000 * Ms, limit: 10);
+        Assert.Equal([10UL, 9, 8, 7, 6, 5, 4, 3, 2, 1], spans.Select(s => s.SpanId.RawValue));
+        Assert.Equal((SpanScanStop.None, false, 11L, 10L), (floor.StopCause, floor.Truncated, floor.Examined, floor.Selected));
+
+        Write(e, 11, BaseNano + 2 * Ms);                                 // of an id of its own: that is one more
+        if (flush) Flush(e);
+        (_, floor) = await Scan(e, "{}", BaseNano, BaseNano + 1_000 * Ms, limit: 10);
+        Assert.Equal((SpanScanStop.Limit, true, BaseNano + 2 * Ms), (floor.StopCause, floor.Truncated, floor.StopFloorNano));
+    }
+
+    /// <summary>
+    /// A SPAN MET IN TWO PLACES AT ONCE IS HANDED OVER ONCE, and counted once: sent again after it was written
+    /// out — two segments of the same spans; a log replayed into the tier of spans a segment already holds. Both
+    /// copies are asked about; one is handed over.
+    /// </summary>
+    [Theory]
     [InlineData("two-segments")]
     [InlineData("replayed-into-the-tier")]
     public async Task A_span_met_in_two_places_at_once_is_handed_over_once(string how)
@@ -868,9 +850,6 @@ public sealed class SpanScanTests : IDisposable
         WriteAll();
         switch (how)
         {
-            case "flush-between-captures":
-                e._hotSearchPassForTest = () => { e._hotSearchPassForTest = null; Flush(e); };
-                break;
             case "two-segments":
                 Flush(e);
                 WriteAll();
@@ -884,94 +863,48 @@ public sealed class SpanScanTests : IDisposable
 
         var (spans, floor) = await Scan(e, "{}", BaseNano, BaseNano + 100 * Ms, limit: 1_000);
 
-        Assert.Equal(how == "two-segments" ? 2 : 1, e.ColdSegmentCountForTest);   // the flush between the captures landed
+        Assert.Equal(how == "two-segments" ? 2 : 1, e.ColdSegmentCountForTest);
         Assert.Equal(Enumerable.Range(1, N).Reverse().Select(i => (ulong)i), spans.Select(s => s.SpanId.RawValue));
         Assert.Equal(((long)N, 2L * N, SpanScanStop.None), (floor.Selected, floor.Examined, floor.StopCause));
     }
 
     /// <summary>
-    /// A READ THAT ENDS INSIDE A SEGMENT LETS ITS FILE GO: cancelled part-way through a segment's block, or ended
-    /// there by its filter's fault — here the query's matches past their budget — the page throws, and the
-    /// segment it was reading is closed by then. The segment's cursor is out of the scan's line for the step it
-    /// was in, so the scan's own clean-up never sees it. Two ways to tell:
-    /// <list type="bullet">
-    ///   <item>"opened alone": the segment opens with <see cref="FileShare.None"/> — refused while another handle
-    ///   has it open, on Windows by its share mode and on Linux by the advisory lock .NET takes there;</item>
-    ///   <item>"pruned": retention deletes it, its <c>.trc</c> with its sidecars. While the engine's readers opened a
-    ///   <c>.trc</c> without sharing delete, a Windows delete under a leaked one failed, best effort and silent, so
-    ///   it stayed on disk without its sidecars and the next start took it in again. The readers share delete now
-    ///   (<c>SpanReader.OpenRead</c>), as an open file is unlinked on Linux all the same: this one passes either way
-    ///   and stands for "retention still takes it"; the first tells.</item>
-    /// </list>
+    /// A READ THAT ENDS INSIDE A SEGMENT LETS ITS FILE GO: cancelled between two of its pages, or ended there by its
+    /// filter's fault — here the query's matches past their budget — the read throws. Retention then takes the file, and
+    /// nobody holds it any more: its handle is closed, and the disk has the room.
     /// </summary>
     [Theory]
-    [InlineData("cancelled",    "opened alone")]
-    [InlineData("filter fault", "opened alone")]
-    [InlineData("cancelled",    "pruned")]
-    [InlineData("filter fault", "pruned")]
-    public async Task A_read_that_ends_inside_a_segment_lets_its_file_go(string how, string then)
+    [InlineData("cancelled")]
+    [InlineData("filter fault")]
+    [InlineData("not read to its end")]
+    public async Task A_read_that_ends_inside_a_segment_lets_its_file_go(string how)
     {
-        var e = Engine($"ends-inside-{how}-{then}".Replace(' ', '-'));
+        var e = Engine($"ends-inside-{how}".Replace(' ', '-'));
+        e.StoreForTest.PageSize = new PageSize(10, 1 << 20);
         for (int i = 1; i <= 50; i++) Write(e, (ulong)i, BaseNano + i * Ms);
         Flush(e);
-        string file = Assert.Single(e.ColdSegmentsForTest).FilePath;
-        Assert.True(File.Exists(Path.ChangeExtension(file, ".stats")));
+        var file = Assert.Single(e.ColdSegmentsForTest);
 
         using var cts   = new CancellationTokenSource();
         var       query = TraceQLParser.Parse("""{ name =~ "GET.*" }""");
-        SpanPredicateEvaluator walk;
-        if (how == "cancelled")
+        if (how == "not read to its end")
         {
-            walk = new SpanPredicateEvaluator(query);
-            e._scanBlockDecodedForTest = _ => cts.Cancel();   // before the block's first row
+            await foreach (var _ in e.ReadTracesAsync(new TraceRead { TraceIds = [new TraceId(0xD1, 1), new TraceId(0xD1, 50)], FromNano = 0, ToNano = long.MaxValue, Predicate = query }, new TraceReadReport())) break;
         }
-        else walk = new SpanPredicateEvaluator(query, new TraceQLMatchBudget(TimeSpan.Zero, new TickingClock()));   // its first match
-
-        var ended = await Record.ExceptionAsync(() => TraceQLExecutor.ExecuteAsync(
-            e, walk, BaseNano, BaseNano + 100 * Ms, 10, default, cts.Token));
-        Assert.IsAssignableFrom(how == "cancelled" ? typeof(OperationCanceledException) : typeof(TraceQLException), ended);
-
-        if (then == "opened alone")
+        else
         {
-            using (new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.None)) { }
-            return;
+            var walk = how == "cancelled" ? new SpanPredicateEvaluator(query)
+                                          : new SpanPredicateEvaluator(query, new TraceQLMatchBudget(TimeSpan.Zero, new TickingClock()));   // its first match
+            if (how == "cancelled") e._pageReadForTest = _ => cts.Cancel();
+            var ended = await Record.ExceptionAsync(() => TraceQLExecutor.ExecuteAsync(e, walk, BaseNano, BaseNano + 100 * Ms, 10, default, cts.Token));
+            Assert.IsAssignableFrom(how == "cancelled" ? typeof(OperationCanceledException) : typeof(TraceQLException), ended);
         }
 
-        // The window is months past a TTL of a day.
-        Assert.Equal(1, await e.PruneAsync(TimeSpan.FromDays(1)));
-        Assert.Empty(e.ColdSegmentsForTest);
-        Assert.False(File.Exists(file), "the .trc a read ended inside is still on disk");
-        Assert.False(File.Exists(Path.ChangeExtension(file, ".stats")));
-    }
-
-    /// <summary>
-    /// A SEGMENT THE OPEN IS REFUSED, ACCESS DENIED, IS ASKED AGAIN — not lost, not damaged. It is how Windows
-    /// answers an open of a file deleted while a handle that shares delete still holds it, where the volume has no
-    /// POSIX delete semantics: a merge or retention took the segment while a read had it. The page stops above it
-    /// with a fault the next ask clears, the segment stays where it was, and the next page reads it.
-    /// </summary>
-    [Fact]
-    public async Task A_segment_whose_open_is_refused_access_denied_is_asked_again()
-    {
-        var e = Engine("access-denied");
-        for (int i = 1; i <= 20; i++) Write(e, (ulong)i, BaseNano + i * Ms);
-        Flush(e);
-        var seg = Assert.Single(e.ColdSegmentsForTest);
-
-        e._scanSegmentOpeningForTest = _ => throw new UnauthorizedAccessException($"Access to the path '{seg.FilePath}' is denied.");
-        var (spans, floor) = await Scan(e, "{}", BaseNano, BaseNano + 100 * Ms, limit: 1_000);
-        Assert.Empty(spans);
-        Assert.Equal(SpanScanStop.Fault, floor.StoppedBy);              // ask again …
-        Assert.Equal(seg.MaxStartNano, floor.RetryAboveNano);           // … from the segment's top down
-        Assert.False(floor.Unreadable);                                 // not lost, not damaged
-        Assert.Null(floor.UnreadableAboveNano);
-        Assert.Same(seg, Assert.Single(e.ColdSegmentsForTest));         // and kept where it was
-
-        e._scanSegmentOpeningForTest = null;
-        (spans, floor) = await Scan(e, "{}", BaseNano, BaseNano + 100 * Ms, limit: 1_000);
-        Assert.Equal(20, spans.Count);
-        Assert.Equal(SpanScanStop.None, floor.StoppedBy);
-        Assert.Null(floor.RetryAboveNano);
+        Assert.True(file.TryHold());                                   // the store itself still has it
+        file.LetGo();
+        Assert.Equal(1, await e.PruneAsync(TimeSpan.FromDays(1)));     // the window is months past a term of a day
+        Assert.False(file.TryHold(), "somebody still holds the file");
+        Assert.False(File.Exists(file.FilePath));
     }
 
     // ── Helpers ─────────────────────────────────────────────────────────────────
@@ -984,10 +917,11 @@ public sealed class SpanScanTests : IDisposable
         public override long GetTimestamp() => Interlocked.Add(ref _now, Ms);
     }
 
-    private TraceStorageEngine Engine(string name)
+    private TraceStorageEngine Engine(string name, bool load = true)
     {
         var e = new TraceStorageEngine(Path.Combine(_dir, name), NullLogger<TraceStorageEngine>.Instance);
         _engines.Add(e);
+        if (load) e.LoadColdSegments();
         return e;
     }
 
@@ -1008,19 +942,6 @@ public sealed class SpanScanTests : IDisposable
         Name = name, ServiceName = service, Kind = SpanKind.Server, Status = status,
     };
 
-    /// <summary>An engine over one legacy (v2) segment of <paramref name="spans"/>.</summary>
-    private TraceStorageEngine Legacy(string name, IList<SpanRecord> spans)
-    {
-        string dir = Path.Combine(_dir, name);
-        Directory.CreateDirectory(dir);
-        SpanFormatV3Tests.WriteV2File(Path.Combine(dir, "spans-legacy.trc"), spans);
-        var e = new TraceStorageEngine(dir, NullLogger<TraceStorageEngine>.Instance);
-        _engines.Add(e);
-        e.LoadColdSegments();
-        Assert.Equal(2, e.ColdSegmentsForTest.Single().FormatVersion);
-        return e;
-    }
-
     private static void Flush(TraceStorageEngine e)
     {
         e.FlushHotTier();
@@ -1037,14 +958,6 @@ public sealed class SpanScanTests : IDisposable
         return buf.WrittenSpan.ToArray();
     }
 
-    /// <summary>A <c>.trc</c> header's flags: after the magic (4), the version (2), the count (4) and the range (8 + 8).</summary>
-    private static byte FlagsOf(string trc)
-    {
-        using var fs = new FileStream(trc, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-        fs.Position = 26;
-        return (byte)fs.ReadByte();
-    }
-
     private static Task<(List<SpanRecord> Spans, SpanScanFloor Floor)> Scan(
         ITraceProvider store, string query, long from, long to, int limit,
         int budget = SpanScan.DefaultBudget, CancellationToken stop = default, bool withAttributes = true) =>
@@ -1059,7 +972,7 @@ public sealed class SpanScanTests : IDisposable
         var scan  = new SpanScan
         {
             FromNano = from, ToNano = to, Predicate = predicate, Limit = limit, Budget = budget, Stop = stop,
-            WithAttributes = withAttributes,
+            AttributesRead = withAttributes ? null : SpanAttributeKeys.None,
         };
         await foreach (var s in store.ScanSpansAsync(scan, floor, CancellationToken.None)) spans.Add(s);
         return (spans, floor);

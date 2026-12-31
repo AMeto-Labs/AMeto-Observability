@@ -78,7 +78,7 @@ public sealed class TraceSpanInternTests : IDisposable
     {
         var pools = new SpanStringPools(maxNames: 8, maxServices: 2);
         using var e = new TraceStorageEngine(Dir("saturated"), NullLogger<TraceStorageEngine>.Instance,
-                                             writeSegmentFormatV4: false, indexEnabled: true, options: null, pools);
+                                             options: null, pools);
 
         const int Spans = 100, Names = 50, Services = 5;
         long expectedBytes = 0;

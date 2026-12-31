@@ -157,33 +157,6 @@ public sealed class SpanStartIndexTests
     }
 
     [Fact]
-    public void Built_over_a_list_is_the_index_its_appends_would_have_made()
-    {
-        var starts  = Arrivals(11, 5_000);
-        var spans   = Spans(starts);
-        var built   = SpanStartIndex.Build(spans);
-        var grown   = new SpanStartIndex(spans);
-        foreach (long s in starts) grown.Append(s);
-
-        Assert.Same(spans, built.Owner);
-        Assert.Equal(spans.Count, built.Count);
-        var a = built.View(spans.Count);
-        var b = grown.View(spans.Count);
-        Assert.Equal(b.Blocks, a.Blocks);
-        for (int k = 0; k < a.Blocks; k++)
-        {
-            Assert.Equal(b.MinOf(k), a.MinOf(k));
-            Assert.Equal(b.MaxOf(k), a.MaxOf(k));
-        }
-        Assert.Equal(b.Outliers, a.Outliers);
-        for (int k = 0; k < a.Outliers; k++)
-        {
-            Assert.Equal(b.OutlierPosition(k), a.OutlierPosition(k));
-            Assert.Equal(b.OutlierStart(k), a.OutlierStart(k));
-        }
-    }
-
-    [Fact]
     public void An_unindexed_view_is_the_default()
     {
         SpanStartView none = default;

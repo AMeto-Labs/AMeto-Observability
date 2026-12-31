@@ -5,10 +5,8 @@
     ],
     "storage-segments": [
       "IngestWriteAndSpillTests",
-      "DeferredColdSegmentRetryTests",
       "SpanSegmentTests",
-      "SpanSegmentStoreTests",
-      "LetGoFileTests"
+      "SpanSegmentStoreTests"
     ],
     "storage-spans": [
       "SpanSegmentJoinTests",

@@ -49,7 +49,7 @@ describe('the Logs toolbar', () => {
     fixture.detectChanges();
     const el: HTMLElement = fixture.nativeElement;
     const area = el.querySelector('app-filter-field textarea') as HTMLTextAreaElement;
-    return { fixture, store, el, area };
+    return { fixture, store, el, area, history };
   }
 
   function type(area: HTMLTextAreaElement, text: string): void {
@@ -92,6 +92,66 @@ describe('the Logs toolbar', () => {
     store.around.set({ scope: 'all' });
     fixture.detectChanges();
     expect(apply().classList.contains('pending')).toBe(false);
+  });
+
+  it('loads once on entry even when the mobile search regains focus', () => {
+    const { area, history } = setup({ phone: true });
+    expect(history.load).toHaveBeenCalledOnce();
+    area.focus();
+    area.blur();
+    area.focus();
+    expect(history.load).toHaveBeenCalledOnce();
+  });
+
+  it('opens pinned and recent searches with Ctrl+Space and replaces the full filter', () => {
+    const { fixture, store, el, area, history } = setup();
+    history.pinned.set(["@l = 'Warning'"]);
+    history.recent.set(['Elapsed > 5']);
+    type(area, "@l = 'Error' and Req");
+    fixture.detectChanges();
+    expect(history.load).toHaveBeenCalledOnce();
+    key(area, ' ', { ctrlKey: true, code: 'Space' });
+    fixture.detectChanges();
+    key(area, 'Escape');
+    fixture.detectChanges();
+    key(area, ' ', { ctrlKey: true, code: 'Space' });
+    fixture.detectChanges();
+    expect(history.load).toHaveBeenCalledOnce();
+    expect([...el.querySelectorAll('.suggest-item')].map(i => i.textContent?.trim()))
+      .toEqual(["@l = 'Warning'", 'Elapsed > 5', 'RequestPath']);
+    // The word being typed is what Enter would finish; the searches are above it.
+    expect(el.querySelector('.suggest-item.active')?.textContent?.trim()).toBe('RequestPath');
+    key(area, 'ArrowUp');
+    key(area, 'Enter');
+    fixture.detectChanges();
+    expect(store.filterInput()).toBe('Elapsed > 5');
+    expect(store.search).not.toHaveBeenCalled();
+    expect(el.querySelector('.suggest-pop')).toBeNull();
+    key(area, 'Enter');
+    expect(store.search).toHaveBeenCalledOnce();
+  });
+
+  it('does not put a search from the history in place of typed text unless it was chosen', () => {
+    const { fixture, store, el, area, history } = setup();
+    history.recent.set(['Elapsed > 500']);
+    key(area, ' ', { ctrlKey: true, code: 'Space' });
+    type(area, 'Elapsed > 5');
+    fixture.detectChanges();
+    expect(el.querySelector('.suggest-item')?.textContent?.trim()).toBe('Elapsed > 500');
+    expect(el.querySelector('.suggest-item.active')).toBeNull();
+    key(area, 'Enter');
+    fixture.detectChanges();
+    expect(store.filterInput()).toBe('Elapsed > 5');
+    expect(store.search).toHaveBeenCalledOnce();
+    expect(el.querySelector('.suggest-pop')).toBeNull();
+  });
+
+  it('takes the newest search at once in an empty field', () => {
+    const { store, area, history } = setup();
+    history.recent.set(['Elapsed > 5']);
+    key(area, ' ', { ctrlKey: true, code: 'Space' });
+    key(area, 'Enter');
+    expect(store.filterInput()).toBe('Elapsed > 5');
   });
 
   it('reads the suggestions only while the popup is open', () => {

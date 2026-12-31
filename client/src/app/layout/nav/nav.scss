@@ -5,7 +5,7 @@
 .nav {
   width: var(--nav-w);
   min-width: var(--nav-w);
-  background: var(--surface);
+  background: var(--bg-sidebar);
   border-right: 1px solid var(--border);
   display: flex;
   flex-direction: column;
@@ -62,7 +62,7 @@
 }
 .nav-item--active {
   color: var(--accent) !important;
-  background: var(--accent-dim) !important;
+  background: var(--row-selected) !important;
 }
 .nav-item--sm {
   flex-direction: row;

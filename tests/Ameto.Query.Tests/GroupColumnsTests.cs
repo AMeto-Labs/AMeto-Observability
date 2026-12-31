@@ -546,6 +546,57 @@ public sealed class GroupColumnsTests(AggregationColumnsTests.Store store) : ICl
         finally { await rows.DisposeAsync(); }
     }
 
+    /// <summary>
+    /// And none of a file that is read row by row, because some of its rows are not to be shown: with a condition or without, it
+    /// ends where another file of the same time filled the budget, and does not go through its pages for one more row it may show.
+    /// </summary>
+    [Theory]
+    [InlineData("select Row from events order by Row limit 40")]
+    [InlineData("select Row from events where Elapsed >= 0 order by Row limit 40")]
+    public async Task AFileBehindAVeilIsReadNoFurtherThanTheBudgetEither(string text)
+    {
+        var rows = new PageFilterTests.Store();
+        await rows.InitializeAsync();
+        try
+        {
+            long shownFrom = long.MinValue;
+            var before = rows.Engine.ListSegments().Select(static s => s.FilePath).ToHashSet();
+            for (int i = Cold; i < 5 * Cold; i += 2) rows.WriteRow(i);
+            await rows.Engine.FlushHotTierAsync();
+            var veiled = rows.Engine.ListSegments().Select(static s => s.FilePath).Where(p => !before.Contains(p)).ToHashSet();
+            for (int i = Cold + 1; i < 5 * Cold; i += 2) rows.WriteRow(i);
+            await rows.Engine.FlushHotTierAsync();
+            var query    = AggregationParser.ParseStatement(text).Rows!;
+            var executor = new QueryExecutor(new Veiled(rows.Engine, s => veiled.Contains(s.FilePath), () => shownFrom), Microsoft.Extensions.Logging.Abstractions.NullLogger<QueryExecutor>.Instance);
+
+            long opened = SegmentReader.PagesOpened;
+            Assert.False((await new SelectExecutor(executor).ExecuteAsync(query, null, null)).Partial);
+            long all = SegmentReader.PagesOpened - opened, most = 0;
+
+            // The budget is spent when a page of the other file is asked, and the rows that page left are still to come. The veiled
+            // file has rows to show past that point, and none further back: looked through for the next, it would be read to its end.
+            for (int shown = 1200; shown <= 1800; shown += 100)
+            {
+                shownFrom = PageFilterTests.BaseTicks + (5L * Cold - shown) * TimeSpan.TicksPerSecond;
+                opened = SegmentReader.PagesOpened;
+                Assert.True((await new SelectExecutor(executor, scanBudget: 1500).ExecuteAsync(query, null, null)).Partial);
+                most = Math.Max(most, SegmentReader.PagesOpened - opened);
+            }
+            Assert.True(most <= 20 && all > 80, $"{most} pages opened of {all}");
+        }
+        finally { await rows.DisposeAsync(); }
+    }
+
+    /// <summary>The store with some of its files shown from an instant on alone.</summary>
+    private sealed class Veiled(ISegmentProvider inner, Func<SegmentInfo, bool> hidden, Func<long> shownFrom) : ISegmentProvider
+    {
+        public IReadOnlyList<SegmentInfo> GetSegments(DateTimeOffset? from, DateTimeOffset? to) => inner.GetSegments(from, to);
+        public IHotTierReader OpenHotTierReader() => inner.OpenHotTierReader();
+        public EventVeil?[] VeilsOf(IReadOnlyList<SegmentInfo> segments) => [.. segments.Select(s => hidden(s) ? new Before(shownFrom()) : null)];
+
+        private sealed class Before(long ticks) : EventVeil { public override bool Hides(LogEvent ev) => ev.Timestamp.UtcTicks < ticks; }
+    }
+
     /// <summary>In the order of time a read ends at the row there is no room for, which is not counted among those read.</summary>
     [Fact]
     public async Task ATableInTheOrderOfTimeCountsTheRowsItHas()

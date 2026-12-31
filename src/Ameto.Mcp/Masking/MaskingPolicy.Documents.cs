@@ -92,7 +92,7 @@ public sealed partial class MaskingPolicy
         /// <summary>The path can be read more ways than are tried, is too long, or was met past the bound of the search.</summary>
         public bool Unread { get; }
 
-        /// <summary>A rule hides it, in some service at least, and not Strict mode alone.</summary>
+        /// <summary>A rule hides it, in some service at least, and not Strict mode alone. Said of a table's place only: nothing asks it of an event's.</summary>
         public bool Ruled { get; }
 
         /// <summary>The value is not sent as it is, by a rule or by Strict mode.</summary>
@@ -118,7 +118,6 @@ public sealed partial class MaskingPolicy
             {
                 Decision = policy.Decide(path, reach.Service, out string? rule);
                 RuleId   = rule;
-                Ruled    = Hidden && rule is not null;
                 return;
             }
             Verdict verdict = policy.Judge(path, reach.Rules);
