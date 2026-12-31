@@ -44,6 +44,31 @@ public sealed class ReleaseDownloadTests : IDisposable
         File.Delete(SavedAt);
     }
 
+    /// <summary>What was verified is what is run: while it is held open nobody writes to it, moves it or deletes it. Windows alone holds a file so.</summary>
+    [WindowsFact]
+    public void A_verified_file_cannot_be_changed_while_it_is_open()
+    {
+        File.WriteAllBytes(SavedAt, Body);
+        Assert.Null(UpdateChecker.OpenVerified(SavedAt, Convert.ToHexString(SHA256.HashData("other"u8))));
+        using (var held = UpdateChecker.OpenVerified(SavedAt, Convert.ToHexString(SHA256.HashData(Body))))
+        {
+            Assert.NotNull(held);
+            Assert.Throws<IOException>(() => new FileStream(SavedAt, FileMode.Open, FileAccess.Write, FileShare.ReadWrite).Dispose());
+            Assert.Throws<IOException>(() => File.Move(SavedAt, SavedAt + ".moved"));
+            Assert.Throws<IOException>(() => File.Delete(SavedAt));
+            Assert.Equal(Body, File.ReadAllBytes(SavedAt));
+        }
+        new FileStream(SavedAt, FileMode.Open, FileAccess.Write, FileShare.ReadWrite).Dispose();
+    }
+
+    private sealed class WindowsFactAttribute : FactAttribute
+    {
+        public WindowsFactAttribute()
+        {
+            if (!OperatingSystem.IsWindows()) Skip = "a file is held closed to others on Windows alone";
+        }
+    }
+
     [Fact]
     public async Task Headers_that_take_longer_than_thirty_seconds_are_waited_for()
     {

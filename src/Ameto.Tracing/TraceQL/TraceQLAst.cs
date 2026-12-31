@@ -668,41 +668,20 @@ public sealed class RegexPredicate : SpanPredicate
     /// The run of a value the engine walks between two looks at its clock once it is past its state
     /// cap, in characters: a value no longer than this is walked whole.
     /// </summary>
-    private const int ClockedRun = 1_000;
+    internal const int ClockedRun = 1_000;
 
     /// <summary>
-    /// What <see cref="_ofLong"/>'s matches may allocate with its automaton surely under the engine's
-    /// state cap: 125 000 nodes, each an object of its own with its entry in the engine's cache, so no
-    /// less than a hundred bytes — measured over nine patterns, 41 to 70 MB when the cap is reached. An
-    /// ordinary pattern's matches allocate 2 to 110 KB in all. FAR ABOVE THAT, NOT JUST ABOVE: the count
-    /// of an alert rule's predicate lives as long as the process does, and a collection that runs during
-    /// a match adds up to some 8 KB that the match did not allocate.
-    /// </summary>
-    private const long SmallAutomatonBytes = 8 << 20;
-
-    /// <summary>
-    /// What the matches of an automaton that has BLOWN UP have allocated by the time the clock stops one. By
-    /// bytes, because they tell the patterns apart and hardly depend on the machine: measured on .NET 11 under
-    /// clocks of 250, 60 and 15 ms, counted repetitions inside one another (<c>(\w{0,99}){10}x</c>,
-    /// <c>(.{0,30}){30}x</c>) had 225 to 318 MB, and patterns that are only large (<c>.*a.{0,100}[^z]</c>,
-    /// <c>.*a.{0,800}zz.*</c>) 45 to 104 MB. One larger yet is taken for blown up (<c>.*a.{0,1000}[^z]</c> on
-    /// 50 KB, 211 MB): where its first match is past the clock, so is every one after.
-    /// </summary>
-    private const long BlownUpAutomatonBytes = 160L << 20;
-
-    /// <summary>
-    /// Held for a match of a linear-time expression, so that what it allocated is counted before another's
-    /// answer is judged by the count. Uncontended but for an alert rule, whose check and preview
-    /// may run one predicate at a time.
+    /// Held for a match of a linear-time expression: what a match allocated is counted by the thread, and judged before
+    /// another match adds to it. Uncontended but for an alert rule, whose check and preview may run one predicate at a
+    /// time.
     /// </summary>
     private readonly Lock _counted = new();
-    private long   _automatonBytes;   // what _ofLong's matches have allocated
 
     /// <summary>
     /// <see cref="_regex"/> again, for values longer than <see cref="ClockedRun"/>: an automaton of their own. Built
-    /// with the first of them, and anew when it has blown up; read and written under <see cref="_counted"/>.
+    /// with the first of them; read and written under <see cref="_counted"/>.
     /// </summary>
-    private Regex? _ofLong;
+    private LongValueRegex? _ofLong;
     private Regex? _backtracking;
 
     /// <exception cref="TraceQLException">The pattern is not one this TraceQL runs — and nothing else:
@@ -786,28 +765,18 @@ public sealed class RegexPredicate : SpanPredicate
     }
 
     /// <summary>
-    /// Whether the pattern matches the whole of <paramref name="text"/>. "Yes" is always right; "no"
-    /// is, unless the engine had its state cap behind it and more than <see cref="ClockedRun"/>
-    /// characters before it — then it may have stopped short of the value's end. The engine does not
-    /// say that it is past the cap, but it cannot be before it has allocated
-    /// <see cref="SmallAutomatonBytes"/>, and an ordinary pattern never does: its answers are asked once.
+    /// Whether the pattern matches the whole of <paramref name="text"/>. A value no longer than <see cref="ClockedRun"/>
+    /// is read whole, and its answer is right. A longer one is asked of <see cref="LongValueRegex"/>, which knows when
+    /// its "no" may have stopped short of the value's end: then, and only then, the second engine is asked.
     ///
     /// <para>THE SECOND ENGINE IS THE BACKTRACKING ONE, which reads the same patterns to the same
     /// answers, needs no automaton, and looks at its clock however long the value. What it can be is
     /// slow, and then the query ends as it does for any match past its clock.</para>
     ///
-    /// <para>A LONG VALUE STARTS FROM AN AUTOMATON THAT HAS NOT BLOWN UP, or it has no clock: the engine looks at
-    /// it as the automaton comes to its state cap and then once in <see cref="ClockedRun"/> characters, each a walk
-    /// of every state. <c>(\w{0,99}){10}x</c> on 2 000 characters stopped at 0.3 s from a new automaton, and ran 17
-    /// to 27 s from one that such a value, or a name of 35 characters, had brought to the cap. A query ends at its
-    /// first match past the clock, but an alert rule keeps its predicate from check to check. So long values have
-    /// an automaton of their own, dropped when a match past the clock leaves it blown up
-    /// (<see cref="BlownUpAutomatonBytes"/>); one that is only large is kept, and the next match, which need not
-    /// build it again, is inside the clock. A short value keeps the automaton it has whatever it has grown to: its
-    /// walk is short, and what it built is there for the next.</para>
-    ///
-    /// <para>NOT THE BACKTRACKING ENGINE FROM THERE ON: it runs past its clock with such a pattern on a name of 35
-    /// characters, and a rule that met one long value would fail at every check after.</para>
+    /// <para>LONG VALUES HAVE AN AUTOMATON OF THEIR OWN: a name of 35 characters can bring one near its state cap, and
+    /// from there a long value has no clock. A short value keeps the automaton it has whatever it has grown to: what it
+    /// built is there for the next. NOT THE BACKTRACKING ENGINE FOR IT: with a pattern that blows up, that one runs past
+    /// its clock on such a name, and a rule that met one long value would fail at every check after.</para>
     ///
     /// <para><paramref name="started"/> IS READ INSIDE THE LOCK. An alert rule's check and preview match one
     /// predicate, and the wait for the other's match is not this query's matching: charged, it could end a check
@@ -820,21 +789,8 @@ public sealed class RegexPredicate : SpanPredicate
             started = budget?.Started() ?? 0;
             if (text.Length <= ClockedRun) return _regex.IsMatch(text);
 
-            long before = GC.GetAllocatedBytesForCurrentThread();
-            try
-            {
-                if ((_ofLong ??= new Regex(Anchored(Pattern), Options, MatchTimeout)).IsMatch(text)) return true;
-            }
-            catch (RegexMatchTimeoutException)
-                when (_automatonBytes + GC.GetAllocatedBytesForCurrentThread() - before >= BlownUpAutomatonBytes)
-            {
-                _ofLong         = null;
-                _automatonBytes = 0;
-                before          = GC.GetAllocatedBytesForCurrentThread();
-                throw;
-            }
-            finally { _automatonBytes += GC.GetAllocatedBytesForCurrentThread() - before; }
-            if (_automatonBytes < SmallAutomatonBytes) return false;
+            _ofLong ??= new LongValueRegex(Anchored(Pattern), Options, MatchTimeout);
+            if (_ofLong.IsMatch(text) is { } answer) return answer;
         }
         return (_backtracking ??= new Regex(Anchored(Pattern), Options & ~RegexOptions.NonBacktracking, MatchTimeout)).IsMatch(text);
     }

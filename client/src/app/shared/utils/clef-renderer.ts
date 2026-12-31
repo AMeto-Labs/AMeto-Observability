@@ -9,9 +9,7 @@ function escapeHtml(s: string): string {
 /**
  * Rendered-message colouring (design canvas, page "logs-fresh").
  *
- * A class names a ROLE, the same in every row: a key, a text, a number or a true/false, a null. The
- * --msg-* tokens (_theme.scss) hold the colours: the values carry the one hue of the line, a key is
- * grey italic, a null grey, and none is an amber or a red, so a value never reads as trouble.
+ * Classify properties by runtime type. Quoted numbers and booleans remain strings.
  *
  * An object in a message is drawn in one of two ways:
  * - as the JSON it is ({@link renderMessageHtml}) — the detail, the full-message dialog, and what
@@ -19,15 +17,17 @@ function escapeHtml(s: string): string {
  * - as "Key value" pairs ({@link renderMessageRowHtml}) — a list row, which is one line and is
  *   scanned, not copied: no quotes, no braces, no commas.
  */
-type Role = 'str' | 'num' | 'key' | 'val' | 'val-num' | 'punct' | 'null';
+type Role = 'str' | 'num' | 'bool' | 'key' | 'val' | 'val-num' | 'punct' | 'null';
 
 function span(role: Role, text: string): string {
   return `<span class="msg-${role}">${escapeHtml(text)}</span>`;
 }
 
-/** The role of a value the message itself names; {@link nested} is what an object holds. */
-const scalar = (v: unknown): Role => (typeof v === 'string' ? 'str' : 'num');
-const nested = (v: unknown): Role => (typeof v === 'string' ? 'val' : 'val-num');
+function valueRole(value: unknown, nested = false): Role {
+  if (typeof value === 'boolean') return 'bool';
+  if (typeof value === 'number') return nested ? 'val-num' : 'num';
+  return nested ? 'val' : 'str';
+}
 
 /** Colourises an embedded JSON blob without changing it: keys lead, structure recedes. */
 function renderJson(json: string): string {
@@ -63,7 +63,8 @@ function renderJson(json: string): string {
     while (j < n && '{}[]:,"'.indexOf(json[j]) < 0) j++;
     const seg = json.slice(i, j);
     i = j;
-    out += span(seg.trim() === 'null' ? 'null' : 'val-num', seg);
+    const token = seg.trim();
+    out += span(token === 'null' ? 'null' : token === 'true' || token === 'false' ? 'bool' : 'val-num', seg);
   }
   return out;
 }
@@ -86,7 +87,7 @@ const isObject = (v: unknown): v is object => typeof v === 'object' && v !== nul
 function flatValue(v: unknown, cut: boolean): string {
   if (v === null || v === undefined) return span('null', 'null');
   if (v === '') return span('punct', '""');   // a key with nothing after it would read as cut off
-  return span(nested(v), typeof v === 'string' && cut ? shortToken(v) : String(v));
+  return span(valueRole(v, true), typeof v === 'string' && cut ? shortToken(v) : String(v));
 }
 
 /** `a, b, c` — a list of plain values. */
@@ -125,7 +126,7 @@ interface FlatStyle { cut: boolean; }
 /** Renders one resolved template parameter: `flat` is a list row's style, null the JSON as it is. */
 function renderParam(val: unknown, flat: FlatStyle | null): string {
   if (val === null || val === undefined) return span('null', 'null');
-  if (!isObject(val)) return span(scalar(val), String(val));
+  if (!isObject(val)) return span(valueRole(val), String(val));
   return flat ? renderFlat(val, '', flat.cut).trimEnd() : renderJson(JSON.stringify(val));
 }
 

@@ -43,6 +43,7 @@ interface Pair { key: string; value: string; }
   templateUrl: './span-more.html',
   styleUrl: './span-more.scss',
   changeDetection: ChangeDetectionStrategy.OnPush,
+  host: { 'data-read-again-home': '', tabindex: '-1' },   // the button's focus stays in the tab when it goes
 })
 export class SpanMoreComponent {
   readonly span  = input.required<SpanDto>();

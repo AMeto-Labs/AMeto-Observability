@@ -11,6 +11,7 @@ import { EventCountsFrameDto, EventDto, EventQueryParams } from '../../core/mode
 import { FilterFieldComponent } from '../../shared/components/filter-field/filter-field';
 import { EventsComponent } from './events';
 import { EventsStore } from './store/events.store';
+import { columnLayout } from './store/event-columns';
 import { isoToDotNetUtcTicksString } from './store/events-filter.util';
 import { EventsAroundBannerComponent } from './components/events-around-banner/events-around-banner';
 import { EventsVolumeStripComponent } from './components/events-volume-strip/events-volume-strip';
@@ -371,15 +372,27 @@ describe('Events store — looking around an event', () => {
   });
 
   // ── Back to results ───────────────────────────────────────────────────
+  it('does not put back the ticks of an export that ended during the look', () => {
+    searched(store);
+    store.toggleSelection(RESULTS[0]);
+    store.toggleSelection(RESULTS[1]);
+    landed(store);
+    store.untick([RESULTS[0].id]);
+    store.leaveAround();
+    expect([...store.ticked().keys()]).toEqual([RESULTS[1].id]);
+  });
+
   it('puts the list, the selection and the count back as they were, and asks the server nothing', () => {
     searched(store);
     const answer = { bucketSeconds: 900, buckets: [T(14, 15)], countedFrom: T(14, 15), total: 3, levels: [{ level: 'Error', count: 3, points: [3] }] };
     counts[0].out.next(answer);
     counts[0].out.complete();
     store.selectEvent('r3');
-    const rows = store.events();
+    store.toggleSelection(RESULTS[0]);
+    const rows = store.events(), ticked = store.ticked();
 
     landed(store);
+    expect(store.ticked().size).toBe(0);            // the rows of the look are others
     counts[1].out.next(hourFrame());
     const listsBefore = lists.length, countsBefore = counts.length;
     vi.setSystemTime(NOW.getTime() + 10 * 60_000);  // however long the look took
@@ -387,6 +400,8 @@ describe('Events store — looking around an event', () => {
     store.leaveAround();
     expect(store.around()).toBeNull();
     expect(store.events()).toBe(rows);
+    expect(store.ticked()).toBe(ticked);
+    expect(ticked.size).toBe(1);
     expect(store.selectedId()).toBe('r3');
     expect(store.hasMore()).toBe(false);            // three rows were a short page
     expect(store.volume()).toBe(answer);
@@ -668,6 +683,7 @@ describe('a row of a look-around', () => {
     await mount({ mark: true });
     const level = el.querySelector('.ev-level')!;
     expect(Array.from(level.children).map(c => c.className)).toEqual(['ev-lvl-badge', 'ev-dot on']);
+    expect(el.querySelectorAll('.ev-dot')).toHaveLength(1);
     expect(level.querySelector('.ev-dot')!.getAttribute('title')).toBe('Matches your filter');
     expect(el.classList.contains('ev-marked')).toBe(true);
 
@@ -676,6 +692,20 @@ describe('a row of a look-around', () => {
     expect(level.querySelector('.ev-dot')!.className).toBe('ev-dot');
     expect(level.querySelector('.ev-dot')!.getAttribute('title')).toBeNull();
     expect(el.classList.contains('ev-marked')).toBe(true);
+  });
+
+  it('carries it before its columns where the level is hidden', async () => {
+    await mount({ mark: true, columns: columnLayout(['time', 'message']) });
+    const dot = el.querySelector('.ev-dot')!;
+    expect([el.querySelectorAll('.ev-dot').length, dot.className, dot.getAttribute('title')]).toEqual([1, 'ev-dot alone on', 'Matches your filter']);
+    expect(dot.nextElementSibling!.className).toBe('ev-meta');
+
+    fixture.componentRef.setInput('mark', false);
+    fixture.detectChanges();
+    expect(el.querySelector('.ev-dot')!.className).toBe('ev-dot alone');
+    fixture.componentRef.setInput('mark', null);
+    fixture.detectChanges();
+    expect(el.querySelector('.ev-dot')).toBeNull();
   });
 
   it('is tagged and lit as the selected row is when it is the event looked around', async () => {

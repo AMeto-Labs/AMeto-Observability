@@ -126,8 +126,11 @@ describe('what a span says besides its attributes, on the page', () => {
     const page = await boot();
     await page.open('charge');
     await page.fail();
+    document.body.append(page.root);                       // for a focus to be somewhere
+    page.root.querySelector<HTMLElement>('app-span-more .read-again')!.focus();
     await page.click('app-span-more .read-again');
     expect(page.wholes.map(w => w[0])).toEqual([HERE + '/charge', HERE + '/charge']);
+    expect(document.activeElement).toBe(page.root.querySelector('app-span-more'));   // the button is gone, and not to the top of the page
     await page.read(whole({ events: [{ name: 'exception', at: 200 * MS, attributes: { 'exception.stacktrace': 'at Bank' } }] }));
     expect([page.text(page.root.querySelector('.exc-stack')), page.root.querySelector('app-span-more .read-again')]).toEqual(['at Bank', null]);
   });

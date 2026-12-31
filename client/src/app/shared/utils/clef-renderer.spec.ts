@@ -1,5 +1,22 @@
 import { renderMessageHtml, renderMessageRowHtml, renderTemplateHtml } from './clef-renderer';
 
+describe('property colours in rows and details', () => {
+  for (const render of [renderMessageHtml, renderMessageRowHtml]) {
+    it('keeps numeric and boolean strings separate from typed values in ' + render.name, () => {
+      const html = render('{0} {Flag} {Name} {Code} {@Data}', {
+        0: 0, Flag: false, Name: 'true', Code: '007', Data: { values: [true, -2.5, null] },
+      });
+      expect(html).toContain('<span class="msg-num">0</span>');
+      expect(html).toContain('<span class="msg-bool">false</span>');
+      expect(html).toContain('<span class="msg-str">true</span>');
+      expect(html).toContain('<span class="msg-str">007</span>');
+      expect(html).toContain('<span class="msg-bool">true</span>');
+      expect(html).toContain('<span class="msg-val-num">-2.5</span>');
+      expect(html).toContain('<span class="msg-null">null</span>');
+    });
+  }
+});
+
 /**
  * What the page takes for a hole of a message template, and which property fills it.
  *
@@ -113,7 +130,7 @@ function seen(html: string): string {
 describe('the message template renderer — a colour is a role', () => {
   it('gives a text, a number, a yes or no and a null each its own, whatever the property is called', () => {
     const html = renderMessageHtml('{A} {B} {C} {D}', { A: 'x', B: 7, C: true, D: null });
-    expect(parts(html)).toEqual([['str', 'x'], ['num', '7'], ['num', 'true'], ['null', 'null']]);
+    expect(parts(html)).toEqual([['str', 'x'], ['num', '7'], ['bool', 'true'], ['null', 'null']]);
     expect(html).not.toContain('style=');
   });
 
@@ -122,7 +139,7 @@ describe('the message template renderer — a colour is a role', () => {
     const html = renderMessageHtml('{O}', { O: value });
     expect(seen(html)).toBe(JSON.stringify(value));
     expect(parts(html).filter(([role]) => role !== 'punct')).toEqual([
-      ['key', '"a"'], ['val', '"x \\"y\\""'], ['key', '"n"'], ['val-num', '-1.5'], ['key', '"no"'], ['val-num', 'false'],
+      ['key', '"a"'], ['val', '"x \\"y\\""'], ['key', '"n"'], ['val-num', '-1.5'], ['key', '"no"'], ['bool', 'false'],
       ['key', '"nil"'], ['null', 'null'], ['key', '"list"'], ['val-num', '1'], ['val', '"c"'],
     ]);
   });
@@ -148,7 +165,7 @@ describe('the message template renderer — a list row', () => {
     const html = row({ Id: 42, State: 'paid', Ok: true, Note: null });
     expect(seen(html)).toBe('Id 42 State paid Ok true Note null');
     expect(parts(html)).toEqual([
-      ['key', 'Id'], ['val-num', '42'], ['key', 'State'], ['val', 'paid'], ['key', 'Ok'], ['val-num', 'true'],
+      ['key', 'Id'], ['val-num', '42'], ['key', 'State'], ['val', 'paid'], ['key', 'Ok'], ['bool', 'true'],
       ['key', 'Note'], ['null', 'null'],
     ]);
   });

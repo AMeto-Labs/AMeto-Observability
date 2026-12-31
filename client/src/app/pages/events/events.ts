@@ -30,7 +30,7 @@ import { MessageActionSheetComponent } from './components/message-action-sheet/m
 import { AggregationTableComponent, aggRowSummary } from './components/aggregation-table/aggregation-table';
 import { EventsGroupsComponent } from './components/events-groups/events-groups';
 import { SignalsPanelComponent } from './signals-panel/signals-panel';
-import { AROUND_PAGE, EventsStore } from './store/events.store';
+import { AROUND_PAGE, EXPORT_MAX, EventsStore } from './store/events.store';
 import { fmtFull, fmtShort } from './store/events-volume.util';
 import { UserPreferencesService } from '../../core/services/user-preferences.service';
 
@@ -64,11 +64,11 @@ export interface DaySeparator {
 export type ListItem = EventDto | DaySeparator;
 
 /** A collapsed row of the table: --log-row-h (_theme.scss, event-list-row.scss); the two move together. */
-export const ROW_H = 17;
+export const ROW_H = 19;
 /** The same on a touch screen: --log-row-h-touch. */
 export const ROW_H_TOUCH = 24;
-/** A wrapped row of one line, which most are: 17 + 2 + 3 of padding and the 1px rule. Measured after. */
-const WRAPPED_ROW_ESTIMATE = 23;
+/** A wrapped row of one line, which most are: ROW_H + 2 + 3 of padding and the 1px rule. Measured after. */
+const WRAPPED_ROW_ESTIMATE = ROW_H + 6;
 /** The phone's two-line rows are estimated at this height and measured (design: 49 / 67px). */
 export const PHONE_ROW_ESTIMATE = 60;
 /** The phone's day separator: fixed by its stylesheet, so this is exact rather than a guess. The
@@ -170,13 +170,15 @@ export class EventsComponent implements OnInit {
 
   readonly columns = computed(() => this.viewport.phone() ? STANDARD_LAYOUT : columnLayout(this.store.columns()));
   private readonly resizing = signal<{ id: string; pointer: number; start: number; original: number; width: number } | null>(null);
+  /** The look-around's dots with no level badge to stand after: they have a place of their own before the columns. */
+  readonly markAlone = computed(() => !!this.store.around()?.matches && !this.columns().level);
   readonly sizing = computed(() => {
     const styles: Record<string, string> = {};
     if (this.viewport.phone()) return { styles, min: null };
     const drag = this.resizing();
     const widths = this.store.columnWidths();
     const marked = !!this.store.around()?.matches;
-    let total = 10 + (this.viewport.coarse() ? 28 : 21) + 8;
+    let total = 10 + (this.viewport.coarse() ? 28 : 21) + 8 + (this.markAlone() ? 12 : 0);
     const { ordered } = this.columns();
     ordered.forEach(({ id }, index) => {
       const width = drag?.id === id ? drag.width : widths[id];
@@ -280,13 +282,13 @@ export class EventsComponent implements OnInit {
     if (this.measureCtx === undefined) {
       this.measureCtx = document.createElement('canvas').getContext('2d');
       const root = getComputedStyle(document.documentElement);
-      const family = root.getPropertyValue('--font-log').trim();
+      const family = root.getPropertyValue('--font-code').trim();
       // Read from the same token the row's name is set in, so a change to the scale cannot leave
       // the measured column and the rendered name at different sizes. No stylesheet (a test
       // host): the token's value.
       const size = root.getPropertyValue('--fs-xs').trim() || '11px';
-      const weight = root.getPropertyValue('--fw-log').trim() || '400';
-      if (this.measureCtx) this.measureCtx.font = `${weight} ${size} ${family || 'sans-serif'}`;
+      const weight = root.getPropertyValue('--fw-regular').trim() || '300';
+      if (this.measureCtx) this.measureCtx.font = `${weight} ${size} ${family || 'monospace'}`;
     }
     // No canvas (a test host): a generous per-character guess rather than nothing.
     w = this.measureCtx ? this.measureCtx.measureText(name).width : name.length * 7;
@@ -538,7 +540,7 @@ export class EventsComponent implements OnInit {
       for (const el of this.rowEls()) this.virtualizer.measureElement(el.nativeElement);
     });
     // A page of rows that does not fill the list leaves nothing to scroll, and older rows are read
-    // on a scroll (onEventsScroll): on a tall window fifty rows of 17px would be the end of the
+    // on a scroll (onEventsScroll): on a tall window fifty rows of 19px would be the end of the
     // log. So the next page is asked for here, until the list is full or there is no more. Not
     // under a tail's few rows — those are fewer than a page, and Stop leaves the list as it is.
     afterRenderEffect(() => {
@@ -762,10 +764,26 @@ export class EventsComponent implements OnInit {
     return `${aggRowSummary(agg)} · ${agg.scanned.toLocaleString()} events read`;
   }
 
+  /** Where the list last put its header, and which: the groups or a table take it away, and another comes back. */
+  private headerAt: { header: HTMLElement; left: number } | null = null;
+
+  /**
+   * The header has no scrollbar, but Tab to a grip past its edge scrolls it: the rows go with it. Its
+   * scrolls after the list's own are told by where the list put it, for the list may be further by now.
+   */
+  onHeaderScroll(e: Event): void {
+    const header = e.target as HTMLElement, left = header.scrollLeft;
+    if (this.headerAt?.header === header && this.headerAt.left === left) return;
+    this.headerAt = { header, left };
+    const list = this.eventsScroll()?.nativeElement;
+    if (list) list.scrollLeft = left;
+  }
+
   onEventsScroll(e: Event): void {
     const el = e.target as HTMLElement;
     const header = this.columnHeader()?.nativeElement;
     if (header && header.scrollLeft !== el.scrollLeft) header.scrollLeft = el.scrollLeft;
+    this.headerAt = header ? { header, left: header.scrollLeft } : null;
     // A repeat set with the same value is free (signal equality), which matters because the
     // anchor path writes the real scrollTop from the library's own after-render pass, and that
     // fires a scroll event of its own.
@@ -799,6 +817,14 @@ export class EventsComponent implements OnInit {
   scrollToNewerLogs(): void {
     this.virtualizer.scrollToOffset(0, { behavior: 'auto' });
   }
+
+  /** As many events are ticked as an export takes. */
+  readonly tickedMost = computed(() => this.store.ticked().size >= EXPORT_MAX);
+  /** How many are, and that no more can be where that is so. */
+  readonly tickedNote = computed(() => {
+    const n = this.store.ticked().size;
+    return !this.tickedMost() ? `${n} selected` : `${n.toLocaleString('en-US')} selected, the most an export takes`;
+  });
 
   /** Download the ticked events in the chosen format. */
   exportNow(format: ExportFormat): void {

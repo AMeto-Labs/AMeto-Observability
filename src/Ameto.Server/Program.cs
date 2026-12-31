@@ -340,7 +340,7 @@ if (serverOptions.OtlpGrpcPort > 0)
 //
 // A list none of whose entries can be used trusts NOBODY: the middleware is left out, because
 // handed two empty lists it would trust every source. The entries are named at startup.
-var trustedProxies = TrustedProxies.Read(AmetoSection.GetSection(nameof(ServerOptions.KnownProxies)));
+var trustedProxies = TrustedProxies.Read(AmetoSection.GetSection("KnownProxies"));
 if (serverOptions.TrustForwardedHeaders && (trustedProxies.HasUsableEntry || trustedProxies.TrustsAnySource))
 {
     var fwd = new Microsoft.AspNetCore.Builder.ForwardedHeadersOptions
@@ -503,6 +503,14 @@ app.Lifetime.ApplicationStarted.Register(() =>
         logger.LogWarning(
             "TrustForwardedHeaders is on with no Ameto:KnownProxies — any client can spoof its " +
             "scheme/host/IP. List your reverse-proxy IP(s) in Ameto:KnownProxies to restrict trust.");
+    if (serverOptions.TrustForwardedHeaders && trustedProxies.HasUsableEntry)
+        logger.LogInformation("X-Forwarded-* headers are taken from Ameto:KnownProxies: {Entries}",
+            string.Join(", ", trustedProxies.Addresses.Select(static a => a.ToString()).Concat(trustedProxies.Networks.Select(static n => n.ToString()))));
+    if (serverOptions.TrustForwardedHeaders && trustedProxies.WithoutZone.Count > 0)
+        logger.LogWarning(
+            "Ameto:KnownProxies has link-local addresses without a zone, and no source matches them: {Entries}. " +
+            "Write the zone as well, as in fe80::1%3.",
+            string.Join(", ", trustedProxies.WithoutZone));
     if (serverOptions.TrustForwardedHeaders && trustedProxies.Rejected.Count > 0)
         logger.LogWarning(
             "Ameto:KnownProxies has entries that are neither an IP address nor a network such as " +

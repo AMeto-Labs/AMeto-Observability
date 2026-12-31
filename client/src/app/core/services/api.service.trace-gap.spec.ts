@@ -29,6 +29,15 @@ describe('the header of a trace that was not read whole', () => {
     }
   });
 
+  it('is its flame graph\'s own', () => {
+    for (const [said, gap] of [[null, null], ['retry', 'retry']] as const) {
+      let read: unknown = null;
+      api.getFlamegraph('t/1').subscribe(r => read = r);
+      http.expectOne('/api/traces/t%2F1/flamegraph').flush({ spanId: 'a' }, { headers: headers(said) });
+      expect({ said, read }).toEqual({ said, read: { root: { spanId: 'a' }, gap } });
+    }
+  });
+
   it('names either of two compared traces, or both', () => {
     const body = { traceA: [{ spanId: 'a' }], traceB: [] } as any;
     for (const [said, gapA, gapB] of [

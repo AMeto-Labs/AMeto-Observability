@@ -81,7 +81,7 @@ internal sealed class PageFold : IDisposable
 
         bool any = _run.Shown < _asksAfter;
         if (!any) LookForCutTraces();
-        _maps?.Start(page);
+        _maps?.Start(page, RowBits.Count(rows));
         var traces = page.TraceIds;
         var first  = page.FirstRows;
         var ids    = page.Ids;

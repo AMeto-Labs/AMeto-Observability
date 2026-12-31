@@ -57,7 +57,7 @@ public static class MetricQueryEndpointMapper
             if (!TryParseInstant(to,   out var toParsed))   return Results.BadRequest("'to' is not an ISO-8601 instant.");
             if (!TryParseInstant(from, out var fromParsed)) return Results.BadRequest("'from' is not an ISO-8601 instant.");
             var toUtc   = toParsed   ?? now;
-            var fromUtc = fromParsed ?? toUtc.AddDays(-1);
+            var fromUtc = fromParsed ?? QueryWindow.DayBefore(toUtc);
             if (fromUtc > toUtc) return Results.BadRequest("'from' is later than 'to'.");
             // The arithmetic below is in nanoseconds since 1970 in a long, which reaches 1677–2262:
             // a window is refused outside the years the store can hold rather than wrapped around.

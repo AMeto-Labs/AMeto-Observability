@@ -64,7 +64,7 @@ public static class QueryEndpointMapper
             if (lease is null) return EndpointMapper.Refused(ctx);
 
             var toBound   = toUtc   ?? DateTimeOffset.UtcNow;
-            var fromBound = fromUtc ?? toBound.AddDays(-1);
+            var fromBound = fromUtc ?? QueryWindow.DayBefore(toBound);
 
             using (lease)
             {

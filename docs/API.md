@@ -305,7 +305,7 @@ before its gzip trailer is `INVALID_ARGUMENT` (3), not a shorter message.
 
 `GET /api/events/{id}?t=<@t>` returns one event as JSON. `t`, the event's own `@t`, is required: the event is read out of its millisecond. `404` when it is not stored.
 
-`POST /api/events/export` takes `{ "events": [{ "id": "…", "t": "…" }], "format": "json" }`, with the format `json` (the default), `jsonl` or `csv` and at most 2,000 events, and returns them as a file, newest first. The `X-Ameto-Exported` header says how many of them it holds: events deleted by now are left out. `404` when none is stored.
+`POST /api/events/export` takes `{ "events": [{ "id": "…", "t": "…" }], "format": "json" }`, with the format `json` (the default), `jsonl` or `csv` and at most 2,000 events, and returns them as a file, newest first. The `X-Ameto-Exported` header says how many of them it holds: events deleted by now are left out. `404` when none is stored. At most four exports are made at once, and no more than searches may run (`Ameto:Query:MaxConcurrent`); one more is answered `503` with `Retry-After`.
 
 ---
 

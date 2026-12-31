@@ -111,13 +111,18 @@ lucide-icon {
    the role is its colour — see the --msg-* tokens. */
 .msg-str,
 .msg-num,
+.msg-bool,
 .msg-key,
 .msg-val,
 .msg-val-num {
   font-family: var(--font-log);
 }
 .msg-str,
+.msg-bool,
+.msg-val,
+.msg-val-num,
 .msg-num { font-weight: 450; }
+.msg-bool { color: var(--param-bool); }
 .msg-str { color: var(--msg-str); }
 .msg-num { color: var(--msg-num); }
 .msg-key { color: var(--msg-key); }
