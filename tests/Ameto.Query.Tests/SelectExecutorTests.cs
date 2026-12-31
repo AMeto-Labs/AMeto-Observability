@@ -83,6 +83,26 @@ public sealed class SelectExecutorTests
         Assert.InRange(star.Rows.Count, hidden.Rows.Count - 5, hidden.Rows.Count + 5);
     }
 
+    /// <summary>What a row takes beside its values: it is what bounds how many of them a list of short ones has.</summary>
+    [Fact]
+    public async Task A_row_takes_so_much_beside_its_values()
+    {
+        var events = Big(101, static _ => new string('x', 100));
+        foreach (var (text, one) in new[]
+        {
+            ("select Big from events limit 100",              64 + 8 + 224),
+            ("select Big, N from events limit 100",           64 + 16 + 224 + 24),
+            ("select Big from events order by N limit 100",   64 + 8 + 224 + 48),
+        })
+        {
+            var whole = await RunAsync(text, events, bytes: 100 * one);
+            Assert.Equal((100, null), (whole.Rows.Count, whole.PartialReason));
+            var cut = await RunAsync(text, events, bytes: 100 * one - 1);
+            Assert.Equal(99, cut.Rows.Count);
+            Assert.Contains("the rows take more than", cut.PartialReason);
+        }
+    }
+
     /// <summary>A copy of a piece of JSON keeps a record of each token, and an array of ones is all tokens.</summary>
     [Fact]
     public async Task A_piece_of_a_document_counts_with_its_tokens()

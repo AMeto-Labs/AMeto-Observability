@@ -4,8 +4,8 @@ namespace Ameto.Tracing.Storage.Segments;
 
 /// <summary>
 /// THE PAGES OF THE FILES FOR A READER THAT KEEPS NO SPAN (<see cref="SpanFoldRun"/>): one after another from the newest
-/// down, each read whole, and of each the spans the filter selects shown in the order they lie. Nothing is put in order, and
-/// all spans go through one record.
+/// down, each read whole, and of each the spans the filter selects shown as they lie, from its end: the traces that began last
+/// come first. Nothing is put in order, and all spans go through one record.
 ///
 /// <para>The files are the caller's, held for as long as this lives.</para>
 /// </summary>
@@ -85,10 +85,10 @@ internal sealed class PageFold : IDisposable
         var traces = page.TraceIds;
         var first  = page.FirstRows;
         var ids    = page.Ids;
-        for (int t = 0; t < traces.Length; t++)
+        for (int t = traces.Length - 1; t >= 0; t--)
         {
             bool? mayBeCopy = any ? true : null;
-            for (int row = first[t]; row < first[t + 1]; row++)
+            for (int row = first[t + 1] - 1; row >= first[t]; row--)
             {
                 if ((rows[row >> 6] >> (row & 63) & 1) == 0) continue;
                 mayBeCopy ??= _run.Elsewhere.MayHave(traces[t]) || HasOneTwice(ids[first[t]..first[t + 1]]);

@@ -403,6 +403,43 @@ public sealed class TraceSpanSourceTests(ITestOutputHelper log) : IDisposable
             : Convert.ToString(cell, System.Globalization.CultureInfo.InvariantCulture) ?? "null";
     }
 
+    /// <summary>
+    /// Of more groups than a table may have it has those of the newest spans, each with all of its own: the slowest traces of a
+    /// day are looked for among the last ten thousand of it, and not among some.
+    /// </summary>
+    [Theory]
+    [InlineData("none",    0, false)]
+    [InlineData("one",     1, false)]
+    [InlineData("several", 3, false)]
+    [InlineData("merged",  3, true)]
+    public async Task Of_too_many_groups_the_newest_are_kept(string name, int flushes, bool merges)
+    {
+        // Two spans to a trace, a second between one trace and the next. Of the first two thousand none can be in the table; ten
+        // of the two thousand after them took long.
+        const int Traces = 12_000;
+        var e = Engine(name);
+        for (int i = 0; i < Traces; i++)
+        {
+            for (int s = 0; s < 2; s++)
+                e.WriteSpan(new SpanIngestItem
+                {
+                    TraceId = new TraceId((ulong)i * 0x9E3779B97F4A7C15UL, (ulong)i + 1), SpanId = new SpanId((ulong)(2 * i + s) + 1),
+                    StartTimeUnixNano = BaseNano + (i * 1000L + s) * Ms, DurationNanos = (i < 4_000 && i % 200 == 37 ? 100_000 + i : 5) * Ms,
+                    Name = "GET /", ServiceName = "shop", AttributesBytes = new byte[] { 0x80 },
+                });
+            if (flushes > 0 && (i + 1) % (Traces / flushes) == 0) Flush(e);
+        }
+        if (merges) e.CompactSmallSegments();
+        Assert.Equal(merges ? 1 : flushes, e.ColdSegmentsForTest.Count());
+
+        var slowest = await new StatementExecutor(null!, spans: new TraceSpanSource(e)).ExecuteAsync(
+            AggregationParser.ParseStatement("select @tr, max(@duration) as ms, count(*) as n from spans group by @tr order by ms desc limit 10"), null, null);
+        Assert.Equal([103_837d, 103_637d, 103_437d, 103_237d, 103_037d, 102_837d, 102_637d, 102_437d, 102_237d, 102_037d], slowest.Rows.Select(static row => Convert.ToDouble(row[1])));
+        Assert.All(slowest.Rows, static row => Assert.Equal(2L, row[2]));
+        Assert.Equal((2L * Traces, 10_000), (slowest.Scanned, slowest.GroupsFound));
+        Assert.Contains("more than 10,000 distinct groups", slowest.PartialReason);
+    }
+
     /// <summary>What a filter cannot do without is asked of the index of every page, and a page without it is not read.</summary>
     [Theory]
     [InlineData("order = 'A17'",                                    1)]
@@ -864,7 +901,7 @@ public sealed class TraceSpanSourceTests(ITestOutputHelper log) : IDisposable
         int seen   = 0;
         var report = new SpanScanReport();
         await new TraceSpanSource(new Crowded(Engine("crowded"))).FoldAsync(Filter(null), null, null, null, _ => ++seen > 0, report, default);
-        Assert.Equal((1, "more than 1,572,864 spans matched — narrow the window or the filter"), (seen, report.PartialReason));
+        Assert.Equal((1, "more than 2,031,616 spans matched — narrow the window or the filter"), (seen, report.PartialReason));
     }
 
     /// <summary>A store that has shut down answers every read with nothing, which must not look like an answer (#95).</summary>

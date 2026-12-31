@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
 using Ameto.Tracing.Storage.Segments;
@@ -55,8 +56,8 @@ public sealed class SpanFoldTests : IDisposable
 
     private static ulong[] Numbers(int from, int to) => [.. Enumerable.Range(from, to - from + 1).Select(static i => (ulong)i)];
 
-    /// <summary>The first so many of the nine traces as they are shown: the newest trace first, and each from its first span.</summary>
-    private static ulong[] AsShown(int count) => [.. Enumerable.Range(0, count).Select(static i => (ulong)((8 - i / 10) * 10 + i % 10 + 1))];
+    /// <summary>The first so many of the nine traces as they are shown, the last of their spans first.</summary>
+    private static ulong[] AsShown(int count) => [.. Enumerable.Range(0, count).Select(static i => (ulong)(90 - i))];
 
     [Theory]
     [InlineData(1,  0)]
@@ -105,6 +106,59 @@ public sealed class SpanFoldTests : IDisposable
         Assert.Equal(shown, seen);
     }
 
+    /// <summary>
+    /// Spans in no file are found by their place, some of them each for itself: those that came long before or after the others
+    /// about them. Whichever way they are gone through, each is shown once.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public void Of_those_in_no_file_each_is_shown_once(int seed)
+    {
+        var rng    = new Random(seed);
+        var e      = _stores.Engine();
+        var starts = new long[3_001];
+        for (int i = 1; i <= 3_000; i++)
+            Write(e, Trace(i / 3), (ulong)i, starts[i] = BaseNano + i * 10 * Ms + (rng.Next(40) == 0 ? rng.Next(-90, 90) * Second : 0));
+        Assert.True(e.HotOutliersForTest > 20, $"{e.HotOutliersForTest} stand apart");
+
+        Assert.Equal(Numbers(1, 3_000), Show(e).Ids.Order());
+        var (from, to) = (BaseNano + 7 * Second, BaseNano + 19 * Second);
+        Assert.Equal(Numbers(1, 3_000).Where(id => starts[id] >= from && starts[id] <= to),
+                     Show(e, new SpanFold { FromNano = from, ToNano = to, Predicate = TruePredicate.Instance }).Ids.Order());
+    }
+
+    /// <summary>
+    /// What was in memory when a reading began is in a file soon after, and then nobody's. A table of a long window has all the
+    /// files to read by then, and may not keep it from being given back.
+    /// </summary>
+    [Fact]
+    public void What_was_in_memory_is_let_go_before_the_files_are_read()
+    {
+        var e = Nine();
+        WeakReference? inMemory = null;
+        bool? isThere = null;
+        int pages = 0;
+        e._viewTakenForTest = (_, live, _) => inMemory ??= LastOf(live);
+        e._pageReadForTest  = _ =>
+        {
+            if (++pages == 1) Flush(e);
+            if (pages != 3) return;
+            for (int i = 0; i < 3; i++)
+            {
+                GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
+                GC.WaitForPendingFinalizers();
+            }
+            isThere = inMemory!.IsAlive;
+        };
+        Assert.Equal(AsShown(90), Show(e).Ids);
+        Assert.Equal((8, false), (pages, isThere));
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static WeakReference LastOf(SpanRecord[] spans) => new(spans[^1]);
+    }
+
     /// <summary>The window and the filter are asked before a page is read, and of the pages read before a span is shown.</summary>
     [Fact]
     public void Only_what_is_asked_for_is_read()
@@ -115,12 +169,12 @@ public sealed class SpanFoldTests : IDisposable
 
         // From the fifth span of the third trace to the fifth of the fifth, ends and all.
         var (ids, report) = Show(e, new SpanFold { FromNano = BaseNano + 2 * Second + 4 * Ms, ToNano = BaseNano + 4 * Second + 4 * Ms, Predicate = TruePredicate.Instance });
-        Assert.Equal([.. Numbers(41, 45), .. Numbers(31, 40), .. Numbers(25, 30)], ids);
+        Assert.Equal(Numbers(25, 45).Reverse(), ids);
         Assert.Equal((3, TraceReadGaps.None), (read, report.Gaps));
 
         // The names are in the tables of the files.
         read = 0;
-        Assert.Equal(Numbers(21, 30), Show(e, new SpanFold { FromNano = long.MinValue, ToNano = long.MaxValue, Predicate = new NamePredicate(TraceQLOp.Eq, "SPAN 2") }).Ids);
+        Assert.Equal(Numbers(21, 30).Reverse(), Show(e, new SpanFold { FromNano = long.MinValue, ToNano = long.MaxValue, Predicate = new NamePredicate(TraceQLOp.Eq, "SPAN 2") }).Ids);
         Assert.InRange(read, 1, 2);     // an index says "maybe" for nothing once in a hundred times
 
         read = 0;
@@ -179,7 +233,7 @@ public sealed class SpanFoldTests : IDisposable
             for (int time = 0; time < 2; time++)
             {
                 var (ids, report) = Show(e);
-                Assert.Equal([.. AsShown(50), .. Numbers(21, 30), .. Numbers(11, 20), .. Numbers(1, 10)], ids);
+                Assert.Equal([.. AsShown(50), .. Numbers(1, 30).Reverse()], ids);
                 Assert.Equal((forGood ? TraceReadGaps.Unreadable : TraceReadGaps.Retry, false), (report.Gaps, report.Stopped));
 
                 // Of the time the page is not of, nothing is missing.
@@ -278,7 +332,7 @@ public sealed class SpanFoldTests : IDisposable
         int taken  = 0;
         var report = new TraceReadReport();
         e.FoldSpans(All(), (span, copies) => { if (!copies!.Has(span)) taken++; return true; }, report);
-        Assert.Equal((48, TraceReadGaps.Limit, false), (taken, report.Gaps, report.Stopped));
+        Assert.Equal((62, TraceReadGaps.Limit, false), (taken, report.Gaps, report.Stopped));
     }
 
     [Fact]
@@ -454,7 +508,7 @@ public sealed class SpanFoldTests : IDisposable
     public void A_reader_knows_a_span_for_as_long_as_it_may_come_again(int seed, int first, int most)
     {
         const long Step = 1L << 32;            // what it keeps of an instant
-        int room = most / 4 * 3, again = 0, forgotten = 0, full = 0;
+        int room = (int)(31L * most / 32), again = 0, forgotten = 0, full = 0;
         var rng  = new Random(seed);
         ulong next = 0;
         while (next < 20_000)
@@ -487,10 +541,11 @@ public sealed class SpanFoldTests : IDisposable
         Assert.True(again > 1_000 && forgotten > 1_000, $"{again} came again, {forgotten} were forgotten, {full} times full");
     }
 
-    /// <summary>As many as it may keep, and then no more: the reading ends there, for the next might come twice.</summary>
+    /// <summary>As many as it may keep, and then no more: the reading ends there, for the next might come twice. A query ends before that.</summary>
     [Fact]
     public void A_reader_knows_only_so_many_at_a_time()
     {
+        Assert.True(SpanCopies.Most > 2_000_000, "a query reads as many");
         using var known = new SpanCopies();
         static SpanRecord Of(int id) => new() { TraceId = Trace(1), SpanId = new SpanId((ulong)id), StartTimeUnixNano = BaseNano };
         for (int id = 1; id <= SpanCopies.Most; id++) if (known.Has(Of(id))) Assert.Fail($"{id} was not there");
@@ -528,8 +583,8 @@ public sealed class SpanFoldTests : IDisposable
         run.ThrowIfFailed();
 
         Assert.Equal(isFull, run.Copies.IsFull);
-        // The newest page has the last hundred, the first of them first.
-        Assert.Equal(isFull ? Numbers(Spans - 99, Spans - 99 + 47) : Numbers(1, Spans), taken.Order());
+        // Of the newest page there is room for sixty-two.
+        Assert.Equal(isFull ? Numbers(Spans - 61, Spans) : Numbers(1, Spans), taken.Order());
     }
 
     [Theory]
