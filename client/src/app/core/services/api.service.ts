@@ -1,6 +1,6 @@
 import { Injectable, inject } from '@angular/core';
-import { HttpClient } from '@angular/common/http';
-import { Observable, filter, map } from 'rxjs';
+import { HttpClient, HttpErrorResponse } from '@angular/common/http';
+import { Observable, catchError, filter, from, map, switchMap, throwError } from 'rxjs';
 import {
   EventDto, EventQueryParams, StatsDto, EventCountsDto, EventCountsFrameDto, AggregationDto, EventGroupsDto,
 } from '../models/event.model';
@@ -27,6 +27,19 @@ import { StreamEndDto, StreamFrame } from '../models/stream.model';
 import { UpdateStatusDto } from '../models/update.model';
 import { AuthService } from './auth.service';
 import { appPath } from '../../shared/utils/app-url';
+
+export type ExportFormat = 'json' | 'jsonl' | 'csv';
+
+/** The server's own sentence. A request for a blob gets its error as a blob too. */
+async function exportFailure(e: unknown): Promise<string> {
+  if (e instanceof HttpErrorResponse && e.error instanceof Blob) {
+    try {
+      const said = (JSON.parse(await e.error.text()) as { error?: unknown }).error;
+      if (typeof said === 'string' && said.trim()) return said.trim();
+    } catch { /* not the server's JSON: a proxy's page, or nothing */ }
+  }
+  return 'The export failed.';
+}
 
 @Injectable({ providedIn: 'root' })
 export class ApiService {
@@ -284,17 +297,14 @@ export class ApiService {
     return this.http.get<string[]>(`/api/events/services?days=${days}`);
   }
 
-  /** One event by its 64-bit Snowflake id (decimal string). */
-  getEvent(id: string): Observable<EventDto> {
-    return this.http.get<EventDto>(`/api/events/${encodeURIComponent(id)}`);
-  }
-
-  /** Export selected events by id: json | jsonl | csv. Returns a blob to download. */
-  exportEvents(ids: string[], format: 'json' | 'jsonl' | 'csv' = 'json'): Observable<Blob> {
-    const p = new URLSearchParams();
-    ids.forEach(id => p.append('ids', id));
-    p.set('format', format);
-    return this.http.get(`/api/events/export?${p.toString()}`, { responseType: 'blob' });
+  /**
+   * The given events as a file to download. Each goes with its own `@t`: an id is in no index, and
+   * the server reads the event out of its millisecond. Fails with an Error that says why.
+   */
+  exportEvents(events: readonly { id: string; t: string }[], format: ExportFormat): Observable<Blob> {
+    return this.http.post('/api/events/export', { events, format }, { responseType: 'blob' }).pipe(
+      catchError(e => from(exportFailure(e)).pipe(switchMap(why => throwError(() => new Error(why))))),
+    );
   }
 
   /**

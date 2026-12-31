@@ -49,7 +49,7 @@ describe('the Logs toolbar', () => {
     fixture.detectChanges();
     const el: HTMLElement = fixture.nativeElement;
     const area = el.querySelector('app-filter-field textarea') as HTMLTextAreaElement;
-    return { fixture, store, el, area };
+    return { fixture, store, el, area, history };
   }
 
   function type(area: HTMLTextAreaElement, text: string): void {
@@ -92,6 +92,41 @@ describe('the Logs toolbar', () => {
     store.around.set({ scope: 'all' });
     fixture.detectChanges();
     expect(apply().classList.contains('pending')).toBe(false);
+  });
+
+  it('loads once on entry even when the mobile search regains focus', () => {
+    const { area, history } = setup({ phone: true });
+    expect(history.load).toHaveBeenCalledOnce();
+    area.focus();
+    area.blur();
+    area.focus();
+    expect(history.load).toHaveBeenCalledOnce();
+  });
+
+  it('opens pinned and recent searches with Ctrl+Space and replaces the full filter', () => {
+    const { fixture, store, el, area, history } = setup();
+    history.pinned.set(["@l = 'Warning'"]);
+    history.recent.set(['Elapsed > 5']);
+    type(area, "@l = 'Error' and Req");
+    fixture.detectChanges();
+    expect(history.load).toHaveBeenCalledOnce();
+    key(area, ' ', { ctrlKey: true, code: 'Space' });
+    fixture.detectChanges();
+    key(area, 'Escape');
+    fixture.detectChanges();
+    key(area, ' ', { ctrlKey: true, code: 'Space' });
+    fixture.detectChanges();
+    expect(history.load).toHaveBeenCalledOnce();
+    expect([...el.querySelectorAll('.suggest-item')].map(i => i.textContent?.trim()))
+      .toEqual(["@l = 'Warning'", 'Elapsed > 5', 'RequestPath']);
+    key(area, 'ArrowDown');
+    key(area, 'Enter');
+    fixture.detectChanges();
+    expect(store.filterInput()).toBe('Elapsed > 5');
+    expect(store.search).not.toHaveBeenCalled();
+    expect(el.querySelector('.suggest-pop')).toBeNull();
+    key(area, 'Enter');
+    expect(store.search).toHaveBeenCalledOnce();
   });
 
   it('reads the suggestions only while the popup is open', () => {

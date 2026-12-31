@@ -6,6 +6,7 @@ import { DatePipe } from '@angular/common';
 import { DomSanitizer } from '@angular/platform-browser';
 import { LucideAngularModule } from 'lucide-angular';
 
+import { ColumnLayout, STANDARD_LAYOUT, columnText } from '../../store/event-columns';
 import { EventDto, levelShort } from '../../../../core/models/event.model';
 import { renderMessageRowHtml } from '../../../../shared/utils/clef-renderer';
 import { LongPress } from '../../../../shared/utils/long-press';
@@ -55,17 +56,21 @@ import { excludeLikeFilter, findLikeFilter } from '../../store/events-filter.uti
     '[class.ev-touch]':       'touch()',
     '[class.ev-marked]':      'mark() !== null',
     '[class.ev-anchor]':      'anchor()',
+    '[class.ev-selectable]':  'selectable()',
   },
 })
 export class EventListRowComponent {
   // ── Inputs ────────────────────────────────────────────────────────────
   readonly event = input.required<EventDto>();
+  readonly columns = input<ColumnLayout>(STANDARD_LAYOUT);
+  readonly cells = computed(() => new Map(this.columns().extra.map(column =>
+    [column.id, columnText(this.event(), column)] as const)));
   /** Highlight when this row is the one currently open in the detail drawer. */
   readonly selected = input<boolean>(false);
   /** Ticked for export. */
   readonly ticked = input<boolean>(false);
-  /** Whether the row shows a selection checkbox (off in groups / aggregation views). */
-  readonly selectable = input<boolean>(true);
+  /** Whether the row shows a selection checkbox: only where the parent has something to do with it. */
+  readonly selectable = input<boolean>(false);
   /** Wrap the message across multiple lines (the row grows to fit) instead of truncating. */
   readonly wrap = input<boolean>(false);
   /** True for ~1s after the event arrives on the live tail — plays a highlight flash. */
@@ -93,8 +98,8 @@ export class EventListRowComponent {
   readonly filterSelected = output<string>();
   /** A long press on a touch screen: the parent shows the message action sheet for this event. */
   readonly messageActionsRequested = output<void>();
-  /** The selection checkbox was clicked: id + whether it is now ticked. */
-  readonly toggled = output<{ id: string; on: boolean }>();
+  /** The selection checkbox was clicked. */
+  readonly toggled = output<void>();
 
   private readonly sanitizer = inject(DomSanitizer);
   private readonly contextMenu = inject(ContextMenuService);
@@ -143,7 +148,7 @@ export class EventListRowComponent {
   /** The selection checkbox: stop it opening the row, and tell the parent. */
   onTick(e: MouseEvent): void {
     e.stopPropagation();
-    this.toggled.emit({ id: this.event().id, on: !this.ticked() });
+    this.toggled.emit();
   }
 
   onPointerDown(e: PointerEvent): void {

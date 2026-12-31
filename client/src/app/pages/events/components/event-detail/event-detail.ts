@@ -1,7 +1,7 @@
 import {
   Component, computed, signal, inject, HostListener,
   input, output, ChangeDetectionStrategy, effect, untracked,
-  viewChild, TemplateRef, ViewContainerRef,
+  viewChild, TemplateRef, ViewContainerRef, linkedSignal,
 } from '@angular/core';
 import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { forkJoin, of } from 'rxjs';
@@ -19,6 +19,7 @@ import { ApiService } from '../../../../core/services/api.service';
 import { renderMessageHtml } from '../../../../shared/utils/clef-renderer';
 import { serviceColor } from '../../../../shared/utils/service-color';
 import { copyToClipboard } from '../../../../shared/utils/clipboard';
+import { downloadBlob } from '../../../../shared/utils/download';
 import { gapNote, noSpansGapNote, spansAfterReading } from '../../../../shared/utils/trace-gap';
 import { ReadAgainComponent } from '../../../../shared/components/read-again/read-again';
 import { JsonViewerComponent } from '../../../../shared/components/json-viewer/json-viewer';
@@ -230,6 +231,8 @@ export class EventDetailComponent {
   // ── Local state ───────────────────────────────────────────────────────
   detailTab  = signal<'overview' | 'message' | 'json' | 'exception' | 'trace' | 'metrics'>('overview');
   jsonSearch = signal('');
+  /** Why the export of this event failed; another event starts without it. */
+  exportError = linkedSignal<string, string | null>({ source: () => this.event().id, computation: () => null });
   /** Full rendered-message modal (the hero clamps to 2 lines). */
   messageModalOpen = signal(false);
   /** Full property-value modal (opened from the property menu — for one-line-clamped props). */
@@ -1061,17 +1064,12 @@ export class EventDetailComponent {
 
   /** Download this one event as JSON. */
   exportEvent(): void {
-    this.api.exportEvents([this.event().id], 'json').subscribe({
-      next: blob => {
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `ameto-${this.event().id}.json`;
-        a.click();
-        URL.revokeObjectURL(url);
-        this.menuType.set(null);
-      },
-      error: () => {},
+    const { id, '@t': t } = this.event();
+    this.exportError.set(null);
+    this.api.exportEvents([{ id, t }], 'json').subscribe({
+      next: blob => downloadBlob(blob, `ameto-${id}.json`),
+      // Said of the event it was asked for, not of the one opened since.
+      error: (e: Error) => { if (this.event().id === id) this.exportError.set(e.message); },
     });
   }
 

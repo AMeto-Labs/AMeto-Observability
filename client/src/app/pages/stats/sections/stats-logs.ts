@@ -6,7 +6,7 @@ import { format } from 'date-fns';
 
 import { ApiService } from '../../../core/services/api.service';
 import { EventCountsDto, LEVELS, StatsDto } from '../../../core/models/event.model';
-import { serviceColor } from '../../../shared/utils/service-color';
+import { chartServiceColor } from '../../../shared/utils/service-color';
 import {
   BreakdownTab, ChartBar, ChartSegment, SectionFailure, SectionState, StatTile, StatsSectionComponent, sectionFailure,
 } from '../components/stats-section/stats-section';
@@ -145,7 +145,7 @@ export class StatsLogsSectionComponent {
       { label: 'Stored events', value: fmtCount(s?.totalEvents), muted: !s },
       { label: 'Peak rate', value: fmtRate(bs ? this.peakBucket() / bs : 0), muted: !c?.total },
       { label: 'Segments', value: fmtCount(s?.segments), muted: !s },
-      { label: 'Error rate', value: c?.total ? fmtPct(this.errorRate()) : '—', muted: !c?.total },
+      { label: 'Error rate', value: c?.total ? fmtPct(this.errorRate()) : '-', muted: !c?.total, hasErrors: !!c?.total && this.errorRate() > 0 },
       { label: 'On disk', value: fmtBytes(s?.compressedBytes), muted: !s },
       { label: 'Services', value: services >= SERVICES_CAP ? `${SERVICES_CAP}+` : fmtCount(services), muted: !c?.total },
       { label: 'Oldest event', value: fmtDateMs(this.oldestMs()), muted: this.oldestMs() === null },
@@ -165,7 +165,7 @@ export class StatsLogsSectionComponent {
       let known = 0;
       for (const s of top) {
         const v = s.points[i] ?? 0;
-        if (v > 0) { segments.push({ color: serviceColor(s.service), weight: v }); known += v; }
+        if (v > 0) { segments.push({ color: chartServiceColor(s.service), weight: v }); known += v; }
       }
       const other = totals[i] - known;
       if (other > 0) segments.push({ color: 'var(--txt-dim)', weight: other });
@@ -214,7 +214,7 @@ export class StatsLogsSectionComponent {
     return ranked.map(s => ({
       key: s.service || '(no service)',
       name: s.service || '(no service)',
-      color: serviceColor(s.service),
+      color: chartServiceColor(s.service),
       barPct: (s.count / top) * 100,
       cols: [{ text: fmtCount(s.count) }, { text: fmtPct((s.count / total) * 100), muted: true }],
     }));

@@ -1,74 +1,58 @@
 :root {
   color-scheme: dark;
 
-  /* The palette (design canvas, page "logs-fresh", 2026-12): graphite, a neutral grey lighter than
-     black, and ONE colour on it, aqua — what can be pressed, what is chosen, and a value in a log
-     line. Everything else is a grey. No violet anywhere. The warm hues belong to trouble alone:
-     amber is a warning and red an error, so a button, a link or a selected row is never amber. */
-  --primary: #267B73;
-  --accent: #70E1D5;
-  --brand-gradient: linear-gradient(135deg, #267B73 0%, #70E1D5 100%);
+  /* Graphite. Teal identifies actions and services. Warm tones mark severity. */
+  --primary: #126C63;
+  --accent: #2DD4BF;
+  --brand-gradient: linear-gradient(135deg, var(--primary), var(--accent));
 
-  --bg-main: #212526;
-  --bg-secondary: #2A2F30;
-  --bg-card: #323839;
-  --bg-elevated: #41484A;
-  --bg-hover: var(--bg-elevated);
+  --bg-main: #191919;
+  --bg-sidebar: #151515;
+  --bg-secondary: #212121;
+  --bg-card: #262626;
+  --bg-elevated: #303030;
+  --bg-hover: #292929;
 
-  --text-primary: #F1F4F5;
-  --text-secondary: #D0D5D7;
-  --text-muted: #AFB6B8;   /* 7.5:1 on the page ground, 4.5:1 on the raised one. Secondary text recedes by weight and size,
-                              never below 4.5:1 there (design canvas, "Шкала"). */
+  --text-primary: #F5F5F5;
+  --text-secondary: #BBBBBB;
+  --text-muted: #A1A1AA;
   --text-on-primary: #FFFFFF;
-  --text-on-accent: #101616;
+  --text-on-accent: #10201E;
 
-  /* A value is aqua whatever its kind, the same in a log row, in a filter and in a query. */
-  --param-string: #83E6DA;
-  --param-integer: #83E6DA;
-  --param-bool: #83E6DA;
-  --param-null: #9BA1A3;
-  /* Words of the filter and query languages: a keyword, a function. A query is read word by word,
-     so it keeps two colours more than a log line does. */
-  --syn-keyword: #9DCCE5;
-  --syn-function: #D9CBA0;
-  /* The kind of a document in a value: JSON, XML. */
+  --param-string: #DBE7EF;
+  --param-integer: #C8E0F2;
+  --param-bool: #D0E1DD;
+  --param-null: #B2B2B2;
+  --syn-keyword: #84D7CA;
+  --syn-function: #ADC8DF;
   --fmt-json: var(--syn-function);
   --fmt-xml: var(--syn-keyword);
 
-  /* ── The log message: colour means a ROLE, the same in every row (clef-renderer) ─────────
-     One colour in a line, and it lies on the values: they are what tells one row from the next.
-     A key is grey and italic, a null grey. What an embedded object holds is a step quieter than
-     a value the message itself names. A text and a number look the same here; the roles stay
-     apart in the renderer, so a palette may tell them apart again. */
-  --msg-tmpl:  #E8ECED;  /* the message's own words                        */
-  --msg-str:   #83E6DA;  /* a text the message names                       */
-  --msg-num:   #83E6DA;  /* a number, true, false the message names        */
-  --msg-key:   #A7AEAF;  /* a property's name — italic as well             */
-  --msg-val:   #93CEC7;  /* a text inside an object                        */
-  --msg-val-num: #93CEC7;  /* a number, true, false inside an object       */
-  --msg-punct: #9BA1A3;  /* JSON structure, a leading rule of dashes       */
-  --msg-null:  #9BA1A3;  /* an absent value — italic as well               */
+  /* Shared by collapsed messages and structured details. */
+  --msg-tmpl: #F0F0F0;
+  --msg-str: #87E5D2;
+  --msg-num: #91CEFF;
+  --msg-key: var(--text-muted);
+  --msg-val: var(--param-string);
+  --msg-val-num: var(--param-integer);
+  --msg-punct: var(--param-null);
+  --msg-null: var(--param-null);
+  --json-key: var(--msg-key);
 
-  /* Details JSON viewer (Overview properties + JSON tab): the same key. */
-  --json-key:  var(--msg-key);
+  --ev-new-flash: var(--accent);
+  --row-ts-date: #909090;
+  --row-ts-time: #909090;
+  --row-svc: #70C5BC;
+  --row-hover: var(--bg-hover);
+  --row-selected: #203633;
 
-  /* Live-tail arrival wash: the selected row's hue, never a level's. */
-  --ev-new-flash: #70E1D5;
-
-  --row-ts-date: #AFB6B8;  /* time and date recede: the message is what is read */
-  --row-ts-time: #AFB6B8;
-  --row-svc:     #C2C9CA;  /* service name — a step above the time            */
-  --row-hover:    rgba(255, 255, 255, .045);
-  --row-selected: #2D4A46;
-
-  --border: #454C4D;
-  --border-soft: #373D3E;
-
-  --success: #3ED478;
-  --warning: #FFBE4D;
-  --error: #FF766C;
-  --info: #70E1D5;
-  --neutral: #7A8284;
+  --border: #333333;
+  --border-soft: #292929;
+  --success: #87C995;
+  --warning: #E5B567;
+  --error: #F07178;
+  --info: var(--accent);
+  --neutral: #999999;
 
   --primary-soft: color-mix(in srgb, var(--primary) 22%, transparent);
   --accent-soft: color-mix(in srgb, var(--accent) 16%, transparent);
@@ -91,15 +75,12 @@
   --panel-w: 248px;
   --toolbar-h: 40px;
 
-  /* ── Fonts (design canvas, page «Шрифты», variant B, 2026-11-12) ────────────────────────
-     Both families ship with the client (@fontsource, SIL OFL 1.1; see angular.json → styles)
-     and AMeto serves them itself: nothing is fetched from another host, so a closed network
-     renders exactly what the internet does. The OS stacks behind them only cover the moment
-     before a file arrives. Components name a ROLE below, never a family. */
+  /* Font assets ship with the client for offline use. */
   --font-sans: "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans", Arial, sans-serif;
-  --font-mono: "IBM Plex Mono", ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+  --font-mono: "Roboto Mono", "IBM Plex Mono", ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
   --font-ui:   var(--font-sans); /* chrome: navigation, buttons, labels, titles, tiles            */
-  --font-log:  var(--font-sans); /* log rows, the message, property values — dense, proportional */
+  --font-log:  "Roboto", var(--font-sans);
+  --fw-log: 400;
   --font-code: var(--font-mono); /* JSON, filter expressions, stack traces, IDs, keys, code      */
 
   /* ── Type scale: one for every page (design canvas "Шкала типографики", 2026-11) ──────────
@@ -116,12 +97,10 @@
   --fs-xl:    18px;   /* the number on a Stats / Traces tile, an alert rule's value       */
   --fs-2xl:   22px;   /* the login title and Reference's h1 — the only large ones         */
 
-  /* Three weights. Nothing is heavier than 600: Google used to serve Inter at 400–600 only,
-     so every 700 in the app already rendered as 600, and the self-hosted variable font would
-     make them bolder. _base.scss pins b / strong / th / h1–h6 for the same reason. */
-  --fw-regular:  400; /* text, values                                 */
-  --fw-medium:   500; /* buttons, navigation labels, the service name */
-  --fw-semibold: 600; /* titles, numbers, column headers, badges      */
+  /* Graphite uses the variable Inter font for a lighter text hierarchy. */
+  --fw-regular:  300; /* text, values                                 */
+  --fw-medium:   350; /* buttons, navigation labels, the service name */
+  --fw-semibold: 400; /* titles, numbers, column headers, badges      */
 
   --lh-tight: 1.25; /* titles, badges, tile numbers   */
   --lh-ui:    1.4;  /* controls, tabs, filter text    */
@@ -143,9 +122,9 @@
   --section-pad: 12px;
   --gap:         10px;
   --radius-card: 8px;
-  --radius: 6px;
-  --radius-sm: 4px;
-  --log-font-size: var(--fs-sm);   /* the detail's message, filters; a list row is --fs-xs (event-list-row) */
+  --radius: 5px;
+  --radius-sm: 3px;
+  --log-font-size: var(--fs-md);
   --log-line-height: var(--lh-body);
   --log-row-h: 17px;          /* one collapsed log row; the virtual list sizes rows by it (events.ts) */
   --log-row-h-touch: 24px;    /* the same under a finger */
@@ -160,31 +139,31 @@
   --txt: var(--text-primary);
   --txt-muted: var(--text-secondary);
   --txt-dim: var(--text-muted);
-  --accent-hov: var(--accent);
+  --accent-hov: #77E6D7;
   --accent-dim: var(--accent-soft);
   --accent-bg: var(--accent-soft);
 
   /* Levels. --lvl-x is the mark (a stripe, a dot, a bar); -bg and -text are the badge. Only what
      needs a look is warm: WRN amber, ERR red, FTL a solid red badge with white letters. The rest
      are quiet, INF least of all to be noticed — it is nearly every row. */
-  --lvl-v: #9FA6A8;
-  --lvl-d: #96AFBD;
-  --lvl-i: #A0BBB7;
-  --lvl-w: #FFBE4D;
-  --lvl-e: #FF766C;
-  --lvl-f: #D23A33;
-  --lvl-v-bg: color-mix(in srgb, var(--lvl-v) 12%, transparent);
-  --lvl-d-bg: color-mix(in srgb, var(--lvl-d) 12%, transparent);
-  --lvl-i-bg: color-mix(in srgb, var(--lvl-i) 12%, transparent);
-  --lvl-w-bg: color-mix(in srgb, var(--lvl-w) 16%, transparent);
-  --lvl-e-bg: color-mix(in srgb, var(--lvl-e) 22%, transparent);
+  --lvl-v: #999999;
+  --lvl-d: #A7AEAF;
+  --lvl-i: #A6A6A6;
+  --lvl-w: var(--warning);
+  --lvl-e: var(--error);
+  --lvl-f: #B93646;
+  --lvl-v-bg: transparent;
+  --lvl-d-bg: transparent;
+  --lvl-i-bg: transparent;
+  --lvl-w-bg: color-mix(in srgb, var(--lvl-w) 10%, transparent);
+  --lvl-e-bg: color-mix(in srgb, var(--lvl-e) 10%, transparent);
   --lvl-f-bg: var(--lvl-f);
-  --lvl-w-text: #FFC766;
-  --lvl-e-text: #FFA39B;
+  --lvl-w-text: var(--lvl-w);
+  --lvl-e-text: var(--lvl-e);
   --lvl-f-text: #FFFFFF;
-  --lvl-w-row: color-mix(in srgb, var(--lvl-w) 6.5%, transparent);  /* a whole row's tint */
-  --lvl-e-row: color-mix(in srgb, var(--lvl-e) 12%, transparent);
-  --lvl-i-bar: #59807B;  /* INF in a chart: a wall of it, so that WRN and ERR stand out of it */
+  --lvl-w-row: #24211C;
+  --lvl-e-row: #291E1F;
+  --lvl-i-bar: #748784;
   --svc-color: var(--row-svc);
 
   /* What takes up the disk, in every legend of it. One set: each card used to have its own, and in

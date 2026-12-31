@@ -4,6 +4,7 @@ import {
 import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
 
 import { highlightFilterExpression } from '../../utils/filter-highlight';
+import type { ScopedSearchHistory } from '../../../core/services/search-history.service';
 import { currentPrefix } from '../../utils/filter-prefix';
 
 /** The most candidates the popup lists. */
@@ -29,12 +30,30 @@ const MAX_SHOWN = 40;
 })
 export class FilterFieldComponent {
   private readonly sanitizer = inject(DomSanitizer);
+  private readonly popup = viewChild<ElementRef<HTMLElement>>('popup');
   private readonly area = viewChild.required<ElementRef<HTMLTextAreaElement>>('area');
 
   /** The expression. */
   readonly value = model<string>('');
   /** Every candidate for the suggestion popup; filtered by the identifier under the caret. */
   readonly suggestions = input<readonly string[]>([]);
+  readonly history = input<ScopedSearchHistory>();
+  private readonly historyFilter = signal('');
+  readonly options = computed(() => {
+    const history = this.history();
+    const items: { text: string; group: string }[] = [];
+    if (history && this.open() && !this.phone()) {
+      const filter = this.historyFilter();
+      for (const text of history.pinned()) {
+        if (text.toLowerCase().includes(filter)) items.push({ text, group: 'Pinned' });
+      }
+      for (const text of history.recent()) {
+        if (text.toLowerCase().includes(filter)) items.push({ text, group: 'Recent' });
+      }
+    }
+    for (const text of this.matches()) items.push({ text, group: 'Suggestions' });
+    return items;
+  });
   readonly placeholder = input('');
   readonly label = input('Filter expression');
   /** The phone's field: no popup, the host's strip instead; Enter submits and blurs. */
@@ -103,6 +122,7 @@ export class FilterFieldComponent {
       return;
     }
     if (this.open()) {
+      this.historyFilter.set(value.trim().toLowerCase());
       this.prefix.set(currentPrefix(value, caret));
       this.index.set(0);
     }
@@ -112,7 +132,14 @@ export class FilterFieldComponent {
   onKeydown(e: KeyboardEvent): void {
     // Off, it neither suggests nor submits: Enter would run the very filter that is set aside.
     if (this.off()) { if (e.key === 'Enter') e.preventDefault(); return; }
-    if (e.ctrlKey && e.code === 'Space') { e.preventDefault(); this.openAtCaret(); return; }
+    if (e.ctrlKey && (e.code === 'Space' || e.key === ' ')) {
+      e.preventDefault();
+      if (!e.repeat) {
+        this.historyFilter.set('');
+        this.openAtCaret();
+      }
+      return;
+    }
 
     // The phone's keyboard has a Search key and no arrows: Enter submits whatever the strip is
     // showing (a chip is a tap away), and Escape puts the keyboard down.
@@ -129,21 +156,21 @@ export class FilterFieldComponent {
     }
 
     if (this.open()) {
-      const items = this.matches();
+      const items = this.options();
       if (e.key === 'ArrowDown') {
         e.preventDefault();
-        if (items.length) this.index.update(i => (i + 1) % items.length);
+        if (items.length) this.moveSelection(1, items.length);
         return;
       }
       if (e.key === 'ArrowUp') {
         e.preventDefault();
-        if (items.length) this.index.update(i => (i - 1 + items.length) % items.length);
+        if (items.length) this.moveSelection(-1, items.length);
         return;
       }
       if (e.key === 'Escape') { e.preventDefault(); this.close(); return; }
       if (e.key === 'Enter' || e.key === 'Tab') {
         const pick = items[this.index()];
-        if (pick) { e.preventDefault(); this.applySuggestion(pick); return; }
+        if (pick) { e.preventDefault(); this.accept(pick); return; }
       }
     }
 
@@ -160,7 +187,26 @@ export class FilterFieldComponent {
     this.focusChange.emit(false);
   }
 
-  /** Splices a candidate over the identifier under the caret, and keeps the focus. */
+  private moveSelection(delta: number, count: number): void {
+    this.index.update(i => (i + delta + count) % count);
+    const popup = this.popup()?.nativeElement;
+    if (!popup) return;
+    const item = popup.querySelectorAll<HTMLElement>('.suggest-item')[this.index()];
+    if (!item) return;
+    if (this.index() === 0) popup.scrollTop = 0;
+    else if (item.offsetTop < popup.scrollTop) popup.scrollTop = item.offsetTop;
+    else if (item.offsetTop + item.offsetHeight > popup.scrollTop + popup.clientHeight) {
+      popup.scrollTop = item.offsetTop + item.offsetHeight - popup.clientHeight;
+    }
+  }
+
+  accept(item: { text: string; group: string }): void {
+    if (item.group === 'Suggestions') return this.applySuggestion(item.text);
+    const el = this.area().nativeElement;
+    el.setSelectionRange(0, el.value.length);
+    this.insertText(item.text);
+  }
+
   applySuggestion(item: string): void {
     const el = this.area().nativeElement;
     const caret = el.selectionStart ?? el.value.length;

@@ -21,16 +21,20 @@
     spellcheck="false"
     autocomplete="off"
     wrap="soft"></textarea>
-  @if (!phone() && open() && matches().length) {
-    <div class="suggest-pop" role="listbox" aria-label="Filter suggestions" (mousedown)="$event.preventDefault()">
-      @for (item of matches(); track item; let i = $index) {
+  @if (!phone() && open() && options().length) {
+    <div #popup class="suggest-pop" role="listbox" aria-label="Filter suggestions" (mousedown)="$event.preventDefault()">
+      @for (item of options(); track $index; let i = $index) {
+        @if (history() && options()[i - 1]?.group !== item.group) {
+          <div class="suggest-group" role="presentation">{{ item.group }}</div>
+        }
         <div
           class="suggest-item"
           role="option"
           [class.active]="i === index()"
           [attr.aria-selected]="i === index()"
           (mouseenter)="index.set(i)"
-          (click)="applySuggestion(item)">{{ item }}</div>
+          [title]="item.text"
+          (click)="accept(item)">{{ item.text }}</div>
       }
     </div>
   }

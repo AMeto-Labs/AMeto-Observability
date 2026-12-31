@@ -11,7 +11,7 @@ import { LucideAngularModule } from 'lucide-angular';
 import { format } from 'date-fns';
 import { ApiService } from '../../core/services/api.service';
 import { UserPreferencesService } from '../../core/services/user-preferences.service';
-import { serviceColor } from '../../shared/utils/service-color';
+import { chartServiceColor } from '../../shared/utils/service-color';
 import { copyToClipboard } from '../../shared/utils/clipboard';
 import { gapNote, noSpansGapNote, spansAfterReading } from '../../shared/utils/trace-gap';
 import { ReadAgainComponent } from '../../shared/components/read-again/read-again';
@@ -2267,7 +2267,7 @@ export class TracesComponent implements OnInit, OnDestroy {
 
   /** Stable per-service colour (shared hash palette — consistent with Logs / Stats). */
   svcColor(name: string): string {
-    return serviceColor(name);
+    return chartServiceColor(name);
   }
 
   sparkline(data: number[]): string {

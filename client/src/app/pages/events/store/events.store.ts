@@ -20,6 +20,7 @@ import {
   volumeBucketSeconds, zoomMinutes,
   VOLUME_LIVE_WINDOW_MS, VOLUME_LIVE_BUCKET_S, VOLUME_LIVE_EVERY_MS,
 } from './events-volume.util';
+import { COLUMN_KEY, DEFAULT_COLUMNS, loadColumns, WIDTH_KEY, ColumnWidths, clampWidth, loadWidths } from './event-columns';
 import { QUICK_RANGE_LABELS } from '../../../shared/utils/time-range';
 
 /** Page sizes offered next to the event counter — also the whitelist for the `size` URL param. */
@@ -191,6 +192,8 @@ interface EventsState {
   /** Rows the buffer cap has discarded on this tail. A tail that drops must say so. */
   liveDropped: number;
   pageSize: number;
+  columns: readonly string[];
+  columnWidths: ColumnWidths;
   wrapMessages: boolean;
   quickSearch: string;
   backendServices: string[];
@@ -268,13 +271,16 @@ interface EventsState {
   centerOn: { id: string; seq: number } | null;
   /** Changes each time "Back to results" puts the list back: the page puts the reader back in it. */
   aroundReturn: number;
-  /** Ids of events the reader has ticked for export — shared empty set reused by identity. */
-  selectedIds: ReadonlySet<string>;
+  /**
+   * The events ticked for export: `@t` by id. The time is kept with the id because the server finds
+   * an event by both, and a tail may have dropped the row by the time it is exported.
+   */
+  ticked: ReadonlyMap<string, string>;
 }
 
 /** Shared empty selection, reused by identity so a patch that clears selection writes
  *  the same reference back and row bindings that read it are not invalidated. */
-const EMPTY_SELECTED: ReadonlySet<string> = new Set<string>();
+const NONE_TICKED: ReadonlyMap<string, string> = new Map<string, string>();
 
 /**
  * What the phone's filter sheet applies in one go: the time range, the level and service
@@ -318,6 +324,8 @@ export const EventsStore = signalStore(
     liveReceived: 0,
     liveDropped: 0,
     pageSize: 50,
+    columns: DEFAULT_COLUMNS,
+    columnWidths: {},
     wrapMessages: false,
     quickSearch: '',
     backendServices: [],
@@ -345,7 +353,7 @@ export const EventsStore = signalStore(
     around: null,
     centerOn: null,
     aroundReturn: 0,
-    selectedIds: EMPTY_SELECTED,
+    ticked: NONE_TICKED,
   })),
 
   withComputed((store) => {
@@ -466,18 +474,6 @@ export const EventsStore = signalStore(
       return counts;
     });
 
-    /** The events the reader has ticked, held by value from the loaded list. */
-    const selectedEvents = computed<EventDto[]>(() => {
-      const want = store.selectedIds();
-      if (want.size === 0) return [];
-      const out: EventDto[] = [];
-      for (const ev of store.events()) if (want.has(ev.id)) out.push(ev);
-      return out;
-    });
-
-    /** How many events are ticked — the number on the export button. */
-    const selectedCount = computed(() => store.selectedIds().size);
-
     /**
      * How many events the applied query matches in the range — the N of "Showing 50 of N" — or
      * the loaded rows while there is no count. Never less than what is on the page: a count that
@@ -584,7 +580,6 @@ export const EventsStore = signalStore(
       levelsLabel, serviceLabel, rangeLabel,
       customFromValid, customToValid, canSearch, knownPropPaths, selectedEvent,
       isAggregation, tailless, restrictionCount,
-      selectedEvents, selectedCount,
     };
   }),
 
@@ -869,6 +864,9 @@ export const EventsStore = signalStore(
         to: store.customTo() || null,
         levels: null,
         size: store.pageSize() === 50 ? null : String(store.pageSize()),
+        cols: store.columns() === DEFAULT_COLUMNS && !Object.keys(store.columnWidths()).length
+          ? null : JSON.stringify(store.columns()),
+        widths: Object.keys(store.columnWidths()).length ? JSON.stringify(store.columnWidths()) : null,
         wrap: store.wrapMessages() ? '1' : null,
         view: store.view() === 'groups' ? 'groups' : null,
         new: store.view() === 'groups' && store.groupsNewOnly() ? '1' : null,
@@ -1123,7 +1121,7 @@ export const EventsStore = signalStore(
         clearNew();
         liveWasRunning = false;
         patchState(store, {
-          loading: false, error: null, events: [], aggregation: null, hasMore: false,
+          loading: false, error: null, events: [], ticked: NONE_TICKED, aggregation: null, hasMore: false,
           selectedId: null, selectedEventPinned: null, hasNewer: false, loadingNewer: false,
         });
         refreshVolume();
@@ -1165,7 +1163,7 @@ export const EventsStore = signalStore(
       liveWasRunning = false;
 
       patchState(store, {
-        loading: true, error: null, events: [], aggregation: null, hasMore: true,
+        loading: true, error: null, events: [], ticked: NONE_TICKED, aggregation: null, hasMore: true,
         selectedId: null, selectedEventPinned: null,
         hasNewer: top !== undefined, loadingNewer: false,
       });
@@ -1231,7 +1229,7 @@ export const EventsStore = signalStore(
       // which the tail endpoint refuses by design.
       liveWasRunning = false;
       patchState(store, {
-        loading: true, error: null, events: [], aggregation: null, hasMore: false,
+        loading: true, error: null, events: [], ticked: NONE_TICKED, aggregation: null, hasMore: false,
         selectedId: null, selectedEventPinned: null, hasNewer: false, loadingNewer: false,
       });
 
@@ -1482,7 +1480,7 @@ export const EventsStore = signalStore(
       const cursor = { afterId: anchor.id, afterTs: isoToDotNetUtcTicksString(anchor['@t']) };
 
       patchState(store, {
-        events: [anchor], loading: true, error: null,
+        events: [anchor], ticked: NONE_TICKED, loading: true, error: null,
         around: { ...around, matches: null, hasLater: false, hasEarlier: false, loadingLater: false, loadingEarlier: false },
       });
 
@@ -1655,7 +1653,7 @@ export const EventsStore = signalStore(
       volumeAt = saved.volumeAt;
       patchState(store, {
         around: null,
-        events: saved.events, hasMore: saved.hasMore, hasNewer: saved.hasNewer,
+        events: saved.events, ticked: NONE_TICKED, hasMore: saved.hasMore, hasNewer: saved.hasNewer,
         loading: false, loadingMore: false, loadingNewer: false, error: saved.error,
         selectedId: saved.selectedId, selectedEventPinned: saved.selectedEventPinned,
         volume: saved.volume, volumeState: saved.volumeState, volumeError: saved.volumeError,
@@ -1884,7 +1882,7 @@ export const EventsStore = signalStore(
         // And below an emptied list there may be anything: what was known of the old one's end
         // (a short page, a look-around's fifty) says nothing of the rows under the tail's.
         ...(continues ? {} : {
-          events: [], selectedId: null, selectedEventPinned: null, liveFollow: true, hasMore: true,
+          events: [], ticked: NONE_TICKED, selectedId: null, selectedEventPinned: null, liveFollow: true, hasMore: true,
         }),
       });
 
@@ -2147,26 +2145,20 @@ export const EventsStore = signalStore(
     }
 
     /** Tick or untick one event for export. */
-    function toggleSelection(id: string): void {
-      const had = new Set(store.selectedIds());
-      if (had.has(id)) had.delete(id);
-      else                            had.add(id);
-      patchState(store, { selectedIds: had });
+    function toggleSelection(ev: EventDto): void {
+      const ticked = new Map(store.ticked());
+      if (!ticked.delete(ev.id)) ticked.set(ev.id, ev['@t']);
+      patchState(store, { ticked });
     }
 
-    /** Tick every loaded event, or clear the lot when all are already ticked. */
-    function toggleSelectAll(): void {
-      const had = store.selectedIds();
-      const all = new Set(store.events().map(e => e.id));
-      if (had.size === all.size && [...all].every(id => had.has(id)))
-        patchState(store, { selectedIds: EMPTY_SELECTED });
-      else                            patchState(store, { selectedIds: all });
+    /** Tick every event the list shows: not the rows a service draft or the quick search hides. */
+    function selectAll(): void {
+      patchState(store, { ticked: new Map(store.displayedEvents().map(e => [e.id, e['@t']])) });
     }
 
     /** Clear every tick. */
     function clearSelection(): void {
-      if (store.selectedIds().size === 0) return;
-      patchState(store, { selectedIds: EMPTY_SELECTED });
+      patchState(store, { ticked: NONE_TICKED });
     }
 
     /** Flips wrap mode and remembers it — in the URL and in localStorage (see WRAP_KEY). */
@@ -2175,6 +2167,25 @@ export const EventsStore = signalStore(
       patchState(store, { wrapMessages: on });
       saveWrap(on);
       syncRoute();
+    }
+
+    function setColumns(columns: readonly string[], widths = store.columnWidths()): void {
+      if (!columns.length) return;
+      patchState(store, { columns, columnWidths: widths });
+      try {
+        localStorage.setItem(COLUMN_KEY, JSON.stringify(columns));
+        localStorage.setItem(WIDTH_KEY, JSON.stringify(widths));
+      } catch { /* private mode */ }
+      syncRoute();
+    }
+
+    function setColumnWidth(id: string, width: number | null): void {
+      if (!store.columns().includes(id)) return;
+      const widths = { ...store.columnWidths() };
+      if (width === null) delete widths[id];
+      else if (Number.isFinite(width)) widths[id] = clampWidth(id, width);
+      else return;
+      setColumns(store.columns(), widths);
     }
 
     function toggleSignalsPanel(): void {
@@ -2271,6 +2282,8 @@ export const EventsStore = signalStore(
       const patch: Partial<EventsState> = {
         filterInput: urlFilter, filter: urlFilter, timePreset,
         // The link's own wrap wins; without one, the page comes back the way it was left.
+        columns: loadColumns(qp.get('cols')),
+        columnWidths: loadWidths(qp.get('widths') ?? (qp.get('cols') != null ? '{}' : null)),
         wrapMessages: urlWrap === null ? loadWrap() : urlWrap === '1',
         view: urlGroups ? 'groups' : 'events',
         groupsNewOnly: urlGroups && qp.get('new') === '1',
@@ -2364,7 +2377,12 @@ export const EventsStore = signalStore(
       onTimeRangeBound,
       selectEvent,
       toggleEvent,
+      toggleSelection,
+      selectAll,
+      clearSelection,
       toggleWrap,
+      setColumns,
+      setColumnWidth,
       syncUrl: syncRoute,
       toggleSignalsPanel,
       openFilterSheet,

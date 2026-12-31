@@ -37,21 +37,23 @@
   justify-content: center;
 }
 .nm {
-  font-size: var(--fs-dense);
+  font-family: var(--font-log);
+  font-size: var(--fs-xs);
   color: var(--txt);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .trk {
-  height: 7px;
-  background: var(--surface-up);
+  height: 5px;
+  background: var(--border);
   border-radius: 999px;
   overflow: hidden;
 }
 .trk-fill { display: block; height: 100%; border-radius: 999px; min-width: 2px; opacity: .85; }
 .num {
-  font-size: var(--fs-dense);
+  font-family: var(--font-code);
+  font-size: var(--fs-xs);
   color: var(--txt);
   text-align: right;
   white-space: nowrap;

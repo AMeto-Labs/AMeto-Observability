@@ -5,7 +5,7 @@ import {
 import { LucideAngularModule } from 'lucide-angular';
 import { Subscription } from 'rxjs';
 import { ApiService } from '../../../core/services/api.service';
-import { serviceColor } from '../../../shared/utils/service-color';
+import { chartServiceColor } from '../../../shared/utils/service-color';
 
 export interface FlamegraphNode {
   spanId:    string;
@@ -605,7 +605,7 @@ export class FlamegraphComponent implements OnChanges {
   barColor(n: FlamegraphNode): string {
     if (n.noRoot) return 'var(--bg-elevated)';
     if (n.status === 'Error') return 'var(--error)';
-    return serviceColor(n.service);
+    return chartServiceColor(n.service);
   }
 
   // ── Helpers ───────────────────────────────────────────────────────────────
