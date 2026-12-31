@@ -14,11 +14,13 @@ namespace Ameto.Integration.Tests;
 /// AN EXCEPTION FROM THE SENDER TO THE PAGE, over the wire at both ends: what a span is sent with to <c>/v1/traces</c> besides its attributes comes with the
 /// answer about its trace in brief, and whole from <c>GET /api/traces/{traceId}/spans/{spanId}/events</c>.
 ///
-/// <para>Its own host, and the year 2100, as <see cref="TraceReadWholeEndpointTests"/> says why.</para>
+/// <para>Its own host, as <see cref="TraceReadWholeEndpointTests"/> says why.</para>
 /// </summary>
 public sealed class SpanEventsEndpointTests : IClassFixture<AmetoWebAppFactory>
 {
-    private const long   Start  = 4_102_444_800_000_000_000L;
+    /// <summary>Ten minutes ago: what comes over the wire may not say it is from the future (<see cref="A_span_from_the_future_is_found_under_the_time_it_came"/>).</summary>
+    private static readonly long Start = DateTimeOffset.UtcNow.AddMinutes(-10).ToUnixTimeSeconds() * 1_000_000_000L;
+
     private const string Header = TraceQueryEndpointMapper.TraceIncompleteHeader;
 
     private readonly HttpClient         _client;
@@ -109,6 +111,41 @@ public sealed class SpanEventsEndpointTests : IClassFixture<AmetoWebAppFactory>
         Assert.True(SpinWait.SpinUntil(() => _traces.HotSpansForTest.Any(static s => s.SpanId.RawValue == 0xC1), TimeSpan.FromSeconds(30)));
         Assert.EndsWith(""","attributes":{},"eventCount":0,"events":[],"linkCount":0}]""", (await Get($"/api/traces/{trace}")).Body);
         Assert.Equal("""{"statusMessage":null,"events":[],"links":[],"droppedEvents":12,"droppedLinks":0,"leftOutEvents":0,"leftOutLinks":1}""", (await Get($"/api/traces/{trace}/spans/00000000000000c1/events")).Body);
+    }
+
+    /// <summary>
+    /// A sender whose clock is two days ahead. Its span is among the newest traces, and not where no window reaches; how long it took and when its events were is what was sent, and
+    /// so is the start it says, in an attribute.
+    /// </summary>
+    [Fact]
+    public async Task A_span_from_the_future_is_found_under_the_time_it_came()
+    {
+        const string trace = "0e0000000000000000000000000000d1";
+        var    ahead = DateTimeOffset.FromUnixTimeSeconds(Start / 1_000_000_000).AddDays(2);
+        long   start = Start + 2 * 86_400_000_000_000L + 7;
+        string sent = $$$"""
+        {"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"clock-ahead"}}]},"scopeSpans":[{"spans":[
+          {"traceId":"{{{trace}}}","spanId":"00000000000000d1","name":"POST /pay","kind":2,"startTimeUnixNano":"{{{start}}}","endTimeUnixNano":"{{{start + 300_000_000}}}",
+           "attributes":[{"key":"order.id","value":{"stringValue":"o-1"}}],"events":[{"timeUnixNano":"{{{start + 8_100_000}}}","name":"retry.scheduled"}]}
+        ]}]}]}
+        """;
+        long before = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000;
+        using (var content = new StringContent(sent, Encoding.UTF8, new MediaTypeHeaderValue("application/json")))
+            Assert.Equal(HttpStatusCode.OK, (await _client.PostAsync("/v1/traces", content)).StatusCode);
+        long after = (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + 1) * 1_000_000;
+        Assert.True(SpinWait.SpinUntil(() => _traces.HotSpansForTest.Any(static s => s.SpanId.RawValue == 0xD1), TimeSpan.FromSeconds(30)));
+
+        string window = $"from={Uri.EscapeDataString(DateTimeOffset.UtcNow.AddMinutes(-5).ToString("O"))}&to={Uri.EscapeDataString(DateTimeOffset.UtcNow.AddMinutes(5).ToString("O"))}";
+        var row = Assert.Single(JsonSerializer.Deserialize<JsonElement>((await Get("/api/traces?service=clock-ahead&" + window)).Body).EnumerateArray().ToArray());
+        Assert.Equal(trace, row.GetProperty("traceId").GetString());
+        var span = Assert.Single(JsonSerializer.Deserialize<JsonElement>((await Get($"/api/traces/{trace}")).Body).EnumerateArray().ToArray());
+        foreach (var said in new[] { row, span })
+        {
+            Assert.InRange(said.GetProperty("startTimeUnixNano").GetInt64(), before, after);
+            Assert.Equal(300_000_000, said.GetProperty("durationNanos").GetInt64());
+        }
+        Assert.Equal($$"""{"order.id":"o-1","ameto.start_clamped":"{{ahead:yyyy-MM-ddTHH:mm:ss}}.000000007Z"}""", span.GetProperty("attributes").GetRawText());
+        Assert.Equal("""[{"name":"retry.scheduled","at":8100000}]""", span.GetProperty("events").GetRawText());
     }
 
     /// <summary>A span that is in no file that can be read is not found, and the answer says that this is no proof that there is none.</summary>
