@@ -89,6 +89,7 @@ describe('what a span says besides its attributes, on the page', () => {
       open:  async (name: string) => { [...root.querySelectorAll<HTMLElement>('.wf-row')].find(r => text(r.querySelector('.wf-op')) === 'op ' + name)!.click(); await settle(); },
       again: async () => { (fixture.componentInstance as any).openTrace(HERE); await settle(); await answer(spans.map(s => ({ ...s }))); },
       read:  async (more: SpanMoreDto) => { const s = wholes.at(-1)![1]; s.next(more); s.complete(); await settle(); },
+      fail:  async () => { wholes.at(-1)![1].error(new Error('503')); await settle(); },
       click: async (what: string) => { root.querySelector<HTMLElement>(what)!.click(); await settle(); },
       tab:   async (name: string) => { tabs().find(t => text(t)!.startsWith(name))!.click(); await settle(); },
       tabs:  () => tabs().map(text),
@@ -121,6 +122,16 @@ describe('what a span says besides its attributes, on the page', () => {
     expect([page.at(), page.root.querySelector('app-span-more')]).toEqual(['Tags (0)', null]);
   });
 
+  it('reads the rest of a span again when asked', async () => {
+    const page = await boot();
+    await page.open('charge');
+    await page.fail();
+    await page.click('app-span-more .read-again');
+    expect(page.wholes.map(w => w[0])).toEqual([HERE + '/charge', HERE + '/charge']);
+    await page.read(whole({ events: [{ name: 'exception', at: 200 * MS, attributes: { 'exception.stacktrace': 'at Bank' } }] }));
+    expect([page.text(page.root.querySelector('.exc-stack')), page.root.querySelector('app-span-more .read-again')]).toEqual(['at Bank', null]);
+  });
+
   it('opens any other at its tags, and has no tab for what it has not', async () => {
     const page = await boot();
     for (const [name, tabs] of [
@@ -146,7 +157,7 @@ describe('what a span says besides its attributes, on the page', () => {
 
   it('marks on the bar of a span where its events were, one for those at one place', async () => {
     const crowd = span('crowd', 0, 400, { eventCount: 5, events: [
-      { name: 'exception', at: 100 * MS }, { name: 'a', at: 100.1 * MS }, { name: 'b', at: 100.2 * MS }, { name: 'before', at: -5 * MS }, { name: 'after', at: 500 * MS },
+      { name: 'a', at: 99.9 * MS }, { name: 'exception', at: 100 * MS }, { name: 'b', at: 100.2 * MS }, { name: 'before', at: -5 * MS }, { name: 'after', at: 500 * MS },
     ] });
     const page = await boot([ROOT, CHARGE, crowd]);
     expect(page.marks()).toEqual({ 'op root': [], 'op charge': ['30', '75*'], 'op crowd': ['0', '100', '25*'] });

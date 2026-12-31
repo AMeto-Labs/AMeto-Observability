@@ -54,7 +54,7 @@ describe('what a span says besides its attributes', () => {
       notes: () => [...root.querySelectorAll('.ev-foot')].map(text),
       state: () => root.querySelector('.more-state .spin') ? 'reading' : text(root.querySelector('.more-state span')),
       click: (what: string, n = 0) => { root.querySelectorAll<HTMLElement>(what)[n].click(); fixture.detectChanges(); },
-      settle: async () => { await new Promise(done => setTimeout(done)); fixture.detectChanges(); },
+      look:  () => fixture.detectChanges(),
     };
   }
   afterEach(() => TestBed.resetTestingModule());
@@ -94,19 +94,22 @@ describe('what a span says besides its attributes', () => {
         if (before) Object.defineProperty(navigator, 'clipboard', before);
         else delete (navigator as { clipboard?: unknown }).clipboard;
       });
+      vi.useFakeTimers();
+      onTestFinished(() => { vi.useRealTimers(); });
       const page = show('exception', whole({ events: [thrown('SocketException', 'reset', '', 0), TIMEOUT] }));
+      const checks = async (ms: number) => { await vi.advanceTimersByTimeAsync(ms); page.look(); return [...page.root.querySelectorAll('.exc-copy svg')].map(i => i.classList.contains('lucide-check')); };
       page.click('.exc-copy', 1);
-      await page.settle();
+      expect(await checks(1_400)).toEqual([false, true]);
+      expect(await checks(200)).toEqual([false, false]);
       expect(copied).toEqual(['TimeoutException: The bank did not answer\n   at Bank.Charge()\n   at Api.Post()']);
-      expect([...page.root.querySelectorAll('.exc-copy svg')].map(i => i.classList.contains('lucide-check'))).toEqual([false, true]);
     });
   });
 
   describe('its events', () => {
-    it('are names and times until the whole is read', () => {
-      const page = show('events', 'reading');
+    it('are names and times until the whole is read, and the first exception says itself', () => {
+      const page = show('events', 'reading', { ...SPAN, eventCount: 3, events: [...SPAN.events!, { name: 'exception', at: 293 * MS }] });
       expect(page.rows()).toEqual([
-        ['+8.10 ms', 'retry.scheduled', ''], ['+291.30 ms', 'exception', 'TimeoutException: The bank did not answer']]);
+        ['+8.10 ms', 'retry.scheduled', ''], ['+291.30 ms', 'exception', 'TimeoutException: The bank did not answer'], ['+293.00 ms', 'exception', '']]);
     });
 
     it('are all of them with their attributes; an exception says itself, and the rest of what it has', () => {
