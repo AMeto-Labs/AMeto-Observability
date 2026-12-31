@@ -157,7 +157,6 @@ export class ApiService {
   private listEvents(params: URLSearchParams): Observable<EventDto> {
     return new Observable<EventDto>(subscriber => {
       const frames = new SseFrameReader();
-      let delivered = false;
       // What the last frame said. Told when the request is over, which is at once: ending the
       // subscription here would abort the request, and the browser then closes the connection
       // the next one would have used.
@@ -171,7 +170,6 @@ export class ApiService {
             return;
           }
           if (event !== 'message') continue;
-          delivered = true;
           let row: EventDto;
           try { row = JSON.parse(data) as EventDto; } catch { continue; }
           subscriber.next(row);
@@ -186,15 +184,20 @@ export class ApiService {
         },
         // Ended by neither `done` nor `query-error`: cut on the way.
         complete: () => ending ? ending() : subscriber.error(new Error('Failed to load events')),
-        error: (err: HttpErrorResponse) => ending ? ending() :
-          subscriber.error(new Error(delivered ? 'Failed to load events' : this.refusal(err, 'Failed to load events'))),
+        error: (err: HttpErrorResponse) => {
+          if (ending) { ending(); return; }
+          // Cut without an answer: the server ends the streams of a session that is over, and
+          // the interceptor hears only of a 401.
+          if (err.status === 0) this.auth.verifySession();
+          subscriber.error(new Error(this.refusal(err, 'Failed to load events')));
+        },
       });
     });
   }
 
   /** What to say of a request for a stream that was refused, or never got through. */
   private refusal(err: HttpErrorResponse, connectionMessage: string): string {
-    if (err.status === 401 || !this.auth.hasSession()) return connectionMessage;
+    if (err.status === 0 || err.status === 401 || !this.auth.hasSession()) return connectionMessage;
     const said = typeof err.error === 'string'
       ? this.sseErrorMessage(new MessageEvent('error', { data: err.error }), '') : '';
     if (err.status === 400) return said || connectionMessage;

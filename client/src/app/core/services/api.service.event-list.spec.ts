@@ -2,6 +2,7 @@ import { TestBed } from '@angular/core/testing';
 import { HttpEventType, provideHttpClient, withInterceptors } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting, TestRequest } from '@angular/common/http/testing';
 import { provideRouter } from '@angular/router';
+import { of } from 'rxjs';
 import { ApiService } from './api.service';
 import { AuthService } from './auth.service';
 import { authInterceptor } from '../interceptors/auth.interceptor';
@@ -12,13 +13,18 @@ describe('the list of events in one request', () => {
   let http: HttpTestingController;
   let api: ApiService;
   let session = true;
+  let token = 'jwt';
+  let checks = 0;
 
   beforeEach(() => {
-    session = true;
+    session = true; token = 'jwt'; checks = 0;
     TestBed.configureTestingModule({
       providers: [
         provideRouter([]), provideHttpClient(withInterceptors([authInterceptor])), provideHttpClientTesting(),
-        { provide: AuthService, useValue: { token: 'jwt', hasSession: () => session, logout: () => { session = false; } } },
+        { provide: AuthService, useValue: {
+          get token() { return token; }, hasSession: () => session, logout: () => { session = false; },
+          refresh: () => { token = 'jwt-2'; return of({}); }, verifySession: () => { checks++; },
+        } },
       ],
     });
     api  = TestBed.inject(ApiService);
@@ -105,15 +111,33 @@ describe('the list of events in one request', () => {
       expect(log).toEqual([said]);
     });
 
-  it('a connection that never was, and one lost after a row', () => {
+  it('an expired token is renewed, and the list asked for again under the new one', () => {
+    const { log, request } = ask();
+    request.flush('', { status: 401, statusText: 'x' });
+    const again = http.expectOne(r => r.url.startsWith('/api/events?'));
+    expect(again.request.headers.get('Authorization')).toBe('Bearer jwt-2');
+    again.flush('data: {"id":"1"}\n\nevent: done\ndata: {}\n\n');
+    expect(log).toEqual(['1', 'COMPLETE']);
+  });
+
+  it('says nothing of a busy server to one who is signed out', () => {
+    const { log, request } = ask();
+    session = false;
+    request.flush('', { status: 503, statusText: 'x' });
+    expect(log).toEqual(['ERROR: Failed to load events']);
+  });
+
+  it('a connection that never was, and one lost after a row: the session is checked', () => {
     const never = ask();
     never.request.error(new ProgressEvent('error'));
-    expect(never.log).toEqual([busy]);
+    expect(never.log).toEqual(['ERROR: Failed to load events']);
+    expect(checks).toBe(1);
 
     const lost = ask();
     arrives(lost.request, 'data: {"id":"1"}\n\n');
     lost.request.error(new ProgressEvent('error'));
     expect(lost.log).toEqual(['1', 'ERROR: Failed to load events']);
+    expect(checks).toBe(2);
   });
 
   it('leaving the list ends the request', () => {

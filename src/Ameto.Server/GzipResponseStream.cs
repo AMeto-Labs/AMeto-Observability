@@ -13,7 +13,8 @@ namespace Ameto.Server;
 ///
 /// <para>Packed bytes go into the response's own buffer at once, and only the flush after them can
 /// be cancelled or can wait. A gzip stream with a piece missing cannot be read past it, so a send
-/// that fails half-way must not lose one: the terminal frame still has to be read after it.</para>
+/// that fails half-way must not lose one: if the connection survived it, the terminal frame still
+/// has to be read after it.</para>
 /// </summary>
 internal sealed class GzipResponseStream : Stream
 {

@@ -167,7 +167,7 @@ public static class EndpointMapper
                 if (QueryEndpointMapper.Closed(QuerySource.Events | alsoReads, storage, traces) is { } closed) return closed;
 
                 ctx.Response.ContentType = "text/event-stream";
-                ctx.Response.Headers.CacheControl = "no-cache";
+                ctx.Response.Headers.CacheControl = "no-store";   // log rows are not kept in the browser's cache
                 ctx.Response.Headers.Connection   = "keep-alive";
                 using var packed = GzipResponseStream.For(ctx);
                 await ctx.Response.Body.FlushAsync(ctx.RequestAborted);

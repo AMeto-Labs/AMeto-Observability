@@ -141,6 +141,7 @@ public sealed class EventsSearchStreamingTests : IClassFixture<EventsSearchStrea
 
         Assert.Equal(acceptEncoding is null ? [] : ["gzip"], response.Content.Headers.ContentEncoding);
         Assert.Contains("Accept-Encoding", response.Headers.Vary);
+        Assert.True(response.Headers.CacheControl?.NoStore);
 
         var body = await response.Content.ReadAsStreamAsync(cts.Token);
         using var reader = new StreamReader(acceptEncoding is null ? body : new GZipStream(body, CompressionMode.Decompress));
