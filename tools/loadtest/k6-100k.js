@@ -44,7 +44,7 @@ const dropped  = new Counter('ameto_dropped');
 // ── Batch template (timestamp patched per iteration) ─────────────────────────
 const SERVICES = ['Ledger.API', 'Processing.API', 'Cobaltix.API', 'broker.Gateway'];
 const LEVELS   = [9, 9, 9, 5, 13]; // INFO x3, DEBUG, WARN
-const ROUTES   = ['/api/pay', '/api/topup', '/api/status', '/dealer/api/wallet'];
+const ROUTES   = ['/api/pay', '/api/topup', '/api/status', '/broker/api/ledger'];
 
 function buildTemplate() {
   const perSvc = Math.max(1, Math.floor(BATCH / SERVICES.length));

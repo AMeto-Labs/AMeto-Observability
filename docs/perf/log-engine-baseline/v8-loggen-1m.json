@@ -279,7 +279,7 @@
     },
     {
       "Name": "short list, rare value",
-      "Text": "Path = \u0027/dealer/api/wallet\u0027",
+      "Text": "Path = \u0027/broker/api/ledger\u0027",
       "Rows": 500,
       "Answer": "90d355cf3c5a2b8e",
       "FirstMs": 5.9992,

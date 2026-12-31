@@ -16,7 +16,7 @@ internal sealed class EventGenerator(Random rng)
         ["Ledger.API", "Processing.API", "Cobaltix.API", "broker.Gateway", "Notification.Worker"];
 
     static readonly string[] Methods   = ["GET", "POST", "PUT", "DELETE"];
-    static readonly string[] Paths     = ["/api/pay", "/api/topup", "/api/status", "/dealer/api/wallet", "/api/orders", "/api/balance"];
+    static readonly string[] Paths     = ["/api/pay", "/api/topup", "/api/status", "/broker/api/ledger", "/api/orders", "/api/balance"];
     static readonly string[] Queues    = ["payments", "notifications", "reconciliation"];
     static readonly string[] Providers = ["Visa", "Mastercard", "UnionPay"];
     static readonly string[] Auth      = ["local", "google", "microsoft"];
@@ -25,7 +25,7 @@ internal sealed class EventGenerator(Random rng)
     {
         Type    = "System.TimeoutException",
         Message = "The payment gateway did not respond within 30000 ms.",
-        StackTrace = "   at Wallet.Gateway.PaymentClient.SendAsync(PaymentRequest request)\n   at Ledger.Api.PaymentsController.Process(PaymentDto dto)",
+        StackTrace = "   at Ledger.Gateway.PaymentClient.SendAsync(PaymentRequest request)\n   at Ledger.Api.PaymentsController.Process(PaymentDto dto)",
         Inner   = new ExceptionInfo
         {
             Type    = "System.Net.Sockets.SocketException",

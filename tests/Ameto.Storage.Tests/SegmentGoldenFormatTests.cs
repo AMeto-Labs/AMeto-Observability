@@ -61,15 +61,18 @@ public sealed class SegmentGoldenFormatTests
     /// <c>AFCF6BFB…7687CEA2</c>, which had stood since commit 677b49f: v8 changes what a block
     /// is, so no byte of the blocks was meant to survive. It must not be edited to make a failure
     /// go away.
+    /// <para>Both constants moved once more with a service name of the TEST'S DATA, and not with
+    /// the format: the commit touches nothing under <c>src</c>, and the same writer gives
+    /// <c>357F1428…8908F1E2</c> and <c>57A965E3…2503C018</c> for the data before it.</para>
     /// </summary>
-    private const string GoldenSha256 = "357F14281E9580D83E9D47C753EC2B00B26D16400E59A753D0DD2A558908F1E2";
+    private const string GoldenSha256 = "B0B817BB0D0212BFD9A842D97AE9CFC4453F11FA0032A6930B08101C5F3C05C6";
 
     /// <summary>
     /// SHA-256 of the same segment WITH its counts section. The section's own encoding did not
     /// change in v8; <see cref="TheCountsSectionIsTheOnlyAddition"/> proves everything around it
     /// is the bytes above, so this pins the section.
     /// </summary>
-    private const string GoldenWithCountsSha256 = "57A965E3C9C5BBF70BDE6004CAA3751F0EC6344A8F7844C16C32AE572503C018";
+    private const string GoldenWithCountsSha256 = "48EBFC51883BFFCA69567BEAA517BC53621E35BBEE3E9ED6DE7B262423B11C2A";
 
     /// <summary>
     /// Where the hashed files cut their pages, said here and not left to the assembly's default
@@ -268,7 +271,7 @@ public sealed class SegmentGoldenFormatTests
             "cache {Key} miss",
             "payment {Id} settled for {Customer}",
         ];
-        string?[] services = ["Wallet.API", "Ledger.Worker", null];
+        string?[] services = ["Ledger.API", "Ledger.Worker", null];
         int[] tmplIdx = new int[templates.Length];
         for (int t = 0; t < templates.Length; t++) tmplIdx[t] = pool.Intern(templates[t]);
         int[] svcIdx = new int[services.Length];
