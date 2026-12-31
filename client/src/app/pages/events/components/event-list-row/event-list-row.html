@@ -46,8 +46,10 @@
             }
           }
           @default {
-            @let text = cells().get(column.id) ?? '';
-            <span class="ev-field" [style.flex]="column.flex" [title]="text">{{ text }}</span>
+            @let value = cells().get(column.id) ?? '';
+            <span class="ev-field" [style.flex]="column.flex" [title]="value.toString()"
+                  [class.ev-number]="typeof value === 'number'"
+                  [class.ev-bool]="typeof value === 'boolean'">{{ value }}</span>
           }
         }
       }
