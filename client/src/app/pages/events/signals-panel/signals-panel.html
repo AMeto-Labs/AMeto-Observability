@@ -1,6 +1,6 @@
 <div class="sig-header">
   <span class="sig-title">
-    <lucide-icon name="bell" [size]="13" [strokeWidth]="1.8" />
+    <lucide-icon name="activity" [size]="13" [strokeWidth]="1.8" />
     Signals
   </span>
   <button class="sig-icon-btn" (click)="closed.emit()" title="Close">
@@ -50,5 +50,5 @@
   }
 
   <!-- ── Search history (shared with the Traces/Metrics panels) ──────────── -->
-  <app-search-history scope="logs" (querySelected)="apply($event)" />
+  <app-search-history scope="logs" [loadOnOpen]="false" (querySelected)="apply($event)" />
 </div>

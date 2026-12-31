@@ -279,7 +279,7 @@
   .sheet-apply {
     background: var(--accent);
     border: none;
-    color: #000;
+    color: var(--text-on-accent);
   }
 
   // The controls inside the sheet: one labelled block each. The labels are drawn here rather

@@ -22,11 +22,12 @@
       </button>
       <button
         type="button"
-        class="ph-bell"
+        class="ph-signals"
         [class.on]="store.signalsPanelOpen()"
-        aria-label="Signals and alerts"
+        aria-label="Open signals and alerts"
+        [attr.aria-expanded]="store.signalsPanelOpen()"
         (click)="store.toggleSignalsPanel()">
-        <lucide-icon name="bell" [size]="15" [strokeWidth]="1.6" />
+        <lucide-icon name="activity" [size]="15" [strokeWidth]="1.6" />
       </button>
     </div>
   </header>
@@ -152,8 +153,9 @@
         class="tb-icon-btn"
         [class.tb-icon-btn--on]="store.signalsPanelOpen()"
         (click)="store.toggleSignalsPanel()"
-        title="Signals / Alerts">
-        <lucide-icon name="bell" [size]="16" [strokeWidth]="1.5" />
+        [attr.aria-expanded]="store.signalsPanelOpen()"
+        [title]="store.signalsPanelOpen() ? 'Close signals and alerts' : 'Open signals and alerts'">
+        <lucide-icon [name]="store.signalsPanelOpen() ? 'panel-right-close' : 'panel-right-open'" [size]="16" [strokeWidth]="1.5" />
       </button>
     </div>
   </div>
@@ -168,7 +170,8 @@
     [off]="filterOff()"
     (valueChange)="store.setFilterInput($event)"
     [suggestions]="suggestions()"
-    [placeholder]="phone() ? 'Filter expression…' : 'Filter expression… (Enter = run, Ctrl+Enter = newline, Ctrl+Space = suggest)'"
+    [history]="history"
+    [placeholder]="phone() ? 'Filter expression…' : 'Filter expression… (Enter = run, Ctrl+Enter = newline, Ctrl+Space = history & suggestions)'"
     [phone]="phone()"
     [maxRows]="phone() ? 3 : null"
     (submitted)="onSubmit()"

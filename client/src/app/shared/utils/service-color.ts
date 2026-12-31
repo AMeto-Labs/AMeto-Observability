@@ -16,9 +16,29 @@ const SERVICE_PALETTE = [
 const NO_SERVICE = 'var(--txt-muted)';
 
 /** FNV-ish rolling hash → palette index. Cheap and stable. */
-export function serviceColor(name: string | null | undefined): string {
+function fromPalette(name: string | null | undefined, palette: readonly string[]): string {
   if (!name) return NO_SERVICE;
   let h = 0;
   for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
-  return SERVICE_PALETTE[h % SERVICE_PALETTE.length];
+  return palette[h % palette.length];
+}
+
+export function serviceColor(name: string | null | undefined): string {
+  return fromPalette(name, SERVICE_PALETTE);
+}
+
+// Stats and Traces share these colours for bars, legends and service markers.
+// Keep amber and coral for warnings and errors.
+const CHART_PALETTE = [
+  '#70C5BC', '#91B9DC', '#BDCDA2', '#69AEC1',
+  '#CAD3DC', '#83D9BB', '#96A9BC', '#A6DDE4',
+  '#80B69C', '#B0C8E5', '#92B3AC', '#58CDBB',
+] as const;
+
+export function chartServiceColor(name: string | null | undefined): string {
+  return fromPalette(name, CHART_PALETTE);
+}
+
+export function chartSeriesColor(index: number): string {
+  return CHART_PALETTE[index % CHART_PALETTE.length];
 }

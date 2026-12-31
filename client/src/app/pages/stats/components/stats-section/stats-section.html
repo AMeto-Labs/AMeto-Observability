@@ -29,7 +29,7 @@
         @for (t of tiles(); track t.label) {
           <div class="tile" [class.win]="$even" [class.store]="$odd">
             <span class="tl">{{ t.label }}</span>
-            <span class="tv" [class.muted]="t.muted">{{ t.value }}</span>
+            <span class="tv" [class.muted]="t.muted" [class.has-errors]="t.hasErrors">{{ t.value }}</span>
           </div>
         }
       }

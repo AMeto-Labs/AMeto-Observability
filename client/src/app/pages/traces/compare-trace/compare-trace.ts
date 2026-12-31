@@ -7,7 +7,7 @@ import { LucideAngularModule } from 'lucide-angular';
 import { Subscription } from 'rxjs';
 import { ApiService } from '../../../core/services/api.service';
 import { SpanDto, TraceGap, rootSpanOf } from '../../../core/models/span.model';
-import { serviceColor } from '../../../shared/utils/service-color';
+import { chartServiceColor } from '../../../shared/utils/service-color';
 
 /** What the server reads as a trace ID, in either case. */
 const TRACE_ID = /^[0-9a-f]{32}$/i;
@@ -255,7 +255,7 @@ interface AlignedRow {
       background: var(--accent);
       border: none;
       border-radius: var(--radius);
-      color: #000;
+      color: var(--text-on-accent);
       font-size: var(--fs-sm);
       font-weight: var(--fw-semibold);
       cursor: pointer;
@@ -666,6 +666,6 @@ export class CompareTraceComponent {
   }
 
   svcColor(name: string): string {
-    return serviceColor(name);
+    return chartServiceColor(name);
   }
 }

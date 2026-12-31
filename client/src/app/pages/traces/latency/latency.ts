@@ -6,7 +6,7 @@ import { FormsModule } from '@angular/forms';
 import { LucideAngularModule } from 'lucide-angular';
 import { ApiService } from '../../../core/services/api.service';
 import { LatencyServiceDto, LatencyBucketDto } from '../../../core/models/span.model';
-import { serviceColor } from '../../../shared/utils/service-color';
+import { chartServiceColor } from '../../../shared/utils/service-color';
 
 @Component({
   selector: 'app-latency',
@@ -454,6 +454,6 @@ export class LatencyComponent implements OnChanges {
 
   /** Stable per-service colour (shared hash palette — consistent with Logs / Stats). */
   svcColor(name: string): string {
-    return serviceColor(name);
+    return chartServiceColor(name);
   }
 }
