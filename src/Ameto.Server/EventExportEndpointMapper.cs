@@ -31,6 +31,15 @@ public static class EventExportEndpointMapper
     /// <summary>How much of an export is written before it is sent on.</summary>
     private const int SendBytes = 64 * 1024;
 
+    /// <summary>
+    /// How many exports are found and sent at once. An export gives its search slot back before it is
+    /// sent, so that a slow download holds no search up, and the slots no longer bound how many
+    /// selections are in memory: this does.
+    /// </summary>
+    internal const int MaxAtOnce = 4;
+
+    private static readonly SemaphoreSlim Exports = new(MaxAtOnce, MaxAtOnce);
+
     private static readonly JsonWriterOptions PropsJson = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     public static void MapEventExportEndpoints(this WebApplication app)
@@ -47,11 +56,12 @@ public static class EventExportEndpointMapper
                 return Results.BadRequest(new { error = $"'t' is not a valid ISO-8601 timestamp: '{t}'." });
 
             var wanted = new Dictionary<ulong, long> { [raw] = MillisecondOf(at!.Value) };
-            return await ReadAsync(ctx, executor, storage, guard, wanted, async found =>
-            {
-                ctx.Response.ContentType = "application/json; charset=utf-8";
-                await WriteJsonAsync(ctx, json => LogEventJsonWriter.Write(json, found[0]));
-            });
+            var (found, refused) = await ReadAsync(ctx, executor, storage, guard, wanted);
+            if (found is null) return refused!;
+
+            ctx.Response.ContentType = "application/json; charset=utf-8";
+            await WriteJsonAsync(ctx, json => LogEventJsonWriter.Write(json, found[0]));
+            return Results.Empty;
         }).RequireAuthorization(AuthServiceExtensions.PolicyViewLogs);
 
         // POST /api/events/export — a body, not a query string: a selection of a few hundred events
@@ -75,8 +85,12 @@ public static class EventExportEndpointMapper
                 wanted[raw] = MillisecondOf(at);
             }
 
-            return await ReadAsync(ctx, executor, storage, guard, wanted, async found =>
+            if (!Exports.Wait(0)) return EndpointMapper.Refused(ctx);
+            try
             {
+                var (found, refused) = await ReadAsync(ctx, executor, storage, guard, wanted);
+                if (found is null) return refused!;
+
                 ctx.Response.Headers[ExportedHeader] = found.Count.ToString(CultureInfo.InvariantCulture);
                 switch (format)
                 {
@@ -93,7 +107,9 @@ public static class EventExportEndpointMapper
                         await WriteEventsAsync(ctx, found, lines: false);
                         break;
                 }
-            });
+                return Results.Empty;
+            }
+            finally { Exports.Release(); }
         }).RequireAuthorization(AuthServiceExtensions.PolicyViewLogs);
     }
 
@@ -112,12 +128,11 @@ public static class EventExportEndpointMapper
     private static long MillisecondOf(DateTimeOffset at) => at.UtcTicks - at.UtcTicks % TimeSpan.TicksPerMillisecond;
 
     /// <summary>
-    /// Takes a search slot, finds the events and has them written. Nothing is written until all are
-    /// read, so every refusal is a status of its own.
+    /// Finds the events under a search slot, given back once they are read. Nothing is written until
+    /// all are, so every refusal is a status of its own.
     /// </summary>
-    private static async Task<IResult> ReadAsync(
-        HttpContext ctx, IQueryExecutor executor, StorageEngine storage, QueryGuard guard,
-        Dictionary<ulong, long> wanted, Func<List<LogEvent>, Task> write)
+    private static async Task<(List<LogEvent>? Found, IResult? Refused)> ReadAsync(
+        HttpContext ctx, IQueryExecutor executor, StorageEngine storage, QueryGuard guard, Dictionary<ulong, long> wanted)
     {
         QueryGuard.Lease? lease;
         QueryGuard.Claim? claim = null;
@@ -125,31 +140,29 @@ public static class EventExportEndpointMapper
         catch (Exception e)
         {
             claim?.Abandon();   // a wait whose caller's await threw owes the guard its slot (see /api/events)
-            if (e is OperationCanceledException) return Results.Empty;
+            if (e is OperationCanceledException) return (null, Results.Empty);
             throw;
         }
-        if (lease is null) return EndpointMapper.Refused(ctx);
+        if (lease is null) return (null, EndpointMapper.Refused(ctx));
 
         using (lease)
         {
-            if (LogStoreGate.IsClosed(storage)) return LogStoreGate.Closed;
+            if (LogStoreGate.IsClosed(storage)) return (null, LogStoreGate.Closed);
             using var deadline = guard.StartDeadline(ctx.RequestAborted);
             List<LogEvent> found;
             try { found = await FindAsync(executor, wanted, deadline.Token); }
-            catch (OperationCanceledException) when (deadline.TimedOut) { return EndpointMapper.TimedOutJson(guard); }
-            catch (OperationCanceledException) { return Results.Empty; }
-            catch (ObjectDisposedException) when (LogStoreGate.IsClosed(storage)) { return LogStoreGate.Closed; }
+            catch (OperationCanceledException) when (deadline.TimedOut) { return (null, EndpointMapper.TimedOutJson(guard)); }
+            catch (OperationCanceledException) { return (null, Results.Empty); }
+            catch (ObjectDisposedException) when (LogStoreGate.IsClosed(storage)) { return (null, LogStoreGate.Closed); }
 
             // The executor may end a cancelled stream as if it were whole (see /api/events).
-            if (deadline.TimedOut) return EndpointMapper.TimedOutJson(guard);
-            if (ctx.RequestAborted.IsCancellationRequested) return Results.Empty;
+            if (deadline.TimedOut) return (null, EndpointMapper.TimedOutJson(guard));
+            if (ctx.RequestAborted.IsCancellationRequested) return (null, Results.Empty);
             if (found.Count == 0)
-                return Results.Json(
+                return (null, Results.Json(
                     new { error = wanted.Count == 1 ? "Event not found." : "None of the selected events are stored any more." },
-                    statusCode: StatusCodes.Status404NotFound);
-
-            await write(found);
-            return Results.Empty;
+                    statusCode: StatusCodes.Status404NotFound));
+            return (found, null);
         }
     }
 

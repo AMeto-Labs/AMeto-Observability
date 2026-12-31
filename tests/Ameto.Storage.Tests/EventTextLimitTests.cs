@@ -297,6 +297,23 @@ public sealed partial class EventTextLimitTests : IDisposable
         Assert.Equal(1, engine.IngestTruncated);
     }
 
+    /// <summary>A template named by its pool row alone is held to its limit as well; one within it is written by the row.</summary>
+    [Fact]
+    public async Task ATemplateNamedByItsRowAloneIsCutAsWell()
+    {
+        await using var engine = NewEngine("rowalone", new IngestionOptions { MaxEventMessageBytes = 4096 });
+        string offered = new('p', 5000);
+        int    row     = engine.TemplatePool.Intern(offered), shortRow = engine.TemplatePool.Intern("short {n}");
+
+        Assert.True(engine.TryWrite(Header(engine, 0) with { MessageTemplatePoolIndex = row }, NoProperties, null));
+        Assert.True(engine.TryWrite(Header(engine, 1) with { MessageTemplatePoolIndex = shortRow }, NoProperties, null));
+
+        Assert.Equal(1, engine.IngestTruncated);
+        var stored = await StoredAsync(engine);
+        AssertCutTemplate(offered, stored[0].Template, 4096);
+        Assert.Equal("short {n}", stored[1].Template);
+    }
+
     /// <summary>
     /// An exception that is over its limit only by what no reader reads — here a key that is none of
     /// the four an exception has — is stored without that, every text of it whole and no mark in it:

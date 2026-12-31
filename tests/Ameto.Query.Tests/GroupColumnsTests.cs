@@ -546,6 +546,49 @@ public sealed class GroupColumnsTests(AggregationColumnsTests.Store store) : ICl
         finally { await rows.DisposeAsync(); }
     }
 
+    /// <summary>
+    /// And none of a file that is read row by row, because some of its rows are not to be shown: with a condition or without, it
+    /// ends where the others filled the budget, and does not look through its pages for a row it may show.
+    /// </summary>
+    [Theory]
+    [InlineData("select Row from events order by Row limit 40")]
+    [InlineData("select Row from events where Elapsed >= 0 order by Row limit 40")]
+    public async Task AFileBehindAVeilIsReadNoFurtherThanTheBudgetEither(string text)
+    {
+        var rows = new PageFilterTests.Store();
+        await rows.InitializeAsync();
+        try
+        {
+            var older = rows.Engine.ListSegments().Select(static s => s.FilePath).ToHashSet();
+            for (int i = Cold; i < 2 * Cold; i++) rows.WriteRow(i);
+            await rows.Engine.FlushHotTierAsync();
+            var query    = AggregationParser.ParseStatement(text).Rows!;
+            var executor = new QueryExecutor(new Veiled(rows.Engine, s => older.Contains(s.FilePath)), Microsoft.Extensions.Logging.Abstractions.NullLogger<QueryExecutor>.Instance);
+
+            long opened = SegmentReader.PagesOpened;
+            var whole = await new SelectExecutor(executor).ExecuteAsync(query, null, null);
+            long all = SegmentReader.PagesOpened - opened;
+            Assert.False(whole.Partial);
+
+            opened = SegmentReader.PagesOpened;
+            var cut = await new SelectExecutor(executor, scanBudget: 1500).ExecuteAsync(query, null, null);
+            opened = SegmentReader.PagesOpened - opened;
+            Assert.Equal(1500L, cut.Scanned);
+            Assert.True(opened <= 12 && all > 30, $"{opened} pages opened of {all}");
+        }
+        finally { await rows.DisposeAsync(); }
+    }
+
+    /// <summary>The store with every row of some of its files hidden.</summary>
+    private sealed class Veiled(ISegmentProvider inner, Func<SegmentInfo, bool> hidden) : ISegmentProvider
+    {
+        public IReadOnlyList<SegmentInfo> GetSegments(DateTimeOffset? from, DateTimeOffset? to) => inner.GetSegments(from, to);
+        public IHotTierReader OpenHotTierReader() => inner.OpenHotTierReader();
+        public EventVeil?[] VeilsOf(IReadOnlyList<SegmentInfo> segments) => [.. segments.Select(s => hidden(s) ? new Everything() : null)];
+
+        private sealed class Everything : EventVeil { public override bool Hides(LogEvent ev) => true; }
+    }
+
     /// <summary>In the order of time a read ends at the row there is no room for, which is not counted among those read.</summary>
     [Fact]
     public async Task ATableInTheOrderOfTimeCountsTheRowsItHas()

@@ -119,8 +119,7 @@ public static class EventGroupsEndpointMapper
                 return Results.BadRequest(new { error = filterError });
 
             var toBound   = toUtc   ?? DateTimeOffset.UtcNow;
-            // The day before, where the calendar has one.
-            var fromBound = fromUtc ?? (toBound.UtcTicks >= TimeSpan.TicksPerDay ? toBound.AddDays(-1) : DateTimeOffset.MinValue);
+            var fromBound = fromUtc ?? QueryWindow.DayBefore(toBound);
             if (fromBound > toBound)
                 return Results.BadRequest(new { error = "'from' is later than 'to'." });
             int rows = Math.Clamp(limit ?? DefaultLimit, 1, MaxLimit);
