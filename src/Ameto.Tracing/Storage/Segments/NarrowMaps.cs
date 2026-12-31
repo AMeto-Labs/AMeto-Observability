@@ -4,11 +4,12 @@ namespace Ameto.Tracing.Storage.Segments;
 
 /// <summary>
 /// The attribute maps of a page's spans with no pairs but those of a few keys (<see cref="SpanAttributeKeys"/>),
-/// for a reader that looks at no others. The values of a key are read as one column of the page, so that a
-/// span costs its few pairs, however many it has beside them.
+/// for a reader that looks at no others: a span costs its few pairs, however many it has beside them. The values of
+/// a key are read as one column of the page; when the reader asks for few of its spans, each is read by itself, for a
+/// column is unpacked for all of them.
 ///
 /// <para>Where the columns do not say what a span has under a key (a list, a nested map, a name that is there
-/// twice, a map no page can pull apart) the map is written whole.</para>
+/// twice, a map no page can pull apart) the map is written whole. Of a span read by itself that is only the last of these.</para>
 ///
 /// <para>For one reader, and for one page after another (<see cref="Start"/>).</para>
 /// </summary>
@@ -37,8 +38,9 @@ internal sealed class NarrowMaps : IDisposable
     private readonly Column[]       _columns;
     private readonly Pooled<Shared> _shared = new();   // of each resource of the page
     private readonly PooledBytes    _pairs  = new();
+    private readonly PooledBytes    _own    = new(0);  // those of a span that is read by itself
     private SpanPage? _page;
-    private bool      _loaded;
+    private bool      _loaded, _byRow;
 
     public NarrowMaps(SpanAttributeKeys keys)
     {
@@ -49,16 +51,25 @@ internal sealed class NarrowMaps : IDisposable
     public SpanAttributeKeys Keys { get; }
 
     /// <summary>The rows are of <paramref name="page"/> from now on. Nothing of it is read before a row's map is asked for.</summary>
-    public void Start(SpanPage page)
+    /// <param name="rows">How many of them may be asked for.</param>
+    public void Start(SpanPage page, int rows)
     {
         _page   = page;
         _loaded = false;
+        _byRow  = AreFew(rows, page.RowCount);
     }
+
+    /// <summary>
+    /// Whether so many of a page's rows are so few that each is read by itself. Measured over pages of some seven thousand rows: with
+    /// one key 400 of them take as long by themselves as by its column, with three keys 1000 do, with seven 2000.
+    /// </summary>
+    internal static bool AreFew(int rows, int all) => rows <= all / 16;
 
     private void Load(SpanPage page)
     {
-        foreach (var column in _columns)
-            page.ReadValues(column.Key, column.Kinds.Resize(page.RowCount), column.Values.Resize(page.RowCount), out column.Text);
+        if (!_byRow)
+            foreach (var column in _columns)
+                page.ReadValues(column.Key, column.Kinds.Resize(page.RowCount), column.Values.Resize(page.RowCount), out column.Text);
         page.Unpacked(SpanPage.ResourceText);
         _shared.Resize(page.TextSlots(SpanPage.ResourceText)).Fill(new Shared(NotLookedAt, 0, 0));
         _pairs.Clear();
@@ -80,6 +91,7 @@ internal sealed class NarrowMaps : IDisposable
         if (_shared[slot].Count == NotLookedAt) _shared[slot] = LookInto(page.Resource(slot).Span);
         var shared = _shared[slot];
         if (shared.Count == Unreadable) return page.WriteAttributes(row, dst);
+        if (_byRow) return WriteOne(page, row, in shared, dst);
 
         int pairs = shared.Count;
         foreach (var column in _columns)
@@ -108,6 +120,20 @@ internal sealed class NarrowMaps : IDisposable
                 default:                    dst.WriteByte(MsgPackCanon.Nil); break;
             }
         }
+        return shared.Length;
+    }
+
+    /// <summary>The same for a row by itself.</summary>
+    private int WriteOne(SpanPage page, int row, in Shared shared, PooledBytes dst)
+    {
+        _own.Clear();
+        int own = page.WritePairs(row, Keys.Utf8, _own);
+        if (own < 0) return page.WriteAttributes(row, dst);
+        if (shared.Count + own == 0) return 0;
+
+        MsgPackCanon.WriteMapHeader(dst, shared.Count + own);
+        dst.Write(_pairs.Written.Slice(shared.Start, shared.Length));
+        dst.Write(_own.Written);
         return shared.Length;
     }
 
@@ -140,5 +166,6 @@ internal sealed class NarrowMaps : IDisposable
         }
         _shared.Dispose();
         _pairs.Dispose();
+        _own.Dispose();
     }
 }

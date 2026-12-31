@@ -127,15 +127,15 @@ internal sealed class SpanColumnFilter : IDisposable
         return all;
     }
 
-    /// <summary>The page's maps for a reader of these attributes; null for one that may look at any.</summary>
-    private NarrowMaps? MapsFor(SpanAttributeKeys? keys, SpanPage page)
+    /// <summary>The page's maps for a reader of these attributes that asks for so many rows; null for one that may look at any.</summary>
+    private NarrowMaps? MapsFor(SpanAttributeKeys? keys, SpanPage page, int rows)
     {
         if (keys is null) return null;
         NarrowMaps? maps = null;
         foreach (var known in _maps)
             if (ReferenceEquals(known.Keys, keys)) maps = known;
         if (maps is null) _maps.Add(maps = new NarrowMaps(keys));
-        maps.Start(page);
+        maps.Start(page, rows);
         return maps;
     }
 
@@ -639,7 +639,7 @@ internal sealed class SpanColumnFilter : IDisposable
     {
         public override void Narrow(SpanColumnFilter of, SpanPage page, Span<ulong> rows)
         {
-            var maps      = of.MapsFor(predicate.AttributesRead, page);
+            var maps      = of.MapsFor(predicate.AttributesRead, page, RowBits.Count(rows));
             var firstRows = page.FirstRows;
             int trace     = 0;
             for (int w = 0; w < rows.Length; w++)

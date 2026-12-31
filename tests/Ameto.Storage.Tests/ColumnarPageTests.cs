@@ -730,10 +730,25 @@ public sealed class ColumnarPageTests
     [InlineData(4)]
     public void What_a_column_says_of_a_property_is_what_a_reader_of_the_event_finds(int seed)
     {
-        var rng    = new Random(seed);
-        var events = new List<Ev>();
-        string[] keys = ["Path", "Elapsed", "Status", "User", "Order", "Id", "Total", "Tags", "x", "y", ""];
+        var events = EventsOfColumns(new Random(seed));
+        var met    = new int[8];
+        foreach (string key in ColumnKeys.Concat(["k7", "n1", "Elapse", "Elapsed2"]))
+        {
+            var (kinds, _) = ReadValues(events, key, maxRows: 4096);
+            foreach (var kind in kinds) met[(int)kind]++;
+        }
+        // The premise: the columns did answer, with every kind of value and not for a handful of rows.
+        Assert.True(met[(int)PageValueKind.Integer] + met[(int)PageValueKind.Double] > 1500,
+                    $"only {met[(int)PageValueKind.Integer]} integers and {met[(int)PageValueKind.Double]} doubles were read");
+        foreach (var kind in Enum.GetValues<PageValueKind>())
+            Assert.True(met[(int)kind] > 0, $"no row was reported as {kind}");
+    }
 
+    private static readonly string[] ColumnKeys = ["Path", "Elapsed", "Status", "User", "Order", "Id", "Total", "Tags", "x", "y", ""];
+
+    private static List<Ev> EventsOfColumns(Random rng)
+    {
+        var events = new List<Ev>();
         for (int i = 0; i < 3000; i++)
         {
             var o = new List<byte>();
@@ -745,7 +760,7 @@ public sealed class ColumnarPageTests
                 // it then says nothing about. One key in ten is, so that most rows are pulled apart;
                 // and half the values are numbers in their shortest spelling, so that the columns
                 // asked about hold numbers.
-                string name = rng.Next(20) == 0 ? "k" + rng.Next(200) : keys[rng.Next(keys.Length)];
+                string name = rng.Next(20) == 0 ? "k" + rng.Next(200) : ColumnKeys[rng.Next(ColumnKeys.Length)];
                 if (rng.Next(10) == 0) WriteString(rng, o, name);
                 else
                 {
@@ -775,18 +790,68 @@ public sealed class ColumnarPageTests
             if (rng.Next(300) == 0 && props.Length > 1) props = props[..^1];
             events.Add(Event(i, props, template: "T" + rng.Next(6)));
         }
+        return events;
+    }
 
-        var met = new int[8];
-        foreach (string key in keys.Concat(["k7", "n1", "Elapse", "Elapsed2"]))
+    /// <summary>
+    /// Of a row by itself a page gives the pairs that are under some names. They are the bytes the row has them in, every one of a
+    /// name that is there twice, in their places, whatever lies between them and whatever was read before.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    public void The_pairs_of_a_row_under_some_names_are_those_of_its_own_bytes(int seed)
+    {
+        var rng    = new Random(seed);
+        var events = EventsOfColumns(rng);
+        using var builder = new PageBuilder(4096);
+        using var reader  = new PageReader();
+        using PooledBytes pairs = new(), scratch = new();
+        reader.Open(WritePage(builder, events));
+        var kept = new ulong[(events.Count + 63) / 64];
+        reader.MarkRowsKeptWhole(kept);
+
+        int whole = 0, none = 0, some = 0, twice = 0;
+        for (int i = 0; i < 9000; i++)
         {
-            var (kinds, _) = ReadValues(events, key, maxRows: 4096);
-            foreach (var kind in kinds) met[(int)kind]++;
+            int row = rng.Next(events.Count);
+            string[] names = [.. ColumnKeys.Concat(["k7", "n1", "nowhere"]).OrderBy(_ => rng.Next()).Take(rng.Next(6))];
+            if (rng.Next(3) == 0) AssertRow(reader, scratch, events, rng.Next(events.Count));
+
+            pairs.Clear();
+            pairs.WriteByte(0xC1);                         // what is there already stays
+            int count = reader.WritePairs(row, Array.ConvertAll(names, Encoding.UTF8.GetBytes), pairs);
+            bool isWhole = (kept[row >> 6] >> (row & 63) & 1) != 0;
+            Assert.Equal(isWhole, count < 0);
+            var expected = isWhole ? [] : PairsUnder(events[row].Props, names);
+            Assert.Equal("C1" + string.Concat(expected.Select(static p => p.Bytes)), Convert.ToHexString(pairs.Written));
+            if (isWhole) { whole++; continue; }
+            Assert.Equal(expected.Count, count);
+            if (count == 0) none++;
+            else if (expected.DistinctBy(static p => p.Name).Count() == count) some++;
+            else twice++;
         }
-        // The premise: the columns did answer, with every kind of value and not for a handful of rows.
-        Assert.True(met[(int)PageValueKind.Integer] + met[(int)PageValueKind.Double] > 1500,
-                    $"only {met[(int)PageValueKind.Integer]} integers and {met[(int)PageValueKind.Double]} doubles were read");
-        foreach (var kind in Enum.GetValues<PageValueKind>())
-            Assert.True(met[(int)kind] > 0, $"no row was reported as {kind}");
+        Assert.True(whole > 100 && none > 100 && some > 1000 && twice > 100, $"{whole} rows kept whole, {none} without the names, {some} with some of them, {twice} with one twice");
+    }
+
+    /// <summary>The pairs of a map with a name out of <paramref name="names"/>, as they lie in it. It is one a page can pull apart, or empty.</summary>
+    private static List<(string Name, string Bytes)> PairsUnder(ReadOnlySpan<byte> map, string[] names)
+    {
+        var pairs = new List<(string, string)>();
+        int at = 0;
+        if (map.IsEmpty) return pairs;
+        Assert.True(MsgPackCanon.TryReadMapHeader(map, ref at, out int count));
+        for (; count > 0; count--)
+        {
+            int start = at;
+            Assert.True(MsgPackCanon.TryReadString(map, ref at, out int name, out int length) && MsgPackCanon.TrySkip(map, ref at));
+            string text = Encoding.UTF8.GetString(map.Slice(name, length));
+            if (names.Contains(text)) pairs.Add((text, Convert.ToHexString(map[start..at])));
+        }
+        Assert.Equal(map.Length, at);
+        return pairs;
     }
 
     // ── Damage ───────────────────────────────────────────────────────────────

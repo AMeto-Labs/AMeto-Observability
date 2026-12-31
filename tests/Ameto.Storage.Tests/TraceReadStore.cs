@@ -95,10 +95,11 @@ internal sealed class TraceReadStore : IDisposable
     private sealed class Undo(Action undo) : IDisposable { public void Dispose() => undo(); }
 
     /// <summary>Changes a byte of a page where it lies, under the store that has the file open.</summary>
-    public static void Damage(SpanSegment file, int page = 0)
+    /// <param name="at">Which of the page's bytes: by default one of its head.</param>
+    public static void Damage(SpanSegment file, int page = 0, int at = 9)
     {
         using var stream = new FileStream(file.FilePath, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete);
-        stream.Position = file.Pages[page].Offset + 9;
+        stream.Position = file.Pages[page].Offset + at;
         int was = stream.ReadByte();
         stream.Position--;
         stream.WriteByte((byte)(was ^ 0x55));
