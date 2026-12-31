@@ -501,8 +501,9 @@ public sealed class TracesOptions
     /// Bytes the trace hot tier may hold before a flush is forced, counted as what its spans weigh:
     /// 80 B each and the attributes that are their own; those of a resource once, for all the spans
     /// that came from it, and every name once. What is left empty behind the attributes in the 64 KB pieces they lie in
-    /// counts too. Whichever comes first — this or the 50 000-span
-    /// cap — flushes. Unset: <see cref="MemoryBudgets.TraceHotTierBytes"/>, a share of the
+    /// counts too. Whichever comes first flushes: this, or 50 000 spans. A budget of under 20 MB is
+    /// a small host's, and has a smaller count: a span for every 400 B of it, and never under 20 000.
+    /// Unset: <see cref="MemoryBudgets.TraceHotTierBytes"/>, a share of the
     /// managed-heap limit capped at 27 MB, which has room for 50 000 ordinary spans, so a large host
     /// flushes on the cadence it always did.
     /// </summary>
@@ -573,7 +574,7 @@ public sealed class TracesOptions
     /// How long the trace hot tier accumulates before the periodic check writes it to a segment.
     /// Unset: <see cref="DefaultHotTierFlushAge"/>; <c>00:00:00</c> is the old cadence — any tier
     /// of 500 spans or more on every 30-second check. The tier is still written as soon as it
-    /// reaches <see cref="HotTierMaxBytes"/> or 50 000 spans, and at one hour whatever its size;
+    /// reaches <see cref="HotTierMaxBytes"/> or the count of spans said there, and at one hour whatever its size;
     /// every span in it is durable in the span log and queryable meanwhile.
     ///
     /// <para><b>WHY.</b> At a hundred spans a second the old cadence wrote a ~3 000-span segment

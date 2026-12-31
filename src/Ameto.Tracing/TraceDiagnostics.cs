@@ -72,13 +72,13 @@ public sealed partial class TraceDiagnostics
     internal static void LogBudgets(ILogger logger, TraceStorageEngine engine, SpanRingBuffer ring)
     {
         var budgets = MemoryBudgets.Current();
-        LogBudgetsCore(logger, engine.HotTierBudgetBytes, ring.Capacity, ring.MaxBytes, budgets.ManagedLimitBytes / 1048576);
+        LogBudgetsCore(logger, engine.HotTierBudgetBytes, engine.FlushAtSpans, ring.Capacity, ring.MaxBytes, budgets.ManagedLimitBytes / 1048576);
     }
 
     [LoggerMessage(Level = Microsoft.Extensions.Logging.LogLevel.Information,
-        Message = "Trace budgets: hot tier {HotTierBytes} B or 50 000 spans (a flush is forced at either), ingest ring "
+        Message = "Trace budgets: hot tier {HotTierBytes} B or {HotTierSpans} spans (a flush is forced at either), ingest ring "
                 + "{RingSlots} slots holding at most {RingMaxBytes} B of payload; derived from a {ManagedLimitMB} MB "
                 + "managed-heap limit, explicit Ameto:Traces values win")]
-    private static partial void LogBudgetsCore(ILogger logger, long hotTierBytes, int ringSlots, long ringMaxBytes,
+    private static partial void LogBudgetsCore(ILogger logger, long hotTierBytes, int hotTierSpans, int ringSlots, long ringMaxBytes,
                                                long managedLimitMB);
 }
