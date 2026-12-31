@@ -2,8 +2,15 @@ import {
   ChangeDetectionStrategy, Component, ElementRef, computed, effect, inject, input, output, signal, untracked, viewChild,
 } from '@angular/core';
 
-import { tokenize } from '../../util/query-text';
+import { Token, TokenKind, tokenize } from '../../util/query-text';
 import { KnownFields, Suggestions, suggest } from '../../util/query-suggest';
+
+function highlightKind(token: Token): TokenKind | 'clause' | 'literal' {
+  if (token.kind !== 'keyword') return token.kind;
+  if (/^(select|from|where|group|order|by|limit)$/i.test(token.text)) return 'clause';
+  if (/^(true|false|null)$/i.test(token.text)) return 'literal';
+  return 'keyword';
+}
 
 interface Piece {
   readonly at: number;
@@ -39,7 +46,8 @@ export class QueryEditorComponent {
   protected readonly pieces = computed<Piece[]>(() => {
     const wrong = this.mistake();
     return tokenize(this.text()).map(t => ({
-      at: t.at, text: t.text, kind: t.kind, wrong: !!wrong && t.kind !== 'space' && t.at >= wrong.start && t.at < wrong.end,
+      at: t.at, text: t.text, kind: highlightKind(t),
+      wrong: !!wrong && t.kind !== 'space' && t.at >= wrong.start && t.at < wrong.end,
     }));
   });
 
