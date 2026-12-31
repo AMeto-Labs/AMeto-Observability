@@ -1059,6 +1059,22 @@ export class EventDetailComponent {
     this.flashCopied('message');
   }
 
+  /** Download this one event as JSON. */
+  exportEvent(): void {
+    this.api.exportEvents([this.event().id], 'json').subscribe({
+      next: blob => {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `ameto-${this.event().id}.json`;
+        a.click();
+        URL.revokeObjectURL(url);
+        this.menuType.set(null);
+      },
+      error: () => {},
+    });
+  }
+
   async copyText(text: string, key?: string): Promise<void> {
     await copyToClipboard(text);
     this.flashCopied(key ?? text);

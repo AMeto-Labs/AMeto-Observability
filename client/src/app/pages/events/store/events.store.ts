@@ -268,7 +268,13 @@ interface EventsState {
   centerOn: { id: string; seq: number } | null;
   /** Changes each time "Back to results" puts the list back: the page puts the reader back in it. */
   aroundReturn: number;
+  /** Ids of events the reader has ticked for export — shared empty set reused by identity. */
+  selectedIds: ReadonlySet<string>;
 }
+
+/** Shared empty selection, reused by identity so a patch that clears selection writes
+ *  the same reference back and row bindings that read it are not invalidated. */
+const EMPTY_SELECTED: ReadonlySet<string> = new Set<string>();
 
 /**
  * What the phone's filter sheet applies in one go: the time range, the level and service
@@ -339,6 +345,7 @@ export const EventsStore = signalStore(
     around: null,
     centerOn: null,
     aroundReturn: 0,
+    selectedIds: EMPTY_SELECTED,
   })),
 
   withComputed((store) => {
@@ -459,6 +466,18 @@ export const EventsStore = signalStore(
       return counts;
     });
 
+    /** The events the reader has ticked, held by value from the loaded list. */
+    const selectedEvents = computed<EventDto[]>(() => {
+      const want = store.selectedIds();
+      if (want.size === 0) return [];
+      const out: EventDto[] = [];
+      for (const ev of store.events()) if (want.has(ev.id)) out.push(ev);
+      return out;
+    });
+
+    /** How many events are ticked — the number on the export button. */
+    const selectedCount = computed(() => store.selectedIds().size);
+
     /**
      * How many events the applied query matches in the range — the N of "Showing 50 of N" — or
      * the loaded rows while there is no count. Never less than what is on the page: a count that
@@ -565,6 +584,7 @@ export const EventsStore = signalStore(
       levelsLabel, serviceLabel, rangeLabel,
       customFromValid, customToValid, canSearch, knownPropPaths, selectedEvent,
       isAggregation, tailless, restrictionCount,
+      selectedEvents, selectedCount,
     };
   }),
 
@@ -2126,6 +2146,29 @@ export const EventsStore = signalStore(
       selectEvent(store.selectedId() === id ? null : id);
     }
 
+    /** Tick or untick one event for export. */
+    function toggleSelection(id: string): void {
+      const had = new Set(store.selectedIds());
+      if (had.has(id)) had.delete(id);
+      else                            had.add(id);
+      patchState(store, { selectedIds: had });
+    }
+
+    /** Tick every loaded event, or clear the lot when all are already ticked. */
+    function toggleSelectAll(): void {
+      const had = store.selectedIds();
+      const all = new Set(store.events().map(e => e.id));
+      if (had.size === all.size && [...all].every(id => had.has(id)))
+        patchState(store, { selectedIds: EMPTY_SELECTED });
+      else                            patchState(store, { selectedIds: all });
+    }
+
+    /** Clear every tick. */
+    function clearSelection(): void {
+      if (store.selectedIds().size === 0) return;
+      patchState(store, { selectedIds: EMPTY_SELECTED });
+    }
+
     /** Flips wrap mode and remembers it — in the URL and in localStorage (see WRAP_KEY). */
     function toggleWrap(): void {
       const on = !store.wrapMessages();
@@ -2321,6 +2364,9 @@ export const EventsStore = signalStore(
       onTimeRangeBound,
       selectEvent,
       toggleEvent,
+      toggleSelection,
+      toggleSelectAll,
+      clearSelection,
       toggleWrap,
       syncUrl: syncRoute,
       toggleSignalsPanel,

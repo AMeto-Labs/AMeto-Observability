@@ -129,10 +129,11 @@ internal static class TestHelpers
     /// Consumes an SSE endpoint to the end of the response body. The read is bounded by
     /// <paramref name="timeout"/>: a stream that never terminates is the failure mode of a
     /// paging loop whose cursor stops moving, and it must surface as a failed test rather than
-    /// as a run that hangs.
+    /// as a run that hangs. <paramref name="onKeepalive"/> is told of each keepalive as it is read,
+    /// with how many there have been: a test can hold the page until enough are on the wire.
     /// </summary>
     public static async Task<SseCapture> CaptureSseAsync(
-        HttpClient client, string url, TimeSpan? timeout = null)
+        HttpClient client, string url, TimeSpan? timeout = null, Action<int>? onKeepalive = null)
     {
         using var cts      = new CancellationTokenSource(timeout ?? TimeSpan.FromSeconds(30));
         using var request  = new HttpRequestMessage(HttpMethod.Get, url);
@@ -161,6 +162,7 @@ internal static class TestHelpers
                 {
                     keepalives++;
                     if (rows.Count == 0) keepalivesFirst++;
+                    onKeepalive?.Invoke(keepalives);
                     continue;
                 }
                 if (line.StartsWith("event: ", StringComparison.Ordinal))
