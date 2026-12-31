@@ -257,7 +257,8 @@
       <!-- Footer. On a phone (design canvas, "Телефон — история") the Older / Newer pair is a
            pair of arrows, shown outside live only: in a tail "Jump to live" is the way up, and
            the way down chases a tail that is running away. -->
-      <div class="events-footer" [class.is-live]="store.live()" [class.has-ticks]="store.ticked().size > 0">
+      <div class="events-footer" [class.is-live]="store.live()" [class.has-ticks]="store.ticked().size > 0"
+           [class.ticked-most]="tickedMost()">
         <!-- During a tail the old line read "Showing 200 of 200 events" for ever — both halves
              are the same capped array — so the one number on screen was a constant, and a user
              on a busy stand had no way to know they were seeing a fraction of the stream. -->
@@ -287,7 +288,7 @@
         <!-- Selection controls: tick every row shown, or clear whatever is ticked. -->
         @if (store.ticked().size > 0) {
           <div class="ev-footer-select">
-            <span class="ev-footer-ticked">{{ store.ticked().size }} selected</span>
+            <span class="ev-footer-ticked">{{ tickedNote() }}</span>
             <button class="ev-footer-btn ev-footer-btn--text" (click)="store.clearSelection()">Clear all</button>
           </div>
         } @else if (store.displayedEvents().length > 0) {

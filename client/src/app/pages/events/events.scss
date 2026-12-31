@@ -213,6 +213,9 @@
   font-size: var(--fs-xs);
 }
 .ev-footer-ticked { color: var(--txt); white-space: nowrap; }
+/* The longest note of the bar: beside an open event it does not fit, and the bar takes a second row. */
+.events-footer.ticked-most { height: auto; min-height: 26px; flex-wrap: wrap; row-gap: 2px; }
+.events-footer.ticked-most button { white-space: nowrap; }
 
 /* Export format buttons: only beside the count when something is ticked. */
 .ev-footer-export {

@@ -10,7 +10,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { ApiService, ExportedEvents } from '../../core/services/api.service';
 import { EventDto } from '../../core/models/event.model';
 import { EventsComponent } from './events';
-import { EventsStore } from './store/events.store';
+import { EXPORT_MAX, EventsStore } from './store/events.store';
 import { EventListRowComponent } from './components/event-list-row/event-list-row';
 
 /** Ticking events and exporting them. */
@@ -76,6 +76,21 @@ describe('Events store — the selection', () => {
     expect(ids(store)).toEqual(['2']);
   });
 
+  it('selects no more than an export takes, the first of the list, and lets no other in', () => {
+    const many = Array.from({ length: EXPORT_MAX + 5 }, (_, i) => ({ ...row('1'), id: 'e' + i, '@t': new Date(Date.UTC(2026, 11, 13) - i * 1000).toISOString() }));
+    vi.spyOn(api, 'streamEvents').mockReturnValue(of(...many));
+    const store = loaded();
+    store.selectAll();
+    expect(ids(store)).toEqual(store.displayedEvents().slice(0, EXPORT_MAX).map(e => e.id));
+    expect(ids(store)[0]).toBe('e0');
+
+    store.toggleSelection(many[EXPORT_MAX]);
+    expect(store.ticked().has(many[EXPORT_MAX].id)).toBe(false);
+    store.toggleSelection(many[3]);                 // one out, and there is room for one
+    store.toggleSelection(many[EXPORT_MAX]);
+    expect([store.ticked().size, store.ticked().has(many[EXPORT_MAX].id)]).toEqual([EXPORT_MAX, true]);
+  });
+
   it('does not outlive the list it was made in', () => {
     const store = loaded();
     store.selectAll();
@@ -132,6 +147,15 @@ describe('Events page — exporting', () => {
     expect([...page.store.ticked().keys()]).toEqual(['3']);
   });
 
+  it('says how many are ticked, and that no more can be at the most', async () => {
+    const page = await render();
+    expect([page.tickedNote(), page.tickedMost()]).toEqual(['1 selected', false]);
+    for (let i = 1; i < EXPORT_MAX - 1; i++) page.store.toggleSelection({ ...ROWS[0], id: 'e' + i });
+    expect([page.tickedNote(), page.tickedMost()]).toEqual(['1999 selected', false]);
+    page.store.toggleSelection(ROWS[0]);
+    expect([page.tickedNote(), page.tickedMost()]).toEqual(['2,000 selected, the most an export takes', true]);
+  });
+
   it('says why an export failed and keeps the selection', async () => {
     const page = await render();
     page.exportNow('csv');
@@ -165,6 +189,21 @@ describe('Event list row — the checkbox', () => {
     fixture.nativeElement.querySelector('.ev-main > .ev-tick').click();
     expect(toggled).toHaveBeenCalledTimes(1);
     expect(opened).not.toHaveBeenCalled();
+  });
+
+  it('is ticked when the list has the event ticked, and not for the click alone', async () => {
+    const fixture = await render(true);
+    const box = fixture.nativeElement.querySelector('.ev-tick') as HTMLInputElement;
+    box.click();
+    await fixture.whenStable();
+    expect(box.checked).toBe(false);
+    const done = fixture.componentInstance.toggled.subscribe(() => fixture.componentRef.setInput('ticked', !fixture.componentInstance.ticked()));
+    for (const on of [true, false, true]) {
+      box.click();
+      await fixture.whenStable();
+      expect(box.checked).toBe(on);
+    }
+    done.unsubscribe();
   });
 });
 
