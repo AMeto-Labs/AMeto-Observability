@@ -91,6 +91,7 @@ describe('a trace that was not read whole', () => {
     return {
       reads, graphs,
       draw:     async (gap: TraceGap | null) => { graph.next({ root: { spanId: 'r', name: 'op r', service: 'gateway', kind: '', status: 'Ok', totalMs: 1, selfMs: 1, children: [] }, gap }); await settle(); },
+      drawing:  () => graph.observed,
       loseGraph: async (word: string | null) => { graph.error({ headers: { get: () => word } }); await settle(); },
       graphSays: () => text(root.querySelector('.fg-empty, .fg-stat')),
       focus:    () => { const at = document.activeElement; return at === document.body ? 'nothing' : at!.className.split(' ')[0]; },
@@ -387,6 +388,37 @@ describe('a trace that was not read whole', () => {
       expect(page.graphs.length).toBe(3);
       await page.draw(null);
       expect(page.notes()).toEqual([]);
+    });
+
+    it('reads the graph again though the spans have nothing new, or could not be read', async () => {
+      const page = await boot();
+      await page.open('t');
+      await page.answer([ROOT, A], 'unreadable');
+      await page.tab('Flamegraph');
+      await page.draw('retry');
+      expect(page.notes()).toEqual([[RETRY, true, true]]);   // what may be read again goes before what may not
+      await page.again();
+      await page.answer([ROOT, A], 'unreadable');
+      expect(page.graphs.length).toBe(2);
+      await page.draw('retry');
+      await page.again();
+      await page.fail();
+      expect(page.graphs.length).toBe(3);
+      await page.draw(null);
+      expect(page.notes()).toEqual([[DEAD, true, false]]);
+      await page.open('t');                                  // whole itself, it is not read for spans that came as they were
+      await page.answer([ROOT, A], 'unreadable');
+      expect(page.graphs.length).toBe(3);
+    });
+
+    it('stops reading the graph with its tab', async () => {
+      const page = await boot();
+      await page.open('t');
+      await page.answer([ROOT, A], null);
+      await page.tab('Flamegraph');
+      expect(page.drawing()).toBe(true);
+      await page.tab('Timeline');
+      expect(page.drawing()).toBe(false);
     });
 
     it('says why there is no graph at all', async () => {

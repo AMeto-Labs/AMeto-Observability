@@ -372,6 +372,16 @@ describe('Events store — looking around an event', () => {
   });
 
   // ── Back to results ───────────────────────────────────────────────────
+  it('does not put back the ticks of an export that ended during the look', () => {
+    searched(store);
+    store.toggleSelection(RESULTS[0]);
+    store.toggleSelection(RESULTS[1]);
+    landed(store);
+    store.untick([RESULTS[0].id]);
+    store.leaveAround();
+    expect([...store.ticked().keys()]).toEqual([RESULTS[1].id]);
+  });
+
   it('puts the list, the selection and the count back as they were, and asks the server nothing', () => {
     searched(store);
     const answer = { bucketSeconds: 900, buckets: [T(14, 15)], countedFrom: T(14, 15), total: 3, levels: [{ level: 'Error', count: 3, points: [3] }] };

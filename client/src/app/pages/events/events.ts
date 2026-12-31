@@ -764,17 +764,17 @@ export class EventsComponent implements OnInit {
     return `${aggRowSummary(agg)} · ${agg.scanned.toLocaleString()} events read`;
   }
 
-  /** Where the list last put its header. */
-  private headerLeft = 0;
+  /** Where the list last put its header, and which: the groups or a table take it away, and another comes back. */
+  private headerAt: { header: HTMLElement; left: number } | null = null;
 
   /**
    * The header has no scrollbar, but Tab to a grip past its edge scrolls it: the rows go with it. Its
    * scrolls after the list's own are told by where the list put it, for the list may be further by now.
    */
   onHeaderScroll(e: Event): void {
-    const left = (e.target as HTMLElement).scrollLeft;
-    if (left === this.headerLeft) return;
-    this.headerLeft = left;
+    const header = e.target as HTMLElement, left = header.scrollLeft;
+    if (this.headerAt?.header === header && this.headerAt.left === left) return;
+    this.headerAt = { header, left };
     const list = this.eventsScroll()?.nativeElement;
     if (list) list.scrollLeft = left;
   }
@@ -783,7 +783,7 @@ export class EventsComponent implements OnInit {
     const el = e.target as HTMLElement;
     const header = this.columnHeader()?.nativeElement;
     if (header && header.scrollLeft !== el.scrollLeft) header.scrollLeft = el.scrollLeft;
-    this.headerLeft = header?.scrollLeft ?? 0;
+    this.headerAt = header ? { header, left: header.scrollLeft } : null;
     // A repeat set with the same value is free (signal equality), which matters because the
     // anchor path writes the real scrollTop from the library's own after-render pass, and that
     // fires a scroll event of its own.

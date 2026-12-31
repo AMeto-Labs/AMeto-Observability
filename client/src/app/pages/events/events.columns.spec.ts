@@ -184,6 +184,12 @@ describe('Event columns', () => {
     list.scrollLeft = 260;
     page.onHeaderScroll({ target: header } as unknown as Event);
     expect([header.scrollLeft, list.scrollLeft]).toEqual([200, 260]);
+
+    // Another header, as after a look at the groups, is where the list never put it.
+    const another = document.createElement('div');
+    another.scrollLeft = 200;
+    page.onHeaderScroll({ target: another } as unknown as Event);
+    expect(list.scrollLeft).toBe(200);
   });
 
   it('shows as much of a long value as a cell can use', () => {

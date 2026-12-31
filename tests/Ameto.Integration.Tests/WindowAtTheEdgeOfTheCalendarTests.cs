@@ -21,7 +21,7 @@ public sealed class WindowAtTheEdgeOfTheCalendarTests(AmetoWebAppFactory factory
     [InlineData("/api/metrics/stats?", HttpStatusCode.BadRequest)]   // metrics start in 1970
     public async Task A_window_that_ends_on_the_first_day_is_a_window(string url, HttpStatusCode answer)
     {
-        foreach (string to in new[] { "0001-01-01T00:00:00Z", "0001-01-01T12:00:00Z", "0001-01-02T00:00:00Z" })
+        foreach (string to in new[] { "0001-01-01T00:00:00Z", "0001-01-01T12:00:00Z", "0001-01-02T00:00:00Z", "0001-01-01T20:00:00-05:00" })
         {
             using var got = await _client.GetAsync(url + "to=" + to);
             Assert.Equal((to, answer), (to, got.StatusCode));
@@ -34,6 +34,8 @@ public sealed class WindowAtTheEdgeOfTheCalendarTests(AmetoWebAppFactory factory
         var at = new DateTimeOffset(2026, 12, 31, 5, 0, 0, TimeSpan.FromHours(5));
         Assert.Equal(at.AddDays(-1), QueryWindow.DayBefore(at));
         Assert.Equal(DateTimeOffset.MinValue, QueryWindow.DayBefore(DateTimeOffset.MinValue.AddDays(1)));
+        // In UTC it is the second day already, and by its own clock the first.
+        Assert.Equal(DateTimeOffset.MinValue.AddHours(1), QueryWindow.DayBefore(new DateTimeOffset(1, 1, 1, 20, 0, 0, TimeSpan.FromHours(-5))));
         Assert.Equal(DateTimeOffset.MinValue, QueryWindow.DayBefore(DateTimeOffset.MinValue.AddDays(1).AddTicks(-1)));
     }
 

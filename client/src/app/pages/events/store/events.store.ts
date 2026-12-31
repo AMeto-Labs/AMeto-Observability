@@ -2160,9 +2160,13 @@ export const EventsStore = signalStore(
 
     /** Clears the ticks of these events. */
     function untick(ids: readonly string[]): void {
-      const ticked = new Map(store.ticked());
-      for (const id of ids) ticked.delete(id);
-      patchState(store, { ticked });
+      const without = (ticked: ReadonlyMap<string, string>) => {
+        const left = new Map(ticked);
+        for (const id of ids) left.delete(id);
+        return left;
+      };
+      patchState(store, { ticked: without(store.ticked()) });
+      if (aroundSaved) aroundSaved.ticked = without(aroundSaved.ticked);   // or they would be back with the results
     }
 
     /** Clear every tick. */

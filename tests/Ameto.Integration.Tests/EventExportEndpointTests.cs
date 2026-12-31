@@ -175,20 +175,24 @@ public sealed class EventExportEndpointTests : IClassFixture<AmetoWebAppFactory>
         Assert.All(events, e => Assert.Equal(text, e.GetProperty("@mt").GetString()));
     }
 
-    /// <summary>One search slot: an export that held it while it is sent would leave none.</summary>
-    private sealed class OneSlotFactory : AmetoWebAppFactory
+    private sealed class SlotsFactory(int slots) : AmetoWebAppFactory
     {
-        protected override QueryOptions ConfiguredQuery => new() { MaxConcurrent = 1, QueueWait = TimeSpan.FromMilliseconds(150) };
+        protected override QueryOptions ConfiguredQuery => new() { MaxConcurrent = slots, QueueWait = TimeSpan.FromMilliseconds(150) };
     }
 
     /// <summary>
     /// An export is sent with no search slot held: while clients take theirs in slowly, a search goes on.
-    /// How many there are at once has a bound of its own, and one that ends makes room for another.
+    /// How many there are at once has a bound of its own, no larger than that of the searches, and one that ends
+    /// makes room for another.
     /// </summary>
-    [Fact]
-    public async Task A_slow_download_holds_no_search_slot_and_there_are_only_so_many_at_once()
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(4, 4)]
+    [InlineData(16, 4)]
+    [InlineData(-1, 4)]   // searches without a limit
+    public async Task A_slow_download_holds_no_search_slot_and_there_are_only_so_many_at_once(int slots, int atOnce)
     {
-        await using var factory = new OneSlotFactory();
+        await using var factory = new SlotsFactory(slots);
         using var client = factory.CreateClient();
         var engine = factory.Services.GetRequiredService<StorageEngine>();
         string text = new('y', 9_000);
@@ -212,7 +216,7 @@ public sealed class EventExportEndpointTests : IClassFixture<AmetoWebAppFactory>
         var unread = new List<HttpResponseMessage>();
         try
         {
-            for (int i = 0; i < EventExportEndpointMapper.MaxAtOnce; i++)
+            for (int i = 0; i < atOnce; i++)
             {
                 unread.Add(await StartAsync());
                 Assert.Equal(HttpStatusCode.OK, unread[i].StatusCode);

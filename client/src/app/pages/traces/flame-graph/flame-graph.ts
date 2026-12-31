@@ -1,5 +1,5 @@
 import {
-  Component, input, output, signal, computed, inject, OnChanges, SimpleChanges,
+  Component, input, output, signal, computed, inject, OnChanges, OnDestroy, SimpleChanges,
   ChangeDetectionStrategy, ChangeDetectorRef,
 } from '@angular/core';
 import { LucideAngularModule } from 'lucide-angular';
@@ -390,7 +390,7 @@ export const CUT_NOTE = 'cut here — its deeper spans are not drawn';
     }
   `],
 })
-export class FlamegraphComponent implements OnChanges {
+export class FlamegraphComponent implements OnChanges, OnDestroy {
   readonly traceId = input<string | null>(null);
   /** Counts the reads of the trace's spans after the first: one more, and the graph is read again. */
   readonly reads = input(0);
@@ -520,6 +520,8 @@ export class FlamegraphComponent implements OnChanges {
       if (id) this.load(id);
     }
   }
+
+  ngOnDestroy(): void { this.sub?.unsubscribe(); }
 
   private load(traceId: string) {
     this.loading.set(true);

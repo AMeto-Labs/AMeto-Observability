@@ -33,7 +33,7 @@ internal static partial class DocumentPath
 
     /// <summary>
     /// One step of a location path: <c>text()</c>, an attribute or an element by its name, <c>*</c>, and a position after it.
-    /// With no bound on its time: it stops at the next slash and reads what is before it a few times at the most, and a thread
+    /// With no bound on its time: it stops at the next slash, or at the quote that ends a name, and reads what is before it a few times at the most, and a thread
     /// that a busy machine stops would pass a bound over any path, and fail a query that has nothing wrong with it.
     /// </summary>
     [GeneratedRegex(

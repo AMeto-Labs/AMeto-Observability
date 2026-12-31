@@ -34,11 +34,11 @@ public static class EventExportEndpointMapper
     /// <summary>
     /// How many exports are found and sent at once. An export gives its search slot back before it is
     /// sent, so that a slow download holds no search up, and the slots no longer bound how many
-    /// selections are in memory: this does.
+    /// selections are in memory: this does, and never by more than there are slots (<see cref="QueryGuard.Limit"/>).
     /// </summary>
     internal const int MaxAtOnce = 4;
 
-    private static readonly SemaphoreSlim Exports = new(MaxAtOnce, MaxAtOnce);
+    private static int _exports;
 
     private static readonly JsonWriterOptions PropsJson = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
@@ -85,9 +85,9 @@ public static class EventExportEndpointMapper
                 wanted[raw] = MillisecondOf(at);
             }
 
-            if (!Exports.Wait(0)) return EndpointMapper.Refused(ctx);
             try
             {
+                if (Interlocked.Increment(ref _exports) > Math.Min(MaxAtOnce, guard.Limit)) return EndpointMapper.Refused(ctx);
                 var (found, refused) = await ReadAsync(ctx, executor, storage, guard, wanted);
                 if (found is null) return refused!;
 
@@ -109,7 +109,7 @@ public static class EventExportEndpointMapper
                 }
                 return Results.Empty;
             }
-            finally { Exports.Release(); }
+            finally { Interlocked.Decrement(ref _exports); }
         }).RequireAuthorization(AuthServiceExtensions.PolicyViewLogs);
     }
 

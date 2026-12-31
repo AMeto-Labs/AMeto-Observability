@@ -1835,7 +1835,10 @@ export class TracesComponent implements OnInit, OnDestroy {
         this.traceAnswers.update(n => n + 1);
         this.traceGap.set(gap);
         const all = spansAfterReading(spans, gap, before);
-        if (all === before) return;   // nothing new
+        if (all === before) {   // nothing new
+          this.readGraphAgain();
+          return;
+        }
         this.traceSpans.set(all);
         if (shown) {
           const selected = this.selectedSpan()?.spanId;
@@ -1852,8 +1855,14 @@ export class TracesComponent implements OnInit, OnDestroy {
         // A trace that was not found for a file that did not open is still that: the words and the button stay.
         this.traceUnread.set(!shown && !this.traceGap());
         this.lateRootRead = false;
+        this.readGraphAgain();
       },
     });
+  }
+
+  /** The graph is read with new spans. Without any it is read again only where it lacks some itself. */
+  private readGraphAgain(): void {
+    if (this.graphGap() === 'retry') this.traceReads.update(n => n + 1);
   }
 
   /** Once for a trace: the list's rows land many times in one load, and each says it has a root. */
@@ -2199,9 +2208,10 @@ export class TracesComponent implements OnInit, OnDestroy {
 
   readonly gapNote = gapNote;
 
-  /** What the line over the tabs is about: the spans' gap, or that of the graph where it is what is shown. */
+  /** What the line over the tabs is about: the spans' gap and, where it is what is shown, that of the graph. The one that reading again may close goes first. */
   shownGap(): TraceGap | null {
-    return this.traceGap() ?? (this.activeTraceTab === 'flamegraph' ? this.graphGap() : null);
+    const spans = this.traceGap(), graph = this.activeTraceTab === 'flamegraph' ? this.graphGap() : null;
+    return graph === 'retry' ? graph : spans ?? graph;
   }
 
   /** In place of the open trace when there is no span of it to show. */
