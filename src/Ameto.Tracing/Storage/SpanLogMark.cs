@@ -23,7 +23,9 @@ namespace Ameto.Tracing.Storage;
 /// directory can be made as before.)</para>
 ///
 /// <para>A mark speaks of logs of its own version and of earlier ones, never of later ones
-/// (<see cref="SpanLog.Version"/>): a later release's log, left alone here, is still that release's to read.</para>
+/// (<see cref="SpanLog.Version"/>): a later release's log, left alone here, is still that release's to read. When that release
+/// is back it has read them, and has them in no segment yet: until it has, its marks say of which version the logs are that
+/// were done before.</para>
 ///
 /// <code>
 ///   0  magic      uint32
@@ -36,7 +38,7 @@ namespace Ameto.Tracing.Storage;
 ///  40  length     int64    of that file
 ///  48  start      uint32   CRC32C of its first bytes
 ///  52  length     uint16   of the other segment's name, 0 for none
-///  54  0          uint16
+///  54  version    uint16   of the logs "done" speaks of, 0 when it is the one above
 ///  56  names      UTF-8    one behind the other
 /// 508  CRC32C     uint32   of all before it
 /// </code>
@@ -61,7 +63,8 @@ internal sealed class SpanLogMark : IDisposable
     /// <param name="Version">Of the logs it speaks of: those of later ones it does not know.</param>
     /// <param name="Earlier">The log of an earlier release that has one of the numbers.</param>
     /// <param name="Other">Another segment that has them all, if it is there. Null for none.</param>
-    internal readonly record struct Words(long Done, long UpTo, string? Segment, int Version, EarlierLog Earlier = default, string? Other = null);
+    /// <param name="DoneVersion">Of the logs <paramref name="Done"/> speaks of, when that is not <paramref name="Version"/>; else 0.</param>
+    internal readonly record struct Words(long Done, long UpTo, string? Segment, int Version, EarlierLog Earlier = default, string? Other = null, int DoneVersion = 0);
 
     private readonly SafeFileHandle _file;
     private long _number;
@@ -102,8 +105,9 @@ internal sealed class SpanLogMark : IDisposable
     }
 
     /// <summary>Says something else, and has it on the disk when it returns.</summary>
-    public void Say(long done, long upTo = 0, string? segment = null, EarlierLog earlier = default, string? other = null) =>
-        Say(new Words(done, upTo, segment, SpanLog.Version, earlier, other));
+    /// <param name="doneVersion">Of the logs <paramref name="done"/> speaks of.</param>
+    public void Say(long done, long upTo = 0, string? segment = null, EarlierLog earlier = default, string? other = null, int doneVersion = SpanLog.Version) =>
+        Say(new Words(done, upTo, segment, SpanLog.Version, earlier, other, doneVersion == SpanLog.Version ? 0 : doneVersion));
 
     internal void Say(Words words)
     {
@@ -128,6 +132,7 @@ internal sealed class SpanLogMark : IDisposable
         BinaryPrimitives.WriteInt64LittleEndian(place[40..], words.Earlier.Length);
         BinaryPrimitives.WriteUInt32LittleEndian(place[48..], words.Earlier.Start);
         BinaryPrimitives.WriteUInt16LittleEndian(place[52..], (ushort)other);
+        BinaryPrimitives.WriteUInt16LittleEndian(place[54..], (ushort)words.DoneVersion);
         Encoding.UTF8.GetBytes(words.Segment, place[NameAt..]);
         Encoding.UTF8.GetBytes(words.Other, place[(NameAt + length)..]);
         BinaryPrimitives.WriteUInt32LittleEndian(place[CrcAt..], Crc32c.Append(0, place[..CrcAt]));
@@ -154,7 +159,8 @@ internal sealed class SpanLogMark : IDisposable
             NameIn(place.Slice(NameAt, length)),
             BinaryPrimitives.ReadUInt16LittleEndian(place[4..]),
             new EarlierLog(BinaryPrimitives.ReadInt64LittleEndian(place[32..]), BinaryPrimitives.ReadInt64LittleEndian(place[40..]), BinaryPrimitives.ReadUInt32LittleEndian(place[48..])),
-            NameIn(place.Slice(NameAt + length, other)));
+            NameIn(place.Slice(NameAt + length, other)),
+            BinaryPrimitives.ReadUInt16LittleEndian(place[54..]));
         return true;
 
         static string? NameIn(ReadOnlySpan<byte> bytes) => bytes.IsEmpty ? null : Encoding.UTF8.GetString(bytes);
