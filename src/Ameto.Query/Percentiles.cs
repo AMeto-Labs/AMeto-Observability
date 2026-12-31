@@ -33,6 +33,7 @@ internal sealed class Percentiles
     /// <returns>By how many bytes this has grown, or shrunk.</returns>
     public long Add(double number)
     {
+        if (number == 0) number = 0;   // one nought of the two there are
         _least    = Math.Min(_least, number);
         _greatest = Math.Max(_greatest, number);
 

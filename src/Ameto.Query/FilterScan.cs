@@ -127,6 +127,22 @@ public sealed class FilterScan : IColumnScan
             ? ((IColumnScan)_executor).ExecuteAsync(OfEvents(request), sink, ct)
             : ExecuteAsync(request, ct);
 
+    /// <summary>
+    /// Shows <paramref name="take"/> every row a request finds, until it answers false: for a reader that asks for no order and
+    /// keeps no row. Rows that are all spans come in no promised order and through one object (<see cref="ISpanSource.FoldAsync"/>).
+    /// </summary>
+    internal static async ValueTask ShowAsync(IQueryExecutor executor, QueryRequest request, Func<LogEvent, bool> take, CancellationToken ct)
+    {
+        if (executor is FilterScan { _source: QuerySource.Spans, _spans: { } spans } scan)
+        {
+            if (!scan.MatchesNothing)
+                await spans.FoldAsync(scan.Filter, request.PropertiesRead, request.FromUtc, request.ToUtc, take, scan._report, ct).ConfigureAwait(false);
+            return;
+        }
+        await foreach (var ev in executor.ExecuteAsync(request, ct).ConfigureAwait(false))
+            if (!take(ev)) return;
+    }
+
     private IAsyncEnumerable<SpanEvent> Spans(QueryRequest request, CancellationToken ct)
     {
         if (_spans is null) throw new InvalidOperationException("The query reads spans, and nothing here has them.");

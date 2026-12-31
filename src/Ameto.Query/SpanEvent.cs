@@ -55,6 +55,9 @@ public sealed class SpanEvent : LogEvent
     public string Status        { get; private set; } = "";
     public string Kind          { get; private set; } = "";
 
+    /// <summary>What <see cref="SpanFields.Duration"/> is.</summary>
+    internal double Milliseconds => DurationNanos / 1e6;
+
     /// <summary>
     /// The value of a field that is the span's own, or of one only an event has, which is null. False for what is read off a
     /// span as off an event: the fields they share, and an attribute.
@@ -67,13 +70,22 @@ public sealed class SpanEvent : LogEvent
         switch (property)
         {
             case SpanFields.Name:     value = MessageTemplate.Length > 0 ? MessageTemplate : null; return true;
-            case SpanFields.Duration: value = DurationNanos / 1e6; return true;
+            case SpanFields.Duration: value = Milliseconds; return true;
             case SpanFields.Status:   value = Status; return true;
             case SpanFields.Kind:     value = Kind; return true;
             case SpanFields.Parent:   value = TraceIdHelper.FormatSpanId(ParentSpanId); return true;
             default:                  return false;
         }
     }
+
+    /// <summary>Whether a field of the span's own has a value (<see cref="TryReadField"/>), which is not made; null of what is no such field.</summary>
+    internal bool? HasField(string property) => property switch
+    {
+        SpanFields.Name                                             => MessageTemplate.Length > 0,
+        SpanFields.Parent                                           => ParentSpanId != 0,
+        SpanFields.Duration or SpanFields.Status or SpanFields.Kind => true,
+        _                                                           => null,
+    };
 }
 
 /// <summary>What a scan of the spans has to say about itself beside the spans it finds.</summary>
@@ -101,4 +113,23 @@ public interface ISpanSource
     IAsyncEnumerable<SpanEvent> ScanAsync(
         CompiledFilter filter, IReadOnlyCollection<string>? reads, DateTimeOffset? fromUtc, DateTimeOffset? toUtc, int count,
         SpanScanReport report, CancellationToken ct);
+
+    /// <summary>
+    /// The same spans for a reader that has to see all of them and keeps none, as a table that counts them does: each shown to
+    /// <paramref name="take"/>, in no promised order, until it answers false.
+    ///
+    /// <para>The row may be one and the same, filled again for each span: a value read off it stays, the row does not. A source
+    /// that has nothing better scans.</para>
+    /// </summary>
+    ValueTask FoldAsync(
+        CompiledFilter filter, IReadOnlyCollection<string>? reads, DateTimeOffset? fromUtc, DateTimeOffset? toUtc,
+        Func<SpanEvent, bool> take, SpanScanReport report, CancellationToken ct) =>
+        ShowAsync(ScanAsync(filter, reads, fromUtc, toUtc, int.MaxValue, report, ct), take);
+
+    /// <summary>Shows <paramref name="take"/> what a scan finds.</summary>
+    protected internal static async ValueTask ShowAsync(IAsyncEnumerable<SpanEvent> spans, Func<SpanEvent, bool> take)
+    {
+        await foreach (var span in spans.ConfigureAwait(false))
+            if (!take(span)) return;
+    }
 }

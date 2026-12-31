@@ -102,7 +102,7 @@ public sealed class GroupQuery
     /// </summary>
     internal Func<SelectColumn, string, bool, string?, string?>? Apart { get; init; }
 
-    /// <summary>See <see cref="AggregationQuery.TiesByKey"/>.</summary>
+    /// <summary>See <see cref="AggregationQuery.TiesByKey"/>. Without it groups that are alike come by the newest row of each, the newest first.</summary>
     public bool TiesByKey { get; init; } = true;
 
     /// <summary>Whether a column takes its value from one event, so that a row reads as something that happened.</summary>

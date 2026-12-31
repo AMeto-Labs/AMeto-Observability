@@ -89,7 +89,43 @@ internal sealed class SelectFieldReader : IDisposable
             if (field == BuiltinField.Level && _event is not SpanEvent)
                 return SortKey.Of((long)_event.Level);   // Error after Warning, not before Information
         }
-        return SortKey.Of(Read(column));
+        return ReadNumber(column, out var number) != FilterEvaluator.ScalarProbe.Unavailable ? number : SortKey.Of(Read(column));
+    }
+
+    // ── Without an object made for the row ────────────────────────────────────
+    //
+    // A table of a million rows looks at a value of each and keeps a few: a number to add up, a text to find
+    // the row's group by, or only that there is one. These give those as they lie. What the first and the last
+    // do not answer is read by ReadValue, and what they answer is what would have come of it.
+
+    /// <summary><c>SortKey.Of(ReadValue(column))</c> of a number, or of nothing.</summary>
+    public FilterEvaluator.ScalarProbe ReadNumber(SelectColumn column, out SortKey number)
+    {
+        if (_event is SpanEvent span && column.Kind == SelectColumnKind.Property && column.Property == SpanFields.Duration)
+        {
+            number = SortKey.Of(span.Milliseconds);
+            return FilterEvaluator.ScalarProbe.Value;
+        }
+
+        number = SortKey.Of(null);
+        if (column.Key is not { } key) return FilterEvaluator.ScalarProbe.Unavailable;
+        var found = FilterEvaluator.ReadNumber(_event, column.Property, key, out double real, out Int128 integer, out bool isInteger);
+        if (found == FilterEvaluator.ScalarProbe.Value) number = isInteger ? SortKey.Of(real, integer) : SortKey.Of(real);
+        return found;
+    }
+
+    /// <summary><c>ReadValue(column) is not null</c>.</summary>
+    public bool Has(SelectColumn column) => column.Kind == SelectColumnKind.Property
+        ? FilterEvaluator.IsThere(_event, column.Property, column.Key)
+        : ReadValue(column) is not null;
+
+    /// <summary><c>FilterScan.TextOf(ReadValue(column))</c>, written into <paramref name="destination"/>.</summary>
+    public FilterEvaluator.ScalarProbe ReadText(SelectColumn column, Span<char> destination, out int length)
+    {
+        length = 0;
+        return column.Key is { } key
+            ? FilterEvaluator.ReadText(_event, column.Property, key, destination, out length)
+            : FilterEvaluator.ScalarProbe.Unavailable;
     }
 
     // ── JSON ──────────────────────────────────────────────────────────────────
@@ -258,6 +294,10 @@ internal readonly struct SortKey
     }
 
     public static SortKey Of(long value) => new(Rank.Number, value, value);
+
+    /// <summary>As <see cref="Of(object?)"/> of the same number.</summary>
+    /// <param name="nearest">The double nearest to it.</param>
+    public static SortKey Of(double nearest, Int128 value) => new(Rank.Number, nearest, value);
 
     /// <summary>The key of a double, unboxed: what <see cref="Of(object?)"/> gives for it.</summary>
     public static SortKey Of(double value)

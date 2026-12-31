@@ -128,6 +128,22 @@ public sealed class GroupQueryTests
                      Names("select first(A where B = 1), list(fromJson(P).a) from events"));
     }
 
+    /// <summary>What a group takes with each of its values: it is what bounds how many of them a table has.</summary>
+    [Fact]
+    public async Task A_group_takes_so_much_with_each_of_its_values()
+    {
+        // Every event is a group of its own, by a key of one letter: 200 and 12 bytes, and here 96 and 24 of its first number.
+        var events = Enumerable.Range(0, 20).Select(static i => Event((uint)i, ("K", ((char)('a' + i)).ToString()), ("N", (long)i))).ToArray();
+        foreach (var (values, take) in new[] { ("sum(N)", 96), ("sum(N), avg(N), max(N)", 3 * 96 + 24), ("list(N)", 96 + 40 + 24) })
+        {
+            string text  = $"select K, first(N), {values} from events group by K limit 100";
+            var    whole = await RunAsync(text, events, bytes: 20 * (212 + 120 + take));
+            Assert.Equal((20, null), (whole.Rows.Count, whole.PartialReason));
+            var    cut   = await RunAsync(text, events, bytes: 20 * (212 + 120 + take) - 1);
+            Assert.Contains("the groups take more than", cut.PartialReason);
+        }
+    }
+
     private static readonly LogEvent[] Three =
     [
         Event(1, ("G", "a"), ("N", 5L)), Event(2, ("G", "b"), ("N", 50L)), Event(3, ("G", "b"), ("N", 1L)),
@@ -199,6 +215,68 @@ public sealed class GroupQueryTests
             }, null, null)).Rows.Select(static r => string.Join("|", r.Key))];
             Assert.Equal(["ab|c", "abc|", "|abc", "a|bc"], await Order(byKey: false));
             Assert.Equal(["|abc", "a|bc", "ab|c", "abc|"], await Order(byKey: true));
+        }
+    }
+
+    /// <summary>
+    /// Groups that nothing tells apart but their keys come in one order, whatever order their rows were read in: by the keys part by
+    /// part when they are one text put together, and where the keys may not tell, by the newest row of each. At one time that is an
+    /// event before a span, and of two of a kind the one with the greater id, then of the greater trace.
+    /// </summary>
+    [Fact]
+    public async Task Rows_alike_come_in_one_order_whatever_order_they_are_read_in()
+    {
+        var rng = new Random(3);
+        (string? G, string? H)[] keys = [(null, "abc"), ("", "abc"), ("a", "bc"), ("ab", "c"), ("abc", null), ("abc", "")];
+        var at   = new DateTimeOffset(2026, 8, 24, 12, 0, 0, TimeSpan.Zero);
+        async Task<string> Order(bool byKey, params int[] places)
+        {
+            // The first two of the places are of events, the others of spans; what a group had before does not matter.
+            var events = new List<LogEvent>();
+            for (int i = 0; i < keys.Length; i++)
+            {
+                var props = new Dictionary<string, object?> { ["G"] = keys[i].G, ["H"] = keys[i].H };
+                events.Add(new LogEvent
+                {
+                    Id = new EventId((ulong)(900 + i)), Timestamp = at.AddTicks(-1 - rng.Next(5)), Level = LogLevel.Information, MessageTemplate = "before", Properties = props,
+                });
+                events.Add(places[i] < 2
+                    ? new LogEvent { Id = new EventId((ulong)(10 - places[i])), Timestamp = at, Level = LogLevel.Information, MessageTemplate = "evt", Properties = props }
+                    : new SpanEvent().Fill(1, (ulong)(20 - places[i]), places[i] < 4 ? 50UL : 40UL, 0, (at - DateTimeOffset.UnixEpoch).Ticks * 100, 1, "op", "api", "Ok", "Server", MessagePack.MessagePackSerializer.Serialize(props)));
+            }
+            var shuffled = events.ToArray();
+            rng.Shuffle(shuffled);
+            var q      = Q("select G, H, count(* where Absent = 1) from events, spans group by G, H");
+            var result = await new GroupExecutor(new StubExecutor(shuffled), 1000, 1 << 20).ExecuteAsync(
+                new GroupQuery { Keys = q.Keys, Values = q.Values, Columns = q.Columns, OrderBy = q.OrderBy, Limit = q.Limit, TiesByKey = byKey }, null, null);
+            return string.Join(' ', result.Rows.Select(static r => $"{r[0] ?? "null"}/{r[1] ?? "null"}"));
+        }
+
+        int[] places = [0, 1, 2, 3, 4, 5];
+        for (int i = 0; i < 20; i++)
+        {
+            Assert.Equal("null/abc /abc a/bc ab/c abc/null abc/", await Order(byKey: true, places));
+            string newestFirst = string.Join(' ', Enumerable.Range(0, 6).Select(p => keys[Array.IndexOf(places, p)]).Select(static k => $"{k.G ?? "null"}/{k.H ?? "null"}"));
+            Assert.Equal(newestFirst, await Order(byKey: false, places));
+            rng.Shuffle(places);
+        }
+    }
+
+    /// <summary>A sum is that of its numbers to the last digit, in whatever order they are added.</summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task A_sum_does_not_depend_on_the_order_of_its_numbers(int seed)
+    {
+        var rng     = new Random(seed);
+        var numbers = Enumerable.Range(0, 5_000).Select(_ => rng.NextInt64(900_000_000) / 1e6 * (rng.Next(50) == 0 ? 1e6 : 1)).ToArray();
+        decimal sum = numbers.Sum(static n => (decimal)n);
+        for (int order = 0; order < 5; order++)
+        {
+            rng.Shuffle(numbers);
+            var row = Assert.Single((await RunAsync("select sum(N where has(N)), avg(N where has(N)) from events", [.. numbers.Select(static (n, i) => Event((uint)i, ("N", n)))], scan: 10_000)).Rows);
+            Assert.Equal((double)sum, row[0]);
+            Assert.Equal((double)(sum / numbers.Length), row[1]);
         }
     }
 
@@ -556,5 +634,16 @@ public sealed class GroupQueryTests
         var result = await RunAsync("select first(V) from events", events, bytes: 20_000);
         Assert.False(result.Partial);
         Assert.StartsWith("1x", (string)result.Rows[0][0]!);
+    }
+
+    [Fact]
+    public async Task A_value_that_falls_off_a_list_gives_its_memory_back()
+    {
+        // Newest first, every event past the hundredth takes the place of the last one listed.
+        var events = Enumerable.Range(1, 900).Reverse().Select(i => Event((uint)i, ("V", (long)i))).ToList();
+        var result = await RunAsync("select list(V), count(*) from events", events, bytes: 20_000);
+        Assert.Equal(Enumerable.Range(1, GroupExecutor.MaxListed).Select(static i => (object)(long)i), (object?[])result.Rows[0][0]!);
+        Assert.Equal(900L, result.Rows[0][1]);
+        Assert.Contains("first 100 values", result.PartialReason);
     }
 }

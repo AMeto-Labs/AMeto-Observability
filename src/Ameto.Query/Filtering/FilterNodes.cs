@@ -74,9 +74,20 @@ public sealed class CompareNode : FilterNode
     /// <summary>The property has a <c>[%]</c>: the predicate holds when it holds at some element (read once, here).</summary>
     internal bool     AnyElement { get; }
 
+    /// <summary>
+    /// What the evaluator finds the property's value under in the bytes of a row (<see cref="FilterEvaluator.KeyOf"/>), for a
+    /// comparison it makes there: with a text, a number or null. Null for any other.
+    /// </summary>
+    internal string? Key { get; }
+
+    /// <summary>The text a string is compared with (<see cref="FilterEvaluator.LiteralText"/>), made here and not for each row.</summary>
+    internal string Text { get; }
+
     public CompareNode(string property, CompareOp op, object? value, string? rightProperty = null)
     {
         Property      = property;
+        Key           = rightProperty is null && (value is null or string || FilterEvaluator.IsNumeric(value)) ? FilterEvaluator.KeyOf(property) : null;
+        Text          = FilterEvaluator.LiteralText(value);
         Op            = op;
         Value         = value;
         RightProperty = rightProperty;
@@ -178,9 +189,13 @@ public sealed class LikeNode : FilterNode
     /// <summary>The property has a <c>[%]</c>: the predicate holds when it holds at some element (read once, here).</summary>
     internal bool AnyElement { get; }
 
+    /// <summary>What the evaluator finds the property's value under in the bytes of a row (<see cref="FilterEvaluator.KeyOf"/>).</summary>
+    internal string? Key { get; }
+
     public LikeNode(string property, string pattern)
     {
         Property     = property;
+        Key          = FilterEvaluator.KeyOf(property);
         AnyElement   = PropertyPath.HasAnyElement(property);
         Pattern      = pattern;
         PatternLower = pattern.ToLowerInvariant();
@@ -243,9 +258,12 @@ public sealed class StartsWithNode : FilterNode
     public bool    CaseInsensitive { get; }
     /// <summary>The property has a <c>[%]</c>: the predicate holds when it holds at some element (read once, here).</summary>
     internal bool AnyElement { get; }
+    /// <summary>What the evaluator finds the property's value under in the bytes of a row (<see cref="FilterEvaluator.KeyOf"/>).</summary>
+    internal string? Key { get; }
     public StartsWithNode(string property, string prefix, bool ci = true)
     {
         Property        = property;
+        Key             = FilterEvaluator.KeyOf(property);
         AnyElement      = PropertyPath.HasAnyElement(property);
         Prefix          = prefix;
         CaseInsensitive = ci;
@@ -260,9 +278,12 @@ public sealed class ContainsNode : FilterNode
     public bool   CaseInsensitive { get; }
     /// <summary>The property has a <c>[%]</c>: the predicate holds when it holds at some element (read once, here).</summary>
     internal bool AnyElement { get; }
+    /// <summary>What the evaluator finds the property's value under in the bytes of a row (<see cref="FilterEvaluator.KeyOf"/>).</summary>
+    internal string? Key { get; }
     public ContainsNode(string property, string text, bool ci = true)
     {
         Property        = property;
+        Key             = FilterEvaluator.KeyOf(property);
         AnyElement      = PropertyPath.HasAnyElement(property);
         Text            = text;
         CaseInsensitive = ci;
@@ -277,9 +298,12 @@ public sealed class EndsWithNode : FilterNode
     public bool   CaseInsensitive { get; }
     /// <summary>The property has a <c>[%]</c>: the predicate holds when it holds at some element (read once, here).</summary>
     internal bool AnyElement { get; }
+    /// <summary>What the evaluator finds the property's value under in the bytes of a row (<see cref="FilterEvaluator.KeyOf"/>).</summary>
+    internal string? Key { get; }
     public EndsWithNode(string property, string suffix, bool ci = false)
     {
         Property        = property;
+        Key             = FilterEvaluator.KeyOf(property);
         AnyElement      = PropertyPath.HasAnyElement(property);
         Suffix          = suffix;
         CaseInsensitive = ci;
@@ -806,7 +830,14 @@ public sealed class IsDefinedNode : FilterNode
     public string Property { get; }
     /// <summary>The property has a <c>[%]</c>: the predicate holds when it holds at some element (read once, here).</summary>
     internal bool AnyElement { get; }
-    public IsDefinedNode(string property) { Property = property; AnyElement = PropertyPath.HasAnyElement(property); }
+    /// <summary>What the evaluator finds the property's value under in the bytes of a row (<see cref="FilterEvaluator.KeyOf"/>).</summary>
+    internal string? Key { get; }
+    public IsDefinedNode(string property)
+    {
+        Property   = property;
+        AnyElement = PropertyPath.HasAnyElement(property);
+        Key        = FilterEvaluator.KeyOf(property);
+    }
 }
 
 /// <summary>Has(PropName)  — alias for IsDefined</summary>
@@ -815,7 +846,14 @@ public sealed class HasNode : FilterNode
     public string Property { get; }
     /// <summary>The property has a <c>[%]</c>: the predicate holds when it holds at some element (read once, here).</summary>
     internal bool AnyElement { get; }
-    public HasNode(string property) { Property = property; AnyElement = PropertyPath.HasAnyElement(property); }
+    /// <summary>What the evaluator finds the property's value under in the bytes of a row (<see cref="FilterEvaluator.KeyOf"/>).</summary>
+    internal string? Key { get; }
+    public HasNode(string property)
+    {
+        Property   = property;
+        AnyElement = PropertyPath.HasAnyElement(property);
+        Key        = FilterEvaluator.KeyOf(property);
+    }
 }
 
 // ── In list ───────────────────────────────────────────────────────────────────
@@ -827,7 +865,18 @@ public sealed class InNode : FilterNode
     public object?[] Values   { get; }
     /// <summary>The property has a <c>[%]</c>: the predicate holds when it holds at some element (read once, here).</summary>
     internal bool AnyElement { get; }
-    public InNode(string property, object?[] values) { Property = property; Values = values; AnyElement = PropertyPath.HasAnyElement(property); }
+    /// <summary>What the evaluator finds the property's value under in the bytes of a row (<see cref="FilterEvaluator.KeyOf"/>).</summary>
+    internal string? Key { get; }
+    /// <summary>The texts the values are matched as (<see cref="FilterEvaluator.InItemText"/>), made here and not for each row.</summary>
+    internal string[] Texts { get; }
+    public InNode(string property, object?[] values)
+    {
+        Property   = property;
+        Key        = FilterEvaluator.KeyOf(property);
+        Values     = values;
+        Texts      = Array.ConvertAll(values, FilterEvaluator.InItemText);
+        AnyElement = PropertyPath.HasAnyElement(property);
+    }
 }
 
 // ── Wildcard ──────────────────────────────────────────────────────────────────

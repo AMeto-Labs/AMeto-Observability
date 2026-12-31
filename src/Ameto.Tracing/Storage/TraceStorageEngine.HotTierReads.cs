@@ -62,7 +62,8 @@ public sealed partial class TraceStorageEngine
         }
 
         /// <summary>Reads the next item whole, each span in it offered to the scan.</summary>
-        public void ReadNext(SpanScanRun run)
+        /// <param name="fromItsEnd">The span that came last first: for a reader that keeps what it meets first, and puts nothing in order.</param>
+        public void ReadNext(SpanScanRun run, bool fromItsEnd = false)
         {
             if (NextIsOutlier(out bool live))
             {
@@ -74,13 +75,16 @@ public sealed partial class TraceStorageEngine
             ref readonly var block = ref _blocks[_nb++];
             var spans  = block.Run == 0 ? _flushing : _hot;
             var starts = block.Run == 0 ? _flushingStarts : _hotStarts;
-            int skip   = block.OutFrom;
-            int skipAt = skip < starts.Outliers ? starts.OutlierPosition(skip) : int.MaxValue;
-            for (int i = block.From; i < block.To; i++)
+
+            // The outliers in it are read as items of their own, if they start in the window.
+            int skip = block.OutFrom, skipTo = skip;
+            while (skipTo < starts.Outliers && starts.OutlierPosition(skipTo) < block.To) skipTo++;
+            for (int left = block.To - block.From; left > 0; left--)
             {
-                if (i == skipAt)   // an outlier: read as an item of its own, if it starts in the window
+                int i = fromItsEnd ? block.From + left - 1 : block.To - left;
+                if (skip < skipTo && i == starts.OutlierPosition(fromItsEnd ? skipTo - 1 : skip))
                 {
-                    skipAt = ++skip < starts.Outliers ? starts.OutlierPosition(skip) : int.MaxValue;
+                    if (fromItsEnd) skipTo--; else skip++;
                     continue;
                 }
                 OfferHot(spans[i], run);

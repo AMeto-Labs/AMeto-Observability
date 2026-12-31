@@ -66,7 +66,7 @@ public sealed partial class TraceStorageEngine
         await Task.CompletedTask.ConfigureAwait(false);   // an iterator whose every step completes at once
     }
 
-    /// <summary>Test seam: a scan, or a read of many traces, has taken its view and is about to read it. It is handed the read's token.</summary>
+    /// <summary>Test seam: a scan, a fold or a read of many traces has taken its view and is about to read it. It is handed the read's token.</summary>
     internal Action<CancellationToken>? _searchSnapshotTakenForTest;
 
     /// <summary>Test seam: how many unflushed spans the scan that just ended looked at, in the window or not.</summary>

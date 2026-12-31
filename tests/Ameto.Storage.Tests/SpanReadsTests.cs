@@ -217,17 +217,91 @@ public sealed class SpanReadsTests(ITestOutputHelper log) : IDisposable
                 FromNano = from, ToNano = to, Predicate = filter, Limit = scan.Limit, Budget = scan.Budget, AttributesRead = SpanAttributeKeys.Of(keys),
             });
             Assert.Equal((floor.StopFloorNano, floor.StopCause, floor.InstantCut, floor.Examined), (reached.StopFloorNano, reached.StopCause, reached.InstantCut, reached.Examined));
-            Assert.Equal(kept.Select(Told), some.Select(Told));
+            Assert.Equal(kept.Select(s => Told(s, keys)), some.Select(s => Told(s, keys)));
             allPairs  += kept.Sum(static s => s.Attributes?.Count ?? 0);
             somePairs += some.Sum(static s => s.Attributes?.Count ?? 0);
-
-            string Told(SpanRecord s) => $"{s.TraceId} {s.SpanId} {s.StartTimeUnixNano} {s.Name} {s.ServiceName}: " +
-                string.Join(", ", keys.Select(key => s.Attributes is { } all && all.TryGetValue(key, out object? value) ? $"{key} = {value}" : $"no {key}"));
         }
         // Those of spans no file has yet are whole: they are handed over as they are.
         Assert.True(somePairs * 3 < allPairs * 2, $"{somePairs} of {allPairs} pairs");
         log.WriteLine($"{store.Files.Count} files, {store.Files.Sum(static f => f.Pages.Length)} pages, {store.Hot.Length + store.Flushing.Length} spans in none; read out {whole}, limit {limited}, budget {spent}, instants cut {cut}");
         Assert.True(whole > 50 && limited > 20 && spent > 5);
+    }
+
+    /// <summary>A span as a reader of these attributes sees it.</summary>
+    private static string Told(SpanRecord s, string[] keys) => $"{Text(s, attributes: false)}: " +
+        string.Join(", ", keys.Select(key => s.Attributes is { } all && all.TryGetValue(key, out object? value) ? $"{key} = {value}" : $"no {key}"));
+
+    // ── Every span a filter selects, shown and not kept ─────────────────────────────
+
+    /// <summary>The walk of the engine for a reader that keeps no span, those no file has yet before the pages.</summary>
+    /// <param name="asksAfter">How many spans are shown before it is asked which traces the files have cut.</param>
+    /// <param name="most">How many places there are for the spans that may come again (<see cref="SpanCopies"/>).</param>
+    /// <returns>False when those were too few, and the reading ended there.</returns>
+    private static bool Fold(Store store, SpanFold fold, int asksAfter, int most, SpanTake take)
+    {
+        long traces = store.Hot.Length + store.Flushing.Length + store.Files.Sum(static f => f.CutTraces);
+        using var run = new SpanFoldRun(fold, SpanServiceScope.Of(fold.Predicate), take, traces, default) { Copies = new SpanCopies(first: 8, most) };
+        foreach (var span in store.Flushing) TraceStorageEngine.OfferHot(span, run);
+        foreach (var span in store.Hot) TraceStorageEngine.OfferHot(span, run);
+        using var pages = new PageFold(store.Files, run, store.Pools, asksAfter);
+        while (!run.Done && pages.HasNext) pages.ReadNext();
+        run.ThrowIfFailed();
+        return !run.Copies.IsFull;
+    }
+
+    /// <summary>
+    /// Shown one after another they are those of a plain walk, each once to a reader that asks whether it has it. Of a span that
+    /// is said to have no copy none is shown. When too many may have one, those shown by then are some of them, each once.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    [InlineData(4)]
+    [InlineData(5)]
+    [InlineData(6)]
+    public void What_is_shown_is_what_a_plain_walk_selects(int seed)
+    {
+        var rng   = new Random(seed);
+        var store = NewStore(rng, traces: 60, new PageSize(rng.Next(1, 40), rng.Next(1, 5) * 2000));
+        long all = 0, single = 0, twice = 0, full = 0;
+        for (int ask = 0; ask < 400; ask++)
+        {
+            var filter     = Filter(rng, rng.Next(4));
+            var (from, to) = Window(rng, store);
+            string[]? keys = rng.Next(2) == 0 ? null : [.. ScannedKeys.OrderBy(_ => rng.Next()).Take(rng.Next(4))];
+            int asksAfter  = rng.Next(3) * rng.Next(100);
+            int most       = 1 << rng.Next(3, 14);
+            string what    = $"seed {seed}, ask {ask}: {filter} from {from} to {to}, asks after {asksAfter}, {most} places";
+
+            var said   = new Dictionary<(TraceId, SpanId), List<bool>>();
+            var taken  = new List<string>();
+            bool isWhole = Fold(store, new SpanFold { FromNano = from, ToNano = to, Predicate = filter, AttributesRead = keys is null ? null : SpanAttributeKeys.Of(keys) }, asksAfter, most, (span, copies) =>
+            {
+                if (!said.TryGetValue((span.TraceId, span.SpanId), out var times)) said[(span.TraceId, span.SpanId)] = times = [];
+                times.Add(copies is not null);
+                if (copies?.Has(span) != true) taken.Add(AsRead(span));
+                return true;
+            });
+
+            var evaluator = new SpanPredicateEvaluator(filter);
+            var expected  = store.Distinct.Where(s => s.StartTimeUnixNano >= from && s.StartTimeUnixNano <= to && evaluator.Evaluate(s) == true).Select(AsRead).ToList();
+            if (isWhole) Assert.True(expected.Order(StringComparer.Ordinal).SequenceEqual(taken.Order(StringComparer.Ordinal)), what);
+            else
+            {
+                full++;
+                Assert.True(taken.Count >= (int)(31L * most / 32) - most / 16, $"{what}: {taken.Count} taken");
+                foreach (string one in taken) Assert.True(expected.Remove(one), what);
+            }
+            Assert.True(said.Values.All(static times => times.Count == 1 || times.TrueForAll(static may => may)), what);
+            all    += said.Count;
+            single += said.Values.Count(static times => times is [false]);
+            twice  += said.Values.Count(static times => times.Count > 1);
+
+            string AsRead(SpanRecord s) => keys is null ? Text(s) : Told(s, keys);
+        }
+        log.WriteLine($"{store.Files.Count} files, {store.Files.Sum(static f => f.Pages.Length)} pages; {all} spans shown, {twice} of them twice, {single} said to be single; {full} times too many");
+        Assert.True(twice > 50, $"{twice} shown twice");
     }
 
     /// <summary>

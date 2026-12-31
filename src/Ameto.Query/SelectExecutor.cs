@@ -103,24 +103,27 @@ public sealed class SelectExecutor(
         // and part of it throws. Either way what was read so far is the answer, marked partial.
         try
         {
-            var events = keys is not null
-                ? scan!.ExecuteAsync(request, keys, ct)
-                : executor.ExecuteAsync(request, ct);
-
-            await foreach (var ev in events.ConfigureAwait(false))
+            if (sorted && keys is null) await FilterScan.ShowAsync(executor, request, Take, ct).ConfigureAwait(false);
+            else
             {
-                if (!read.TryCount(ev.Id.RawValue))
-                {
-                    if (read.IsOver) break;
-                    continue;
-                }
-                fields.MoveTo(ev);
-                if (!rows.Offer(ev, fields)) { read.Uncount(); break; }
-                if (read.IsOver) break;
+                var events = keys is not null
+                    ? scan!.ExecuteAsync(request, keys, ct)
+                    : executor.ExecuteAsync(request, ct);
+                await foreach (var ev in events.ConfigureAwait(false))
+                    if (!Take(ev)) break;
             }
             cancelled = !read.IsOver && !rows.Full && ct.IsCancellationRequested;
         }
         catch (OperationCanceledException) { cancelled = true; }
+
+        bool Take(LogEvent ev)
+        {
+            if (!read.TryCount(ev.Id.RawValue)) return !read.IsOver;
+            fields.MoveTo(ev);
+            if (rows.Offer(ev, fields)) return !read.IsOver;
+            read.Uncount();
+            return false;
+        }
 
         // Out of time a read ends where it is, and rows a page left may not have come: those are not counted,
         // though others were passed over for them. Such an answer is partial, and says so.
@@ -150,7 +153,7 @@ public sealed class SelectExecutor(
 
     /// <summary>
     /// Whether the scan's own order is the one asked for. Only with time as the single key: a second
-    /// one orders events of the same instant, which the scan orders by id.
+    /// one orders rows of the same instant, which the scan orders by id.
     /// </summary>
     private static bool IsTimeOrder(IReadOnlyList<OrderKeySpec> order, out QueryDirection direction)
     {
@@ -255,7 +258,7 @@ public sealed class SelectExecutor(
                     if (!sources.Readable(row)) continue;
 
                     ReadKeys(row);
-                    var at = (ticks[row], (ulong)ids[row]);
+                    var at = RowPlace.OfEvent(ticks[row], (ulong)ids[row]);
                     if (!read.TryCount() || !MayBeFirst(at) || !rows.MayTake(_keys, at)) matching[w] &= ~(1UL << (row & 63));
                 }
             }
@@ -268,7 +271,7 @@ public sealed class SelectExecutor(
                     if (!sources.Readable(row)) continue;
 
                     ReadKeys(row);
-                    if (IsFirst((ticks[row], (ulong)ids[row]))) read.Await((ulong)ids[row]);
+                    if (IsFirst(RowPlace.OfEvent(ticks[row], (ulong)ids[row]))) read.Await((ulong)ids[row]);
                     else matching[w] &= ~(1UL << (row & 63));
                 }
             }
@@ -280,11 +283,11 @@ public sealed class SelectExecutor(
         }
 
         /// <summary>Whether the row at hand, remembered before, is among the first still.</summary>
-        private bool IsFirst((long, ulong) at) =>
+        private bool IsFirst(in RowPlace at) =>
             _first is null || _first.Count < query.Limit || !Precedes(query.OrderBy, _first.Peek().Keys, _first.Peek().At, _keys, at);
 
         /// <summary>Whether the row at hand is among the first of those seen here; remembers one that is.</summary>
-        private bool MayBeFirst((long, ulong) at)
+        private bool MayBeFirst(in RowPlace at)
         {
             if (_first is null) return true;
             SortKey[] kept;
@@ -308,10 +311,10 @@ public sealed class SelectExecutor(
     }
 
     /// <summary>Where a row stands in the query's order: its keys, and what settles a tie, the newer event first.</summary>
-    private readonly record struct Place(SortKey[] Keys, (long Ticks, ulong Id) At);
+    private readonly record struct Place(SortKey[] Keys, RowPlace At);
 
     private static bool Precedes(
-        IReadOnlyList<OrderKeySpec> order, SortKey[] keys, (long, ulong) at, SortKey[] otherKeys, (long, ulong) otherAt)
+        IReadOnlyList<OrderKeySpec> order, SortKey[] keys, in RowPlace at, SortKey[] otherKeys, in RowPlace otherAt)
     {
         for (int i = 0; i < keys.Length; i++)
         {
@@ -336,14 +339,14 @@ public sealed class SelectExecutor(
     }
 
     /// <summary>An event's values, taken off it: the event itself, and the block it was read from, are not kept.</summary>
-    private sealed class Row(object?[] cells, Dictionary<string, object?>? properties, SortKey[] keys, (long Ticks, ulong Id) at, long bytes)
+    private sealed class Row(object?[] cells, Dictionary<string, object?>? properties, SortKey[] keys, RowPlace at, long bytes)
     {
         public object?[]                    Cells      => cells;
         /// <summary>For <c>select *</c> only: the properties, which are columns once every row is known.</summary>
         public Dictionary<string, object?>? Properties => properties;
         public SortKey[]                    Keys       => keys;
-        /// <summary>When the event was logged, and its id: what settles a tie, the newer event first.</summary>
-        public (long Ticks, ulong Id)       At         => at;
+        /// <summary>What settles a tie, the newer event first.</summary>
+        public RowPlace                     At         => at;
         public long                         Bytes      => bytes;
     }
 
@@ -402,7 +405,7 @@ public sealed class SelectExecutor(
             for (int i = 0; i < _keys.Length; i++) _keys[i] = fields.ReadSortKey(query.OrderBy[i].Column);
 
             // Judged by its keys alone, before the row is read: most events of a long scan end here.
-            if (!MayTake(_keys, (ev.Timestamp.UtcTicks, ev.Id.RawValue))) return true;
+            if (!MayTake(_keys, RowPlace.Of(ev))) return true;
             if (_heap.Count == query.Limit) _bytes -= _heap.Dequeue().Bytes;
 
             var row = Read(ev, fields, [.. _keys]);
@@ -418,7 +421,7 @@ public sealed class SelectExecutor(
         }
 
         /// <summary>Whether a row with these keys would be among the first of those read so far. One that is not now will not be later.</summary>
-        public bool MayTake(SortKey[] keys, (long, ulong) at) =>
+        public bool MayTake(SortKey[] keys, in RowPlace at) =>
             (_letGo is null || Precedes(query.OrderBy, keys, at, _letGo.Keys, _letGo.At))
             && (_heap.Count < query.Limit || Precedes(query.OrderBy, keys, at, _heap.Peek().Keys, _heap.Peek().At));
 
@@ -435,7 +438,7 @@ public sealed class SelectExecutor(
             bytes += CellSize.Of(properties);
             foreach (ref readonly var key in keys.AsSpan())
                 bytes += 48 + (key.Text is { } text && !IsShown(text, cells, properties) ? CellSize.Of(text) : 0);
-            return new Row(cells, properties, keys, (ev.Timestamp.UtcTicks, ev.Id.RawValue), bytes);
+            return new Row(cells, properties, keys, RowPlace.Of(ev), bytes);
         }
 
         /// <summary>Whether a key's text is the very string a column holds, and so is counted already.</summary>

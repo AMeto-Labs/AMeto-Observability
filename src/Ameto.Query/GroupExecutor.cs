@@ -29,8 +29,8 @@ public sealed class GroupResult
 /// <summary>
 /// Runs a <see cref="GroupQuery"/>: one pass over the events that match, each put to its group.
 ///
-/// <para>The earliest and the latest value are found by the events' own time and id, not by the order
-/// the scan delivers them in.</para>
+/// <para>The earliest and the latest value are found by where the events stand (<see cref="RowPlace"/>), not by the
+/// order the scan delivers them in: spans come in none (<see cref="ISpanSource.FoldAsync"/>).</para>
 ///
 /// <para>Over this server's own executor the rows a page of a cold segment can vouch for come as
 /// columns, and the keys and values are read off them with no event built (<see cref="ColumnRows"/>), as
@@ -72,22 +72,23 @@ public sealed class GroupExecutor(
         };
         try
         {
-            var scan    = executor as IColumnScan;
-            var columns = scan is { OffersColumns: true } ? ColumnRows.TryCreate(query, state) : null;
-            var events  = columns is not null
-                ? scan!.ExecuteAsync(request, columns, ct)
-                : executor.ExecuteAsync(request, ct);
-
-            await foreach (var ev in events.ConfigureAwait(false))
-            {
-                if (!state.TryCount()) break;
-                row.MoveTo(ev);
-                state.Put(row);
-                if (state.HitMemory) break;
-            }
+            var scan = executor as IColumnScan;
+            if (scan is not { OffersColumns: true } || ColumnRows.TryCreate(query, state) is not { } columns)
+                await FilterScan.ShowAsync(executor, request, Take, ct).ConfigureAwait(false);
+            else
+                await foreach (var ev in scan.ExecuteAsync(request, columns, ct).ConfigureAwait(false))
+                    if (!Take(ev)) break;
         }
         catch (OperationCanceledException) { cancelled = true; }
         cancelled |= ct.IsCancellationRequested;
+
+        bool Take(LogEvent ev)
+        {
+            if (!state.TryCount()) return false;
+            row.MoveTo(ev);
+            state.Put(row);
+            return !state.HitMemory;
+        }
 
         string? reason =
             cancelled       ? "the query ran out of time — narrow the window or the filter" :
@@ -139,7 +140,8 @@ public sealed class GroupExecutor(
         }
 
         // Newest first for rows that read as something that happened, largest first for a table of
-        // numbers — and a tie by the group's own name, so that the same question has the same answer.
+        // numbers — and a tie by the group's own name, so that the same question has the same answer
+        // whatever order the rows were read in. Where the name may not tell, it is by the newest row.
         bool newestFirst = query.PicksEvents;
         rows.Sort((a, b) =>
         {
@@ -159,12 +161,19 @@ public sealed class GroupExecutor(
                 int order = b.Group.Newest.Ticks.CompareTo(a.Group.Newest.Ticks);
                 if (order != 0) return order;
             }
-            if (query.TiesByKey && string.CompareOrdinal(string.Concat(a.Group.Key), string.Concat(b.Group.Key)) is var byKey && byKey != 0) return byKey;
-            // Not the order the groups were met in: rows taken off columns are not met newest first.
-            int byEvent = b.Group.Newest.CompareTo(a.Group.Newest);
-            return byEvent != 0 ? byEvent : a.Met.CompareTo(b.Met);
+            int tie = query.TiesByKey ? CompareKeys(a.Group.Key, b.Group.Key) : 0;
+            if (tie == 0) tie = b.Group.Newest.CompareTo(a.Group.Newest);
+            return tie != 0 ? tie : a.Met.CompareTo(b.Met);
         });
         return [.. rows.Take(query.Limit).Select(static r => r.Cells)];
+    }
+
+    /// <summary>By the parts read as one text, and where those are the same by the parts: none before an empty one.</summary>
+    private static int CompareKeys(string?[] a, string?[] b)
+    {
+        int order = string.CompareOrdinal(string.Concat(a), string.Concat(b));
+        for (int i = 0; i < a.Length && order == 0; i++) order = string.CompareOrdinal(a[i], b[i]);
+        return order;
     }
 
     private static SortKey KeyOf(GroupQuery query, int column, object?[] cells)
@@ -238,8 +247,8 @@ public sealed class GroupExecutor(
         public string?[] Key    { get; } = key;
         public Value[]   Values { get; } = new Value[values];
 
-        /// <summary>The time and the id of the newest of its events.</summary>
-        public (long Ticks, ulong Id) Newest { get; private set; } = (long.MinValue, 0);
+        /// <summary>Where the newest of its rows stands.</summary>
+        public RowPlace Newest { get; private set; } = RowPlace.None;
 
         /// <summary>The cell of a key. With the row the group was made for, which stands for all of it (<see cref="GroupQuery.Apart"/>).</summary>
         public object? KeyCell(int index, GroupQuery query) =>
@@ -259,8 +268,7 @@ public sealed class GroupExecutor(
     /// </summary>
     private abstract class GroupRow
     {
-        /// <summary>When it was logged, and its id.</summary>
-        public (long Ticks, ulong Id) At { get; protected set; }
+        public RowPlace At { get; protected set; }
 
         public bool    OfSpan  { get; protected set; }
         public string? Service { get; protected set; }
@@ -296,15 +304,24 @@ public sealed class GroupExecutor(
             fields.MoveTo(ev);
             _event  = ev;
             _read   = -1;
-            At      = (ev.Timestamp.UtcTicks, ev.Id.RawValue);
+            At      = RowPlace.Of(ev);
             OfSpan  = ev is SpanEvent;
             Service = ev.ServiceName;
         }
 
         public override void ReadKey(GroupKeyBuilder key)
         {
-            foreach (var column in query.Keys)
+            for (int i = 0; i < query.Keys.Count; i++)
             {
+                var column = query.Keys[i];
+                // An attribute's text goes from the bytes of the row into the key.
+                var room = key.Room;
+                switch (fields.ReadText(column, room, out int length))
+                {
+                    case FilterEvaluator.ScalarProbe.Value:  key.Part(room[..length]); continue;
+                    case FilterEvaluator.ScalarProbe.Absent: key.Absent(); continue;
+                }
+
                 object? value = fields.ReadValue(column);
                 string? text  = value is JsonElement json
                     ? json.ValueKind == JsonValueKind.Number ? json.GetRawText() : null
@@ -316,7 +333,7 @@ public sealed class GroupExecutor(
 
         public override bool IsAsked(int column) => query.Values[column].Where is not { } where || where.Matches(_event);
 
-        public override bool Has(int column) => Cell(column) is not null;
+        public override bool Has(int column) => fields.Has(query.Values[column].Field!);
 
         public override object? Value(int column) => Cell(column) is FromRow row ? row.Value : _cell;
 
@@ -328,11 +345,16 @@ public sealed class GroupExecutor(
             return _cell;
         }
 
-        public override SortKey Measure(int column, bool ordered) => Value(column) switch
+        public override SortKey Measure(int column, bool ordered)
         {
-            bool flag => SortKey.Of(flag ? 1L : 0L),     // as an AggregationQuery counts them
-            var value => ordered && value is not null ? fields.ReadSortKey(query.Values[column].Field!) : SortKey.Of(value),
-        };
+            // Most measures are of plain numbers, and one is measured with no object made for the row.
+            if (_read != column && fields.ReadNumber(query.Values[column].Field!, out var number) != FilterEvaluator.ScalarProbe.Unavailable) return number;
+            return Value(column) switch
+            {
+                bool flag => SortKey.Of(flag ? 1L : 0L),     // as an AggregationQuery counts them
+                var value => ordered && value is not null ? fields.ReadSortKey(query.Values[column].Field!) : SortKey.Of(value),
+            };
+        }
     }
 
     /// <summary>A row of an open page. What it gives is what the event built from it would (<see cref="ColumnSource"/>).</summary>
@@ -343,7 +365,7 @@ public sealed class GroupExecutor(
         public void MoveTo(int row, long ticks, ulong id)
         {
             _row    = row;
-            At      = (ticks, id);
+            At      = RowPlace.OfEvent(ticks, id);
             Service = service?.TextOf(row);
         }
 
@@ -497,11 +519,12 @@ public sealed class GroupExecutor(
     {
         private long    _count;
         private RunningSum _sum;
-        private object? _value;
+        private object? _value;     // or the values of a list, or the numbers a percentile is of
         private SortKey _key;
-        private (long Ticks, ulong Id) _at;
-        private List<((long Ticks, ulong Id) At, object Value)>? _list;
-        private Percentiles? _percentiles;
+        private RowPlace _at;
+
+        private readonly List<(RowPlace At, object Value)>? Listed => (List<(RowPlace, object)>?)_value;
+        private readonly Percentiles? Ranked => (Percentiles?)_value;
 
         /// <param name="i">The place of <paramref name="column"/> among the query's.</param>
         public void Add(GroupRow row, int i, GroupValue column, State state)
@@ -529,7 +552,7 @@ public sealed class GroupExecutor(
                 }
 
                 case GroupValueKind.List:
-                    if (_list is { Count: MaxListed } && row.At.CompareTo(_list[^1].At) > 0)
+                    if (Listed is { Count: MaxListed } full && row.At.CompareTo(full[^1].At) > 0)
                     {
                         // Past the last of them: that there is one more is all it says, and its value is not read.
                         if (!state.ListIsCut && row.Has(i)) state.ListIsCut = true;
@@ -551,8 +574,8 @@ public sealed class GroupExecutor(
 
                 case >= GroupValueKind.P50 and <= GroupValueKind.P99:
                     if (!key.TryGetNumber(out double ranked) || !double.IsFinite(ranked)) return;
-                    if (_percentiles is null) { _percentiles = new Percentiles(); state.Bytes += 200; }
-                    state.Bytes += _percentiles.Add(ranked);
+                    if (_value is null) { _value = new Percentiles(); state.Bytes += 200; }
+                    state.Bytes += Ranked!.Add(ranked);
                     _count++;
                     return;
 
@@ -591,19 +614,20 @@ public sealed class GroupExecutor(
         /// <summary>What a place in a list takes besides its value: taken off again with the value that leaves it.</summary>
         private const int ListedBytes = 40;
 
-        private void Insert((long, ulong) at, object value, State state)
+        private void Insert(RowPlace at, object value, State state)
         {
-            _list ??= [];
+            var list = Listed ?? [];
+            _value = list;
             // From the front, where the newest-first scan puts nearly every one.
             int i = 0;
-            while (i < _list.Count && _list[i].At.CompareTo(at) < 0) i++;
-            if (_list.Count == MaxListed)
+            while (i < list.Count && list[i].At.CompareTo(at) < 0) i++;
+            if (list.Count == MaxListed)
             {
                 state.ListIsCut = true;
-                state.Bytes -= ListedBytes + CellSize.Of(_list[^1].Value);
-                _list.RemoveAt(MaxListed - 1);
+                state.Bytes -= ListedBytes + CellSize.Of(list[^1].Value);
+                list.RemoveAt(MaxListed - 1);
             }
-            _list.Insert(i, (at, value));
+            list.Insert(i, (at, value));
             state.Bytes += ListedBytes + CellSize.Of(value);
         }
 
@@ -611,14 +635,14 @@ public sealed class GroupExecutor(
         public readonly object? Result(GroupValueKind kind) => kind switch
         {
             GroupValueKind.Count => _count,
-            GroupValueKind.List  => _list?.ConvertAll(static v => (object?)v.Value).ToArray(),
+            GroupValueKind.List  => Listed?.ConvertAll(static v => (object?)v.Value).ToArray(),
             _ when _count == 0   => null,
             GroupValueKind.Sum   => Finite(_sum.Value),
             GroupValueKind.Avg   => Finite(_sum.Value / _count),
-            GroupValueKind.P50   => _percentiles!.At(0.50),
-            GroupValueKind.P90   => _percentiles!.At(0.90),
-            GroupValueKind.P95   => _percentiles!.At(0.95),
-            GroupValueKind.P99   => _percentiles!.At(0.99),
+            GroupValueKind.P50   => Ranked!.At(0.50),
+            GroupValueKind.P90   => Ranked!.At(0.90),
+            GroupValueKind.P95   => Ranked!.At(0.95),
+            GroupValueKind.P99   => Ranked!.At(0.99),
             // A number is a number here however it was logged, as sum and avg make of it; the first and
             // the last value are shown as they stand in the event.
             GroupValueKind.Min or GroupValueKind.Max => SortKey.Of(_value).ToNumber() ?? _value,

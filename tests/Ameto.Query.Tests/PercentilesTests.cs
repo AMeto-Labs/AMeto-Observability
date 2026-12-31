@@ -24,6 +24,20 @@ public sealed class PercentilesTests
     [Fact]
     public void There_is_none_of_nothing() => Assert.Null(new Percentiles().At(0.5));
 
+    /// <summary>A double has two noughts, equal and not the same in print.</summary>
+    [Theory]
+    [InlineData(3)]
+    [InlineData(100)]
+    public void Of_noughts_it_is_nought(int count)
+    {
+        foreach (int first in new[] { 0, 1 })
+        {
+            var all = Of(Enumerable.Range(0, count).Select(i => i % 2 == first ? -0.0 : 0.0));
+            Assert.All(Parts, part => Assert.False(double.IsNegative(all.At(part)!.Value)));
+            Assert.All(Parts, part => Assert.Equal(0, all.At(part)));
+        }
+    }
+
     [Theory]
     [InlineData(1)]
     [InlineData(2)]
@@ -80,6 +94,21 @@ public sealed class PercentilesTests
             double exact = Exact(numbers, part), found = all.At(part)!.Value;
             Assert.Contains(found, there);
             Assert.True(Math.Abs(found - exact) <= Math.Abs(exact) * Percentiles.Width * 1.0001, $"p{part * 100}: {found} for {exact}");
+            Assert.True(found >= exact, $"p{part * 100}: {found} for {exact}, and fewer than so many are at or below it");
+        }
+    }
+
+    [Theory]
+    [MemberData(nameof(Shapes))]
+    public void It_is_the_same_in_whatever_order_they_come(string shape)
+    {
+        var numbers = Shape(shape);
+        var all     = Of(numbers);
+        for (int seed = 0; seed < 5; seed++)
+        {
+            new Random(seed).Shuffle(numbers);
+            var again = Of(numbers);
+            foreach (double part in Parts) Assert.Equal(all.At(part), again.At(part));
         }
     }
 

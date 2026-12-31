@@ -373,7 +373,7 @@ Runs a query of any kind — of the log events, of the spans, or of both — and
 - `kind` is `rows` when a row is an event or a span, `groups` when it is a group of them. A column's `role` is `field`, `key` or `value`. `scanned` counts the events and the spans that passed the filter.
 - A cell is the value as the event or the span has it: a string, a number, a boolean, `null`, an object or an array. A value read by `fromJson` keeps the digits it was written with (`1.50`), and one read by `fromXml` is a string.
 - `more` is true when `limit` left rows out. `groupsFound` is there for groups, `omittedColumns` when `select *` had more properties than it shows, `partialReason` when `partial` is true.
-- A grouped answer, or one ordered by anything but time, that is cut short — by the limit of 2 000 000 matching events, by that of 10 000 groups, by memory, or by the time budget — is partial, and the events read are not necessarily the newest ones.
+- A grouped answer, or one ordered by anything but time, that is cut short — by the limit of 2 000 000 matching events, by that of 10 000 groups, by memory, or by the time budget — is partial, and the events read are not necessarily the newest ones. Spans are read from the newest files and pages down, so an answer about them is then of the newest, give or take a page.
 
 **Errors:** `400` with `error` naming the mistake and its position, or saying that the server has no traces (`Ameto:Tracing:Enabled` is off); `403` with `error` naming what the caller may not see; `503` with `Retry-After` when the server is at its search limit; `504` when the budget runs out before there is anything to show.
 

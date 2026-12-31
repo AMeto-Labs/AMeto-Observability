@@ -290,6 +290,18 @@ public sealed class GroupColumnsTests(AggregationColumnsTests.Store store) : ICl
         }
     }
 
+    /// <summary>And the values that are in it do take it: a list alone may be more than a table has room for.</summary>
+    [Fact]
+    public async Task TheValuesOfAListAreCountedAgainstTheMemory()
+    {
+        var query = AggregationParser.ParseStatement("select list(Row) from events").Groups!;
+        foreach (var executor in new[] { _events, _columns })
+        {
+            var table = await new GroupExecutor(executor, stateBudget: 2_000).ExecuteAsync(query, null, null);
+            Assert.Contains("the groups take more than", table.PartialReason);
+        }
+    }
+
     /// <summary>A list that has room for the last value there is, is whole, however many events without one come after it.</summary>
     [Fact]
     public async Task AListIsCutOnlyByAnotherValue()

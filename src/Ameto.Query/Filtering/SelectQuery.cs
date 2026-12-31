@@ -40,6 +40,21 @@ public sealed class SelectColumn
     /// </summary>
     internal bool WithRow { get; init; }
 
+    private string? _key;
+
+    /// <summary>
+    /// The one key the property may lie under in the bytes of a row (<see cref="FilterEvaluator.KeyOf"/>). Null for a column that
+    /// is no such property.
+    /// </summary>
+    internal string? Key
+    {
+        get
+        {
+            _key ??= (Kind == SelectColumnKind.Property ? FilterEvaluator.KeyOf(Property) : null) ?? "";
+            return _key.Length > 0 ? _key : null;
+        }
+    }
+
     /// <summary>Whether the two read the same value, whatever each is called.</summary>
     internal bool ReadsSameAs(SelectColumn other) =>
         Kind == other.Kind
