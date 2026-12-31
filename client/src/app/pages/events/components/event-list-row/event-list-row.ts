@@ -148,6 +148,7 @@ export class EventListRowComponent {
   /** The selection checkbox: stop it opening the row, and tell the parent. */
   onTick(e: MouseEvent): void {
     e.stopPropagation();
+    e.preventDefault();   // the box shows what the list has ticked, and the list may take no more
     this.toggled.emit();
   }
 

@@ -278,6 +278,9 @@ interface EventsState {
   ticked: ReadonlyMap<string, string>;
 }
 
+/** The most events one export takes: `EventExportEndpointMapper.MaxEvents`. No more than that can be ticked. */
+export const EXPORT_MAX = 2000;
+
 /** Shared empty selection, reused by identity so a patch that clears selection writes
  *  the same reference back and row bindings that read it are not invalidated. */
 const NONE_TICKED: ReadonlyMap<string, string> = new Map<string, string>();
@@ -2146,16 +2149,19 @@ export const EventsStore = signalStore(
       selectEvent(store.selectedId() === id ? null : id);
     }
 
-    /** Tick or untick one event for export. */
+    /** Tick or untick one event for export. With {@link EXPORT_MAX} ticked no other can be. */
     function toggleSelection(ev: EventDto): void {
       const ticked = new Map(store.ticked());
-      if (!ticked.delete(ev.id)) ticked.set(ev.id, ev['@t']);
+      if (!ticked.delete(ev.id)) {
+        if (ticked.size >= EXPORT_MAX) return;
+        ticked.set(ev.id, ev['@t']);
+      }
       patchState(store, { ticked });
     }
 
-    /** Tick every event the list shows: not the rows a service draft or the quick search hides. */
+    /** Tick every event the list shows, the first {@link EXPORT_MAX} of them: not the rows a service draft or the quick search hides. */
     function selectAll(): void {
-      patchState(store, { ticked: new Map(store.displayedEvents().map(e => [e.id, e['@t']])) });
+      patchState(store, { ticked: new Map(store.displayedEvents().slice(0, EXPORT_MAX).map(e => [e.id, e['@t']])) });
     }
 
     /** Clears the ticks of these events. */

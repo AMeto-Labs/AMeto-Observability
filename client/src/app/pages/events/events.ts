@@ -30,7 +30,7 @@ import { MessageActionSheetComponent } from './components/message-action-sheet/m
 import { AggregationTableComponent, aggRowSummary } from './components/aggregation-table/aggregation-table';
 import { EventsGroupsComponent } from './components/events-groups/events-groups';
 import { SignalsPanelComponent } from './signals-panel/signals-panel';
-import { AROUND_PAGE, EventsStore } from './store/events.store';
+import { AROUND_PAGE, EXPORT_MAX, EventsStore } from './store/events.store';
 import { fmtFull, fmtShort } from './store/events-volume.util';
 import { UserPreferencesService } from '../../core/services/user-preferences.service';
 
@@ -817,6 +817,14 @@ export class EventsComponent implements OnInit {
   scrollToNewerLogs(): void {
     this.virtualizer.scrollToOffset(0, { behavior: 'auto' });
   }
+
+  /** As many events are ticked as an export takes. */
+  readonly tickedMost = computed(() => this.store.ticked().size >= EXPORT_MAX);
+  /** How many are, and that no more can be where that is so. */
+  readonly tickedNote = computed(() => {
+    const n = this.store.ticked().size;
+    return !this.tickedMost() ? `${n} selected` : `${n.toLocaleString('en-US')} selected, the most an export takes`;
+  });
 
   /** Download the ticked events in the chosen format. */
   exportNow(format: ExportFormat): void {
