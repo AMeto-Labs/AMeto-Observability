@@ -190,10 +190,10 @@ public static class EventGroupsEndpointMapper
         if (scan.CountedFromBar == 0)
         {
             partial =
-                scan.FilterReason is not null ? EndpointMapper.PatternRanOut :
                 scan.HitGroupLimit ? string.Create(Invariant, $"More than {LogGroupScan.MaxGroups:N0} distinct messages — the rest are counted together.") :
                 scan.HitStateLimit ? string.Create(Invariant, $"The messages take more than {LogGroupScan.MaxStateBytes / (1024 * 1024)} MB — the rest are counted together.") :
                 null;
+            if (scan.FilterReason is not null) partial = partial is null ? EndpointMapper.PatternRanOut : partial + AndRanOut();
             return GroupsEnding.Answer;
         }
         if (scan.HitScanLimit)
@@ -207,7 +207,7 @@ public static class EventGroupsEndpointMapper
         partial = string.Create(Invariant, $"The count exceeded its {budget.TotalSeconds:0}s budget — narrow the time range or the filter.") + AndRanOut();
         return GroupsEnding.Answer;
 
-        // The bars that were counted are not whole then either.
+        // The bars that were counted may lack events then.
         string AndRanOut() => scan.FilterReason is null ? "" : " " + EndpointMapper.PatternRanOut;
     }
 

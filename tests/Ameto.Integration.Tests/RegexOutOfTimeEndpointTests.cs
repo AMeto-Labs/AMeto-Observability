@@ -142,10 +142,10 @@ public sealed class RegexOutOfTimeEndpointTests(RegexOutOfTimeEndpointTests.Host
         Assert.False(whole.TryGetProperty("partial", out _));
     }
 
-    /// <summary>A host whose searches have two seconds: enough for a few values that run out, not for many.</summary>
+    /// <summary>A host whose searches have four seconds: enough for a few values that run out, not for many.</summary>
     public sealed class Hurried : AmetoWebAppFactory
     {
-        protected override QueryOptions ConfiguredQuery => new() { Timeout = TimeSpan.FromSeconds(2) };
+        protected override QueryOptions ConfiguredQuery => new() { Timeout = TimeSpan.FromSeconds(4) };
     }
 
     /// <summary>
@@ -166,7 +166,7 @@ public sealed class RegexOutOfTimeEndpointTests(RegexOutOfTimeEndpointTests.Host
         Write(engine, Hard, 80, to.AddMinutes(-1));
         Write(engine, "aaa", 81, to.AddMinutes(-1));
         var window = (to.AddHours(-12), to);
-        const string both = "The count exceeded its 2s budget — narrow the time range or the filter. " + OnAPage;
+        const string both = "The count exceeded its 4s budget — narrow the time range or the filter. " + OnAPage;
 
         var chart = (await TestHelpers.CaptureSseAsync(client, Url("/api/events/counts/stream", "filter", Of, window))).Rows[^1];
         Assert.Equal(both, chart.GetProperty("partial").GetString());

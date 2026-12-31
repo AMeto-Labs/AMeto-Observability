@@ -23,12 +23,12 @@ import {
 import { COLUMN_KEY, DEFAULT_COLUMNS, loadColumns, WIDTH_KEY, ColumnWidths, clampWidth, loadWidths } from './event-columns';
 import { QUICK_RANGE_LABELS } from '../../../shared/utils/time-range';
 
-/** How the server begins the reason it sends after the rows of a search that is a part (`EndpointMapper`). */
+/** What the server says after the rows of a search that is a part, before its reason or after it (`EndpointMapper`). */
 const PARTIAL = 'Results shown are partial';
 
 /** What of the list's message stands while another page is added to it: the rows it says are missing still are. */
 function stillPartial(error: string | null): string | null {
-  return error?.startsWith(PARTIAL) ? error : null;
+  return error?.includes(PARTIAL) ? error : null;
 }
 
 /** Page sizes offered next to the event counter — also the whitelist for the `size` URL param. */

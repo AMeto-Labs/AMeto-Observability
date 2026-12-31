@@ -75,7 +75,8 @@ describe('Events store — a page that ends in an error', () => {
 
   it.each([
     ['keeps the reason of its first page', 'Results shown are partial: a pattern ran out of time on some values.', true],
-    ['drops a failure of its first page', 'The search ran out of time.', false],
+    ['keeps that its first page ran out of time', 'Search exceeded its 60s budget. Results shown are partial.', true],
+    ['drops a failure of its first page', 'The search failed.', false],
   ])('%s when a whole one is added to it', (_, said, stays) => {
     const size = store.pageSize();
     pages = [size, 3];
