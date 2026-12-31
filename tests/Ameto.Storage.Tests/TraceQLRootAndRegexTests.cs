@@ -534,13 +534,15 @@ public sealed class TraceQLRootAndRegexTests
     {
         const string Slow = @"(\w{0,99}){10}x";
 
+        // One character past a thousand: up to there the engine alone keeps the clock, and on a fast machine a value of
+        // a thousand ran on unread for 15 s two times in sixty-four.
         var sw = Stopwatch.StartNew();
         var ex = Assert.Throws<TraceQLException>(() =>
-            new RegexPredicate(RegexTarget.Name, null, Slow, false).Evaluate(Span(name: new string('a', 1_000))));
+            new RegexPredicate(RegexTarget.Name, null, Slow, false).Evaluate(Span(name: new string('a', 1_001))));
         _out.WriteLine($"stopped after {sw.ElapsedMilliseconds} ms: {ex.Message}");
         Assert.Contains($"\"{Slow}\"", ex.Message);
         Assert.Contains("250 ms", ex.Message);
-        Assert.Contains("1000 characters", ex.Message);
+        Assert.Contains("1001 characters", ex.Message);
 
         // The build grows with the states a value walks the automaton through — a value of 300
         // characters built this one in under the clock — so these are as long as the first.
@@ -557,32 +559,126 @@ public sealed class TraceQLRootAndRegexTests
     }
 
     /// <summary>
-    /// THE CLOCK HOLDS ON THE SECOND VALUE TOO, and on every one after it: an alert rule keeps its predicate from
-    /// check to check. The linear engine went on from the automaton the first match had built and ran 17 to 21 s
-    /// here, its clock unread. The bound is far over 250 ms, for a slow machine, and far under that; the first
-    /// ask is not held to it, being what it always was.
+    /// THE CLOCK HOLDS ON EVERY VALUE, the first and the ones after it, whatever the predicate was asked before: an alert
+    /// rule keeps it from check to check. Unread, the clock lets this pattern run 14 to 27 s on one value. The bound is
+    /// far over 250 ms, for a slow machine, and far under that.
     ///
-    /// <para>AND THE PREDICATE IS NOT SPOILED BY IT: an ordinary name is answered after a long one as before it.
-    /// Handed over to the backtracking engine, it ran past its clock on this one, and so would every later check
-    /// of a rule that had met one long value. Nor does the name spoil the long value's next turn: with one
-    /// automaton for both, the name brought it to its cap and the long value ran 27 s from there.</para>
+    /// <para>THE STATEMENT IS WHAT MAKES IT CERTAIN: its first word brings the automaton for long values a third of the
+    /// way to the state cap and is answered. From there the next value came to the cap well inside a clock of 250 ms, and
+    /// ran on unread; from a new automaton it did so on a fast machine, some of the time.</para>
+    ///
+    /// <para>AND THE PREDICATE IS NOT SPOILED BY IT: the statement and an ordinary name are answered after a long value
+    /// as before it. Handed over to the backtracking engine, both ran past the clock, and so would every later check of a
+    /// rule that had met one long value.</para>
     /// </summary>
     [Fact]
-    public void A_predicate_asked_again_after_its_clock_ran_out_is_stopped_by_it_again()
+    public void A_pattern_that_blows_up_is_stopped_by_its_clock_every_time_it_is_asked()
     {
-        var node = new RegexPredicate(RegexTarget.Name, null, @"(\w{0,99}){10}x", negated: false);
-        for (int ask = 1; ask <= 3; ask++)
+        const string Pattern = @"(\w{0,99}){10}x|Order\w+ -+";
+        string statement = "OrderServiceGetByCustomerIdentifier " + new string('-', 1_500);
+
+        void Stopped(RegexPredicate node, string told)
         {
             var sw = Stopwatch.StartNew();
             var ex = Assert.Throws<TraceQLException>(() => node.Evaluate(Span(name: new string('a', 2_000))));
-            _out.WriteLine($"ask {ask} stopped after {sw.ElapsedMilliseconds} ms");
+            _out.WriteLine($"{told} stopped after {sw.ElapsedMilliseconds} ms");
             Assert.Contains("ran longer than 250 ms on one value", ex.Message);
-            if (ask > 1) Assert.True(sw.Elapsed < TimeSpan.FromSeconds(5), $"ask {ask} ran {sw.Elapsed.TotalSeconds:F1} s");
+            Assert.True(sw.Elapsed < TimeSpan.FromSeconds(8), $"{told} ran {sw.Elapsed.TotalSeconds:F1} s");
+        }
+
+        Stopped(new RegexPredicate(RegexTarget.Name, null, Pattern, negated: false), "the first value");
+
+        var node = new RegexPredicate(RegexTarget.Name, null, Pattern, negated: false);
+        for (int ask = 1; ask <= 3; ask++)
+        {
+            Assert.Equal(true, node.Evaluate(Span(name: statement)));
+            Stopped(node, $"after the statement, ask {ask}");
 
             // Values shorter than the engine's stride between two looks at its clock: no pause can end them.
             Assert.Equal(false, node.Evaluate(Span(name: "OrderServiceGetByCustomerIdentifier")));
             Assert.Equal(true,  node.Evaluate(Span(name: "aax")));
         }
+    }
+
+    /// <summary>
+    /// A PATTERN THAT BLOWS UP FURTHER ON IN A VALUE IS STOPPED THERE: after six hundred characters that cost nothing, the
+    /// value was read on by sixty-four and more at a time to see what one costs, for seconds. Judged by what was
+    /// allocated, which does not depend on the machine: 21 MB for each such character, and 315 on the way to the cap.
+    /// At three places, because where the pieces end is chance.
+    /// </summary>
+    [Theory]
+    [InlineData(600)]
+    [InlineData(625)]
+    [InlineData(650)]
+    public void A_pattern_that_blows_up_later_in_a_value_is_stopped_there(int at)
+    {
+        var  node      = new RegexPredicate(RegexTarget.Name, null, @"-*!?(\w{0,99}){10}x", negated: false);
+        long allocated = GC.GetAllocatedBytesForCurrentThread();
+        Assert.Throws<TraceQLException>(() => node.Evaluate(Span(name: new string('-', at) + "!" + new string('a', 1_500))));
+        allocated = GC.GetAllocatedBytesForCurrentThread() - allocated >> 20;
+        _out.WriteLine($"{allocated} MB");
+        Assert.InRange(allocated, 0, 1_000);
+    }
+
+    /// <summary>
+    /// ONE THAT WAS TAKEN FOR A LARGE AUTOMATON IS NOT KEPT AS ONE. A hundred and thirty thousand characters into a value
+    /// it is not told from one, and its automaton, kept at the cap, let the next value run for 24 s. Asked of the engine
+    /// for long values itself, under a clock that no such automaton is built within: under the whole one that is chance.
+    /// </summary>
+    [Fact]
+    public void An_automaton_that_blew_up_unseen_does_not_let_the_next_value_run_on()
+    {
+        var engine = new LongValueRegex(@"\A(?:-*!?(\w{0,99}){10}x)\Z\z",
+            RegexOptions.NonBacktracking | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(50));
+
+        long Allocated(string value)
+        {
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            try { Assert.NotEqual(true, engine.IsMatch(value)); }
+            catch (RegexMatchTimeoutException) { }
+            long megabytes = GC.GetAllocatedBytesForCurrentThread() - before >> 20;
+            _out.WriteLine($"{value.Length} characters: {megabytes} MB");
+            return megabytes;
+        }
+
+        Allocated(new string('-', 130_000) + "!" + new string('a', 1_500));
+        Assert.InRange(Allocated(new string('a', 2_000)), 0, 2_000);
+        Assert.InRange(Allocated(new string('a', 2_000)), 0, 2_000);
+    }
+
+    /// <summary>
+    /// A LARGE AUTOMATON IS NOT ONE THAT BLEW UP, AND IS KEPT. This pattern's takes 185 MB, and longer than the clock on
+    /// many a machine, which can end the first check of an alert rule and no other. Taken by its size for one that blew
+    /// up, it was built anew at each check, ended them all, and the rule never had an answer again.
+    /// </summary>
+    [Fact]
+    public void A_pattern_with_a_large_automaton_answers_every_time_after_the_first()
+    {
+        var node = new RegexPredicate(RegexTarget.Name, null, ".*a.{0,1000}[^z]", negated: false);
+        string[] no = Statements(10, " a z"), yes = Statements(10, " a y");
+        try { node.Evaluate(Span(name: no[3])); }   // not the longest: a slow machine reads it piece by piece in time too
+        catch (TraceQLException) { }
+
+        long allocated = GC.GetAllocatedBytesForCurrentThread();
+        foreach (string s in no)  Assert.Equal(false, Asked(() => node.Evaluate(Span(name: s))));
+        foreach (string s in yes) Assert.Equal(true,  Asked(() => node.Evaluate(Span(name: s))));
+        allocated = GC.GetAllocatedBytesForCurrentThread() - allocated;
+        _out.WriteLine($"twenty answers allocated {allocated:N0} bytes");
+        Assert.True(allocated < 100 << 20, $"twenty answers allocated {allocated:N0} bytes: the automaton was built again");
+    }
+
+    /// <summary>
+    /// A "YES" STAYS THE LINEAR ENGINE'S, however its automaton has grown: this one's is tens of megabytes, and its walk
+    /// of a statement takes a twentieth of a millisecond. The backtracking engine reads such a statement for each place
+    /// each <c>.*</c> could end at, past the clock on every one: a query over a few dozen of them ran out of its budget.
+    /// </summary>
+    [Fact]
+    public void A_match_of_a_grown_automaton_is_not_asked_of_the_slow_engine()
+    {
+        var node = new RegexPredicate(RegexTarget.Name, null, ".*select .*from .*where .{0,30}timeout.*", negated: false);
+        foreach (string s in Statements(300, ""))
+            Assert.Equal(true, node.Evaluate(Span(name: "select from where timeout " + s)));
+        Assert.False(node.AskedAgainForTest);
     }
 
     /// <summary>Statements of 1.5 to 12.6 KB, each ending in <paramref name="end"/>; the same on every run.</summary>
