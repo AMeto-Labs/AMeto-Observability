@@ -2156,6 +2156,13 @@ export const EventsStore = signalStore(
       patchState(store, { ticked: new Map(store.displayedEvents().map(e => [e.id, e['@t']])) });
     }
 
+    /** Clears the ticks of these events. */
+    function untick(ids: readonly string[]): void {
+      const ticked = new Map(store.ticked());
+      for (const id of ids) ticked.delete(id);
+      patchState(store, { ticked });
+    }
+
     /** Clear every tick. */
     function clearSelection(): void {
       patchState(store, { ticked: NONE_TICKED });
@@ -2379,6 +2386,7 @@ export const EventsStore = signalStore(
       toggleEvent,
       toggleSelection,
       selectAll,
+      untick,
       clearSelection,
       toggleWrap,
       setColumns,

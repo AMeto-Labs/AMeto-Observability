@@ -7,7 +7,7 @@ import { LUCIDE_ICONS, LucideIconProvider, icons } from 'lucide-angular';
 import { NEVER, Subject, of } from 'rxjs';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
-import { ApiService } from '../../core/services/api.service';
+import { ApiService, ExportedEvents } from '../../core/services/api.service';
 import { EventDto } from '../../core/models/event.model';
 import { EventsComponent } from './events';
 import { EventsStore } from './store/events.store';
@@ -19,7 +19,7 @@ const row = (id: string, service = 'api'): EventDto =>
   ({ id, '@t': `2026-12-13T14:30:0${id}.1234567+00:00`, '@mt': `m${id}`, '@l': 'Information', '@service': service });
 const ROWS = [row('3'), row('2', 'db'), row('1')];
 
-let exported: { events: readonly { id: string; t: string }[]; format: string; out: Subject<Blob> }[];
+let exported: { events: readonly { id: string; t: string }[]; format: string; out: Subject<ExportedEvents> }[];
 
 const api: Partial<ApiService> = {
   streamEvents: () => of(...ROWS),
@@ -29,7 +29,7 @@ const api: Partial<ApiService> = {
   getServiceNames: () => of([]),
   recordSearch: () => of(undefined as void),
   exportEvents: (events, format) => {
-    const out = new Subject<Blob>();
+    const out = new Subject<ExportedEvents>();
     exported.push({ events, format, out });
     return out;
   },
@@ -95,19 +95,41 @@ describe('Events page — exporting', () => {
     return fixture.componentInstance;
   };
 
-  it('sends each id with its time and names a JSONL file as one', async () => {
-    const page = await render();
+  let name = '';
+  beforeEach(() => {
+    name = '';
     URL.createObjectURL = vi.fn(() => 'blob:x');
     URL.revokeObjectURL = vi.fn();
-    let name = '';
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) { name = this.download; });
+  });
+
+  it('sends each id with its time and names a JSONL file as one', async () => {
+    const page = await render();
 
     page.exportNow('jsonl');
     expect(exported[0].events).toEqual([{ id: '2', t: ROWS[1]['@t'] }]);
-    exported[0].out.next(new Blob(['{}']));
+    exported[0].out.next({ blob: new Blob(['{}']), count: 1 });
 
     expect(name).toMatch(/\.jsonl$/);
     expect(page.store.ticked().size).toBe(0);
+    expect(page.exportError()).toBeNull();
+  });
+
+  it('says how many events are missing from the file, which is saved all the same', async () => {
+    const page = await render();
+    page.store.toggleSelection(ROWS[0]);
+    page.exportNow('json');
+    exported[0].out.next({ blob: new Blob(['[]']), count: 1 });
+    expect(name).toMatch(/\.json$/);
+    expect(page.exportError()).toBe('Exported 1 of 2 events. The others are no longer stored.');
+  });
+
+  it('keeps the ticks made while the export ran', async () => {
+    const page = await render();
+    page.exportNow('json');
+    page.store.toggleSelection(ROWS[0]);
+    exported[0].out.next({ blob: new Blob(['[]']), count: 1 });
+    expect([...page.store.ticked().keys()]).toEqual(['3']);
   });
 
   it('says why an export failed and keeps the selection', async () => {
@@ -146,7 +168,21 @@ describe('Event list row — the checkbox', () => {
   });
 });
 
-describe('ApiService — a refused export', () => {
+describe('ApiService — an export', () => {
+  it('counts the events by the server\'s word', () => {
+    TestBed.configureTestingModule({
+      providers: [provideZonelessChangeDetection(), provideRouter([]), provideHttpClient(), provideHttpClientTesting()],
+    });
+    const counts: number[] = [];
+    const ask = () => {
+      TestBed.inject(ApiService).exportEvents([{ id: '1', t: 't' }, { id: '2', t: 't' }], 'csv').subscribe(e => counts.push(e.count));
+      return TestBed.inject(HttpTestingController).expectOne('/api/events/export');
+    };
+    ask().flush(new Blob([]), { headers: { 'X-Ameto-Exported': '1' } });
+    ask().flush(new Blob([]));
+    expect(counts).toEqual([1, 2]);
+  });
+
   it('fails with the server\'s own sentence, read out of the blob', async () => {
     TestBed.configureTestingModule({
       providers: [provideZonelessChangeDetection(), provideRouter([]), provideHttpClient(), provideHttpClientTesting()],

@@ -1067,7 +1067,7 @@ export class EventDetailComponent {
     const { id, '@t': t } = this.event();
     this.exportError.set(null);
     this.api.exportEvents([{ id, t }], 'json').subscribe({
-      next: blob => downloadBlob(blob, `ameto-${id}.json`),
+      next: ({ blob }) => downloadBlob(blob, `ameto-${id}.json`),
       // Said of the event it was asked for, not of the one opened since.
       error: (e: Error) => { if (this.event().id === id) this.exportError.set(e.message); },
     });

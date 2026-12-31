@@ -1,5 +1,5 @@
 import {
-  ChangeDetectionStrategy, Component, ElementRef, computed, effect, inject, input, model, output, signal, viewChild,
+  ChangeDetectionStrategy, Component, ElementRef, Injector, afterNextRender, computed, effect, inject, input, model, output, signal, viewChild,
 } from '@angular/core';
 import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
 
@@ -30,6 +30,7 @@ const MAX_SHOWN = 40;
 })
 export class FilterFieldComponent {
   private readonly sanitizer = inject(DomSanitizer);
+  private readonly injector = inject(Injector);
   private readonly popup = viewChild<ElementRef<HTMLElement>>('popup');
   private readonly area = viewChild.required<ElementRef<HTMLTextAreaElement>>('area');
 
@@ -74,8 +75,19 @@ export class FilterFieldComponent {
 
   /** The popup — or, on a phone, the host's strip — is showing {@link matches}. */
   readonly open = signal(false);
-  /** The highlighted candidate. */
-  readonly index = signal(0);
+  /** The candidate moved to, by the arrows or the mouse; null until then. */
+  private readonly moved = signal<number | null>(null);
+  /**
+   * The highlighted candidate; -1 for none. A search of the history takes the place of the whole
+   * text, so with text in the field one is taken only when it was moved to: Enter and Tab start
+   * from the word being typed, or from nothing.
+   */
+  readonly index = computed(() => {
+    const moved = this.moved();
+    if (moved !== null) return moved;
+    if (!this.history() || this.phone() || !this.value().trim()) return 0;
+    return this.prefix() ? this.options().findIndex(o => o.group === 'Suggestions') : -1;
+  });
   /** The identifier under the caret: what {@link matches} are filtered by. */
   readonly prefix = signal('');
 
@@ -117,14 +129,14 @@ export class FilterFieldComponent {
       // The strip opens by itself while an identifier is being typed, and goes when it is done.
       const prefix = currentPrefix(value, caret);
       this.prefix.set(prefix);
-      this.index.set(0);
+      this.moveTo(null);
       this.open.set(prefix.length > 0);
       return;
     }
     if (this.open()) {
       this.historyFilter.set(value.trim().toLowerCase());
       this.prefix.set(currentPrefix(value, caret));
-      this.index.set(0);
+      this.restart();
     }
   }
 
@@ -176,6 +188,7 @@ export class FilterFieldComponent {
 
     if (e.key === 'Enter' && !e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey) {
       e.preventDefault();
+      this.close();
       this.submitted.emit();
     }
   }
@@ -187,8 +200,23 @@ export class FilterFieldComponent {
     this.focusChange.emit(false);
   }
 
+  /** Moves to a candidate; null for back to the first. */
+  moveTo(index: number | null): void { this.moved.set(index); }
+
+  /** Starts from the first candidate, and shows it: it may stand under a long history. */
+  private restart(): void {
+    this.moveTo(null);
+    afterNextRender(() => this.reveal(), { injector: this.injector });
+  }
+
   private moveSelection(delta: number, count: number): void {
-    this.index.update(i => (i + delta + count) % count);
+    const i = this.index();
+    this.moveTo(i < 0 ? (delta > 0 ? 0 : count - 1) : (i + delta + count) % count);
+    this.reveal();
+  }
+
+  /** Scrolls the popup to the highlighted candidate. */
+  private reveal(): void {
     const popup = this.popup()?.nativeElement;
     if (!popup) return;
     const item = popup.querySelectorAll<HTMLElement>('.suggest-item')[this.index()];
@@ -246,7 +274,7 @@ export class FilterFieldComponent {
     const el = this.area().nativeElement;
     const caret = el.selectionStart ?? el.value.length;
     this.prefix.set(currentPrefix(el.value, caret));
-    this.index.set(0);
     this.open.set(true);
+    this.restart();
   }
 }

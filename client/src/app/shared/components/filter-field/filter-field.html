@@ -32,7 +32,7 @@
           role="option"
           [class.active]="i === index()"
           [attr.aria-selected]="i === index()"
-          (mouseenter)="index.set(i)"
+          (mouseenter)="moveTo(i)"
           [title]="item.text"
           (click)="accept(item)">{{ item.text }}</div>
       }

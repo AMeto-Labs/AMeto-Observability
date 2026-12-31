@@ -25,6 +25,12 @@ public static class EventExportEndpointMapper
     /// <summary>Events no further apart than this are read in one query rather than one each.</summary>
     private const long JoinTicks = 100 * TimeSpan.TicksPerMillisecond;
 
+    /// <summary>How many of the selected events the file holds: some may have been deleted since they were listed.</summary>
+    internal const string ExportedHeader = "X-Ameto-Exported";
+
+    /// <summary>How much of an export is written before it is sent on.</summary>
+    private const int SendBytes = 64 * 1024;
+
     private static readonly JsonWriterOptions PropsJson = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     public static void MapEventExportEndpoints(this WebApplication app)
@@ -71,6 +77,7 @@ public static class EventExportEndpointMapper
 
             return await ReadAsync(ctx, executor, storage, guard, wanted, async found =>
             {
+                ctx.Response.Headers[ExportedHeader] = found.Count.ToString(CultureInfo.InvariantCulture);
                 switch (format)
                 {
                     case "csv":
@@ -79,26 +86,11 @@ public static class EventExportEndpointMapper
                         break;
                     case "jsonl":
                         ctx.Response.ContentType = "application/jsonl; charset=utf-8";
-                        await WriteJsonAsync(ctx, json =>
-                        {
-                            foreach (var ev in found)
-                            {
-                                LogEventJsonWriter.Write(json, ev);
-                                // One document to a line, and to the writer: a second root is refused.
-                                json.Flush();
-                                ctx.Response.BodyWriter.Write("\n"u8);
-                                json.Reset();
-                            }
-                        });
+                        await WriteEventsAsync(ctx, found, lines: true);
                         break;
                     default:
                         ctx.Response.ContentType = "application/json; charset=utf-8";
-                        await WriteJsonAsync(ctx, json =>
-                        {
-                            json.WriteStartArray();
-                            foreach (var ev in found) LogEventJsonWriter.Write(json, ev);
-                            json.WriteEndArray();
-                        });
+                        await WriteEventsAsync(ctx, found, lines: false);
                         break;
                 }
             });
@@ -209,6 +201,37 @@ public static class EventExportEndpointMapper
             await json.FlushAsync(ctx.RequestAborted);
         }
         await ctx.Response.BodyWriter.FlushAsync(ctx.RequestAborted);
+    }
+
+    /// <summary>The events as one array, or each as a document on its own line; sent on as it is written.</summary>
+    private static async Task WriteEventsAsync(HttpContext ctx, List<LogEvent> events, bool lines)
+    {
+        var  body   = ctx.Response.BodyWriter;
+        long unsent = 0;
+        var  json   = new Utf8JsonWriter(body);
+        await using (json.ConfigureAwait(false))
+        {
+            if (!lines) json.WriteStartArray();
+            foreach (var ev in events)
+            {
+                long before = json.BytesCommitted + json.BytesPending;
+                LogEventJsonWriter.Write(json, ev);
+                unsent += json.BytesCommitted + json.BytesPending - before;
+                if (lines)
+                {
+                    // One document to a line, and to the writer: a second root is refused.
+                    json.Flush();
+                    body.Write("\n"u8);
+                    json.Reset();
+                }
+                if (unsent < SendBytes) continue;
+                json.Flush();
+                await body.FlushAsync(ctx.RequestAborted);
+                unsent = 0;
+            }
+            if (!lines) json.WriteEndArray();
+        }
+        await body.FlushAsync(ctx.RequestAborted);
     }
 
     private static async Task WriteCsvAsync(HttpContext ctx, List<LogEvent> events)

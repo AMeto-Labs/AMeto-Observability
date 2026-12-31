@@ -31,6 +31,9 @@ import { SseFrameReader } from '../../shared/utils/sse-frames';
 
 export type ExportFormat = 'json' | 'jsonl' | 'csv';
 
+/** An export: the file, and how many events it holds — fewer than asked for when some are deleted by now. */
+export interface ExportedEvents { blob: Blob; count: number }
+
 /** The server's own sentence. A request for a blob gets its error as a blob too. */
 async function exportFailure(e: unknown): Promise<string> {
   if (e instanceof HttpErrorResponse && e.error instanceof Blob) {
@@ -358,8 +361,9 @@ export class ApiService {
    * The given events as a file to download. Each goes with its own `@t`: an id is in no index, and
    * the server reads the event out of its millisecond. Fails with an Error that says why.
    */
-  exportEvents(events: readonly { id: string; t: string }[], format: ExportFormat): Observable<Blob> {
-    return this.http.post('/api/events/export', { events, format }, { responseType: 'blob' }).pipe(
+  exportEvents(events: readonly { id: string; t: string }[], format: ExportFormat): Observable<ExportedEvents> {
+    return this.http.post('/api/events/export', { events, format }, { responseType: 'blob', observe: 'response' }).pipe(
+      map(r => ({ blob: r.body!, count: Number(r.headers.get('X-Ameto-Exported') ?? events.length) })),
       catchError(e => from(exportFailure(e)).pipe(switchMap(why => throwError(() => new Error(why))))),
     );
   }

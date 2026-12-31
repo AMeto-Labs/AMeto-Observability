@@ -128,6 +128,60 @@ public sealed class EventExportEndpointTests : IClassFixture<AmetoWebAppFactory>
         Assert.Equal(1, json.GetArrayLength());
     }
 
+    /// <summary>Events deleted since they were listed are not in the file, and the answer says how many are.</summary>
+    [Theory]
+    [InlineData("json")]
+    [InlineData("jsonl")]
+    [InlineData("csv")]
+    public async Task An_export_says_how_many_of_the_selected_events_it_holds(string format)
+    {
+        var refs = await RefsAsync();
+        var resp = await ExportAsync([refs[0], refs[1], refs[2] with { Id = "1" }], format);
+
+        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+        Assert.Equal(["2"], resp.Headers.GetValues(EventExportEndpointMapper.ExportedHeader));
+    }
+
+    /// <summary>Written in pieces, a long export is the same file.</summary>
+    [Theory]
+    [InlineData("json")]
+    [InlineData("jsonl")]
+    public async Task An_export_longer_than_one_piece_is_whole(string format)
+    {
+        const string service = "long-export";
+        var engine = _factory.Services.GetRequiredService<StorageEngine>();
+        string text = new('x', 9_000);
+        if (!await AnyAsync(service))
+            for (int i = 0; i < 50; i++)
+                Assert.True(engine.TryWrite(new LogEventHeader
+                {
+                    TimestampUtcTicks        = DateTimeOffset.UtcNow.UtcTicks - (100 + i) * TimeSpan.TicksPerSecond,
+                    Level                    = LogLevel.Information,
+                    MessageTemplatePoolIndex = engine.TemplatePool.Intern(text),
+                    ServiceNamePoolIndex     = engine.TemplatePool.Intern(service),
+                }, [0x80], text));
+
+        var refs     = new List<Ref>();
+        var executor = _factory.Services.GetRequiredService<IQueryExecutor>();
+        await foreach (var ev in executor.ExecuteAsync(new QueryRequest { Filter = $"@service = '{service}'", Count = 1000 }))
+            refs.Add(new Ref(ev.Id.RawValue.ToString(), ev.Timestamp.ToString("O")));
+        Assert.Equal(50, refs.Count);
+
+        string body = await (await ExportAsync(refs, format)).Content.ReadAsStringAsync();
+        var events = format == "json"
+            ? JsonDocument.Parse(body).RootElement.EnumerateArray().ToList()
+            : body.Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(l => JsonDocument.Parse(l).RootElement).ToList();
+        Assert.Equal(refs.Select(r => r.Id), events.Select(e => e.GetProperty("id").GetString()!));
+        Assert.All(events, e => Assert.Equal(text, e.GetProperty("@mt").GetString()));
+    }
+
+    private async Task<bool> AnyAsync(string service)
+    {
+        var executor = _factory.Services.GetRequiredService<IQueryExecutor>();
+        await foreach (var _ in executor.ExecuteAsync(new QueryRequest { Filter = $"@service = '{service}'", Count = 1 })) return true;
+        return false;
+    }
+
     [Fact]
     public async Task What_cannot_be_exported_is_refused()
     {

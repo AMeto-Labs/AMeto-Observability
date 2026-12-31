@@ -228,7 +228,7 @@ export class EventsComponent implements OnInit {
   private readonly columnHeader = viewChild<ElementRef<HTMLElement>>('columnHeader');
 
   readonly exporting = signal(false);
-  /** Why the last export failed; null when it did not, or was dismissed. */
+  /** Why the last export failed, or what it lacks; null when there is nothing to say, or it was dismissed. */
   readonly exportError = signal<string | null>(null);
 
   private eventsScroll = viewChild<ElementRef<HTMLElement>>('eventsScroll');
@@ -807,10 +807,13 @@ export class EventsComponent implements OnInit {
     this.exporting.set(true);
     this.exportError.set(null);
     this.api.exportEvents(events, format).pipe(takeUntilDestroyed(this.destroyRef)).subscribe({
-      next: blob => {
+      next: ({ blob, count }) => {
         this.exporting.set(false);
         downloadBlob(blob, `ameto-export-${new Date().toISOString().slice(0, 16).replace(/[:-]/g, '')}.${format}`);
-        this.store.clearSelection();
+        // Not the ones ticked while it was being made.
+        this.store.untick(events.map(e => e.id));
+        if (count < events.length)
+          this.exportError.set(`Exported ${count} of ${events.length} events. The others are no longer stored.`);
       },
       error: (e: Error) => {
         this.exporting.set(false);
