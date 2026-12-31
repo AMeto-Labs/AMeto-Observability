@@ -38,7 +38,7 @@ public sealed class CompiledFilter : IPreparedFilter
     // What this filter's read spends on patterns that may run out of time; null when it has none.
     private RegexTries? _tries;
 
-    private CompiledFilter(string? expression, FilterNode root, int indexDepth)
+    private CompiledFilter(string? expression, FilterNode root, int indexDepth, RegexRepeats? repeats = null)
     {
         // First, before anything below recurses over the tree: a long `and` / `or` chain
         // arrives from the parser as deep as it is long. See ChainBalancer.
@@ -59,7 +59,7 @@ public sealed class CompiledFilter : IPreparedFilter
         MaxTimestampTicks = max;
         ComparesTheTimeToALiteral = HasTimeCompare(root);
         ReadsTheClock             = HasNowCompare(root);
-        _tries                    = HasPatternWithAClock(root) ? new RegexTries() : null;
+        _tries                    = HasPatternWithAClock(root) ? new RegexTries(repeats) : null;
     }
 
     /// <summary>
@@ -91,7 +91,9 @@ public sealed class CompiledFilter : IPreparedFilter
     /// (<see cref="FilterScan"/>). <paramref name="expression"/> is the text a request carries beside
     /// it, which is what makes an executor trust it (see <see cref="IPreparedFilter"/>).
     /// </summary>
-    internal static CompiledFilter OfTree(string? expression, FilterNode root) => new(expression, root, FullIndexDepth);
+    /// <param name="repeats">The repeats of the query the filter is of, where that has other filters too.</param>
+    internal static CompiledFilter OfTree(string? expression, FilterNode root, RegexRepeats? repeats = null) =>
+        new(expression, root, FullIndexDepth, repeats);
 
     /// <summary>
     /// This filter as asked of an index that flattened nested properties only
@@ -224,7 +226,7 @@ public sealed class CompiledFilter : IPreparedFilter
     public const string RanOutOfTime = "a pattern ran out of time on some values";
 
     /// <summary>
-    /// True when the filter has a pattern the linear engine does not run — a lookaround, a backreference — anywhere in it.
+    /// True when the filter has a pattern the linear engine does not run — a lookaround, a backreference, an atomic group, a condition — anywhere in it.
     /// Such a pattern has a clock, so whether it finds an answer may depend on the load.
     /// </summary>
     public bool MayRunOutOfTime => _tries is not null;
@@ -241,12 +243,29 @@ public sealed class CompiledFilter : IPreparedFilter
     /// then a copy that counts for itself. A caller that keeps a filter for many reads — an alert rule between its checks,
     /// a live tail between its polls — takes one for each: what one read spent, or left undecided, is not the next one's.
     /// </summary>
-    public CompiledFilter ForOneRead()
+    public CompiledFilter ForOneRead() => ForOneRead(repeats: null);
+
+    /// <summary>
+    /// As <see cref="ForOneRead()"/>, where the read is one of several a single query makes — the windows of a history
+    /// check: each says for itself that it is a part, and they repeat no more together than one query may.
+    /// </summary>
+    public CompiledFilter ForPartOfARead() => ForOneRead(_tries?.Repeats);
+
+    internal CompiledFilter ForOneRead(RegexRepeats? repeats)
     {
         if (_tries is null) return this;
         var copy = (CompiledFilter)MemberwiseClone();
-        copy._tries            = new RegexTries();
+        copy._tries            = new RegexTries(repeats) { RunsOutForTest = _tries.RunsOutForTest };
         copy._atShallowerDepth = null;   // it counts into the tries of the filter it was made of
+        return copy;
+    }
+
+    /// <summary>This filter by the rule before undecided events: each value is read once, and one that ran out of time does not match.</summary>
+    internal CompiledFilter ReadOnce()
+    {
+        var copy = (CompiledFilter)MemberwiseClone();
+        copy._tries            = null;
+        copy._atShallowerDepth = null;
         return copy;
     }
 

@@ -1,7 +1,7 @@
 import { TestBed } from '@angular/core/testing';
 import { provideZonelessChangeDetection } from '@angular/core';
 import { provideRouter } from '@angular/router';
-import { NEVER, Observable, concat, from, of, throwError } from 'rxjs';
+import { EMPTY, NEVER, Observable, concat, from, of, throwError } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { EventsStore } from './store/events.store';
@@ -17,6 +17,10 @@ describe('Events store — a page that ends in an error', () => {
   let store: InstanceType<typeof EventsStore>;
   let pages: number[];
   let searches: EventQueryParams[];
+  /** Whether every page ends in the reason, or the first one alone. */
+  let everyPage: boolean;
+  /** What a page ends in. */
+  let reason: string;
   /** No answer comes to a search from now on. */
   let held: boolean;
 
@@ -29,8 +33,10 @@ describe('Events store — a page that ends in an error', () => {
         id++;
         return { id: `e${id}`, '@t': new Date(Date.UTC(2026, 0, 1) - id * 1000).toISOString() } as unknown as EventDto;
       })),
-      throwError(() => new Error(Reason)));
+      everyPage || searches.length === 1 ? throwError(() => new Error(reason)) : EMPTY);
     held = false;
+    everyPage = true;
+    reason = Reason;
     const api: Partial<ApiService> = {
       streamEvents: ((q: EventQueryParams) => { searches.push(q); return held ? NEVER : page(pages.shift() ?? 0); }) as ApiService['streamEvents'],
       streamLive: () => NEVER,
@@ -65,6 +71,26 @@ describe('Events store — a page that ends in an error', () => {
     store.loadMore();
     expect([store.events().length, store.hasMore()]).toEqual([2 * size + 3, false]);
     expect(store.error()).toBe(Reason);
+  });
+
+  it.each([
+    ['keeps the reason of its first page', 'Results shown are partial: a pattern ran out of time on some values.', true],
+    ['drops a failure of its first page', 'The search ran out of time.', false],
+  ])('%s when a whole one is added to it', (_, said, stays) => {
+    const size = store.pageSize();
+    pages = [size, 3];
+    everyPage = false;
+    reason = said;
+
+    store.loadEvents();
+    expect(store.error()).toBe(said);
+    store.loadMore();
+    expect([store.events().length, store.hasMore()]).toEqual([size + 3, false]);
+    expect(store.error()).toBe(stays ? said : null);
+
+    pages = [size];
+    store.applyFilter('Path = 1');
+    expect(store.error()).toBeNull();
   });
 
   it.each([

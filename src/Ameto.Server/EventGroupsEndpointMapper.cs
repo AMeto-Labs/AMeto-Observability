@@ -198,14 +198,17 @@ public static class EventGroupsEndpointMapper
         }
         if (scan.HitScanLimit)
         {
-            partial = string.Create(Invariant, $"More than {LogGroupScan.MaxScanned:N0} events matched — narrow the time range or the filter.");
+            partial = string.Create(Invariant, $"More than {LogGroupScan.MaxScanned:N0} events matched — narrow the time range or the filter.") + AndRanOut();
             return GroupsEnding.Answer;
         }
         if (!timedOut) return GroupsEnding.ClientLeft;
         if (scan.CountedFromBar == scan.Bars) return GroupsEnding.TimedOut;
 
-        partial = string.Create(Invariant, $"The count exceeded its {budget.TotalSeconds:0}s budget — narrow the time range or the filter.");
+        partial = string.Create(Invariant, $"The count exceeded its {budget.TotalSeconds:0}s budget — narrow the time range or the filter.") + AndRanOut();
         return GroupsEnding.Answer;
+
+        // The bars that were counted are not whole then either.
+        string AndRanOut() => scan.FilterReason is null ? "" : " " + EndpointMapper.PatternRanOut;
     }
 
     /// <summary>

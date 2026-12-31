@@ -42,6 +42,9 @@ public sealed class FilterScan : IColumnScan
     private readonly SpanScanReport _report = new();
     private readonly string?        _missing;
 
+    /// <summary>What the query's filters, the subqueries' among them, may still read again.</summary>
+    internal RegexRepeats Repeats { get; }
+
     /// <summary>The filter, ready to be asked of an event.</summary>
     public CompiledFilter Filter { get; }
 
@@ -93,17 +96,19 @@ public sealed class FilterScan : IColumnScan
     {
         var resolver = new Resolver(executor, spans, fromUtc, toUtc, scanBudget, maxValues, valueBudget);
         var root     = await resolver.ResolveAsync(FilterParser.ParseWithSubqueries(filter, source), ct).ConfigureAwait(false);
-        return new FilterScan(executor, spans, source, filter, root, nothing: resolver.Unanswerable, resolver.Reason);
+        return new FilterScan(executor, spans, source, filter, root, nothing: resolver.Unanswerable, resolver.Repeats, resolver.Reason);
     }
 
     private FilterScan(
-        IQueryExecutor executor, ISpanSource? spans, QuerySource source, string? text, FilterNode root, bool nothing, string? missing = null)
+        IQueryExecutor executor, ISpanSource? spans, QuerySource source, string? text, FilterNode root, bool nothing,
+        RegexRepeats repeats, string? missing = null)
     {
         _executor      = executor;
         _spans         = spans;
         _source        = source;
         _missing       = missing;
-        Filter         = CompiledFilter.OfTree(text, root);
+        Repeats        = repeats;
+        Filter         = CompiledFilter.OfTree(text, root, repeats);
         MatchesNothing = nothing || HasEmptySet(root);
     }
 
@@ -247,6 +252,9 @@ public sealed class FilterScan : IColumnScan
     {
         private long _bytes;    // of the values of every subquery so far: they are all held until the scan ends
 
+        /// <summary>One for the whole query: what a subquery spends, the filter around it does not have.</summary>
+        public RegexRepeats Repeats { get; } = new();
+
         public string? Reason { get; private set; }
 
         /// <summary>
@@ -293,7 +301,7 @@ public sealed class FilterScan : IColumnScan
         {
             var values = new List<string>();
             var seen   = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            var inner  = new FilterScan(executor, spans, subquery.Source, "subquery", where, nothing: false);
+            var inner  = new FilterScan(executor, spans, subquery.Source, "subquery", where, nothing: false, Repeats);
             long scanned = 0;
             var request  = new QueryRequest
             {

@@ -142,6 +142,42 @@ public sealed class RegexOutOfTimeEndpointTests(RegexOutOfTimeEndpointTests.Host
         Assert.False(whole.TryGetProperty("partial", out _));
     }
 
+    /// <summary>A host whose searches have two seconds: enough for a few values that run out, not for many.</summary>
+    public sealed class Hurried : AmetoWebAppFactory
+    {
+        protected override QueryOptions ConfiguredQuery => new() { Timeout = TimeSpan.FromSeconds(2) };
+    }
+
+    /// <summary>
+    /// A count its budget stopped has whole bars from where it got to, but for the events a pattern ran out of time on: it
+    /// says both.
+    /// </summary>
+    [Fact]
+    public async Task A_count_stopped_by_its_budget_says_the_pattern_ran_out_too()
+    {
+        using var hurried = new Hurried();
+        using var client  = await hurried.CreateReadyClientAsync();
+        var engine = hurried.Services.GetRequiredService<StorageEngine>();
+        await engine.CatalogLoaded.WaitAsync(TimeSpan.FromSeconds(60));
+
+        // One in the newest bar, and eight seconds of them ten hours before.
+        var to = DateTimeOffset.UtcNow;
+        for (int i = 0; i < 80; i++) Write(engine, Hard, i, to.AddHours(-10).AddSeconds(i));
+        Write(engine, Hard, 80, to.AddMinutes(-1));
+        Write(engine, "aaa", 81, to.AddMinutes(-1));
+        var window = (to.AddHours(-12), to);
+        const string both = "The count exceeded its 2s budget — narrow the time range or the filter. " + OnAPage;
+
+        var chart = (await TestHelpers.CaptureSseAsync(client, Url("/api/events/counts/stream", "filter", Of, window))).Rows[^1];
+        Assert.Equal(both, chart.GetProperty("partial").GetString());
+        Assert.Equal(1, chart.GetProperty("total").GetInt64());
+        Assert.True(chart.GetProperty("countedFrom").GetInt64() > chart.GetProperty("buckets")[0].GetInt64());
+
+        var groups = await client.GetFromJsonAsync<JsonElement>(Url("/api/events/groups", "filter", Of, window));
+        Assert.Equal(both, groups.GetProperty("partial").GetString());
+        Assert.Equal(1, groups.GetProperty("total").GetInt64());
+    }
+
     /// <summary>
     /// Every kind of table: a count, rows in time order and sorted, groups, a column's own condition, and a condition in a
     /// subquery.

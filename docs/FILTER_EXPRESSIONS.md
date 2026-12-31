@@ -537,11 +537,12 @@ regexExtract(RequestPath, '/users/([0-9]+)', 1) = '42'
 A pattern takes time in proportion to the value, whatever the pattern — except one with a **lookaround**
 (`(?=…)`, `(?!…)`, `(?<=…)`, `(?<!…)`), a **backreference** (`\1`), an atomic group or a condition, which can take
 any time. Such a pattern has 100 ms for a value. A value of up to 65 536 characters it runs out of time on is read
-up to three times, with no more than sixteen repeats in one query. Where it runs out all the same:
+up to three times, with no more than sixteen repeats in one query, its subqueries and column conditions included. Where it runs out all the same:
 
 - the event is not shown, by `regexMatch(…)` or by `not regexMatch(…)`, unless the rest of the filter decides
   without it: `… and @l = 'Error'` is false for an event of another level, `… or @l = 'Error'` is true for an error;
-- the query goes on, and its answer says that it is a part: *a pattern ran out of time on some values*;
+- the query goes on, and its answer says that it is a part: *a pattern ran out of time on some values* — also when the
+  event it ran out on would have come after the last one shown;
 - a live tail goes on without the event and says so in the server's log, once for a connection;
 - an alert rule's check counts as read in part.
 

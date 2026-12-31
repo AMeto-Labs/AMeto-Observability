@@ -763,7 +763,9 @@ public static class EndpointMapper
                     else if (counted == nBuckets)
                         await SafeErrorAsync(sse, outOfTime, ctx);
                     else
-                        await SafePartialCountAsync(sse, CountsFrame(scan, buckets, bucketSeconds, buckets[counted], outOfTime), ctx);
+                        await SafePartialCountAsync(sse, CountsFrame(
+                            scan, buckets, bucketSeconds, buckets[counted],
+                            compiled.PartialReason is null ? outOfTime : outOfTime + " " + PatternRanOut), ctx);
                 }
                 catch (OperationCanceledException) when (deadline.TimedOut)
                 {
@@ -1492,7 +1494,7 @@ public static class EndpointMapper
     /// <summary>
     /// A live tail's filter, compiled once for all its polls. Null for one that compares <c>@t</c> to a
     /// literal: a time without a date is of the day it is read on, so each poll compiles that one. A poll reads by
-    /// <see cref="Ameto.Query.Filtering.CompiledFilter.ForOneRead"/> of it.
+    /// <see cref="Ameto.Query.Filtering.CompiledFilter.ForOneRead()"/> of it.
     /// </summary>
     internal static Ameto.Query.Filtering.CompiledFilter? KeptForATail(string? filter)
     {

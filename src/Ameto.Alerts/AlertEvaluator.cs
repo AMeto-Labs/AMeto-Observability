@@ -2020,7 +2020,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// (<see cref="CompiledFilter.ComparesTheTimeToALiteral"/>), so such a rule compiles its filter at every check, as
     /// every rule did. Null where the text does not compile: the read then compiles it and says why, as it did.
     ///
-    /// <para>What is kept, by a caller or here, is read by <see cref="CompiledFilter.ForOneRead"/> of it, so that a value
+    /// <para>What is kept, by a caller or here, is read by <see cref="CompiledFilter.ForOneRead()"/> of it, so that a value
     /// a pattern ran out of time on leaves that one read partial and no other.</para>
     /// </summary>
     /// <param name="preview">A preview or a history check: reads a draft, which may carry a saved rule's id with
@@ -2028,7 +2028,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     private CompiledFilter? FilterOf(AlertRule rule, bool preview, CompiledFilter? own = null)
     {
         string? text = LogFilterText(rule);
-        if (own is not null && string.Equals(own.Expression, text, StringComparison.Ordinal)) return own.ForOneRead();
+        if (own is not null && string.Equals(own.Expression, text, StringComparison.Ordinal)) return own.ForPartOfARead();
         if (!preview && _ruleFilters.TryGetValue(rule.Id, out var kept) && string.Equals(kept.Expression, text, StringComparison.Ordinal))
             return kept.ForOneRead();
 

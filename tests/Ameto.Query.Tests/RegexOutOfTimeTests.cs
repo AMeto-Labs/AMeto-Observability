@@ -200,6 +200,87 @@ public sealed class RegexOutOfTimeTests
         Assert.Equal(20, first.Tries!.Undecided);
     }
 
+    /// <summary>
+    /// A query has sixteen repeats for all its filters: a subquery that spent them leaves the filter around it none, and the
+    /// answer is a part for either.
+    /// </summary>
+    [Fact]
+    public async Task A_subquery_spends_the_repeats_of_the_filter_around_it()
+    {
+        // Eight values no reading decides: twice more each, by the clock itself.
+        var events = new Events([.. Enumerable.Repeat(Word(new string('a', 40) + "!"), 8)]);
+        var scan   = await FilterScan.PrepareAsync(events, "K in (select K where regexMatch(W, '^(?=a)(a+)+$')) or " + P, null, null);
+        Assert.Equal(CompiledFilter.RanOutOfTime, scan.Unread);
+        Assert.Null(scan.Filter.PartialReason);
+
+        int read = 0;
+        scan.Filter.Tries!.RunsOutForTest = (_, _) => { read++; return true; };
+        for (int i = 0; i < 5; i++) Assert.False(scan.Filter.Matches(Word("x")));
+        Assert.Equal(5, read);
+        Assert.NotNull(scan.Filter.PartialReason);
+
+        // And a subquery that spent nothing leaves all of them.
+        var whole = await FilterScan.PrepareAsync(new Events([Word("y")]), "K in (select K where " + P + ") or " + P, null, null);
+        Assert.Null(whole.PartialReason);
+        read = 0;
+        whole.Filter.Tries!.RunsOutForTest = (_, _) => { read++; return true; };
+        for (int i = 0; i < 20; i++) Assert.False(whole.Filter.Matches(Word("x")));
+        Assert.Equal(20 + 16, read);
+    }
+
+    /// <summary>So do the conditions of single columns, and the next run of the same query begins afresh.</summary>
+    [Fact]
+    public async Task The_columns_conditions_spend_one_budget()
+    {
+        var events    = new Events([.. Enumerable.Repeat(Word("x"), 20)]);
+        var statement = AggregationParser.ParseStatement($"select K, count(* where {P}) as a, count(* where not {P}) as b group by K");
+        bool runsOut = true;
+        int  read    = 0;
+        foreach (var value in statement.Groups!.Values)
+            value.Where!.Tries!.RunsOutForTest = (_, _) => { Interlocked.Increment(ref read); return runsOut; };
+
+        var part = await new StatementExecutor(events).ExecuteAsync(statement, null, null);
+        Assert.Equal(20 + 20 + 16, read);
+        Assert.Equal(CompiledFilter.RanOutOfTime, part.PartialReason);
+
+        runsOut = false;
+        var whole = await new StatementExecutor(events).ExecuteAsync(statement, null, null);
+        Assert.Null(whole.PartialReason);
+        Assert.Equal(new object?[] { 20L, 0L }, Assert.Single(whole.Rows)[1..]);
+    }
+
+    /// <summary>The windows of a history check are parts of one query: each has its own mark, and all of them one budget.</summary>
+    [Fact]
+    public void The_parts_of_a_read_spend_one_budget_and_are_marked_apart()
+    {
+        var check = CompiledFilter.Compile(P);
+        int read = 0;
+        check.Tries!.RunsOutForTest = (_, _) => { read++; return true; };
+
+        var first = check.ForPartOfARead();
+        for (int i = 0; i < 8; i++) first.Matches(Word("x"));
+        Assert.Equal(24, read);
+        var second = first.ForPartOfARead();
+        Assert.Null(second.PartialReason);
+        second.Matches(Word("x"));
+        Assert.Equal(25, read);
+        Assert.NotNull(second.PartialReason);
+        Assert.Null(check.PartialReason);
+    }
+
+    /// <summary>These events, whatever is asked, each put to the filter of the request.</summary>
+    private sealed class Events(LogEvent[] events) : IQueryExecutor
+    {
+        public async IAsyncEnumerable<LogEvent> ExecuteAsync(
+            QueryRequest request, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct = default)
+        {
+            await Task.Yield();
+            var filter = request.Prepared as CompiledFilter ?? CompiledFilter.Compile(request.Filter);
+            foreach (var ev in events)
+                if (filter.Matches(ev)) yield return ev;
+        }
+    }
+
     /// <summary>An index flattened less deep is asked by a copy of the filter: what the copy left undecided is the read's.</summary>
     [Fact]
     public void The_copy_for_a_shallower_index_is_of_the_same_read()
@@ -235,12 +316,16 @@ public sealed class RegexOutOfTimeTests
     }
 
     /// <summary>
-    /// A deletion begun before such a filter was refused is asked for its veil again after a restart, and gets it: the
-    /// refusal is the endpoint's.
+    /// A deletion begun before such a filter was refused is asked for its veil again after a restart, and gets it, by the
+    /// rule its events were counted by: a value the pattern ran out of time on does not match.
     /// </summary>
     [Fact]
     public void A_deletion_already_begun_gets_its_veil_again()
     {
+        string hard = new string('a', 40) + "!";
+        foreach (var (text, hides) in new[] { ("not regexMatch(W, '^(?=a)(a+)+$')", true), ("regexMatch(W, '^(?=a)(a+)+$')", false) })
+            Assert.Equal(hides, new FilterVeilCompiler().Compile(text, 0, DateTimeOffset.MaxValue.UtcTicks).Hides(Word(hard)));
+
         var veil = new FilterVeilCompiler().Compile(P, DateTimeOffset.MinValue.UtcTicks, DateTimeOffset.MaxValue.UtcTicks);
         Assert.True(veil.Hides(Word("x")));
         Assert.False(veil.Hides(Word("y")));
