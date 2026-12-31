@@ -48,13 +48,19 @@ public sealed class GzipResponseStreamTests
 
             var read = Task.Run(async () =>
             {
-                using var text = new StreamReader(new GZipStream(pipe.Reader.AsStream(), CompressionMode.Decompress), Encoding.UTF8);
-                return await text.ReadToEndAsync();
+                var bytes = new MemoryStream();
+                await pipe.Reader.AsStream().CopyToAsync(bytes);
+                return bytes.ToArray();
             });
             await ending;
             packed.Dispose();
             await pipe.Writer.CompleteAsync();
-            Assert.Equal(": keepalive\n\nevent: query-error\ndata: {\"error\":\"the budget is spent\"}\n\n", await read.WaitAsync(TimeSpan.FromSeconds(30)));
+            byte[] sent = await read.WaitAsync(TimeSpan.FromSeconds(30));
+            using var text = new StreamReader(new GZipStream(new MemoryStream(sent), CompressionMode.Decompress), Encoding.UTF8);
+            string frames = await text.ReadToEndAsync();
+            Assert.Equal(": keepalive\n\nevent: query-error\ndata: {\"error\":\"the budget is spent\"}\n\n", frames);
+            // The stream is ended, not cut: it closes with the length of what was packed. The reader above does not mind.
+            Assert.Equal(frames.Length, BitConverter.ToInt32(sent, sent.Length - 4));
         }
         Assert.Equal("gzip", ctx.Response.Headers.ContentEncoding.ToString());
     }
