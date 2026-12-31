@@ -71,15 +71,15 @@
   height: 21px;
   min-width: 0;
   font-size: var(--fs-2xs);
-  font-weight: var(--fw-semibold);
-  letter-spacing: var(--ls-caps);
+  font-weight: 500;
+  letter-spacing: 1px;
   text-transform: uppercase;
   color: var(--txt-dim);
   white-space: nowrap;
   display: flex;
   align-items: center;
   gap: 3px;
-  font-family: var(--font-ui);
+  font-family: "Segoe UI", Arial, sans-serif;
 }
 .ev-h-ts { display: flex; align-items: center; gap: 1px; letter-spacing: 0; font-variant-numeric: normal; }
 .ev-grip {

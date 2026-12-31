@@ -1,18 +1,20 @@
 /* Keep collapsed height in sync with virtual scrolling. */
 :host {
+  --font-log: var(--font-code);
+  --fw-log: var(--fw-regular);
   display: block;
   position: relative;
   height: var(--log-row-h);
   box-sizing: border-box;
   overflow: hidden;
   /* No rule between the rows: the level badges and the even line height carry the eye along, and
-     a line under every 17px of text was one more thing to look at. */
+     a line under every 19px of text was one more thing to look at. */
   --lc: transparent;
   --lc-bg: var(--lvl-i-bg);
   --lc-text: var(--lvl-i);
   font-family: var(--font-log);
   font-weight: var(--fw-log);
-  font-size: var(--fs-sm);
+  font-size: var(--fs-2xs);
   line-height: var(--log-row-h);
   letter-spacing: var(--log-letter-spacing);
   font-variant-ligatures: none;
@@ -61,7 +63,6 @@
   --row-ts-time: var(--txt);
   --row-svc: var(--accent-hov);
   --msg-punct: var(--txt-muted);
-  --msg-null: var(--txt-muted);
   --msg-key: var(--txt-muted);
   --msg-val: var(--msg-str);
   --msg-val-num: var(--msg-num);
@@ -133,7 +134,7 @@
   margin-right: 8px;
 }
 
-/* The selection checkbox: ahead of the row's address cells, inside the 17px line. The page's header
+/* The selection checkbox: ahead of the row's address cells, inside the 19px line. The page's header
    keeps the same room for it (events.scss, .ev-h-tick). */
 .ev-tick {
   width: 13px;
@@ -200,7 +201,7 @@
   font-family: var(--font-code);
   font-size: var(--fs-2xs);
   font-weight: 500;
-  letter-spacing: .04em;
+  letter-spacing: normal;
   line-height: 13px;
   padding: 0 4px;
   border-radius: 3px;
@@ -234,6 +235,8 @@
 
 
 .ev-field {
+  &.ev-number { color: var(--param-integer); }
+  &.ev-bool { color: var(--param-bool); }
   width: var(--event-field-width);
   font-size: var(--fs-xs);
   color: var(--msg-val);
@@ -244,7 +247,6 @@
 }
 
 .ev-msg {
-  --font-log: var(--font-mono);
   flex: 1;
   font-family: var(--font-log);
   font-weight: var(--fw-regular);
@@ -264,7 +266,7 @@
   .ev-msg:hover { color: var(--txt); }
 }
 
-/* A touch screen keeps a taller row: 17px is a mouse's target, not a finger's. By the screen, not
+/* A touch screen keeps a taller row: 19px is a mouse's target, not a finger's. By the screen, not
    by the `touch` input: the Traces page does not set it, and its rows are pressed as well. */
 @media (pointer: coarse) {
   :host { height: var(--log-row-h-touch); }
@@ -286,7 +288,7 @@
   padding-top: 2px;
   padding-bottom: 3px;
 }
-/* The badge is a 13px box: held to the first line by the line's own height, 17px. */
+/* The badge is a 13px box: held to the first line by the line's own height, 19px. */
 :host.ev-wrap-mode .ev-level { height: var(--log-row-h); }
 :host.ev-wrap-mode .ev-tick { margin-top: 2px; }
 :host.ev-wrap-mode .ev-msg {
