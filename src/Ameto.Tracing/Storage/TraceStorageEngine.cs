@@ -314,9 +314,9 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     private const int HotFlushThreshold    = 50_000;
 
     /// <summary>
-    /// The count of a small machine. A flush needs working memory for every span it writes, whatever the span weighs in the tier: with the
-    /// count alone, a tier of rows of under 200 B took 50 000 of them into one flush, and a server in 256 MB was killed there. So the count
-    /// follows the budget below a budget of 20 MB (<see cref="FlushAtSpansFor"/>), and is never under <see cref="FewestSpansAFlushWaitsFor"/>.
+    /// The count of a small machine. A flush needs working memory for every span it writes, whatever the span weighs in the tier, and of
+    /// spans of under 200 B a small budget holds as many as a large one. So the count follows the budget below a budget of 20 MB
+    /// (<see cref="FlushAtSpansFor"/>), and is never under <see cref="FewestSpansAFlushWaitsFor"/>.
     /// </summary>
     private const int BudgetBytesPerSpanOfAFlush = 400, FewestSpansAFlushWaitsFor = 20_000;
 
