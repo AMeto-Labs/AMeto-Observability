@@ -948,21 +948,13 @@ public sealed class ServerOptions
     /// Required for correct OAuth redirect URIs and generated links when TLS
     /// terminates on the proxy and Kestrel itself serves plain HTTP. Enable
     /// only when the server is reachable exclusively through that proxy —
-    /// with it on, any client can spoof its scheme/host via headers.
+    /// with it on, any client can spoof its scheme/host via headers, unless
+    /// Ameto:KnownProxies lists the proxies to trust. That list is not bound here:
+    /// the server reads the setting itself (TrustedProxies), because a wrong entry
+    /// has to be told from no entry.
     /// Default: false.
     /// </summary>
     public bool             TrustForwardedHeaders { get; init; } = false;
-
-    /// <summary>
-    /// IPs of the reverse proxies whose forwarded headers are trusted, or their
-    /// networks (<c>172.18.0.0/16</c>). When set (with <see cref="TrustForwardedHeaders"/>),
-    /// only these sources may spoof scheme/host/for — far safer than trusting every
-    /// client. Empty keeps the legacy "trust any proxy" behaviour (a startup warning is
-    /// logged). An entry that is neither is ignored with a startup warning, and a list
-    /// with no other entry trusts nobody. The server reads the setting itself, through
-    /// <c>TrustedProxies</c>: one value given instead of a list does not reach this array.
-    /// </summary>
-    public string[]         KnownProxies { get; init; } = [];
 
     /// <summary>
     /// RAM utilisation target (0–100 %) — of the memory limit where there is one (a container's, or

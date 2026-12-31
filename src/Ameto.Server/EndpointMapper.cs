@@ -285,7 +285,7 @@ public static class EndpointMapper
 
             var now     = DateTimeOffset.UtcNow;
             var toBound = toUtc   ?? now;
-            var fromBnd = fromUtc ?? toBound.AddDays(-1);
+            var fromBnd = fromUtc ?? QueryWindow.DayBefore(toBound);
 
             using (lease)
             {
@@ -498,7 +498,7 @@ public static class EndpointMapper
 
             var now     = DateTimeOffset.UtcNow;
             var toUtc   = toParsed   ?? now;
-            var fromUtc = fromParsed ?? toUtc.AddDays(-1);
+            var fromUtc = fromParsed ?? QueryWindow.DayBefore(toUtc);
             // Rejected rather than silently swapped, like every other query endpoint: a
             // chart that quietly answers a different question than the one asked is the
             // harder bug to notice.
@@ -639,7 +639,7 @@ public static class EndpointMapper
             // two ends. A caller that draws it beside a list sends the list's own bounds.
             var now     = DateTimeOffset.UtcNow;
             var toUtc   = toParsed   ?? now;
-            var fromUtc = fromParsed ?? toUtc.AddDays(-1);
+            var fromUtc = fromParsed ?? QueryWindow.DayBefore(toUtc);
             if (fromUtc > toUtc)
                 return Results.BadRequest(new { error = "'from' is later than 'to'." });
 
@@ -840,7 +840,7 @@ public static class EndpointMapper
             // so it is compiled once and carried on each request (the executor checks the
             // text matches before trusting it); the deadline's linked source and timer are
             // re-armed per poll instead of rebuilt — a tail polls up to ten times a second.
-            var prepared = Ameto.Query.Filtering.CompiledFilter.Compile(filter);
+            var prepared = KeptForATail(filter);
             using var deadline = guard.StartDeadline(ctx.RequestAborted);
             deadline.Disarm();
 
@@ -1464,6 +1464,16 @@ public static class EndpointMapper
             sse,
             $"Search exceeded its {guard.Timeout.TotalSeconds:0}s budget — narrow the time range or the filter. Results shown are partial.",
             ctx);
+
+    /// <summary>
+    /// A live tail's filter, compiled once for all its polls. Null for one that compares <c>@t</c> to a
+    /// literal: a time without a date is of the day it is read on, so each poll compiles that one.
+    /// </summary>
+    internal static Ameto.Query.Filtering.CompiledFilter? KeptForATail(string? filter)
+    {
+        var compiled = Ameto.Query.Filtering.CompiledFilter.Compile(filter);
+        return compiled.ComparesTheTimeToALiteral ? null : compiled;
+    }
 
     /// <summary>503 with Retry-After: the server is at its search limit right now.</summary>
     internal static IResult Refused(HttpContext ctx)

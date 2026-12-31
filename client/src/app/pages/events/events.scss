@@ -71,15 +71,15 @@
   height: 21px;
   min-width: 0;
   font-size: var(--fs-2xs);
-  font-weight: var(--fw-semibold);
-  letter-spacing: var(--ls-caps);
+  font-weight: 500;
+  letter-spacing: 1px;
   text-transform: uppercase;
   color: var(--txt-dim);
   white-space: nowrap;
   display: flex;
   align-items: center;
   gap: 3px;
-  font-family: var(--font-ui);
+  font-family: "Segoe UI", Arial, sans-serif;
 }
 .ev-h-ts { display: flex; align-items: center; gap: 1px; letter-spacing: 0; font-variant-numeric: normal; }
 .ev-grip {
@@ -105,6 +105,8 @@
 /* The room of the row's checkbox and the gap after it (event-list-row.scss, .ev-tick). */
 .ev-h-tick { width: 21px; flex-shrink: 0; }
 @media (pointer: coarse) { .ev-h-tick { width: 28px; } }
+/* A look-around's dot where there is no level column (event-list-row.scss, .ev-dot.alone). */
+.ev-h-mark { width: 12px; flex-shrink: 0; }
 /* 20px tall rather than --icon-btn: it is the one icon button inside the 22px header row, and a 24px
    button would overhang the row by a pixel on each side — over its border and the first log row. */
 .tb-icon-btn.ev-h-wrap-btn { opacity: 0.5; height: 20px; }
@@ -211,6 +213,9 @@
   font-size: var(--fs-xs);
 }
 .ev-footer-ticked { color: var(--txt); white-space: nowrap; }
+/* The longest note of the bar: beside an open event it does not fit, and the bar takes a second row. */
+.events-footer.ticked-most { height: auto; min-height: 26px; flex-wrap: wrap; row-gap: 2px; }
+.events-footer.ticked-most button { white-space: nowrap; }
 
 /* Export format buttons: only beside the count when something is ticked. */
 .ev-footer-export {

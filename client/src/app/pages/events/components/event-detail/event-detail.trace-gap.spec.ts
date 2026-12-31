@@ -145,6 +145,20 @@ describe('Event detail — a trace that was not read whole', () => {
     expect(shown()).toEqual({ ...quiet, says: NONE_DEAD });
   });
 
+  it('says that it could not be read, which is not that it has no spans', async () => {
+    await log('1', 't1');
+    reads.at(-1)![1].error(new Error('no'));
+    await fixture.whenStable();
+    expect(shown()).toEqual({ ...quiet, says: 'The trace could not be read.' });
+    await log('2', 't2');
+    expect(shown()).toEqual({ ...quiet, waits: true });
+    await answer([], 'retry');
+    await again();
+    reads.at(-1)![1].error(new Error('no'));     // not found for that file still, and may be read again
+    await fixture.whenStable();
+    expect(shown()).toEqual({ ...quiet, says: NONE_RETRY, button: 'ready' });
+  });
+
   it('says none of it of a trace that was, whatever log was open before', async () => {
     await log('1', 't1');
     await answer([A], 'retry');

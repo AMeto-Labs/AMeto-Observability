@@ -175,6 +175,68 @@ public sealed class EventExportEndpointTests : IClassFixture<AmetoWebAppFactory>
         Assert.All(events, e => Assert.Equal(text, e.GetProperty("@mt").GetString()));
     }
 
+    private sealed class SlotsFactory(int slots) : AmetoWebAppFactory
+    {
+        protected override QueryOptions ConfiguredQuery => new() { MaxConcurrent = slots, QueueWait = TimeSpan.FromMilliseconds(150) };
+    }
+
+    /// <summary>
+    /// An export is sent with no search slot held: while clients take theirs in slowly, a search goes on.
+    /// How many there are at once has a bound of its own, no larger than that of the searches, and one that ends
+    /// makes room for another.
+    /// </summary>
+    [Theory]
+    [InlineData(1, 1)]
+    [InlineData(4, 4)]
+    [InlineData(16, 4)]
+    [InlineData(-1, 4)]   // searches without a limit
+    public async Task A_slow_download_holds_no_search_slot_and_there_are_only_so_many_at_once(int slots, int atOnce)
+    {
+        await using var factory = new SlotsFactory(slots);
+        using var client = factory.CreateClient();
+        var engine = factory.Services.GetRequiredService<StorageEngine>();
+        string text = new('y', 9_000);
+        for (int i = 0; i < 100; i++)
+            Assert.True(engine.TryWrite(new LogEventHeader
+            {
+                TimestampUtcTicks        = DateTimeOffset.UtcNow.UtcTicks - (100 + i) * TimeSpan.TicksPerSecond,
+                Level                    = LogLevel.Information,
+                MessageTemplatePoolIndex = engine.TemplatePool.Intern(text),
+                ServiceNamePoolIndex     = engine.TemplatePool.Intern("slow"),
+            }, [0x80], text));
+        var refs = new List<object>();
+        await foreach (var ev in factory.Services.GetRequiredService<IQueryExecutor>().ExecuteAsync(new QueryRequest { Filter = "@service = 'slow'", Count = 1000 }))
+            refs.Add(new { id = ev.Id.RawValue.ToString(), t = ev.Timestamp.ToString("O") });
+        Assert.Equal(100, refs.Count);
+
+        Task<HttpResponseMessage> StartAsync() => client.SendAsync(
+            new HttpRequestMessage(HttpMethod.Post, "/api/events/export") { Content = JsonContent.Create(new { events = refs, format = "json" }) },
+            HttpCompletionOption.ResponseHeadersRead);
+
+        var unread = new List<HttpResponseMessage>();
+        try
+        {
+            for (int i = 0; i < atOnce; i++)
+            {
+                unread.Add(await StartAsync());
+                Assert.Equal(HttpStatusCode.OK, unread[i].StatusCode);
+            }
+            using (var search = await client.GetAsync("/api/events/groups")) Assert.Equal(HttpStatusCode.OK, search.StatusCode);
+            using (var another = await StartAsync()) Assert.Equal(HttpStatusCode.ServiceUnavailable, another.StatusCode);
+
+            // Read to its end, one makes room.
+            Assert.Equal(100, JsonDocument.Parse(await unread[0].Content.ReadAsStringAsync()).RootElement.GetArrayLength());
+            for (int tries = 0; ; tries++)
+            {
+                using var next = await StartAsync();
+                if (next.StatusCode == HttpStatusCode.OK) { await next.Content.ReadAsStringAsync(); break; }
+                Assert.True(tries < 100, "an export that ended made no room");
+                await Task.Delay(50);
+            }
+        }
+        finally { foreach (var r in unread) r.Dispose(); }
+    }
+
     private async Task<bool> AnyAsync(string service)
     {
         var executor = _factory.Services.GetRequiredService<IQueryExecutor>();

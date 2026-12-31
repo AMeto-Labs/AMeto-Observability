@@ -297,6 +297,49 @@ public sealed partial class EventTextLimitTests : IDisposable
         Assert.Equal(1, engine.IngestTruncated);
     }
 
+    /// <summary>A template named by its pool row alone is held to its limit as well; one within it is written by the row.</summary>
+    [Fact]
+    public async Task ATemplateNamedByItsRowAloneIsCutAsWell()
+    {
+        await using var engine = NewEngine("rowalone", new IngestionOptions { MaxEventMessageBytes = 4096 });
+        string offered = new('p', 5000);
+        int    row     = engine.TemplatePool.Intern(offered), shortRow = engine.TemplatePool.Intern("short {n}");
+
+        Assert.True(engine.TryWrite(Header(engine, 0) with { MessageTemplatePoolIndex = row }, NoProperties, null));
+        Assert.True(engine.TryWrite(Header(engine, 1) with { MessageTemplatePoolIndex = shortRow }, NoProperties, null));
+
+        Assert.Equal(1, engine.IngestTruncated);
+        var stored = await StoredAsync(engine);
+        AssertCutTemplate(offered, stored[0].Template, 4096);
+        Assert.Equal("short {n}", stored[1].Template);
+    }
+
+    /// <summary>
+    /// A template cut at the door is in the log as it was cut: a start over what a kill left reads it so, and neither cuts it
+    /// again nor counts it again.
+    /// </summary>
+    [Fact]
+    public async Task ATemplateCutAtTheDoorComesBackFromTheLogAsItWasCut()
+    {
+        var    ingestion = new IngestionOptions { MaxEventMessageBytes = 4096 };
+        string offered   = new('p', 5000), left = Path.Combine(_dir, "replayed", "wal");
+        await using var engine = NewEngine("killed", ingestion);
+        int row = engine.TemplatePool.Intern(offered);
+        Assert.True(engine.TryWrite(Header(engine, 0) with { MessageTemplatePoolIndex = row }, NoProperties, offered));
+        Assert.True(engine.TryWrite(Header(engine, 1) with { MessageTemplatePoolIndex = row }, NoProperties, null));
+        Directory.CreateDirectory(left);
+        foreach (string file in Directory.GetFiles(Path.Combine(_dir, "killed", "wal")))
+            File.Copy(file, Path.Combine(left, Path.GetFileName(file)));
+
+        await using var next = NewEngine("replayed", ingestion);
+        await next.CatalogLoaded;
+
+        var stored = await StoredAsync(next);
+        Assert.Equal(2, stored.Count);
+        Assert.All(stored.Values, e => Assert.Equal(EventTextCut.CutMessage(offered, 4096), e.Template));
+        Assert.Equal(0, next.IngestTruncated);
+    }
+
     /// <summary>
     /// An exception that is over its limit only by what no reader reads — here a key that is none of
     /// the four an exception has — is stored without that, every text of it whole and no mark in it:

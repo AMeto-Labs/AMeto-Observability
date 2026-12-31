@@ -16,7 +16,7 @@ import { LogDeletionPreview, LogDeletionPreviewRequest, LogDeletionRow } from '.
 import { DiagnosticsDto } from '../models/diagnostics.model';
 import { ApiKeyDto, CreatedApiKeyDto, OAuthDomainDto, UserDetailDto, UserDto } from '../models/auth.model';
 import {
-  CompareTracesDto, ComparedTraces, LatencyServiceDto, SpanDto, SpanQueryParams, TRACE_GAP_HEADER, TraceQueryRequest, TraceRead,
+  CompareTracesDto, ComparedTraces, LatencyServiceDto, SpanDto, SpanQueryParams, TRACE_GAP_HEADER, TraceGap, TraceQueryRequest, TraceRead,
   TraceRowDto, TraceStatsDto, traceGapOf,
 } from '../models/span.model';
 import {
@@ -777,8 +777,9 @@ export class ApiService {
     return this.http.get<EventDto[]>(`/api/traces/${encodeURIComponent(traceId)}/logs${qs ? '?' + qs : ''}`);
   }
 
-  getFlamegraph(traceId: string): Observable<any> {
-    return this.http.get<any>(`/api/traces/${encodeURIComponent(traceId)}/flamegraph`);
+  getFlamegraph(traceId: string): Observable<{ root: any; gap: TraceGap | null }> {
+    return this.http.get<any>(`/api/traces/${encodeURIComponent(traceId)}/flamegraph`, { observe: 'response' }).pipe(
+      map(r => ({ root: r.body, gap: traceGapOf(r.headers.get(TRACE_GAP_HEADER)) })));
   }
 
   compareTraces(a: string, b: string): Observable<ComparedTraces> {

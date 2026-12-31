@@ -89,6 +89,56 @@ public sealed class McpMaskingTests
         if (found) Assert.Equal([own, new(9, 7, MaskDetectors.Email)], hits);
     }
 
+    /// <summary>The search for a token finds what the pattern of it does, in any text of its letters.</summary>
+    [Fact]
+    public void ATokenIsFoundAsItsPatternFindsIt()
+    {
+        var pattern = new Regex(@"eyJ[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]{6,}\.[A-Za-z0-9_\-]*", RegexOptions.CultureInvariant | RegexOptions.Compiled);
+        string[] pieces = ["eyJ", "eyJ", "eyJ", "ey", "J", ".", ".", ".", "..", "abcdef", "abcde", "0", "-_", "Z9", " ", "é", "ſ", "/", "eyJabcdef.abcdef.", "eyJabcde.abcdef."];
+        var random = new Random(164);
+        var text   = new StringBuilder();
+        int found  = 0;
+        for (int i = 0; i < 400_000; i++)
+        {
+            text.Clear();
+            for (int n = random.Next(1, 16); n > 0; n--) text.Append(pieces[random.Next(pieces.Length)]);
+            string s = text.ToString();
+            int from = 0;
+            foreach (var m in pattern.EnumerateMatches(s))
+            {
+                Assert.True(SensitiveValueDetectors.NextJwt(s, ref from, out int start, out int length) && (start, length) == (m.Index, m.Length), s);
+                found++;
+            }
+            Assert.False(SensitiveValueDetectors.NextJwt(s, ref from, out _, out _), s);
+        }
+        Assert.True(found > 50_000, $"{found} tokens in all the texts");
+    }
+
+    /// <summary>What a detector finds is held against all that the earlier ones did, wherever in the text it is.</summary>
+    [Fact]
+    public void AFindIsLeftOutWhereAnEarlierDetectorHasAPartOfIt()
+    {
+        var random = new Random(165);
+        for (int i = 0; i < 20_000; i++)
+        {
+            List<SensitiveValueDetectors.Hit> hits = [], expected = [];
+            var claims = new SensitiveValueDetectors.Claims(hits);
+            foreach (var kind in (MaskDetectors[])[MaskDetectors.CardNumber, MaskDetectors.Iban, MaskDetectors.Email, MaskDetectors.Phone])
+            {
+                claims.NextDetector();
+                int earlier = expected.Count;
+                for (int at = random.Next(6); at < 60; )
+                {
+                    int length = random.Next(1, 9), start = at;
+                    claims.Add(start, length, kind);
+                    if (!expected.Take(earlier).Any(h => start < h.Start + h.Length && h.Start < start + length)) expected.Add(new(start, length, kind));
+                    at += length + random.Next(0, 12);
+                }
+            }
+            Assert.Equal(expected.OrderBy(static h => h.Start), hits.OrderBy(static h => h.Start));
+        }
+    }
+
     [Theory]
     [InlineData("paid with 4111 1111 1111 1111 today", "4111 1111 1111 1111")]
     [InlineData("callback to a.serikov@example.com failed", "a.serikov@example.com")]

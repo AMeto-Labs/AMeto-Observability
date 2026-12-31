@@ -48,10 +48,11 @@
            columns to head. -->
       @if (!store.aggregation() && !viewport.phone() && store.view() !== 'groups') {
         <div class="events-header">
-          <div class="ev-h-viewport" #columnHeader>
+          <div class="ev-h-viewport" #columnHeader (scroll)="onHeaderScroll($event)">
             <div class="ev-h-track" [style.min-width]="sizing().min">
               <span class="ev-h-stripe"></span>
               <span class="ev-h-tick"></span>
+              @if (markAlone()) { <span class="ev-h-mark"></span> }
               <!-- Keep the picker mounted when a different field becomes the last column. -->
               @for (column of columns().ordered; track column.headerKey) {
                 <div #cell class="ev-h-col" [style.flex]="column.flex" [class.ev-h-msg]="column.id === 'message'">
@@ -152,7 +153,7 @@
         </button>
       }
 
-      <!-- The virtual list. Rows are fixed-height (17px) and unmeasured by default; wrapped rows
+      <!-- The virtual list. Rows are fixed-height (19px) and unmeasured by default; wrapped rows
            and the phone's two-line rows are MEASURED — this is the mode that produces the tallest
            rows, so rendering all of them was how a wrapped answer of a few thousand logs stopped
            the page. `#evRowEl` + `data-index` are what the component hands to
@@ -256,7 +257,8 @@
       <!-- Footer. On a phone (design canvas, "Телефон — история") the Older / Newer pair is a
            pair of arrows, shown outside live only: in a tail "Jump to live" is the way up, and
            the way down chases a tail that is running away. -->
-      <div class="events-footer" [class.is-live]="store.live()" [class.has-ticks]="store.ticked().size > 0">
+      <div class="events-footer" [class.is-live]="store.live()" [class.has-ticks]="store.ticked().size > 0"
+           [class.ticked-most]="tickedMost()">
         <!-- During a tail the old line read "Showing 200 of 200 events" for ever — both halves
              are the same capped array — so the one number on screen was a constant, and a user
              on a busy stand had no way to know they were seeing a fraction of the stream. -->
@@ -286,7 +288,7 @@
         <!-- Selection controls: tick every row shown, or clear whatever is ticked. -->
         @if (store.ticked().size > 0) {
           <div class="ev-footer-select">
-            <span class="ev-footer-ticked">{{ store.ticked().size }} selected</span>
+            <span class="ev-footer-ticked">{{ tickedNote() }}</span>
             <button class="ev-footer-btn ev-footer-btn--text" (click)="store.clearSelection()">Clear all</button>
           </div>
         } @else if (store.displayedEvents().length > 0) {
