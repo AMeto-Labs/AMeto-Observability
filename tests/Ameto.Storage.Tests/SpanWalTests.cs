@@ -36,7 +36,7 @@ public sealed class SpanWalTests : IDisposable
         StartTimeUnixNano = startNano,
         DurationNanos     = 1_000_000L + i,
         Name              = name ?? $"GET /api/thing/{i}",
-        ServiceName       = i % 2 == 0 ? "MintRoute.API" : "KioskAgent.API",
+        ServiceName       = i % 2 == 0 ? "OrderDesk.API" : "BoothAgent.API",
         Kind              = i % 3 == 0 ? SpanKind.Server : SpanKind.Client,
         Status            = i % 5 == 0 ? SpanStatusCode.Error : SpanStatusCode.Unset,
         HttpStatusCode    = (short)(i % 3 == 0 ? 200 : 0),
@@ -120,7 +120,7 @@ public sealed class SpanWalTests : IDisposable
             StartTimeUnixNano = before + i * 1_000_000L,
             DurationNanos     = 2_000_000L,
             Name              = "there before",
-            ServiceName       = "MintRoute.API",
+            ServiceName       = "OrderDesk.API",
             Kind              = SpanKind.Server,
             Status            = SpanStatusCode.Unset,
         })]);
@@ -166,7 +166,7 @@ public sealed class SpanWalTests : IDisposable
         WriteFile(new SpanRecord
         {
             TraceId = traceId, SpanId = new SpanId(900), StartTimeUnixNano = baseNano,
-            DurationNanos = 1_000_000L, Name = "dup", ServiceName = "MintRoute.API",
+            DurationNanos = 1_000_000L, Name = "dup", ServiceName = "OrderDesk.API",
             Kind = SpanKind.Server, Status = SpanStatusCode.Unset,
         });
 
@@ -177,13 +177,13 @@ public sealed class SpanWalTests : IDisposable
         engine.WriteSpan(new SpanIngestItem
         {
             TraceId = traceId, SpanId = new SpanId(900), StartTimeUnixNano = baseNano,
-            DurationNanos = 1_000_000L, Name = "dup", ServiceName = "MintRoute.API",
+            DurationNanos = 1_000_000L, Name = "dup", ServiceName = "OrderDesk.API",
             Kind = SpanKind.Server, Status = SpanStatusCode.Unset,
         });
         engine.WriteSpan(new SpanIngestItem
         {
             TraceId = traceId, SpanId = new SpanId(901), StartTimeUnixNano = baseNano + 1_000L,
-            DurationNanos = 1_000_000L, Name = "only-hot", ServiceName = "MintRoute.API",
+            DurationNanos = 1_000_000L, Name = "only-hot", ServiceName = "OrderDesk.API",
             Kind = SpanKind.Client, Status = SpanStatusCode.Unset,
         });
 
@@ -213,7 +213,7 @@ public sealed class SpanWalTests : IDisposable
             engine.WriteSpan(new SpanIngestItem
             {
                 TraceId = traceId, SpanId = default, StartTimeUnixNano = baseNano + i * 1_000L,
-                DurationNanos = 1_000_000L, Name = $"no-id-{i}", ServiceName = "MintRoute.API",
+                DurationNanos = 1_000_000L, Name = $"no-id-{i}", ServiceName = "OrderDesk.API",
                 Kind = SpanKind.Internal, Status = SpanStatusCode.Unset,
             });
 

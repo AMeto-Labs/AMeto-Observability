@@ -54,7 +54,7 @@ public sealed class BudgetStartupLineTests : IDisposable
 
         string line = Assert.Single(log.Messages);
         Assert.StartsWith("Trace budgets:", line, StringComparison.Ordinal);
-        Assert.Contains("hot tier 9876543 B", line);
+        Assert.Contains("hot tier 9876543 B or 24691 spans", line);      // a small budget's count: one for every 400 B of it
         Assert.Contains("ingest ring 2048 slots holding at most 777777 B", line);
     }
 

@@ -34,8 +34,9 @@ Ameto:
   Traces:
     # Spans gather in memory — each of them durable in traces/spans-*.wal the moment it is taken —
     # and are written to a file together. How long they gather before the periodic check writes
-    # them (once there are 500). The byte budget, the 50 000-span cap and the one-hour bound still
-    # write at once. "00:00:00" = a file every 30 s at 100 spans/s.
+    # them (once there are 500). The byte budget, the cap of 50 000 spans (20 000 to 50 000 with
+    # less than 512 MB) and the one-hour bound still write at once. "00:00:00" = a file every 30 s
+    # at 100 spans/s.
     # HotTierFlushAge: "00:05:00"
     #
     # Bytes they may take before a file is written whatever their age. Unset = min(27 MB, 5% of

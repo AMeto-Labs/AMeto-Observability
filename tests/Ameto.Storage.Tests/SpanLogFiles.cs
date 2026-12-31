@@ -204,15 +204,24 @@ internal static class SpanLogFiles
 internal sealed class SpanLogLines : ILogger
 {
     private readonly List<(LogLevel Level, string Text)> _lines = [];
+    private readonly List<Exception> _faults = [];
 
     public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
     public bool IsEnabled(LogLevel level) => true;
     public void Log<TState>(LogLevel level, Microsoft.Extensions.Logging.EventId id, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
     {
-        lock (_lines) _lines.Add((level, formatter(state, exception)));
+        lock (_lines)
+        {
+            _lines.Add((level, formatter(state, exception)));
+            if (exception is not null) _faults.Add(exception);
+        }
     }
 
     public string[] Of(LogLevel level)    { lock (_lines) return [.. _lines.Where(l => l.Level == level).Select(static l => l.Text)]; }
     public string[] Above(LogLevel level) { lock (_lines) return [.. _lines.Where(l => l.Level >= level).Select(static l => l.Text)]; }
-    public void Clear()                   { lock (_lines) _lines.Clear(); }
+
+    /// <summary>What the lines were said of, those that were of a fault.</summary>
+    public Exception[] Faults             { get { lock (_lines) return [.. _faults]; } }
+
+    public void Clear()                   { lock (_lines) { _lines.Clear(); _faults.Clear(); } }
 }

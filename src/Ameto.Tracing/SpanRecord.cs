@@ -248,7 +248,7 @@ internal enum SpanPoolKind : byte { Names, Services }
 /// whole life, gen2 garbage at every flush (<c>TraceSpanInternProbe</c>: 197 → 140 B/span for a
 /// record and its strings). A service name is one string per resource block, but a DIFFERENT
 /// object per request, so a tier spanning ten thousand requests held ten thousand
-/// <c>"Wallet.API"</c>s.</para>
+/// <c>"Ledger.API"</c>s.</para>
 ///
 /// <para><b>Only the shared INSTANCE is kept, never an index.</b> The tier stores the canonical
 /// string reference the pool hands back; no pool index is ever stored where it could outlive the

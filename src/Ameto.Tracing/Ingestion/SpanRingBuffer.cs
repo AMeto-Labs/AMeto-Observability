@@ -73,6 +73,9 @@ internal sealed unsafe class SpanRingBuffer : IDisposable
     /// <summary>1 GB of chunks: the most one ring may reserve, whatever the budget says.</summary>
     private const int MaxChunks = 16_384;
 
+    /// <summary>What the texts and the attributes of all spans in a ring come to at the most, and so those of any one.</summary>
+    internal const long MostBytes = (long)MaxChunks * ChunkBytes;
+
     [StructLayout(LayoutKind.Sequential)]
     private struct Slot
     {

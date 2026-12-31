@@ -320,6 +320,10 @@ public sealed class TraceFailedFlushTests : IDisposable
             Assert.Single(LogFiles());
             Assert.Equal(Ids(1, 10 + flush * 10), AfterAKill());
         }
+        // The file is there after a stop in good order too, and the next start sees that the segment has its spans.
+        engine.LogForTest.SyncDirectory = static _ => false;
+        engine.Dispose();
+        Assert.Single(LogFiles());
         engine = Restart(engine);
         Assert.Empty(LogFiles());
         Assert.Empty(engine.UnflushedSpansForTest);
@@ -691,14 +695,31 @@ public sealed class TraceFailedFlushTests : IDisposable
         Assert.IsType<IOException>(fault);
     }
 
-    /// <summary>The bound a server has: three times its tier's budget, or 150,000 spans; and a budget below the least a server gives itself is a bound of three times that.</summary>
+    /// <summary>
+    /// The bound a server has: three times what begins a flush there, in bytes and in spans. A small budget has a smaller count, and so a smaller bound: what comes in
+    /// while a flush is slow is one file afterwards, and that is to be no larger than such a machine writes. A budget below the least a server gives itself is a bound of three times that.
+    /// </summary>
     [Theory]
-    [InlineData(1L,          3L * 8 * 1024 * 1024)]
-    [InlineData(20_000_000L, 60_000_000L)]
-    public void There_may_be_three_tiers(long budget, long expected)
+    [InlineData(1L,          3L * 8 * 1024 * 1024, 60_000)]
+    [InlineData(10_000_000L, 30_000_000L,          75_000)]
+    [InlineData(20_000_000L, 60_000_000L,          150_000)]
+    [InlineData(27_000_000L, 81_000_000L,          150_000)]
+    public void There_may_be_three_tiers(long budget, long bytes, int spans)
     {
         var engine = Start(new TracesOptions { HotTierMaxBytes = budget });
-        Assert.Equal((expected, 150_000, TimeSpan.FromSeconds(1)), (engine._mostUnflushedBytes, engine._mostUnflushedSpans, engine._longestWaitForRoom));
+        Assert.Equal((bytes, spans, TimeSpan.FromSeconds(1)), (engine._mostUnflushedBytes, engine._mostUnflushedSpans, engine._longestWaitForRoom));
+    }
+
+    /// <summary>And no more than that come in on a small machine while a flush does not end.</summary>
+    [Fact]
+    public void A_small_machine_holds_three_of_its_own_tiers_and_no_more()
+    {
+        var engine = Start(new TracesOptions { HotTierMaxBytes = 8L << 20 });
+        engine._longestWaitForRoom = TimeSpan.Zero;
+        Fail(engine);
+        int most = 3 * TraceStorageEngine.FlushAtSpansFor(8L << 20), taken = Offer(engine, Spans(1, 100_000), out var fault);
+        Assert.IsType<IOException>(fault);
+        Assert.InRange(taken, most, most + SpanLog.MostSpans);
     }
 
     /// <summary>Who runs out of memory on the way in is not counted as inside the engine: a stop does not wait for them.</summary>

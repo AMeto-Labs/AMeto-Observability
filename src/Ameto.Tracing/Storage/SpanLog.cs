@@ -6,6 +6,7 @@ using Microsoft.Extensions.Logging;
 using Microsoft.Win32.SafeHandles;
 using Ameto.Columnar;
 using Ameto.Core;
+using Ameto.Tracing.Ingestion;
 
 namespace Ameto.Tracing.Storage;
 
@@ -61,6 +62,9 @@ internal sealed partial class SpanLog : IDisposable
     /// once and lost at once when it is cut off, and a flush can begin after any of them.
     /// </summary>
     internal const int MostSpans = 512, EnoughBytes = 256 * 1024;
+
+    /// <summary>The rows of a frame are no longer than this: those before the last are not enough bytes, and the last is one the ring had room for.</summary>
+    internal const long MostRows = EnoughBytes + SpanLogRows.MostFixedBytes + SpanRingBuffer.MostBytes;
 
     /// <summary>zstd's fastest, with 256 KB to look back: some thousand spans, and no more memory than a frame takes anyway.</summary>
     private const int Quality = 1, WindowLog2 = 18;
@@ -280,7 +284,7 @@ internal sealed partial class SpanLog : IDisposable
             {
                 if ((spans & StartsAnew) != 0) decoder.Reset();
                 rows.Clear(MostKeptBytes);
-                Unpack(decoder, packed.Written, checked((int)raw), rows);
+                Unpack(decoder, packed.Written, raw, rows);
                 SpanLogRows.Read(rows.Written, (int)(spans & ~StartsAnew), before, now, hand);
             }
             catch (Exception ex) when (!isHandedOver && ex is InvalidDataException or OverflowException) { fault = ex; break; }
@@ -311,20 +315,24 @@ internal sealed partial class SpanLog : IDisposable
         return BinaryPrimitives.ReadUInt32LittleEndian(head[12..]) == Checksum(number, at, head[..12], bytes);
     }
 
-    private static void Unpack(ZstandardDecoder decoder, ReadOnlySpan<byte> packed, int length, PooledBytes rows)
+    /// <summary>
+    /// Unpacks the rows of a frame. How long they are is what the frame says of itself, and is not believed: a start that made
+    /// room for it would run out of memory over one wrong number, and the server would not come up. Room is made as the rows come.
+    /// </summary>
+    private static void Unpack(ZstandardDecoder decoder, ReadOnlySpan<byte> packed, uint length, PooledBytes rows)
     {
-        // With some room to spare: a decoder that has filled its buffer would leave the end of its input lying.
-        var room = rows.GetSpan(length + 16);
-        int got  = 0;
+        if (length > MostRows) throw new InvalidDataException($"A frame of the span log says that it unpacks to {length} bytes, and none is that long.");
         while (!packed.IsEmpty)
         {
-            var status = decoder.Decompress(packed, room[got..], out int consumed, out int written);
+            // With some room to spare: a decoder that has filled its buffer would leave the end of its input lying.
+            var room   = rows.GetSpan((int)Math.Min(length - rows.Length, MostKeptBytes) + 16);
+            var status = decoder.Decompress(packed, room, out int consumed, out int written);
             packed = packed[consumed..];
-            got   += written;
+            rows.Advance(written);
             if (status == OperationStatus.InvalidData || (consumed == 0 && written == 0)) throw new InvalidDataException("A frame of the span log does not unpack.");
+            if (rows.Length > length) break;
         }
-        if (got != length) throw new InvalidDataException($"A frame of the span log unpacks to {got} bytes and not to the {length} it says.");
-        rows.Advance(length);
+        if (rows.Length != length) throw new InvalidDataException($"A frame of the span log unpacks to {rows.Length} bytes or more, and not to the {length} it says.");
     }
 
     /// <summary>What <see cref="VersionOf"/> says of a file that may be of any.</summary>
@@ -573,15 +581,16 @@ internal sealed partial class SpanLog : IDisposable
     }
 
     /// <summary>
-    /// Lets go of the files whose segment had a name that was not known to have reached the disk. A flush's time has gone by since, and the
-    /// system writes such things of itself within seconds; where a directory cannot be written through at all, to keep the
-    /// files longer would be to keep all there ever are.
+    /// Lets go of the files whose segment had a name that was not known to have reached the disk. At the next flush whether it is known by then
+    /// or not: some time has gone by, and the system writes such things of itself within seconds; where a directory cannot be written
+    /// through at all, to keep the files longer would be to keep all there ever are. At the end of the log no time may have gone by, and the
+    /// machine may end too: they stay unless it is known, and the next start sees by the mark whether the segment is there.
     /// </summary>
-    private void LetGoOfDoubts()
+    private void LetGoOfDoubts(bool isTheEnd = false)
     {
         if (_inDoubt <= _done) return;
-        SyncDirectory(_directory);
-        LetGoLocked(_inDoubt);
+        bool isSafe = SyncDirectory(_directory);
+        if (isSafe || !isTheEnd) LetGoLocked(_inDoubt);
     }
 
     private void LetGoLocked(long upTo)
@@ -655,7 +664,7 @@ internal sealed partial class SpanLog : IDisposable
             }
             try
             {
-                LetGoOfDoubts();
+                LetGoOfDoubts(isTheEnd: true);
                 DeleteRefused();
                 lock (_gate)
                     foreach (var file in _files) if (!file.IsEarlier && file.Length > 0) WriteThrough(file);

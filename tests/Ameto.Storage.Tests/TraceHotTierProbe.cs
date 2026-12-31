@@ -8,13 +8,12 @@ using Xunit.Abstractions;
 namespace Ameto.Storage.Tests;
 
 /// <summary>
-/// WHAT ONE SPAN COSTS TO INGEST, AND WHAT THE HOT TIER THEN HOLDS — the gate for the traces half
-/// of issue #83, because the 512 MB stand did not die of CPU. It died of a `List&lt;SpanRecord&gt;`
-/// weighing 1 117 bytes per span at a 50 000-span flush threshold, doubled for the whole of every
-/// flush by the tier that is being written and that the readers keep seeing.
+/// WHAT ONE SPAN COSTS TO INGEST, AND WHAT THE HOT TIER THEN HOLDS (#83). A span without attributes holds some
+/// 90 bytes in the tier, one with the eight attributes of a database call some 450: 4 and 22 MB for the 50 000 of a
+/// full tier, and as much again while a flush writes one that the readers keep seeing.
 ///
 /// <para>RETAINED, NOT ALLOCATED, is the number this file exists for. Allocation is gen0 churn and
-/// the collector deals with it; what killed the container is the live set, so the measurement is
+/// the collector deals with it; what a small server has to have room for is the live set, so the measurement is
 /// <c>GC.GetTotalMemory(forceFullCollection: true)</c> across an ingest whose engine is still
 /// alive and holding everything it took in.</para>
 ///

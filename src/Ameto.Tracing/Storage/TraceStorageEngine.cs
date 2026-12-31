@@ -352,7 +352,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     /// the next start, to end the same way.</para>
     /// </summary>
     internal long _mostUnflushedBytes;
-    internal int  _mostUnflushedSpans = 3 * HotFlushThreshold;
+    internal int  _mostUnflushedSpans;
 
     /// <summary>Test seam: how long a batch waits for room before it is refused.</summary>
     internal TimeSpan _longestWaitForRoom = TimeSpan.FromSeconds(1);
@@ -393,6 +393,9 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
 
     /// <summary>The byte half of the flush trigger this engine was built with — see <see cref="TraceDiagnostics"/>.</summary>
     internal long HotTierBudgetBytes => _hotTierBudgetBytes;
+
+    /// <summary>The count half of it.</summary>
+    internal int FlushAtSpans => _flushAtSpans;
 
     /// <summary>Test hook: the byte half of the flush trigger this engine was built with.</summary>
     internal long HotTierBudgetBytesForTest => _hotTierBudgetBytes;
@@ -439,6 +442,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         _hotTierBudgetBytes = options.HotTierMaxBytesFor(MemoryBudgets.Current());
         _flushAtSpans       = FlushAtSpansFor(_hotTierBudgetBytes);
         _mostUnflushedBytes = 3 * Math.Max(_hotTierBudgetBytes, MemoryBudgets.MinTraceHotTierBytes);
+        _mostUnflushedSpans = 3 * _flushAtSpans;
         _hotFlushAge        = options.EffectiveHotTierFlushAge;
         _rewriteGate        = rewriteGate ?? new BackgroundRewriteGate();
         _pools              = pools ?? new SpanStringPools();

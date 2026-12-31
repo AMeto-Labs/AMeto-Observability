@@ -70,7 +70,7 @@ public sealed class SpanLogTests : IDisposable
             StartTimeUnixNano = 1_790_000_000_000_000_000L + (number * 1_000L + i) * 1_000_000L,
             DurationNanos     = 1_000_000 + i,
             Name              = $"GET /api/thing/{i % 5}",
-            ServiceName       = "MintRoute.API",
+            ServiceName       = "OrderDesk.API",
             Kind              = SpanKind.Server,
             HttpStatusCode    = 200,
             AttributesBytes   = [0x83, .. resource, 0xA3, (byte)'k', (byte)'e', (byte)'y', (byte)(i & 0x7F)],
@@ -299,7 +299,10 @@ public sealed class SpanLogTests : IDisposable
     [Theory]
     [InlineData(0, 0u)]
     [InlineData(4, 1u)]
-    [InlineData(4, 0x8000_0000u)]                                // more than an array can have
+    [InlineData(4, uint.MaxValue)]                               // one fewer
+    [InlineData(4, 0x3000_0000u)]                                // as many as a frame may have, were they there
+    [InlineData(4, 0x7FFF_FF00u)]                                // about what an array can have
+    [InlineData(4, 0x8000_0000u)]                                // and more than that
     [InlineData(8, 1u)]
     [InlineData(8, uint.MaxValue)]                               // one fewer
     public void A_frame_with_the_right_checksum_and_the_wrong_rows_ends_its_file(int field, uint more)
@@ -320,9 +323,61 @@ public sealed class SpanLogTests : IDisposable
 
         // How many rows there are turns out at the end of them: those that are there are right.
         int whole = field != 8 ? frames[1].Spans : more == 1 ? frames[2].Spans : frames[2].Spans - 1;
-        SpanLogFiles.AssertSame(spans[..whole], SpanLogFiles.ReadHere(_dir, _lines));
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        var found = SpanLogFiles.ReadHere(_dir, _lines);
+        long taken = GC.GetAllocatedBytesForCurrentThread() - before;
+        SpanLogFiles.AssertSame(spans[..whole], found);
         Assert.Contains($"is sound up to byte {at} of {file.Length}", Assert.Single(_lines.Of(LogLevel.Warning)));
         Assert.Empty(_lines.Of(LogLevel.Error));
+
+        // Nobody makes room for what a frame says of itself: a small machine would not come up over one wrong number.
+        Assert.True(taken < 16 * 1024 * 1024, $"{taken} bytes taken to read a file of {file.Length}");
+    }
+
+    /// <summary>A file of one frame says of its rows that they are this long, and is sound but for that.</summary>
+    private void SayLength(long number, uint length)
+    {
+        byte[] file = File.ReadAllBytes(PathOf(number)), place = new byte[16];
+        const int At = SpanLog.FileHead, Rows = At + SpanLog.FrameHead;
+        BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(At + 4), length);
+        BinaryPrimitives.WriteInt64LittleEndian(place, number);
+        BinaryPrimitives.WriteInt64LittleEndian(place.AsSpan(8), At);
+        BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(At + 12), Crc32c.Append(Crc32c.Append(Crc32c.Append(0, place), file.AsSpan(At, 12)), file.AsSpan(Rows)));
+        File.WriteAllBytes(PathOf(number), file);
+    }
+
+    /// <summary>A frame that says it is longer than any there can be is not unpacked to see.</summary>
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(1, true)]
+    public void No_frame_is_longer_than_the_most_the_ring_can_hold(int more, bool isTurnedAway)
+    {
+        var log = Open();
+        Append(log, Request(1, 3));
+        log.Dispose();
+        SayLength(1, (uint)(SpanLog.MostRows + more));
+
+        Assert.Empty(SpanLogFiles.ReadHere(_dir, _lines));
+        string said = Assert.IsType<InvalidDataException>(Assert.Single(_lines.Faults)).Message;
+        Assert.Equal(isTurnedAway, said.Contains("none is that long"));
+    }
+
+    /// <summary>And one that goes on after the end it says it has is not unpacked any further: bytes that are all the same pack to nearly nothing, and may be any number.</summary>
+    [Fact]
+    public void A_frame_longer_than_it_says_is_not_unpacked_to_its_end()
+    {
+        const int Long = 64 * 1024 * 1024;
+        var log = Open();
+        Append(log, [new() { TraceId = new TraceId(1, 1), SpanId = new SpanId(9), Name = "n", ServiceName = "s", AttributesBytes = new byte[Long] }]);
+        log.Dispose();
+        Assert.True(new FileInfo(PathOf(1)).Length < 64 * 1024);
+        SayLength(1, 100);
+
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        Assert.Empty(SpanLogFiles.ReadHere(_dir, _lines));
+        long taken = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.IsType<InvalidDataException>(Assert.Single(_lines.Faults));
+        Assert.True(taken < Long / 4, $"{taken} bytes taken to read a frame that says it has 100");
     }
 
     /// <summary>
@@ -747,12 +802,35 @@ public sealed class SpanLogTests : IDisposable
             log.LetGo(upTo, isSafe: false);
             Assert.Equal([SpanLog.NameOf(upTo)], LogFiles());
         }
-        // The last of them at the end: there is nothing in this log for the next start.
+        // The last of them is not a flush old at the end, which may be the machine's too.
         log.Dispose();
         Assert.Equal(4, asked);
-        Assert.Empty(LogFiles());
+        Assert.Equal([SpanLog.NameOf(4)], LogFiles());
+        SpanLogFiles.AssertSame(Request(4, 3), SpanLogFiles.Read(_dir), "the power went, and took the name back");
+
+        // It did not: the mark says where the spans are, and nothing is read twice.
+        File.WriteAllText(Path.Combine(_dir, "4.trc"), "the segment");
         Restart(null, out var found);
         Assert.Empty(found);
+        Assert.Empty(LogFiles());
+        Assert.Empty(_lines.Above(LogLevel.Warning));
+    }
+
+    /// <summary>When the name is known to be on the disk by the end, there is nothing in this log for the next start.</summary>
+    [Fact]
+    public void Files_in_doubt_go_at_the_end_when_the_name_has_reached_the_disk_by_then()
+    {
+        var log = Open();
+        Append(log, Request(1, 3));
+        long upTo = log.Cut();
+        log.Covers(upTo, "a segment.trc");
+        log.LetGo(upTo, isSafe: false);
+        Append(log, Request(2, 3));                              // of no segment yet: that stays
+        int asked = 0;
+        log.SyncDirectory = _ => { asked++; return true; };
+        log.Dispose();
+        Assert.Equal(1, asked);
+        Assert.Equal([SpanLog.NameOf(2)], LogFiles());
     }
 
     [Fact]

@@ -880,7 +880,7 @@ public sealed class SpanRingRawTests : IDisposable
         var sink    = new SpanIngestionEndpoint(ring, NullLogger<SpanIngestionEndpoint>.Instance);
         var drainer = new SpanDrainer(ring, engine, NullLogger<SpanDrainer>.Instance, startLoop: false);
 
-        byte[] svc = Encoding.UTF8.GetBytes("Wallet.API");
+        byte[] svc = Encoding.UTF8.GetBytes("Ledger.API");
         int svcIdx = sink.InternService(svc);
         for (int i = 0; i < 200; i++)
         {
@@ -901,12 +901,12 @@ public sealed class SpanRingRawTests : IDisposable
         {
             string name = i % 2 == 0 ? "GET /orders/{id}" : "SELECT orders";
             Assert.Equal(name, hot[i].Name);
-            Assert.Equal("Wallet.API", hot[i].ServiceName);
+            Assert.Equal("Ledger.API", hot[i].ServiceName);
             Assert.True(Blob($"/orders/{i}", "GET").AsSpan().SequenceEqual(hot[i].AttributesBytes.Span));
             Assert.Equal((short)200, hot[i].HttpStatusCode);
 
             Assert.Equal(name, wal[i].Name);
-            Assert.Equal("Wallet.API", wal[i].ServiceName);
+            Assert.Equal("Ledger.API", wal[i].ServiceName);
             Assert.True(Blob($"/orders/{i}", "GET").AsSpan().SequenceEqual(wal[i].AttributesBytes));
         }
         Assert.Same(hot[0].Name, hot[2].Name);
