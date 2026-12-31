@@ -42,7 +42,7 @@ const ingested = new Counter('ameto_ingested');
 const dropped  = new Counter('ameto_dropped');
 
 // ── Batch template (timestamp patched per iteration) ─────────────────────────
-const SERVICES = ['Wallet.API', 'Processing.API', 'Etisalat.API', 'dealer.Gateway'];
+const SERVICES = ['Ledger.API', 'Processing.API', 'Cobaltix.API', 'broker.Gateway'];
 const LEVELS   = [9, 9, 9, 5, 13]; // INFO x3, DEBUG, WARN
 const ROUTES   = ['/api/pay', '/api/topup', '/api/status', '/dealer/api/wallet'];
 

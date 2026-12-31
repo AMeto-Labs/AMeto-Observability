@@ -274,7 +274,7 @@ public sealed class MetricWalTests : IAsyncLifetime
             Name              = "http.server.request.duration",
             Kind              = MetricKind.Histogram,
             Unit              = "s",
-            Labels            = Labels(("service", "KioskAgent.API")),
+            Labels            = Labels(("service", "BoothAgent.API")),
             TimestampUnixNano = 1_700_000_000_000_000_000L,
             HistogramCount    = 17,
             HistogramSum      = 42.5,

@@ -92,7 +92,7 @@
     },
     {
       "Name": "service",
-      "Text": "@service = \u0027Wallet.API\u0027",
+      "Text": "@service = \u0027Ledger.API\u0027",
       "Rows": 500,
       "Answer": "4d27adaa55b7f21a",
       "FirstMs": 81.6974,
@@ -102,7 +102,7 @@
     },
     {
       "Name": "level and service",
-      "Text": "@l = \u0027Error\u0027 and @service = \u0027Wallet.API\u0027",
+      "Text": "@l = \u0027Error\u0027 and @service = \u0027Ledger.API\u0027",
       "Rows": 500,
       "Answer": "90448461dffeb9d1",
       "FirstMs": 32.7668,

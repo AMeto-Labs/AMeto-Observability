@@ -42,7 +42,7 @@ public sealed class AggregationPathProbe
     private const int Events = 60_000;
 
     private static readonly DateTimeOffset Base = new(2026, 8, 24, 9, 0, 0, TimeSpan.Zero);
-    private static readonly string[] Services = ["checkout", "billing", "gateway", "Office.API", "identity"];
+    private static readonly string[] Services = ["checkout", "billing", "gateway", "Bureau.API", "identity"];
 
     private readonly ITestOutputHelper _out;
     public AggregationPathProbe(ITestOutputHelper o) => _out = o;
@@ -239,7 +239,7 @@ public sealed class AggregationPathProbe
             var w = new MessagePackWriter(buf);
             w.WriteMapHeader(4);
             w.Write("SourceContext");      w.Write("Common.MediatR.LoggingBehavior");
-            w.Write("ApplicationContext"); w.Write("Office.API");
+            w.Write("ApplicationContext"); w.Write("Bureau.API");
             w.Write("RequestPath");        w.Write("/api/v1/orders/" + i);
             w.Write("Elapsed");            w.Write((double)(i % 500));
             w.Flush();

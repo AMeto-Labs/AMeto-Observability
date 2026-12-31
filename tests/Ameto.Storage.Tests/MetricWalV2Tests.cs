@@ -84,7 +84,7 @@ public sealed class MetricWalV2Tests : IAsyncLifetime
         Name              = name,
         Kind              = MetricKind.Histogram,
         Unit              = "s",
-        Labels            = new LabelSet([new("service.name", "KioskAgent.API")]),
+        Labels            = new LabelSet([new("service.name", "BoothAgent.API")]),
         TimestampUnixNano = BaseNano + i,
         HistogramCount    = buckets.Sum(),
         HistogramSum      = 2.5 * buckets.Sum(),
@@ -200,7 +200,7 @@ public sealed class MetricWalV2Tests : IAsyncLifetime
             Crc32c.Append(Crc32c.Append(0, file.AsSpan(0, 8)), file.AsSpan(16, 40)));
 
     private static readonly byte[] CpuBody     = PoolBody("cpu",     MetricKind.Gauge,     "ms", [("service.name", "OrderDesk.API")], null);
-    private static readonly byte[] LatencyBody = PoolBody("latency", MetricKind.Histogram, "s",  [("service.name", "KioskAgent.API")], Bounds);
+    private static readonly byte[] LatencyBody = PoolBody("latency", MetricKind.Histogram, "s",  [("service.name", "BoothAgent.API")], Bounds);
 
     /// <summary>
     /// The v1 log a previous release leaves: header generation 7 over watermark 5, one committed

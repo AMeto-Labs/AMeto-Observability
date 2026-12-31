@@ -104,7 +104,7 @@ public sealed class OtlpTraceProtoLimitsTests
 
         var spans = OtlpTraceProtoParser.Parse(OtlpProtoPayloads.Traces_Realistic(3, nestedAttr: false));
         Assert.Equal(3, spans.Count);
-        Assert.Equal("Etisalat.API", spans[0].ServiceName);
+        Assert.Equal("Cobaltix.API", spans[0].ServiceName);
         Assert.Equal(11, Attrs(spans[0].AttributesBytes).Count);   // 5 resource + 6 span
     }
 
@@ -351,7 +351,7 @@ public sealed class OtlpTraceProtoLimitsTests
 
     private const string HugeNestedHead = """
     {"resourceSpans":[{"resource":{"attributes":[
-        {"key":"service.name","value":{"stringValue":"Wallet.API"}}
+        {"key":"service.name","value":{"stringValue":"Ledger.API"}}
       ]},
       "scopeSpans":[{"spans":[
         {"traceId":"f6f6f098569a7f2ba54f3c734aa563f0","spanId":"a1b2c3d4e5f60718",
@@ -364,7 +364,7 @@ public sealed class OtlpTraceProtoLimitsTests
 
     private const string TruncatedHead = """
     {"resourceSpans":[{"resource":{"attributes":[
-        {"key":"service.name","value":{"stringValue":"Wallet.API"}}
+        {"key":"service.name","value":{"stringValue":"Ledger.API"}}
       ]},
       "scopeSpans":[{"spans":[
         {"traceId":"f6f6f098569a7f2ba54f3c734aa563f0","spanId":"a1b2c3d4e5f60718",
@@ -454,7 +454,7 @@ public sealed class OtlpTraceProtoLimitsTests
 
     private const string NestedBatch = """
     {"resourceSpans":[{"resource":{"attributes":[
-        {"key":"service.name","value":{"stringValue":"Wallet.API"}}
+        {"key":"service.name","value":{"stringValue":"Ledger.API"}}
       ]},
       "scopeSpans":[{"spans":[
         {"traceId":"f6f6f098569a7f2ba54f3c734aa563f0","spanId":"a1b2c3d4e5f60718",
@@ -506,7 +506,7 @@ public sealed class OtlpTraceProtoLimitsTests
 
     private const string EscapedBatchTemplate = """
     {"resourceSpans":[{"resource":{"attributes":[
-        {"key":"service.name","value":{"stringValue":"Wallet.API"}},
+        {"key":"service.name","value":{"stringValue":"Ledger.API"}},
         {"key":"@@RESKEY@@","value":{"stringValue":"@@RESVAL@@"}}
       ]},
       "scopeSpans":[{"spans":[
@@ -538,7 +538,7 @@ public sealed class OtlpTraceProtoLimitsTests
 
     private const string EscapedUrlTemplate = """
     {"resourceSpans":[{"resource":{"attributes":[
-        {"key":"service.name","value":{"stringValue":"Wallet.API"}}
+        {"key":"service.name","value":{"stringValue":"Ledger.API"}}
       ]},
       "scopeSpans":[{"spans":[
         {"traceId":"11111111111111111111111111111111","spanId":"1111111111111111",

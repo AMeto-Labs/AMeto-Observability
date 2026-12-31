@@ -111,7 +111,7 @@ public sealed class OtlpGrpcMessageSegmentTests
             Assert.Equal(5, sink.Records.Count);
             // The LAST record is the one a five-byte offset error truncates away.
             Assert.Equal("record 4", sink.Records[4].Tmpl);
-            Assert.All(sink.Records, r => Assert.Equal("Etisalat.API", r.Svc));
+            Assert.All(sink.Records, r => Assert.Equal("Cobaltix.API", r.Svc));
             Assert.Equal(0x0af7651916cd43ddUL, sink.Records[0].TrHi);
         }
         finally
@@ -146,7 +146,7 @@ public sealed class OtlpGrpcMessageSegmentTests
 
             Assert.Equal(4, spans.Count);
             Assert.Equal("span 3", spans[3].Name);                                  // the truncated one
-            Assert.Equal("Etisalat.API", spans[0].ServiceName);
+            Assert.Equal("Cobaltix.API", spans[0].ServiceName);
         }
         finally
         {
@@ -223,7 +223,7 @@ public sealed class OtlpGrpcMessageSegmentTests
     });
 
     private static byte[] Resource() =>
-        Msg(res => Sub(res, 1, StringAttr("service.name", "Etisalat.API")));
+        Msg(res => Sub(res, 1, StringAttr("service.name", "Cobaltix.API")));
 
     private static byte[] LogsRequest(int records) => Msg(c =>
         Sub(c, 1, Msg(rl =>

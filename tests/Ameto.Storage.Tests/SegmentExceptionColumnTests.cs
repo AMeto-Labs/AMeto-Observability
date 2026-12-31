@@ -61,7 +61,7 @@ public sealed class SegmentExceptionColumnTests
         var hot = new HotTierSegment(count + 1, (long)count * 4096 + 1024 * 1024);
         int tmplIdx = pool.Intern("request {n} failed");
         string tmpl = pool.Get(tmplIdx);
-        int svcIdx  = pool.Intern("Wallet.API");
+        int svcIdx  = pool.Intern("Ledger.API");
         long baseTicks = new DateTimeOffset(2026, 9, 11, 9, 0, 0, TimeSpan.Zero).UtcTicks;
 
         for (int i = 0; i < count; i++)

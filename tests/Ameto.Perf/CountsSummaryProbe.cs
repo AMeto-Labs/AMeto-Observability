@@ -36,7 +36,7 @@ public sealed class CountsSummaryProbe
     private const int FlushEvery = 30_000;
     private static readonly DateTimeOffset Base = new(2026, 8, 1, 0, 0, 0, TimeSpan.Zero);
     private static readonly string[] Services =
-        ["checkout", "billing", "gateway", "Office.API", "identity", "ledger", "notify", "search"];
+        ["checkout", "billing", "gateway", "Bureau.API", "identity", "ledger", "notify", "search"];
 
     private readonly ITestOutputHelper _out;
     public CountsSummaryProbe(ITestOutputHelper o) => _out = o;

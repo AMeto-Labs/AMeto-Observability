@@ -180,7 +180,7 @@ public sealed class MetricIngestContentionProbe
                     Kind   = MetricKind.Gauge,
                     Labels = new LabelSet(
                     [
-                        new("service.name", "Etisalat.API"),
+                        new("service.name", "Cobaltix.API"),
                         new("http.route",   $"/api/v1/resource/{s % 25}"),
                         new("http.request.method", s % 2 == 0 ? "GET" : "POST"),
                         new("server.address", $"node-{s % 3}"),

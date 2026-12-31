@@ -13,7 +13,7 @@ using MessagePack;
 internal sealed class EventGenerator(Random rng)
 {
     public static readonly string[] Services =
-        ["Wallet.API", "Processing.API", "Etisalat.API", "dealer.Gateway", "Notification.Worker"];
+        ["Ledger.API", "Processing.API", "Cobaltix.API", "broker.Gateway", "Notification.Worker"];
 
     static readonly string[] Methods   = ["GET", "POST", "PUT", "DELETE"];
     static readonly string[] Paths     = ["/api/pay", "/api/topup", "/api/status", "/dealer/api/wallet", "/api/orders", "/api/balance"];
@@ -25,7 +25,7 @@ internal sealed class EventGenerator(Random rng)
     {
         Type    = "System.TimeoutException",
         Message = "The payment gateway did not respond within 30000 ms.",
-        StackTrace = "   at Wallet.Gateway.PaymentClient.SendAsync(PaymentRequest request)\n   at Wallet.Api.PaymentsController.Process(PaymentDto dto)",
+        StackTrace = "   at Wallet.Gateway.PaymentClient.SendAsync(PaymentRequest request)\n   at Ledger.Api.PaymentsController.Process(PaymentDto dto)",
         Inner   = new ExceptionInfo
         {
             Type    = "System.Net.Sockets.SocketException",
