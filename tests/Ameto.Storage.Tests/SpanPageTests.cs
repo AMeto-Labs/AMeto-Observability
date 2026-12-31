@@ -570,9 +570,16 @@ public sealed class SpanPageTests
         Assert.Equal("33190 79BCDA3C37ACBEBDE927CC6C0CBB8A898B993B7504B14FB0FD4CF88C7351BF65", bytes.Length + " " + Convert.ToHexString(SHA256.HashData(bytes)));
 
         // And with what spans may have besides.
-        var rng = new Random(12);
-        bytes = WritePage(builder, [.. Enumerable.Range(1, 200).Select(i => Span(1, (ulong)i, start: i, more: i % 3 == 0 ? SpanMoreSample.Next(rng).Bytes() : null))]);
-        Assert.Equal("107202 73C8CC3AD3C19728EBB0BB91CC960510218C7B7284F647A990C7649DC9DD74F7", bytes.Length + " " + Convert.ToHexString(SHA256.HashData(bytes)));
+        bytes = WritePage(builder, [.. Enumerable.Range(1, 200).Select(static i => Span(1, (ulong)i, start: i, more: i % 3 == 0 ? More(i) : null))]);
+        Assert.Equal("53370 00E3A821F621900A4716AE69824F2C2CC44F330B00DD93220AF988DA8A6F1054", bytes.Length + " " + Convert.ToHexString(SHA256.HashData(bytes)));
+
+        static byte[] More(int i) => new SpanMoreSample
+        {
+            Status        = i % 2 == 0 ? "no answer to " + i : null,
+            Events        = [.. Enumerable.Range(0, i % 7).Select(at => at == 1 ? SpanMoreSample.Exception(i, "T", "m " + i, new string('s', i * 9)) : new SpanMoreSample.Event(at * 1_000, "retry", ("attempt", at)))],
+            Links         = i % 5 == 0 ? [new SpanMoreSample.Link(new TraceId(7, (ulong)i), new SpanId(8), ("kind", "batch"))] : [],
+            DroppedEvents = i % 9 == 0 ? i : 0,
+        }.Bytes();
     }
 
     // ── What a page may say ──────────────────────────────────────────────────

@@ -45,7 +45,8 @@ namespace Ameto.Otel;
 ///   <item>A value nesting past <see cref="MaxValueDepth"/> is refused. Without a bound a small
 ///   POST of nested <c>array_value</c> is a stack overflow — process death, no exception to
 ///   catch. The JSON parser gets this free from <c>Utf8JsonReader</c>; a hand-rolled wire reader
-///   does not.</item>
+///   does not. In an event or a link it costs that one, and not the request: the DOM decoder never
+///   looked into either.</item>
 ///   <item>The self-ingest URL check uses the UTF-8 overload of
 ///   <see cref="AmetoIngestEndpoints"/>, which refuses a URL over 512 bytes rather than
 ///   comparing it. That is the JSON parser's behaviour; the DOM used the char overload, which
@@ -144,6 +145,7 @@ public static class OtlpTraceProtoParser
         public bool ServiceSeen;
         public int Depth;                         // nested array_value / kvlist_value levels open
         public SpanMoreBuilder? More;             // of the span being read, from the first event, link or status text it has
+        public int Unreadable;                    // events and links that were left out because they could not be read
     }
 
     private enum AttrScope : byte { Resource, Span, Nested }
@@ -327,7 +329,7 @@ public static class OtlpTraceProtoParser
                 case 96:  More(ref st).SenderDroppedEvents = (uint)r.ReadVarint(); break;   // 12 dropped_events_count
                 case 106: ReadLink(r.ReadLengthDelimited(), ref st); break;      // 13 links
                 case 112: More(ref st).SenderDroppedLinks  = (uint)r.ReadVarint(); break;   // 14 dropped_links_count
-                case 122: ReadStatus(r.ReadLengthDelimited(), out statusCode, out statusText); break;   // 15 status
+                case 122: ReadStatus(r.ReadLengthDelimited(), ref statusCode, ref statusText); break;   // 15 status
                 default:  r.SkipField(tag); break;                               // 3 trace_state, 10 dropped_attributes_count, 16 flags
             }
         }
@@ -397,8 +399,35 @@ public static class OtlpTraceProtoParser
     /// <summary>What the events, the links and the status text of this span go to. A span with none of them never asks.</summary>
     private static SpanMoreBuilder More(ref ParseState st) => st.More ??= SpanMoreBuilder.OfNewSpan();
 
-    /// <summary>One event. Its attributes are written like the span's own, and promote nothing: a status in them is that of something else.</summary>
+    /// <summary>
+    /// How many events and links of a request may be of bytes that are none. Each is left out and counted, and its span kept: before anybody read them such a
+    /// span was taken too. A request with more of them is refused, as one is whose spans cannot be read: it is no accident, and each costs an exception.
+    /// </summary>
+    internal const int MostUnreadable = 32;
+
     private static void ReadEvent(ReadOnlySpan<byte> bytes, ref ParseState st)
+    {
+        try { ReadWholeEvent(bytes, ref st); }
+        catch (Exception ex) when (IsLeftOut(ex, ref st)) { More(ref st).LeaveOutEvent(); }
+    }
+
+    private static void ReadLink(ReadOnlySpan<byte> bytes, ref ParseState st)
+    {
+        try { ReadWholeLink(bytes, ref st); }
+        catch (Exception ex) when (IsLeftOut(ex, ref st)) { More(ref st).LeaveOutLink(); }
+    }
+
+    /// <summary>Whether what an event or a link threw costs it alone.</summary>
+    private static bool IsLeftOut(Exception ex, ref ParseState st)
+    {
+        if (ex is not (InvalidDataException or OverflowException) || st.Unreadable == MostUnreadable) return false;
+        st.Unreadable++;
+        st.Depth = 0;                                                            // it may have come out of the middle of a value
+        return true;
+    }
+
+    /// <summary>One event. Its attributes are written like the span's own, and promote nothing: a status in them is that of something else.</summary>
+    private static void ReadWholeEvent(ReadOnlySpan<byte> bytes, ref ParseState st)
     {
         SpanMoreBuilder    more = More(ref st);
         SpanPromotion      none = default;
@@ -427,7 +456,7 @@ public static class OtlpTraceProtoParser
     }
 
     /// <summary>One link. One whose ids are not of the length of ids leads nowhere, and is left out.</summary>
-    private static void ReadLink(ReadOnlySpan<byte> bytes, ref ParseState st)
+    private static void ReadWholeLink(ReadOnlySpan<byte> bytes, ref ParseState st)
     {
         SpanMoreBuilder    more = More(ref st);
         SpanPromotion      none = default;
@@ -477,11 +506,9 @@ public static class OtlpTraceProtoParser
         return scratch.AsSpan(0, n);
     }
 
-    /// <summary>The code and the text of a Status, the text as it came.</summary>
-    private static void ReadStatus(ReadOnlySpan<byte> bytes, out int code, out ReadOnlySpan<byte> text)
+    /// <summary>The code and the text of a Status, the text as it came. One sent in parts is all of them: what a later part does not say stays.</summary>
+    private static void ReadStatus(ReadOnlySpan<byte> bytes, ref int code, ref ReadOnlySpan<byte> text)
     {
-        code = 0;
-        text = default;
         var r = new ProtoReader(bytes);
         uint tag;
         while ((tag = r.ReadTag()) != 0)

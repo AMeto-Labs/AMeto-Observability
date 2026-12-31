@@ -393,7 +393,7 @@ public static class TraceQueryEndpointMapper
         var             report  = new TraceReadReport();
         try
         {
-            await foreach (var s in provider.GetTraceAsync(tid, report, int.MaxValue, ctx.RequestAborted))
+            await foreach (var s in provider.GetTraceWithBriefsAsync(tid, report, int.MaxValue, ctx.RequestAborted))
             {
                 if (json is null)
                 {
@@ -458,7 +458,8 @@ public static class TraceQueryEndpointMapper
 
     /// <summary>
     /// <c>GET /api/traces/compare?a=&amp;b=</c>: <c>{"traceA":[…],"traceB":[…]}</c>, each array exactly
-    /// the body <see cref="WriteTraceDetailAsync"/> writes for that trace — and for the same reasons
+    /// the body <see cref="WriteTraceDetailAsync"/> writes for that trace, but for the briefs, which are of no use to who compares
+    /// two flame graphs — and for the same reasons
     /// written from the records: it used to build a <see cref="SpanDto"/> per span of BOTH traces,
     /// and to decode every hot-tier span's blob through the memoising
     /// <see cref="SpanRecord.Attributes"/>, which left both traces ~1.5 KB per span heavier in the

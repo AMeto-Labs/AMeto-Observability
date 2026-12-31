@@ -33,7 +33,7 @@ internal static class SpanMoreJson
     /// <summary>
     /// The members a span of a whole trace has beside the ones that every span has, each only when it says something:
     /// <c>statusMessage</c>; <c>eventCount</c> and <c>events</c>, the first of them with name and time; <c>exception</c>, the type and message of
-    /// the first one among them; <c>linkCount</c>.
+    /// the first one among them; <c>linkCount</c>. A count of 0 says that there were some, and that none of them is here.
     /// </summary>
     /// <param name="brief">What <see cref="SpanMore.BriefOf"/> made.</param>
     internal static void WriteBrief(Utf8JsonWriter w, ReadOnlyMemory<byte> brief)
@@ -44,12 +44,12 @@ internal static class SpanMoreJson
         if (!reader.TryRead(bytes)) return;
 
         if (!reader.StatusText.IsEmpty) WriteText(w, PStatusMessage, reader.StatusText.In(bytes));
-        if (!reader.Events.IsEmpty)
+        if (!reader.Events.IsEmpty || reader.SenderDroppedEvents > 0 || reader.LeftOutEvents > 0)
         {
             w.WriteNumber(PEventCount, reader.Events.Length);
             WriteMarks(w, bytes, reader.Events);
         }
-        if (!reader.Links.IsEmpty) w.WriteNumber(PLinkCount, reader.Links.Length);
+        if (!reader.Links.IsEmpty || reader.SenderDroppedLinks > 0 || reader.LeftOutLinks > 0) w.WriteNumber(PLinkCount, reader.Links.Length);
     }
 
     private static void WriteMarks(Utf8JsonWriter w, ReadOnlySpan<byte> bytes, ReadOnlySpan<SpanMoreReader.Event> events)

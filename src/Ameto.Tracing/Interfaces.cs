@@ -693,8 +693,15 @@ public interface ITraceProvider : Ameto.Core.IQueryAvailability
         TraceReadsOverGetTrace.GetAsync(this, traceId, report, maxSpans, ct);
 
     /// <summary>
-    /// ONE SPAN WITH ALL IT HAS. A read of a whole trace leaves out what its spans may have besides their attributes, but for a
-    /// brief of it: the texts, the events and the links of thousands of spans at once are more than anybody looks at.
+    /// The same, each span with a brief of what it has besides its attributes: for who shows the trace span by span. Every other read of a whole trace
+    /// comes without, for nobody would look at it there.
+    /// </summary>
+    IAsyncEnumerable<SpanRecord> GetTraceWithBriefsAsync(TraceId traceId, TraceReadReport report, int maxSpans, CancellationToken ct = default) =>
+        GetTraceAsync(traceId, report, maxSpans, ct);
+
+    /// <summary>
+    /// ONE SPAN WITH ALL IT HAS. A read of a whole trace has no more than a brief of what its spans have besides their attributes: the
+    /// texts, the events and the links of thousands of spans at once are more than anybody looks at.
     /// </summary>
     /// <returns>
     /// Null when the trace has no such span — or when it was not found; then <paramref name="report"/> says what could not be read. An

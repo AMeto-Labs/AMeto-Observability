@@ -10,6 +10,7 @@ namespace Ameto.Testing;
 /// </summary>
 internal sealed class SpanMoreSample
 {
+    /// <param name="Attributes">Their values are texts, numbers, booleans, nothing, and of any of these a list (<c>object?[]</c>) or a map (such pairs again).</param>
     public sealed record Event(long? At, string Name, params (string Key, object? Value)[] Attributes);
 
     public sealed record Link(TraceId Trace, SpanId Span, params (string Key, object? Value)[] Attributes);
@@ -72,16 +73,26 @@ internal sealed class SpanMoreSample
         foreach (var (key, value) in attributes)
         {
             w.Write(key);
-            switch (value)
-            {
-                case null:     w.WriteNil(); break;
-                case string s: w.Write(s);   break;
-                case bool b:   w.Write(b);   break;
-                case int n:    w.Write(n);   break;
-                case long n:   w.Write(n);   break;
-                case double d: w.Write(d);   break;
-                default: throw new ArgumentException(value.GetType().Name);
-            }
+            Write(ref w, value);
+        }
+    }
+
+    private static void Write(ref MessagePackWriter w, object? value)
+    {
+        switch (value)
+        {
+            case null:                     w.WriteNil();      break;
+            case string s:                 w.Write(s);        break;
+            case bool b:                   w.Write(b);        break;
+            case int n:                    w.Write(n);        break;
+            case long n:                   w.Write(n);        break;
+            case double d:                 w.Write(d);        break;
+            case (string, object?)[] map:  Write(ref w, map); break;
+            case object?[] list:
+                w.WriteArrayHeader(list.Length);
+                foreach (object? one in list) Write(ref w, one);
+                break;
+            default: throw new ArgumentException(value.GetType().Name);
         }
     }
 
@@ -118,18 +129,38 @@ internal sealed class SpanMoreSample
         for (int i = 0; i < pairs.Length; i++)
         {
             string key = r.ReadString()!;
-            pairs[i] = (key, r.NextMessagePackType switch
-            {
-                MessagePackType.Nil     => r.TryReadNil() ? null : throw new InvalidDataException(),
-                MessagePackType.String  => r.ReadString(),
-                MessagePackType.Boolean => r.ReadBoolean(),
-                MessagePackType.Float   => r.ReadDouble(),
-                MessagePackType.Integer => r.ReadInt64(),
-                var other               => throw new InvalidDataException(other.ToString()),
-            });
+            pairs[i] = (key, Value(ref r));
         }
         return pairs;
     }
+
+    private static object? Value(ref MessagePackReader r)
+    {
+        switch (r.NextMessagePackType)
+        {
+            case MessagePackType.Nil:     return r.TryReadNil() ? null : throw new InvalidDataException();
+            case MessagePackType.String:  return r.ReadString();
+            case MessagePackType.Boolean: return r.ReadBoolean();
+            case MessagePackType.Float:   return r.ReadDouble();
+            case MessagePackType.Integer: return r.ReadInt64();
+            case MessagePackType.Map:     return Pairs(ref r);
+            case MessagePackType.Array:
+                var list = new object?[r.ReadArrayHeader()];
+                for (int i = 0; i < list.Length; i++) list[i] = Value(ref r);
+                return list;
+            default: throw new InvalidDataException(r.NextMessagePackType.ToString());
+        }
+    }
+
+    /// <summary>A value in words: two are the same when these are.</summary>
+    public static string Said(object? value) => value switch
+    {
+        null                    => "nothing",
+        string s                => $"'{s}'",
+        (string, object?)[] map => $"{{{string.Join(", ", map.Select(static pair => pair.Item1 + ": " + Said(pair.Item2)))}}}",
+        object?[] list          => $"[{string.Join(", ", list.Select(Said))}]",
+        _                       => Convert.ToString(value, System.Globalization.CultureInfo.InvariantCulture)!,
+    };
 
     // ── At random ─────────────────────────────────────────────────────────────
 
@@ -162,14 +193,17 @@ internal sealed class SpanMoreSample
         return bytes;
     }
 
-    private static (string, object?)[] Pairs(Random rng) =>
-        [.. Enumerable.Range(0, rng.Next(4)).Select(i => ("key." + i, (object?)(rng.Next(6) switch
-        {
-            0 => null,
-            1 => rng.Next(2) == 0,
-            2 => rng.Next(-5, 100_000),
-            3 => rng.NextInt64(),
-            4 => rng.NextDouble(),
-            _ => Texts[rng.Next(Texts.Length)],
-        })))];
+    private static (string, object?)[] Pairs(Random rng, int depth = 0) => [.. Enumerable.Range(0, rng.Next(4)).Select(i => ("key." + i, Value(rng, depth)))];
+
+    private static object? Value(Random rng, int depth) => rng.Next(depth < 3 ? 14 : 12) switch
+    {
+        0 or 1 => null,
+        2 or 3 => rng.Next(2) == 0,
+        4 or 5 => rng.Next(-5, 100_000),
+        6 or 7 => rng.NextInt64(),
+        8 or 9 => rng.NextDouble(),
+        12     => Pairs(rng, depth + 1),
+        13     => Enumerable.Range(0, rng.Next(4)).Select(_ => Value(rng, depth + 1)).ToArray(),
+        _      => Texts[rng.Next(Texts.Length)],
+    };
 }

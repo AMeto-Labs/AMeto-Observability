@@ -116,8 +116,19 @@ public sealed class SpanMoreTests : IDisposable
         foreach (var trace in spans.GroupBy(static s => s.TraceId))
         {
             var read = new List<SpanRecord>();
-            await foreach (var s in engine.GetTraceAsync(trace.Key)) read.Add(s);
+            await foreach (var s in engine.GetTraceWithBriefsAsync(trace.Key, new TraceReadReport(), int.MaxValue)) read.Add(s);
             Assert.Equal(trace.Select(static s => s.SpanId), read.Select(static s => s.SpanId));
+
+            // Who does not ask for it gets the same spans without.
+            int at = 0;
+            await foreach (var s in engine.GetTraceAsync(trace.Key, new TraceReadReport(), int.MaxValue))
+            {
+                Assert.True(s.MoreBytes.IsEmpty, where);
+                Assert.Equal((read[at].SpanId, read[at].Name, Convert.ToHexString(read[at].AttributesBytes.Span)), (s.SpanId, s.Name, Convert.ToHexString(s.AttributesBytes.Span)));
+                at++;
+            }
+            Assert.Equal(read.Count, at);
+
             foreach (var (span, found) in trace.Zip(read))
             {
                 AssertBytes(span.AttributesBytes!, found.AttributesBytes, "attributes");
@@ -167,7 +178,7 @@ public sealed class SpanMoreTests : IDisposable
         Assert.Equal(("in memory", TraceReadGaps.None), await Get(4));
         Assert.Equal(("sent again", TraceReadGaps.None), await Get(2));                                   // the copy the read of its trace has too
         var whole = new List<string?>();
-        await foreach (var s in engine.GetTraceAsync(new TraceId(3, 1))) whole.Add(s.SpanId.RawValue + " " + StatusOf(s));
+        await foreach (var s in engine.GetTraceWithBriefsAsync(new TraceId(3, 1), new TraceReadReport(), int.MaxValue)) whole.Add(s.SpanId.RawValue + " " + StatusOf(s));
         Assert.Equal(["0 without an id", "1 in a file", "2 sent again", "4 in memory"], whole);
 
         Assert.Equal((null, TraceReadGaps.None), await Get(3));                                           // of another trace
@@ -223,6 +234,13 @@ public sealed class SpanMoreTests : IDisposable
         Assert.Equal("b", StatusOf(await provider.GetSpanAsync(new TraceId(3, 1), new SpanId(2), new TraceReadReport())));
         Assert.Null(await provider.GetSpanAsync(new TraceId(3, 1), new SpanId(3), new TraceReadReport()));
         Assert.Null(await provider.GetSpanAsync(new TraceId(3, 1), default, new TraceReadReport()));
+
+        // And of a trace with briefs, the trace as it gives it, with what it says of it.
+        var report = new TraceReadReport();
+        var all    = new List<string?>();
+        await foreach (var s in provider.GetTraceWithBriefsAsync(new TraceId(3, 1), report, maxSpans: 1)) all.Add(StatusOf(s));
+        Assert.Equal(["a"], all);
+        Assert.Equal(TraceReadGaps.Limit, report.Gaps);
     }
 
     private sealed class Whole(SpanRecord[] spans) : ITraceProvider
@@ -266,6 +284,7 @@ public sealed class SpanMoreTests : IDisposable
             brief.Events.Add(new Event(e.At, Beginning(e.Name, SpanMore.BriefName), pairs));
         }
         brief.Links = [.. of.Links.Select(static l => new Link(l.Trace, l.Span))];
+        (brief.DroppedEvents, brief.DroppedLinks, brief.LeftOutEvents, brief.LeftOutLinks) = (of.DroppedEvents, of.DroppedLinks, of.LeftOutEvents, of.LeftOutLinks);
         return brief;
     }
 
@@ -274,7 +293,7 @@ public sealed class SpanMoreTests : IDisposable
         $"'{s.Status}' [{string.Join(" | ", s.Events.Select(static e => $"{e.At} '{e.Name}' {Text(e.Attributes)}"))}] [{string.Join(" | ", s.Links.Select(static l => $"{l.Trace} {l.Span} {Text(l.Attributes)}"))}] "
         + $"{s.DroppedEvents} {s.DroppedLinks} {s.LeftOutEvents} {s.LeftOutLinks}";
 
-    private static string Text((string Key, object? Value)[] pairs) => string.Join(", ", pairs.Select(static a => $"{a.Key}={a.Value}"));
+    private static string Text((string Key, object? Value)[] pairs) => string.Join(", ", pairs.Select(static a => $"{a.Key}={SpanMoreSample.Said(a.Value)}"));
 
     [Fact]
     public void A_brief_has_the_beginning_of_the_texts_and_no_attributes_but_the_first_exceptions()
@@ -304,7 +323,7 @@ public sealed class SpanMoreTests : IDisposable
         };
         var brief = SpanMoreSample.Of(SpanMore.BriefOf(whole.Bytes()));
         Assert.Equal(Text(BriefOf(whole)), Text(brief));
-        Assert.Equal((300 * 2 + 1, 43, 1), (brief.Status!.Length, brief.Events.Count, brief.Links.Count));
+        Assert.Equal((300 * 2 + 1, 43, 1, 5L, 6L), (brief.Status!.Length, brief.Events.Count, brief.Links.Count, brief.DroppedEvents, brief.LeftOutLinks));
         Assert.Equal([.. Enumerable.Repeat(100 * 2 + 1, 29), .. Enumerable.Repeat(0, 11), 9, 9, 9], brief.Events.Select(static e => e.Name.Length));
         Assert.Equal([300 * 2 + 1, 300 * 2], brief.Events[40].Attributes.Select(static a => ((string)a.Value!).Length));   // the second has no more than that
         Assert.Empty(brief.Events[41].Attributes);
@@ -361,7 +380,12 @@ public sealed class SpanMoreTests : IDisposable
         Assert.Equal("""{"statusMessage":"The bank did not answer in 280 ms","eventCount":3,"events":[{"name":"retry.scheduled","at":8100000},{"name":"exception","at":291300000},{"name":"without a time","at":null}]"""
                    + ""","exception":{"type":"System.TimeoutException","message":"Банк не ответил"},"linkCount":1}""", BriefOf(Ordinary.Bytes()));
         Assert.Equal("{}", BriefOf([]));
-        Assert.Equal("{}", BriefOf(new SpanMoreSample { DroppedEvents = 1, LeftOutLinks = 1 }.Bytes()));
+        // That there were some is said of a span that has none of them any more.
+        Assert.Equal("""{"eventCount":0,"events":[]}""", BriefOf(new SpanMoreSample { DroppedEvents = 1 }.Bytes()));
+        Assert.Equal("""{"eventCount":0,"events":[]}""", BriefOf(new SpanMoreSample { LeftOutEvents = 1 }.Bytes()));
+        Assert.Equal("""{"linkCount":0}""", BriefOf(new SpanMoreSample { DroppedLinks = 1 }.Bytes()));
+        Assert.Equal("""{"linkCount":0}""", BriefOf(new SpanMoreSample { LeftOutLinks = 1 }.Bytes()));
+        Assert.Equal("""{"statusMessage":"no","eventCount":0,"events":[],"linkCount":1}""", BriefOf(new SpanMoreSample { Status = "no", LeftOutEvents = 1, Links = [Ordinary.Links[0]] }.Bytes()));
         Assert.Equal("""{"statusMessage":"no"}""", BriefOf(new SpanMoreSample { Status = "no" }.Bytes()));
         Assert.Equal("""{"eventCount":1,"events":[{"name":"exception","at":5}],"exception":{"type":"","message":""}}""", BriefOf(new SpanMoreSample { Events = [new Event(5, "exception", ("exception.type", 5))] }.Bytes()));
         Assert.Equal("""{"linkCount":2}""", BriefOf(new SpanMoreSample { Links = [Ordinary.Links[0], Ordinary.Links[0]] }.Bytes()));
@@ -396,14 +420,14 @@ public sealed class SpanMoreTests : IDisposable
             var brief    = BriefOf(of);
             var expected = new JsonObject();
             if (brief.Status is not null) expected["statusMessage"] = brief.Status;
-            if (brief.Events.Count > 0)
+            if (brief.Events.Count > 0 || of.DroppedEvents > 0 || of.LeftOutEvents > 0)
             {
                 expected["eventCount"] = brief.Events.Count;
                 expected["events"]     = new JsonArray([.. brief.Events.Where(static e => e.At is not null || e.Name != "").Select(static e => new JsonObject { ["name"] = e.Name, ["at"] = e.At })]);
                 if (brief.Events.FirstOrDefault(static e => e.Name == "exception") is { } first)
                     expected["exception"] = new JsonObject { ["type"] = Of(first, "exception.type"), ["message"] = Of(first, "exception.message") };
             }
-            if (brief.Links.Count > 0) expected["linkCount"] = brief.Links.Count;
+            if (brief.Links.Count > 0 || of.DroppedLinks > 0 || of.LeftOutLinks > 0) expected["linkCount"] = brief.Links.Count;
             AssertSame(expected, BriefOf(bytes));
         }
 
@@ -412,7 +436,8 @@ public sealed class SpanMoreTests : IDisposable
         static JsonObject Said((string Key, object? Value)[] pairs)
         {
             var said = new JsonObject();
-            foreach (var (key, value) in pairs) said[key] = Convert.ToString(value, CultureInfo.CurrentCulture) ?? "";
+            // A list and a map are answered as nothing, as they are among a span's own attributes.
+            foreach (var (key, value) in pairs) said[key] = value is Array ? "" : Convert.ToString(value, CultureInfo.CurrentCulture) ?? "";
             return said;
         }
     }

@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Unicode;
 using Ameto.Core;
@@ -19,12 +20,13 @@ namespace Ameto.Otel;
 /// counted, and the span says so.</para>
 ///
 /// <para><b>An exception before the other events.</b> It is what the events of a span are read for, and often its last. Where
-/// one finds the events full, the last of the others give up theirs, until it has <see cref="RoomOfAnException"/>. The order
-/// of what stays is the order it was sent in.</para>
+/// one finds the events full, the last of the others give up theirs, until it has <see cref="RoomOfAnException"/>; but none
+/// does for one that would not fit then either. The order of what stays is the order it was sent in.</para>
 ///
 /// <para><b>A text that is too long is cut</b>, not its event: a stack trace costs neither the exception's type nor its
 /// message. All texts of an event keep up to one length, the longest that lets everything fit, and one that is cut ends
-/// with the mark the logs cut theirs with (<see cref="EventTextCut"/>). A link keeps its ids, which are what it is for,
+/// with the mark the logs cut theirs with (<see cref="EventTextCut"/>). An exception with so much besides that this does not
+/// help keeps what makes it one: its type, its message and its stack. A link keeps its ids, which are what it is for,
 /// and its attributes only while the ids of the links to come still have room.</para>
 ///
 /// <para>One to a thread, made for the first span that has any of this; it allocates nothing after its buffers have grown.</para>
@@ -83,6 +85,7 @@ internal sealed class SpanMoreBuilder
     private int  _eventCount;     // of _kept
     private int  _otherCount;     // of those, the ones that are no exception
     private int  _eventBytes;     // what they take, the heads included
+    private int  _otherBytes;     // of that, what those take that are no exception
     private int  _linkCount;
     private uint _leftOutEvents;
     private uint _leftOutLinks;
@@ -96,7 +99,7 @@ internal sealed class SpanMoreBuilder
         var builder = _ofThread ??= new SpanMoreBuilder();
         builder._events.ResetWrittenCount();
         builder._links.ResetWrittenCount();
-        builder._eventCount = builder._otherCount = builder._eventBytes = builder._linkCount = 0;
+        builder._eventCount = builder._otherCount = builder._eventBytes = builder._otherBytes = builder._linkCount = 0;
         builder._leftOutEvents = builder._leftOutLinks = 0;
         builder.SenderDroppedEvents = builder.SenderDroppedLinks = 0;
         return builder;
@@ -126,25 +129,43 @@ internal sealed class SpanMoreBuilder
     {
         name = Valid(name);
         bool isException = name.SequenceEqual(SpanMore.ExceptionEvent);
-        long bytes       = EventHead + StringBytes(name.Length) + MapHeadBytes(attributes) + (long)_pairs.WrittenCount;
-
-        if (isException)
-            while ((_eventCount == MaxEvents || EventsRoom - _eventBytes < Math.Min(bytes, RoomOfAnException)) && TryLeaveOutLastOther()) { }
+        long bytes       = WholeBytes(name, attributes);
+        if (isException && (_eventCount == MaxEvents || bytes > EventsRoom - _eventBytes)) MakeRoomForAnException(name, ref attributes, ref bytes);
 
         int room  = EventsRoom - _eventBytes;
-        int start = _events.WrittenCount;
-        bool kept = _eventCount < MaxEvents;
-        if (kept)
-        {
-            if (bytes <= room) WriteWhole(name, attributes);
-            else kept = room >= LeastRoomToCut && TryWriteCut(name, attributes, room - EventHead);
-        }
-        if (!kept) { _leftOutEvents++; return; }
+        int most  = _eventCount == MaxEvents ? 0
+                  : bytes <= room            ? int.MaxValue
+                  : room >= LeastRoomToCut   ? LengthOfTexts(name, attributes, room - EventHead) : 0;
+        if (most == 0) { _leftOutEvents++; return; }
 
+        int start = _events.WrittenCount;
+        if (most == int.MaxValue) WriteWhole(name, attributes);
+        else                      WriteCut(name, attributes, most);
         int length = _events.WrittenCount - start;
         _kept[_eventCount++] = new Kept { Start = start, Length = length, TimeNano = timeNano, IsException = isException };
         _eventBytes += EventHead + length;
-        if (!isException) _otherCount++;
+        if (isException) return;
+        _otherCount++;
+        _otherBytes += EventHead + length;
+    }
+
+    /// <summary>An event that cannot be read: there is nothing in it to keep.</summary>
+    public void LeaveOutEvent() => _leftOutEvents++;
+
+    /// <summary>
+    /// For an exception that finds too little: reduces it to its own three attributes when it would not fit cut either, whoever made room, and has the last
+    /// of the other events make as much as it then needs. They stay when all that they have would not do.
+    /// </summary>
+    private void MakeRoomForAnException(ReadOnlySpan<byte> name, ref int attributes, ref long bytes)
+    {
+        int room = EventsRoom - _eventBytes, most = Math.Min(Math.Max(room, RoomOfAnException), room + _otherBytes);
+        if (bytes > most && (most < LeastRoomToCut || LengthOfTexts(name, attributes, most - EventHead) == 0))
+        {
+            attributes = KeepWhatMakesItOne(attributes);
+            bytes      = WholeBytes(name, attributes);
+        }
+        if (_eventCount - _otherCount == MaxEvents || most < Math.Min(bytes, LeastRoomToCut)) return;
+        while ((_eventCount == MaxEvents || EventsRoom - _eventBytes < Math.Min(bytes, RoomOfAnException)) && TryLeaveOutLastOther()) { }
     }
 
     /// <summary>A link of the span, with the attributes written since <see cref="Attributes"/>.</summary>
@@ -221,6 +242,7 @@ internal sealed class SpanMoreBuilder
         int at = _eventCount - 1;
         while (_kept[at].IsException) at--;
         _eventBytes -= EventHead + _kept[at].Length;
+        _otherBytes -= EventHead + _kept[at].Length;
         _eventCount--;
         _otherCount--;
         _leftOutEvents++;
@@ -238,10 +260,10 @@ internal sealed class SpanMoreBuilder
     }
 
     /// <summary>
-    /// The event in at most <paramref name="room"/> bytes, its long texts cut to one length, the longest that lets it fit; false,
-    /// with nothing written, when they would be left with less than <see cref="LeastText"/>. The name is a text like the others.
+    /// The length to cut the long texts of an event to for it to take at most <paramref name="room"/> bytes: one for all, the longest that lets it
+    /// fit. 0 when they would be left with less than <see cref="LeastText"/>. The name is a text like the others.
     /// </summary>
-    private bool TryWriteCut(ReadOnlySpan<byte> name, int attributes, int room)
+    private int LengthOfTexts(ReadOnlySpan<byte> name, int attributes, int room)
     {
         // Each of them takes LeastText, so more than this many do not fit whatever they are cut to.
         Span<int> texts = stackalloc int[EventsRoom / LeastText];
@@ -256,12 +278,12 @@ internal sealed class SpanMoreBuilder
             reader.Skip();                                                     // the key
             if (TryReadLongText(ref reader, out int length))
             {
-                if (count == texts.Length) return false;
+                if (count == texts.Length) return 0;
                 texts[count++] = length;
                 rest -= length;
             }
             rest += reader.Consumed - before;
-            if (rest > room) return false;
+            if (rest > room) return 0;
         }
 
         // The longest length every text may keep: the shorter ones whole, what they leave shared by the others.
@@ -274,12 +296,15 @@ internal sealed class SpanMoreBuilder
             most = share;
             break;
         }
-        if (most < LeastText) return false;
+        return most < LeastText ? 0 : most;
+    }
 
+    private void WriteCut(ReadOnlySpan<byte> name, int attributes, int most)
+    {
         var w = new MessagePackWriter(_events);
         WriteText(ref w, name, most);
         w.WriteMapHeader(attributes);
-        reader = new MessagePackReader(_pairs.WrittenMemory);
+        var reader = new MessagePackReader(_pairs.WrittenMemory);
         ReadOnlySpan<byte> pairs = _pairs.WrittenSpan;
         for (int i = 0; i < attributes; i++)
         {
@@ -292,7 +317,36 @@ internal sealed class SpanMoreBuilder
             if (cut) WriteText(ref w, pairs[(after - length)..after], most);
         }
         w.Flush();
-        return true;
+    }
+
+    /// <summary>
+    /// Drops all attributes written but the type, the message and the stack of an exception, where they are texts: those fit into any room an event is cut
+    /// to. Of a name that is there twice the first counts, as it does for who reads them. How many are left.
+    /// </summary>
+    private int KeepWhatMakesItOne(int attributes)
+    {
+        Span<byte> pairs = MemoryMarshal.AsMemory(_pairs.WrittenMemory).Span;
+        var reader = new MessagePackReader(_pairs.WrittenMemory);
+        int seen = 0, kept = 0, end = 0;
+        for (int i = 0; i < attributes; i++)
+        {
+            int from = (int)reader.Consumed;
+            int which = !reader.TryReadStringSpan(out ReadOnlySpan<byte> key)  ? 0
+                      : key.SequenceEqual(SpanMore.ExceptionType)    ? 1
+                      : key.SequenceEqual(SpanMore.ExceptionMessage) ? 2
+                      : key.SequenceEqual(SpanMore.ExceptionStack)   ? 4 : 0;
+            bool isText = reader.NextMessagePackType == MessagePackType.String;
+            reader.Skip();
+            bool isFirst = (seen & which) == 0;
+            seen |= which;
+            if (which == 0 || !isFirst || !isText) continue;
+            pairs[from..(int)reader.Consumed].CopyTo(pairs[end..]);         // never over what is still to be read
+            end += (int)reader.Consumed - from;
+            kept++;
+        }
+        _pairs.ResetWrittenCount();
+        _pairs.Advance(end);
+        return kept;
     }
 
     /// <summary>Steps over a value; true, with its length, when it is a text longer than <see cref="LeastText"/>. It ends where the reader then is.</summary>
@@ -323,6 +377,9 @@ internal sealed class SpanMoreBuilder
     /// </summary>
     private static ReadOnlySpan<byte> Valid(ReadOnlySpan<byte> text) =>
         Utf8.IsValid(text) ? text : Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(text));
+
+    /// <summary>What an event takes with all it has.</summary>
+    private long WholeBytes(ReadOnlySpan<byte> name, int attributes) => EventHead + StringBytes(name.Length) + MapHeadBytes(attributes) + (long)_pairs.WrittenCount;
 
     private static int StringBytes(int length) => length + (length < 32 ? 1 : length <= byte.MaxValue ? 2 : length <= ushort.MaxValue ? 3 : 5);
 

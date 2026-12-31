@@ -40,14 +40,19 @@ public sealed class OtlpTraceMoreTests
     private static byte[] In(int field, byte[] child)  => Msg(c => Nested(c, field, child));
     private static byte[] Of(List<byte[]> fields)      => [.. fields.SelectMany(static f => f)];
 
-    private static byte[] ProtoAttribute((string Key, object? Value) pair) => Of([Text(1, pair.Key), .. pair.Value switch
+    private static byte[] ProtoAttribute((string Key, object? Value) pair) =>
+        [.. Text(1, pair.Key), .. pair.Value is null && pair.Key.Length % 2 == 0 ? [] : In(2, ProtoValue(pair.Value))];       // no value, or one that says of no kind
+
+    private static byte[] ProtoValue(object? value) => value switch
     {
-        null     => pair.Key.Length % 2 == 0 ? Array.Empty<byte[]>() : [In(2, [])],         // no value, or one that says of no kind
-        string s => [In(2, Text(1, s))],
-        bool b   => [In(2, Count(2, b ? 1 : 0))],
-        double d => [In(2, Msg(c => { c.WriteTag(4, WireFormat.WireType.Fixed64); c.WriteDouble(d); }))],
-        _        => [In(2, Msg(c => { c.WriteTag(3, WireFormat.WireType.Varint); c.WriteInt64(Convert.ToInt64(pair.Value)); }))],
-    }]);
+        null                    => [],
+        string s                => Text(1, s),
+        bool b                  => Count(2, b ? 1 : 0),
+        double d                => Msg(c => { c.WriteTag(4, WireFormat.WireType.Fixed64); c.WriteDouble(d); }),
+        (string, object?)[] map => In(6, Of([.. map.Select(static pair => In(1, ProtoAttribute(pair)))])),
+        object?[] list          => In(5, Of([.. list.Select(static one => In(1, ProtoValue(one)))])),
+        _                       => Msg(c => { c.WriteTag(3, WireFormat.WireType.Varint); c.WriteInt64(Convert.ToInt64(value)); }),
+    };
 
     private static byte[] Proto(SpanMoreSample sent, Random? rng = null)
     {
@@ -88,16 +93,21 @@ public sealed class OtlpTraceMoreTests
     private static string JsonAttribute((string Key, object? Value) pair, Random? rng)
     {
         string key = $"\"key\":{Quoted(pair.Key, rng)}";
-        string? value = pair.Value switch
-        {
-            null     => pair.Key.Length % 2 == 0 ? null : "{}",
-            string s => $"{{\"stringValue\":{Quoted(s, rng)}}}",
-            bool b   => $"{{\"boolValue\":{(b ? "true" : "false")}}}",
-            double d => $"{{\"doubleValue\":{d.ToString("R", CultureInfo.InvariantCulture)}}}",
-            _        => $"{{\"intValue\":\"{pair.Value}\"}}",
-        };
-        return value is null ? $"{{{key}}}" : rng?.Next(2) == 0 ? $"{{\"value\":{value},{key}}}" : $"{{{key},\"value\":{value}}}";
+        if (pair.Value is null && pair.Key.Length % 2 == 0) return $"{{{key}}}";
+        string value = JsonValue(pair.Value, rng);
+        return rng?.Next(2) == 0 ? $"{{\"value\":{value},{key}}}" : $"{{{key},\"value\":{value}}}";
     }
+
+    private static string JsonValue(object? value, Random? rng) => value switch
+    {
+        null                    => "{}",
+        string s                => $"{{\"stringValue\":{Quoted(s, rng)}}}",
+        bool b                  => $"{{\"boolValue\":{(b ? "true" : "false")}}}",
+        double d                => $"{{\"doubleValue\":{d.ToString("R", CultureInfo.InvariantCulture)}}}",
+        (string, object?)[] map => $"{{\"kvlistValue\":{{\"values\":[{string.Join(',', map.Select(pair => JsonAttribute(pair, rng)))}]}}}}",
+        object?[] list          => $"{{\"arrayValue\":{{\"values\":[{string.Join(',', list.Select(one => JsonValue(one, rng)))}]}}}}",
+        _                       => $"{{\"intValue\":\"{value}\"}}",
+    };
 
     private static string Attributes(IEnumerable<(string, object?)> pairs, Random? rng) => $"\"attributes\":[{string.Join(',', pairs.Select(pair => JsonAttribute(pair, rng)))}]";
 
@@ -155,7 +165,8 @@ public sealed class OtlpTraceMoreTests
         Status = "The bank did not answer in 280 ms",
         Events =
         [
-            new Event(8_100_000, "retry.scheduled", ("retry.attempt", 1), ("retry.delay_ms", 40L), ("why", "Банк не ответил 🚀"), ("last", false), ("share", 0.25), ("none", null)),
+            new Event(8_100_000, "retry.scheduled", ("retry.attempt", 1), ("retry.delay_ms", 40L), ("why", "Банк не ответил 🚀"), ("last", false), ("share", 0.25), ("none", null),
+                      ("hosts", new object?[] { "a", 2, null, new object?[] { true } }), ("bank", new (string, object?)[] { ("name", "b"), ("codes", Array.Empty<object?>()) })),
             SpanMoreSample.Exception(291_300_000, "System.TimeoutException", "The bank did not answer in 280 ms", "   at Shop.Bank.ChargeAsync()\n   at Shop.Orders.PayAsync()\n"),
             new Event(null, "without a time"),
             new Event(-5, ""),
@@ -264,7 +275,7 @@ public sealed class OtlpTraceMoreTests
         }
     }
 
-    private static string Said(object? value) => Convert.ToString(value is int n ? (long)n : value, CultureInfo.InvariantCulture) ?? "nothing";
+    private static string Said(object? value) => SpanMoreSample.Said(value);
 
     private const string Mark = "… [truncated by Ameto server: kept ";
 
@@ -353,6 +364,60 @@ public sealed class OtlpTraceMoreTests
         kept = Kept(new() { Events = [.. Enumerable.Range(0, 11).Select(static i => SpanMoreSample.Exception(i, "T", "m", new string('s', 3_900))), SpanMoreSample.Exception(100, "T", "m", new string('s', 3_900))] });
         Assert.Equal((11, 1L), (kept.Events.Count, kept.LeftOutEvents));
         Assert.DoesNotContain(kept.Events, static e => e.At == 100);
+    }
+
+    /// <summary>
+    /// One with so much else that it would not fit, however short its texts were cut, keeps the three that make it an exception; and the others make room for no more than
+    /// those take.
+    /// </summary>
+    [Fact]
+    public void An_exception_with_much_besides_keeps_its_type_its_message_and_its_stack()
+    {
+        (string, object?)[] own = [("exception.type", "T"), ("exception.message", "m"), ("exception.stacktrace", Frame)];
+        object? frames = Enumerable.Range(0, 9_000).Select(static i => (object?)("frame " + i)).ToArray();
+        Event wide = new(500, "exception", [("first", 1), own[0], ("exception.frames", frames), own[1], ("exception.type", "another"), own[2]]);
+        Event many = new(500, "exception", [.. own, .. Enumerable.Range(0, 200).Select(static i => ("local." + i, (object?)new string('v', 300)))]);
+        Event[] others = [.. Enumerable.Range(0, 107).Select(static i => new Event(i, "e", ("text", new string('b', 400))))];       // which have all the room there is
+        foreach (var exception in new[] { wide, many })
+        {
+            var kept = Kept(new() { Events = [exception, Small(501)] });
+            Assert.Equal((2, 0L), (kept.Events.Count, kept.LeftOutEvents));
+            Assert.Equal(own, kept.Events[0].Attributes);
+            kept = Kept(new() { Events = [.. others[..100], exception, Small(501)] });
+            Assert.Equal((102, 0L), (kept.Events.Count, kept.LeftOutEvents));
+            Assert.Equal(own, kept.Events[100].Attributes);
+            kept = Kept(new() { Events = [.. others, exception] });
+            Assert.Equal((107, 1L), (kept.Events.Count, kept.LeftOutEvents));
+            Assert.Equal(own, kept.Events[106].Attributes);
+
+            // Exceptions have left it less than an event is cut to; it needs less than that.
+            kept = Kept(new() { Events = [.. Enumerable.Range(0, 11).Select(static i => SpanMoreSample.Exception(i, "T", "m", new string('s', 3_900))), exception] });
+            Assert.Equal((12, 0L), (kept.Events.Count, kept.LeftOutEvents));
+            Assert.Equal(own, kept.Events[11].Attributes);
+        }
+
+        // They are cut as they are of any other. What is no text is not one of the three.
+        string stack = string.Concat(Enumerable.Repeat(Frame, 6_000));
+        var of = Kept(new() { Events = [new Event(1, "exception", ("exception.frames", frames), ("exception.stacktrace", stack), ("exception.type", "T"))] }).Events.Single().Attributes;
+        Assert.Equal(["exception.stacktrace", "exception.type"], of.Select(static a => a.Key));
+        AssertStartOf(stack, (string)of[0].Value!);
+        Assert.InRange(((string)of[0].Value!).Length, SpanMoreBuilder.EventsRoom - 400, SpanMoreBuilder.EventsRoom);
+        of = Kept(new() { Events = [new Event(1, "exception", ("exception.message", frames), ("exception.message", "late"), ("exception.type", "T"))] }).Events.Single().Attributes;
+        Assert.Equal([("exception.type", (object?)"T")], of);
+        Assert.Empty(Kept(new() { Events = [new Event(1, "exception", ("exception.frames", frames))] }).Events.Single().Attributes);
+    }
+
+    /// <summary>Nor does anybody leave for an exception that is left out itself.</summary>
+    [Fact]
+    public void No_event_makes_room_for_an_exception_that_would_not_fit_then_either()
+    {
+        Event[] exceptions = [.. Enumerable.Range(0, 11).Select(static i => SpanMoreSample.Exception(i, "T", "m", new string('s', 3_900)))];
+        var kept = Kept(new() { Events = [.. Enumerable.Range(20, 10).Select(Small), .. exceptions, SpanMoreSample.Exception(100, "T", "m", new string('s', 3_900))] });
+        Assert.Equal((21, 1L), (kept.Events.Count, kept.LeftOutEvents));
+        Assert.DoesNotContain(kept.Events, static e => e.At == 100);
+        // Nor where the places are all taken by exceptions.
+        kept = Kept(new() { Events = [.. Enumerable.Range(0, 128).Select(static i => SpanMoreSample.Exception(i, "T", "m", "")), SpanMoreSample.Exception(200, "T", "m", "")] });
+        Assert.Equal((128, 1L), (kept.Events.Count, kept.LeftOutEvents));
     }
 
     [Fact]
@@ -471,6 +536,56 @@ public sealed class OtlpTraceMoreTests
         Assert.Equal((1, 3L), (kept.Links.Count, kept.LeftOutLinks));
         Assert.Equal((TraceId.Parse(ids), SpanId.Parse(ids.AsSpan(8))), (kept.Links[0].Trace, kept.Links[0].Span));
         Assert.Empty(Read(whole, isProto: true).More);
+    }
+
+    /// <summary>
+    /// Nobody looked into an event or a link before either was kept, and a span was taken whatever was in them. It still is: one that cannot be read is left out by itself. Only a
+    /// request that has many of them is refused, with the spans in front of the last of those handed on, as they are of any that breaks off.
+    /// </summary>
+    [Fact]
+    public void An_event_or_a_link_in_protobuf_that_cannot_be_read_costs_itself_alone()
+    {
+        static byte[] Deep(int levels)
+        {
+            byte[] value = Text(1, "x");
+            for (int i = 0; i < levels; i++) value = i % 2 == 0 ? In(5, In(1, value)) : In(6, In(1, [.. Text(1, "k"), .. In(2, value)]));
+            return value;
+        }
+        static byte[] With(byte[] value) => [.. Text(2, "deep"), .. In(3, [.. Text(1, "k"), .. In(2, value)])];
+        byte[] ids = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16], torn = [0x12, 0x7F, 0x01];
+        byte[] Span(params byte[][] more) =>
+            [.. In(1, ids), .. In(2, ids[..8]), .. Text(5, "op"), .. Fixed(7, Start), .. Fixed(8, Start + 5_000_000), .. In(9, ProtoAttribute(("http.request.method", "GET"))), .. Of([.. more])];
+
+        byte[] span = Span(In(11, With(Deep(64))), In(11, torn), In(11, With(Deep(65))), In(11, With(Deep(64))), In(11, [0x33]), In(11, [0x12, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F]), In(11, [0x12, 0xFF, 0xFF, 0xFF, 0xFF, 0x07]),
+                           In(13, [0x0A, 0x7F]), In(13, [.. In(1, ids), .. In(2, ids[..8]), .. In(4, [.. Text(1, "k"), .. In(2, Deep(65))])]), In(13, [.. In(1, ids), .. In(2, ids[..8])]),
+                           In(11, Text(2, "last")), In(15, Text(2, "no")));
+        var kept = SpanMoreSample.Of(Read(Request(span), isProto: true).More);
+        Assert.Equal(("no", 5L, 2L), (kept.Status, kept.LeftOutEvents, kept.LeftOutLinks));
+        Assert.Equal(["deep", "deep", "last"], kept.Events.Select(static e => e.Name));
+        Assert.Equal(SpanMoreSample.Said(kept.Events[0].Attributes[0].Value), SpanMoreSample.Said(kept.Events[1].Attributes[0].Value));
+        Assert.Empty(Assert.Single(kept.Links).Attributes);
+
+        var sink = new CapturingSpanSink();
+        byte[][] some = [.. Enumerable.Repeat(In(11, torn), OtlpTraceProtoParser.MostUnreadable / 2)];
+        OtlpTraceProtoParser.Parse(Request(Span(some), Span(some), Span()), sink);
+        Assert.Equal([OtlpTraceProtoParser.MostUnreadable / 2, OtlpTraceProtoParser.MostUnreadable / 2, 0], sink.Spans.Select(static s => (int)SpanMoreSample.Of(s.More).LeftOutEvents));
+        OtlpTraceProtoParser.Parse(Request(Span(some), Span(some)), sink);       // it is counted anew for each
+        Assert.Equal(5, sink.Spans.Count);
+        Assert.Throws<InvalidDataException>(() => OtlpTraceProtoParser.Parse(Request(Span(some), Span(), Span([.. some, In(13, torn)]), Span()), sink));
+        Assert.Equal(7, sink.Spans.Count);
+    }
+
+    /// <summary>A message in parts is one message, by the rules of either format: what the last of them does not say, an earlier one does.</summary>
+    [Fact]
+    public void A_status_in_two_parts_is_both()
+    {
+        const string End = "]}]}]}";
+        string json = Json(new())[(JsonOf().Length - End.Length)..^(End.Length + 1)] + ",\"status\":{\"message\":\"no\",\"code\":1},\"status\":{\"code\":2}}";
+        byte[] ids  = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+        byte[] span = [.. In(1, ids), .. In(2, ids[..8]), .. Text(5, "op"), .. Fixed(7, Start), .. Fixed(8, Start + 5_000_000), .. In(9, ProtoAttribute(("http.request.method", "GET"))),
+                       .. In(15, [.. Text(2, "no"), .. Count(3, 1)]), .. In(15, Count(3, 2))];
+        foreach (var read in new[] { Read(Request(span), isProto: true), Read(Encoding.UTF8.GetBytes(JsonOf(json)), isProto: false) })
+            Assert.Equal((SpanStatusCode.Error, "no"), (read.Status, SpanMoreSample.Of(read.More).Status));
     }
 
     /// <summary>Protobuf has text that is not UTF-8. It is stored as text: what a page shows of it is what is in the file.</summary>

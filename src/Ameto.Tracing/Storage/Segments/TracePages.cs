@@ -10,7 +10,8 @@ namespace Ameto.Tracing.Storage.Segments;
 /// than were asked for, however many the trace has.
 /// </summary>
 /// <param name="only">The one that is asked for by its id; empty, any of them.</param>
-internal sealed class EarliestSpans(int most, SpanId only = default)
+/// <param name="more">How much of what a span has besides its attributes it is to come with.</param>
+internal sealed class EarliestSpans(int most, SpanId only = default, SpanMorePart more = SpanMorePart.None)
 {
     private readonly record struct Place(long Start, long Duration, ulong Id);
 
@@ -26,8 +27,7 @@ internal sealed class EarliestSpans(int most, SpanId only = default)
     /// <summary>Whether the trace has more spans than were asked for.</summary>
     public bool Cut { get; private set; }
 
-    /// <summary>How much of what a span has besides its attributes it is to come with: all of it when it is the one asked for, and its brief in a whole trace.</summary>
-    public SpanMorePart More => only.IsEmpty ? SpanMorePart.Brief : SpanMorePart.Whole;
+    public SpanMorePart More => more;
 
     /// <summary>The one asked for by its id is here, and there is nothing left to look for.</summary>
     public bool IsFound => !only.IsEmpty && _spans.Count > 0;

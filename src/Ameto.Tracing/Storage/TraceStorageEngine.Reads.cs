@@ -40,15 +40,23 @@ public sealed partial class TraceStorageEngine
     /// be read is said only when it may have held spans of the trace: what else is damaged is nothing to it.
     /// </summary>
     public IAsyncEnumerable<SpanRecord> GetTraceAsync(
-        TraceId traceId, TraceReadReport report, int maxSpans, CancellationToken ct = default)
+        TraceId traceId, TraceReadReport report, int maxSpans, CancellationToken ct = default) =>
+        GetTrace(traceId, report, maxSpans, SpanMorePart.None, ct);
+
+    /// <inheritdoc/>
+    public IAsyncEnumerable<SpanRecord> GetTraceWithBriefsAsync(
+        TraceId traceId, TraceReadReport report, int maxSpans, CancellationToken ct = default) =>
+        GetTrace(traceId, report, maxSpans, SpanMorePart.Brief, ct);
+
+    private IAsyncEnumerable<SpanRecord> GetTrace(TraceId traceId, TraceReadReport report, int maxSpans, SpanMorePart more, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(report);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxSpans, 1);
-        return GetTraceIterator(traceId, report, maxSpans, ct);
+        return GetTraceIterator(traceId, report, maxSpans, more, ct);
     }
 
     private async IAsyncEnumerable<SpanRecord> GetTraceIterator(
-        TraceId traceId, TraceReadReport report, int maxSpans, [EnumeratorCancellation] CancellationToken ct)
+        TraceId traceId, TraceReadReport report, int maxSpans, SpanMorePart more, [EnumeratorCancellation] CancellationToken ct)
     {
         _beforeTraceReadForTest?.Invoke();
         if (!TryEnterEngine())
@@ -58,7 +66,7 @@ public sealed partial class TraceStorageEngine
             yield break;
         }
         SpanRecord[] spans;
-        try     { spans = ReadTrace(traceId, new EarliestSpans(maxSpans), report, ct); }
+        try     { spans = ReadTrace(traceId, new EarliestSpans(maxSpans, more: more), report, ct); }
         finally { ExitEngine(); }
 
         for (int i = 0; i < spans.Length; i++)
@@ -81,7 +89,7 @@ public sealed partial class TraceStorageEngine
             report.Missed(TraceReadGaps.Retry);
             return Task.FromResult<SpanRecord?>(null);
         }
-        try { return Task.FromResult(ReadTrace(traceId, new EarliestSpans(1, only: spanId), report, ct) is [var span, ..] ? span : null); }
+        try { return Task.FromResult(ReadTrace(traceId, new EarliestSpans(1, only: spanId, SpanMorePart.Whole), report, ct) is [var span, ..] ? span : null); }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             return Task.FromCanceled<SpanRecord?>(ct);

@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.DependencyInjection;
 using Ameto.Tracing;
 using Ameto.Tracing.Ingestion;
@@ -85,7 +86,29 @@ public sealed class SpanEventsEndpointTests : IClassFixture<AmetoWebAppFactory>
             Assert.EndsWith(""","attributes":{},"statusMessage":"The bank did not answer","eventCount":2,"events":[{"name":"retry.scheduled","at":8100000},{"name":"exception","at":291300000}],"""
                           + """ "exception":{"type":"System.TimeoutException","message":"The bank did not answer"},"linkCount":1}"""[1..], spans[0].GetRawText());
             Assert.EndsWith(""","attributes":{}}""", spans[1].GetRawText());
+
+            // Two traces to compare are two flame graphs: nothing of it is in them, nor in the answer that has one.
+            string both = (await Get($"/api/traces/compare?a={trace}&b={trace}")).Body, flames = (await Get($"/api/traces/{trace}/flamegraph")).Body;
+            Assert.Equal((4, 2), (Regex.Count(both, "\"spanId\""), Regex.Count(flames, "\"spanId\"")));
+            Assert.All(new[] { both, flames }, static answer => Assert.DoesNotMatch("statusMessage|eventCount|\"events\"|\"exception\"|linkCount", answer));
         }
+    }
+
+    /// <summary>A span whose events are all gone says that it had some: who sent it dropped them, or they were bytes nobody can read.</summary>
+    [Fact]
+    public async Task A_span_none_of_whose_events_is_here_says_that_it_had_some()
+    {
+        const string trace = "0e0000000000000000000000000000c1";
+        string sent = $$$"""
+        {"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"orders"}}]},"scopeSpans":[{"spans":[
+          {"traceId":"{{{trace}}}","spanId":"00000000000000c1","name":"POST /pay","kind":2,"startTimeUnixNano":"{{{Start}}}","endTimeUnixNano":"{{{Start + 300_000_000}}}","droppedEventsCount":12,"links":[{"traceId":"01"}]}
+        ]}]}]}
+        """;
+        using (var content = new StringContent(sent, Encoding.UTF8, new MediaTypeHeaderValue("application/json")))
+            Assert.Equal(HttpStatusCode.OK, (await _client.PostAsync("/v1/traces", content)).StatusCode);
+        Assert.True(SpinWait.SpinUntil(() => _traces.HotSpansForTest.Any(static s => s.SpanId.RawValue == 0xC1), TimeSpan.FromSeconds(30)));
+        Assert.EndsWith(""","attributes":{},"eventCount":0,"events":[],"linkCount":0}]""", (await Get($"/api/traces/{trace}")).Body);
+        Assert.Equal("""{"statusMessage":null,"events":[],"links":[],"droppedEvents":12,"droppedLinks":0,"leftOutEvents":0,"leftOutLinks":1}""", (await Get($"/api/traces/{trace}/spans/00000000000000c1/events")).Body);
     }
 
     /// <summary>A span that is in no file that can be read is not found, and the answer says that this is no proof that there is none.</summary>

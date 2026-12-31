@@ -59,8 +59,8 @@ public static class SpanMore
     /// <summary>
     /// What the answer about a WHOLE TRACE says of one of its spans, laid out as the whole is: the beginning of the status text; the
     /// events with name and time, no more than <see cref="BriefEvents"/> of them and exceptions before others, the rest as
-    /// empty ones that are only there to be counted; the links with their ids; and no attributes, but for the type and the message of
-    /// the first exception, or their beginning. What was dropped is not in it.
+    /// empty ones that are only there to be counted; the links with their ids; how much was dropped and left out; and no attributes, but for the type
+    /// and the message of the first exception, or their beginning.
     ///
     /// <para>A trace may have thousands of spans that failed, each with a stack trace of some kilobytes. Those are read a
     /// span at a time, by whoever looks at the span.</para>
@@ -71,19 +71,24 @@ public static class SpanMore
         var reader = SpanMoreReader.OfThisThread;
         if (!reader.TryRead(more)) return [];
 
+        int parts = reader.LeftOutLinks > 0 ? 7 : reader.LeftOutEvents > 0 ? 6 : reader.SenderDroppedLinks > 0 ? 5 : reader.SenderDroppedEvents > 0 ? 4 : reader.Links.IsEmpty ? 2 : 3;
         using var brief = new PooledBytes(512);
         var w = new MessagePackWriter(brief);
-        w.WriteArrayHeader(reader.Links.IsEmpty ? 2 : 3);
+        w.WriteArrayHeader(parts);
         if (reader.StatusText.IsEmpty) w.WriteNil();
         else                           WriteBeginning(ref w, reader.StatusText.In(more), BriefText);
         WriteEvents(ref w, more, reader.Events);
-        if (!reader.Links.IsEmpty) w.WriteArrayHeader(reader.Links.Length);
+        if (parts > 2) w.WriteArrayHeader(reader.Links.Length);
         foreach (ref readonly var link in reader.Links)
         {
             w.WriteArrayHeader(3);
             w.WriteRaw(link.Ids.In(more));
             w.WriteMapHeader(0);
         }
+        if (parts > 3) w.Write(reader.SenderDroppedEvents);
+        if (parts > 4) w.Write(reader.SenderDroppedLinks);
+        if (parts > 5) w.Write(reader.LeftOutEvents);
+        if (parts > 6) w.Write(reader.LeftOutLinks);
         w.Flush();
         return brief.Written.ToArray();
     }
