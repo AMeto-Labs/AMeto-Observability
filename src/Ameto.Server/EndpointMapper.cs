@@ -166,12 +166,13 @@ public static class EndpointMapper
                 if (QueryEndpointMapper.Closed(QuerySource.Events | alsoReads, storage, traces) is { } closed) return closed;
 
                 ctx.Response.ContentType = "text/event-stream";
-                ctx.Response.Headers.CacheControl = "no-cache";
+                ctx.Response.Headers.CacheControl = "no-store";   // log rows are not kept in the browser's cache
                 ctx.Response.Headers.Connection   = "keep-alive";
+                using var packed = GzipResponseStream.For(ctx);
                 await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
 
                 using var deadline = guard.StartDeadline(ctx.RequestAborted);
-                using var sse      = new SseJsonWriter(ctx.Response.Body);
+                using var sse      = new SseJsonWriter(packed ?? ctx.Response.Body);
                 try
                 {
                     // Straight from the event: no DTO, no reflection resolver, no

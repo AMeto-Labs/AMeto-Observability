@@ -1,5 +1,5 @@
 import { Injectable, inject } from '@angular/core';
-import { HttpClient, HttpErrorResponse } from '@angular/common/http';
+import { HttpClient, HttpDownloadProgressEvent, HttpErrorResponse, HttpEventType } from '@angular/common/http';
 import { Observable, catchError, filter, from, map, switchMap, throwError } from 'rxjs';
 import {
   EventDto, EventQueryParams, StatsDto, EventCountsDto, EventCountsFrameDto, AggregationDto, EventGroupsDto,
@@ -27,6 +27,7 @@ import { StreamEndDto, StreamFrame } from '../models/stream.model';
 import { UpdateStatusDto } from '../models/update.model';
 import { AuthService } from './auth.service';
 import { appPath } from '../../shared/utils/app-url';
+import { SseFrameReader } from '../../shared/utils/sse-frames';
 
 export type ExportFormat = 'json' | 'jsonl' | 'csv';
 
@@ -156,7 +157,68 @@ export class ApiService {
     });
   }
 
-  /** Stream historical events via SSE. Emits each EventDto as it arrives,
+  /**
+   * A list of events in ONE request: the same stream of frames, read by HttpClient. An EventSource
+   * cannot send the bearer token, so it has to ask for a ticket first, and a client far from the
+   * server waits for that answer before it may ask for the rows. The endless tail keeps its
+   * EventSource; the text of a request grows for as long as the request runs.
+   *
+   * <p>A refusal comes with the server's own words here, so nobody has to ask again why
+   * ({@link explainQueryFailure} says the same things in the same cases). An expired token is
+   * renewed by the interceptor, as for any other request.</p>
+   */
+  private listEvents(params: URLSearchParams): Observable<EventDto> {
+    return new Observable<EventDto>(subscriber => {
+      const frames = new SseFrameReader();
+      // What the last frame said. Told when the request is over, which is at once: ending the
+      // subscription here would abort the request, and the browser then closes the connection
+      // the next one would have used.
+      let ending: (() => void) | null = null;
+      const take = (text: string): void => {
+        for (const { event, data } of frames.read(text)) {
+          if (subscriber.closed || ending) return;
+          if (event === 'done') { ending = () => subscriber.complete(); return; }
+          if (event === 'query-error') {
+            ending = () => subscriber.error(this.sseError(new MessageEvent(event, { data }), 'Search failed'));
+            return;
+          }
+          if (event !== 'message') continue;
+          let row: EventDto;
+          try { row = JSON.parse(data) as EventDto; } catch { continue; }
+          subscriber.next(row);
+        }
+      };
+      return this.http.get(`/api/events?${params.toString()}`, {
+        headers: { Accept: 'text/event-stream' }, responseType: 'text', observe: 'events', reportProgress: true,
+      }).subscribe({
+        next: e => {
+          if (e.type === HttpEventType.DownloadProgress) take((e as HttpDownloadProgressEvent).partialText ?? '');
+          else if (e.type === HttpEventType.Response) take(e.body ?? '');
+        },
+        // Ended by neither `done` nor `query-error`: cut on the way.
+        complete: () => ending ? ending() : subscriber.error(new Error('Failed to load events')),
+        error: (err: HttpErrorResponse) => {
+          if (ending) { ending(); return; }
+          // Cut without an answer: the server ends the streams of a session that is over, and
+          // the interceptor hears only of a 401.
+          if (err.status === 0) this.auth.verifySession();
+          subscriber.error(new Error(this.refusal(err, 'Failed to load events')));
+        },
+      });
+    });
+  }
+
+  /** What to say of a request for a stream that was refused, or never got through. */
+  private refusal(err: HttpErrorResponse, connectionMessage: string): string {
+    if (err.status === 0 || err.status === 401 || !this.auth.hasSession()) return connectionMessage;
+    const said = typeof err.error === 'string'
+      ? this.sseErrorMessage(new MessageEvent('error', { data: err.error }), '') : '';
+    if (err.status === 400) return said || connectionMessage;
+    // 403 with a reason: a subquery of the spans, for one who may not see the traces.
+    return err.status === 403 && said ? said : 'The server is busy or unreachable. Try again in a moment.';
+  }
+
+  /** A list of historical events. Emits each EventDto as it arrives,
    *  completes when the server sends "event: done". */
   streamEvents(params: EventQueryParams = {}): Observable<EventDto> {
     const p = new URLSearchParams();
@@ -168,12 +230,7 @@ export class ApiService {
     if (params.afterId) p.set('afterId', params.afterId);
     if (params.afterTs !== undefined) p.set('afterTs', String(params.afterTs));
     if (params.levels) p.set('levels', params.levels);
-    return this.rowsOnly(this.streamJson<EventDto>('/api/events', p, {
-      queryErrorMessage:  'Search failed',
-      connectionMessage:  'Failed to load events',
-      explainSilentFailure: report =>
-        this.explainQueryFailure(params, 'Failed to load events', report),
-    }));
+    return this.listEvents(p);
   }
 
   /**
@@ -202,8 +259,8 @@ export class ApiService {
   }
 
   /**
-   * Drops the ending frame, leaving the rows. For the two log streams, whose callers have
-   * nowhere to put an ending: `streamEvents` still emits rows and completes on `done`, and
+   * Drops the ending frame, leaving the rows. For the log streams whose callers have
+   * nowhere to put an ending: `streamEventCounts` still emits rows and completes on `done`, and
    * `streamLive` — which registers no `done` handler at all — still never completes.
    */
   private rowsOnly<T>(source: Observable<StreamFrame<T>>): Observable<T> {

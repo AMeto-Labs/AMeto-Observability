@@ -289,6 +289,29 @@ public sealed class AuthSessionTests : IClassFixture<RealAuthWebAppFactory>
         Assert.Equal(HttpStatusCode.Unauthorized, await ProbeAsync(user, token));
     }
 
+    /// <summary>A page loaded before an update still lists events the way it knows: a ticket and an EventSource, which takes gzip.</summary>
+    [Fact]
+    public async Task AListOfEventsIsStillGivenForATicket()
+    {
+        var name = Unique("vera");
+        _factory.CreateLocalUser(name, "vera-password");
+        var user = _factory.CreateBrowser();
+        var (token, _) = await _factory.LoginAsync(user, name, "vera-password");
+
+        string ticket;
+        using (var ticketResponse = await user.SendAsync(SessionCookie.WithBearer(HttpMethod.Post, "/api/auth/sse-ticket", token)))
+            ticket = (await ticketResponse.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("ticket").GetString()!;
+
+        using var ask = new HttpRequestMessage(HttpMethod.Get, $"/api/events?count=1&ticket={Uri.EscapeDataString(ticket)}");
+        ask.Headers.Accept.ParseAdd("text/event-stream");
+        ask.Headers.AcceptEncoding.ParseAdd("gzip");
+        using var list = await user.SendAsync(ask);
+        Assert.Equal(HttpStatusCode.OK, list.StatusCode);
+        using var text = new StreamReader(new System.IO.Compression.GZipStream(
+            await list.Content.ReadAsStreamAsync(), System.IO.Compression.CompressionMode.Decompress));
+        Assert.EndsWith("event: done\ndata: {}\n\n", await text.ReadToEndAsync());
+    }
+
     [Fact]
     public async Task AnOpenLiveTailIsCutWhenItsUserIsBlocked()
     {
