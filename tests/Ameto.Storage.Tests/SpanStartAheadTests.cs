@@ -185,15 +185,34 @@ public sealed class SpanStartAheadTests
         Assert.True(intake.Send(CameAt - 5, Map(1)));
         Assert.True(intake.Send(CameAt + 2 * Hour, Map(1)));
         intake.Clock.Now += TimeSpan.FromSeconds(30);
-        Assert.True(intake.Send(CameAt + 3 * Hour, Map(2)));
+        Assert.True(intake.Send(CameAt + 9 * Hour, Map(2)));
         Assert.True(intake.Send(CameAt + 5, Map(1)));
         intake.EndRequest();
-        Assert.True(intake.Send(CameAt + 3 * Hour, Map(1)));
+        Assert.True(intake.Send(CameAt + 9 * Hour + 1, Map(1)));
         intake.EndRequest();
 
         var spans = intake.Take();
         Assert.Equal([CameAt - 5, CameAt, CameAt, CameAt + 5, CameAt + 30_000_000_000], spans.Select(s => s.Fields.StartTimeUnixNano));
         Assert.Equal([1, 2, 3, 1, 2], spans.Select(s => Pairs(s.Attributes).Count));
+    }
+
+    /// <summary>
+    /// The first of a sender's spans is put at the time its request came, and the others lie to it as they were sent, before it and after it: a trace whose spans all
+    /// began at once would show nothing of what waited for what. That holds within an hour of the request, and a sender with another clock begins anew.
+    /// </summary>
+    [Fact]
+    public void The_spans_of_a_request_lie_to_each_other_as_they_were_sent()
+    {
+        long[] ahead = [5 * Hour, 5 * Hour - 3_000_000_000, 5 * Hour + 40_000_000, 4 * Hour, 6 * Hour, 48 * Hour, 48 * Hour - 7, 5 * Hour, 5 * Hour + 1, 4 * Hour - 1, 4 * Hour + 1];
+        long[] from  = [0,        -3_000_000_000,           40_000_000,            -Hour,    Hour,     0,         -7,            0,        1,            0,            2];
+        using var intake = new Intake();
+        foreach (long a in ahead) Assert.True(intake.Send(CameAt + a));
+        intake.EndRequest();
+
+        var spans = intake.Take();
+        Assert.Equal(from, spans.Select(s => s.Fields.StartTimeUnixNano - CameAt));
+        Assert.Equal(ahead.Select(a => $"ameto.start_clamped={Came.AddHours(a / Hour).AddTicks(a % Hour / 100):yyyy-MM-ddTHH:mm:ss.fffffff}{a % 100:D2}Z"),
+                     spans.Select(s => Pairs(s.Attributes).Single()));
     }
 
     /// <summary>It is said once a minute, with how many there were; and not of a span that was not taken.</summary>

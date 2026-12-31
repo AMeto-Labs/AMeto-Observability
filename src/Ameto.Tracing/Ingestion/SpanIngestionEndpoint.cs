@@ -49,12 +49,12 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
     /// whether the first of them was refused for room — the ring full, which a retry finds freer —
     /// rather than for being heavier than the whole ring, which no retry fits (#138). The prefix
     /// refused after it inherits the reason. And when the first of them came, with the latest start that is believed of any
-    /// (<see cref="MostAheadNanos"/>).
+    /// (<see cref="MostAheadNanos"/>) and by how much those with a later one are moved.
     /// </summary>
     private struct RawBatch
     {
         public SpanIngestionEndpoint? Owner;
-        public long                   CameAt, LatestStart;
+        public long                   CameAt, LatestStart, MovedBy;
         public int                    Refused;
         public bool                   ForRoom;
     }
@@ -170,7 +170,8 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
         {
             ahead             = startTimeUnixNano - batch.CameAt;
             msgpackAttributes = WithSentStart(msgpackAttributes, startTimeUnixNano);
-            startTimeUnixNano = batch.CameAt;
+            if (Math.Abs(ahead - batch.MovedBy) > MostAheadNanos) batch.MovedBy = ahead;
+            startTimeUnixNano -= batch.MovedBy;
         }
 
         var fields = new SpanHeader
@@ -225,6 +226,10 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
     // neighbours to it, and is looked into for every window in between. So one that starts more than an hour after it came is
     // stored under the time it came. What it said is in an attribute of its own; its duration stays, and so do the times of its
     // events, which are kept from the start on.
+    //
+    // The next ones of the same request are moved by as much as the first, so that they lie to each other as they were sent: a
+    // trace of such a sender would have all its spans begin at once otherwise. One that would be more than an hour from the time
+    // the request came is of another sender, or of none that knows the time, and begins anew.
 
     /// <summary>How long after it came a span may say it starts, and is believed: clocks are a little off.</summary>
     internal const long MostAheadNanos = 3600L * 1_000_000_000;
