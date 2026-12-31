@@ -207,7 +207,9 @@ public sealed class SpanMoreTests : IDisposable
         var report = new TraceReadReport();
         Assert.Null(await engine.GetSpanAsync(new TraceId(3, 1), new SpanId(1), report));
         Assert.Equal(TraceReadGaps.Unreadable, report.Gaps);
-        Assert.Equal("in memory", StatusOf(await engine.GetSpanAsync(new TraceId(3, 1), new SpanId(3), new TraceReadReport())));
+        report = new TraceReadReport();
+        Assert.Equal("in memory", StatusOf(await engine.GetSpanAsync(new TraceId(3, 1), new SpanId(3), report)));
+        Assert.Equal(TraceReadGaps.None, report.Gaps);
     }
 
     /// <summary>What a provider has that says no more of how to read one span: the one of the whole trace.</summary>

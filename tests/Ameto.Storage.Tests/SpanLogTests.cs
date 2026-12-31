@@ -202,6 +202,7 @@ public sealed class SpanLogTests : IDisposable
         string half = new('x', SpanLog.EnoughBytes / 2);
         Assert.Equal(2, FrameOf([.. Enumerable.Repeat(new SpanIngestItem { Name = half }, 5)]));
         Assert.Equal(2, FrameOf([.. Enumerable.Repeat(new SpanIngestItem { ServiceName = half }, 5)]));
+        Assert.Equal(2, FrameOf([.. Enumerable.Repeat(new SpanIngestItem { MoreBytes = new byte[SpanLog.EnoughBytes / 2] }, 5)]));
         // And what every row has beside them.
         const int Each = 1_000 + SpanLogRows.MostFixedBytes;
         Assert.Equal((SpanLog.EnoughBytes + Each - 1) / Each, FrameOf([.. Enumerable.Repeat(new SpanIngestItem { AttributesBytes = new byte[1_000] }, 400)]));

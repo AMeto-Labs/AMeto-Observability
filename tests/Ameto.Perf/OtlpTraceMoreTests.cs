@@ -326,6 +326,8 @@ public sealed class OtlpTraceMoreTests
         kept = Kept(new() { Events = [SpanMoreSample.Exception(5, "T", new string('m', 5_000), stack)] });
         Assert.Equal(new string('m', 5_000), kept.Events[0].Attributes[1].Value);
         Assert.InRange(((string)kept.Events[0].Attributes[2].Value!).Length, SpanMoreBuilder.EventsRoom - 5_400, SpanMoreBuilder.EventsRoom - 5_000);
+        kept = Kept(new() { Events = [new Event(5, "exception", ("exception.stacktrace", stack), ("exception.message", new string('m', 5_000)))] });      // whichever comes first
+        Assert.InRange(((string)kept.Events[0].Attributes[0].Value!).Length, SpanMoreBuilder.EventsRoom - 5_400, SpanMoreBuilder.EventsRoom - 5_000);
     }
 
     /// <summary>The last of the other events make room for an exception, no more of them than it takes: until it has sixteen kilobytes, or all it needs.</summary>
@@ -339,6 +341,10 @@ public sealed class OtlpTraceMoreTests
         Assert.Equal(6, kept.LeftOutEvents);
         Assert.InRange(((string)kept.Events[6].Attributes[2].Value!).Length, SpanMoreBuilder.RoomOfAnException - 400, SpanMoreBuilder.RoomOfAnException + 4_096);
         Assert.Equal(Frame, kept.Events[7].Attributes[2].Value);
+
+        // No more of them than it takes, whatever they weigh: 421 bytes each of these, and a hundred and seven fit.
+        kept = Kept(new() { Events = [.. Enumerable.Range(0, 107).Select(static i => new Event(i, "e", ("text", new string('b', 400)))), SpanMoreSample.Exception(200, "T", "m", stack)] });
+        Assert.Equal((SpanMoreBuilder.EventsRoom - SpanMoreBuilder.RoomOfAnException) / 421, kept.Events.Count - 1);
 
         // One that needs little takes little.
         kept = Kept(new() { Events = [.. Enumerable.Range(0, 11).Select(Big), SpanMoreSample.Exception(100, "T", "m", new string('s', 1_000))] });
@@ -355,6 +361,12 @@ public sealed class OtlpTraceMoreTests
         var kept = Kept(new() { Events = [new Event(1, "wide", [.. Enumerable.Range(0, 10_000).Select(static i => ("key." + i, (object?)i))]), Small(2)] });
         Assert.Equal((1, 1L, "e2"), (kept.Events.Count, kept.LeftOutEvents, kept.Events[0].Name));
         kept = Kept(new() { Events = [new Event(1, "wide", [.. Enumerable.Range(0, 400).Select(static i => ("key." + i, (object?)new string('v', 300)))]), Small(2)] });     // 400 texts of a stump each
+        Assert.Equal((1, 1L, "e2"), (kept.Events.Count, kept.LeftOutEvents, kept.Events[0].Name));
+
+        // Every text of it keeps 256 bytes with its mark, or the event is not kept.
+        static Event Texts(int n) => new(1, "texts", [.. Enumerable.Range(0, n).Select(static i => ("k" + i, (object?)new string('v', 300)))]);
+        Assert.All(Kept(new() { Events = [Texts(165)] }).Events.Single().Attributes, static a => Assert.InRange(((string)a.Value!).Length, SpanMoreBuilder.LeastText - 2, SpanMoreBuilder.LeastText + 12));
+        kept = Kept(new() { Events = [Texts(175), Small(2)] });
         Assert.Equal((1, 1L, "e2"), (kept.Events.Count, kept.LeftOutEvents, kept.Events[0].Name));
 
         // A name is a text as another.
@@ -412,6 +424,7 @@ public sealed class OtlpTraceMoreTests
     [InlineData("""{ "events": [{}, { "timeUnixNano": {}, "name": [1], "attributes": {} }, { "timeUnixNano": "no", "name": 7, "attributes": [5, {}, { "value": {} }] }] }""", null, 3, 0, 0)]
     [InlineData("""{ "links": [{}, { "traceId": "0102", "spanId": "0102030405060708" }, { "traceId": 5, "spanId": {} }, { "traceId": "0102030405060708090a0b0c0d0e0f10", "spanId": "010203040506070g" }] }""", null, 0, 0, 4)]
     [InlineData("""{ "links": [{ "traceId": "0102030405060708090A0B0C0D0E0F10", "spanId": "0102030405060708", "attributes": 5 }], "status": { "message": null, "message": "no" } }""", "no", 0, 1, 0)]
+    [InlineData("""{ "links": [{ "traceId": "0102030405060708090a0b0c0d0e0f10", "traceId": "0a0b", "spanId": "0102030405060708" }, { "traceId": "0102030405060708090a0b0c0d0e0f10", "spanId": "0102030405060708", "spanId": "0a" }] }""", null, 0, 0, 2)]
     [InlineData("""{ "droppedEventsCount": [1], "droppedLinksCount": { "a": 1 }, "status": [1] }""", null, 0, 0, 0)]
     [InlineData("""{ "droppedEventsCount": -5, "droppedLinksCount": "-7", "status": { "message": "" } }""", null, 0, 0, 0)]
     public void What_is_not_of_its_kind_in_json_is_passed_by(string members, string? status, int events, int links, int leftOut)

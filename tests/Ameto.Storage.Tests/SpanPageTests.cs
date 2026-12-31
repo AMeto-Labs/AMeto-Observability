@@ -351,8 +351,8 @@ public sealed class SpanPageTests
     }
 
     /// <summary>
-    /// A page is cut, and small ones are put together, by what its attributes take. What a sender says of itself with every span may be the longest of them, and is there
-    /// once: so it counts once a page, and not never.
+    /// A page is cut, and small ones are put together, by what its attributes take and what its spans have besides them. What a sender says of itself with every span may
+    /// be the longest of the attributes, and is there once: so it counts once a page, and not never.
     /// </summary>
     [Fact]
     public void What_the_spans_of_a_sender_share_counts_once_a_page()
@@ -374,15 +374,16 @@ public sealed class SpanPageTests
             Add(agent);
             Add((shop.Map, 0), shop.ResourceBytes + 1);         // nobody says how long it is: all of it, and its header, are the span's
             Add(([0xC1], 0), 1);
+            Add(shop, more: 9_000);                             // the stack trace of a failed span is in the page as its attributes are
             builder.EndTrace();
             builder.WriteTo(output);
 
-            void Add((byte[] Map, int ResourceBytes) attributes, int shared = 0)
+            void Add((byte[] Map, int ResourceBytes) attributes, int shared = 0, int more = 0)
             {
-                var rows = new[] { Span(1, (ulong)builder.RowCount + 1, attributes: attributes) }.InMemory();
+                var rows = new[] { Span(1, (ulong)builder.RowCount + 1, attributes: attributes, more: new byte[more]) }.InMemory();
                 builder.Add(rows.Rows, in rows[0]);
                 int own = attributes.Map.Length - 1 - Math.Max(attributes.ResourceBytes, attributes == (shop.Map, 0) ? shop.ResourceBytes : 0);
-                Assert.Equal(bytes += own + shared, builder.AttributeBytes);
+                Assert.Equal(bytes += own + shared + more, builder.AttributeBytes);
             }
         }
     }
