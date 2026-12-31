@@ -255,6 +255,10 @@ export class EventDetailComponent {
   readonly traceSpansLoading = signal(false);
   /** Why the trace may have spans that are not shown; null — it was read whole. */
   readonly traceGap          = signal<TraceGap | null>(null);
+  /** There are no spans to show because the read failed, not because the trace has none. */
+  readonly traceUnread       = signal(false);
+  /** Counts the answers: the same words after another read are said to a screen reader again. */
+  readonly traceAnswers      = signal(0);
   readonly gapNote           = gapNote;
   readonly noSpansGapNote    = noSpansGapNote;
   readonly selectedWfSpan    = signal<SpanDto | null>(null);
@@ -454,15 +458,21 @@ export class EventDetailComponent {
     const before = this.traceSpans();
     this.traceSubRef?.unsubscribe();
     this.traceSpansLoading.set(true);
+    this.traceUnread.set(false);
     this.traceSubRef = this.api.getTrace(tid).subscribe({
       next: ({ spans, gap }) => {
         this.traceSpansLoading.set(false);
+        this.traceAnswers.update(n => n + 1);
         this.traceGap.set(gap);
         const all = spansAfterReading(spans, gap, before), selected = this.selectedWfSpan()?.spanId;
         this.traceSpans.set(all);
         this.selectedWfSpan.set(all.find(s => s.spanId === selected) ?? null);
       },
-      error: () => this.traceSpansLoading.set(false),
+      error: () => {
+        this.traceSpansLoading.set(false);
+        this.traceAnswers.update(n => n + 1);
+        this.traceUnread.set(!before.length && !this.traceGap());
+      },
     });
   }
 

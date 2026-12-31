@@ -42,6 +42,22 @@ describe('typing in the query editor', () => {
   });
   afterEach(() => TestBed.resetTestingModule());
 
+  it('highlights clauses without changing the spelling or treating field names as SQL', async () => {
+    const sql = "SeLeCt Order.Id, count(*) as Total\nfrom events where Enabled = true and Label = 'SELECT' limit 10";
+    fixture.componentRef.setInput('text', sql);
+    await fixture.whenStable();
+    const paint = fixture.nativeElement.querySelector('.qe-paint') as HTMLElement;
+    const words = (kind: string) => Array.from(paint.querySelectorAll(`[data-kind="${kind}"]`), span => span.textContent);
+    expect(paint.textContent).toBe(sql + ' ');
+    expect(words('clause')).toEqual(['SeLeCt', 'from', 'where', 'limit']);
+    expect(words('name')).toContain('Order');
+    expect(words('function')).toEqual(['count']);
+    expect(words('keyword')).toEqual(['as', 'and']);
+    expect(words('literal')).toEqual(['true']);
+    expect(words('string')).toEqual(["'SELECT'"]);
+    expect(words('number')).toEqual(['10']);
+  });
+
   it('leaves a word that is written out, and Enter after it is a line break', async () => {
     for (const line of ['select @t, Amount', 'from events', 'where Amount = 1 and', 'Amount = 2 or', 'Amount = 3', 'order by @t desc']) {
       await type(line);

@@ -6,7 +6,7 @@ import { DatePipe } from '@angular/common';
 import { DomSanitizer } from '@angular/platform-browser';
 import { LucideAngularModule } from 'lucide-angular';
 
-import { ColumnLayout, STANDARD_LAYOUT, columnText } from '../../store/event-columns';
+import { ColumnLayout, STANDARD_LAYOUT, columnValue } from '../../store/event-columns';
 import { EventDto, levelShort } from '../../../../core/models/event.model';
 import { renderMessageRowHtml } from '../../../../shared/utils/clef-renderer';
 import { LongPress } from '../../../../shared/utils/long-press';
@@ -24,7 +24,7 @@ import { excludeLikeFilter, findLikeFilter } from '../../store/events-filter.uti
  * The message is drawn for scanning: an object in it is "Key value" pairs rather than JSON
  * (clef-renderer, {@link renderMessageRowHtml}); the JSON itself is in the drawer.
  *
- * By default the host renders at a fixed height — --log-row-h (17px), or --log-row-h-touch
+ * By default the host renders at a fixed height — --log-row-h (19px), or --log-row-h-touch
  * (24px) on a touch screen — and clips overflow so heights stay uniform for virtual scrolling. In {@link wrap} mode the host grows to
  * fit the full message across multiple lines (the parent measures each wrapped row
  * instead of assuming a height).
@@ -64,7 +64,7 @@ export class EventListRowComponent {
   readonly event = input.required<EventDto>();
   readonly columns = input<ColumnLayout>(STANDARD_LAYOUT);
   readonly cells = computed(() => new Map(this.columns().extra.map(column =>
-    [column.id, columnText(this.event(), column)] as const)));
+    [column.id, columnValue(this.event(), column)] as const)));
   /** Highlight when this row is the one currently open in the detail drawer. */
   readonly selected = input<boolean>(false);
   /** Ticked for export. */
@@ -83,7 +83,7 @@ export class EventListRowComponent {
   /** A touch screen: a long press opens the message actions; the right-click menu is not offered. */
   readonly touch = input<boolean>(false);
   /**
-   * A look-around's dot after the level badge: true where the row matches the filter that is set
+   * A look-around's dot after the level badge, or before the first column where the level is hidden: true where the row matches the filter that is set
    * aside, false where it does not — the place is kept, so the columns stay in line — and null
    * outside a look-around, where there is no such column.
    */
@@ -148,6 +148,7 @@ export class EventListRowComponent {
   /** The selection checkbox: stop it opening the row, and tell the parent. */
   onTick(e: MouseEvent): void {
     e.stopPropagation();
+    e.preventDefault();   // the box shows what the list has ticked, and the list may take no more
     this.toggled.emit();
   }
 

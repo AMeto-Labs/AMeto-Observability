@@ -1,53 +1,53 @@
 :root {
   color-scheme: dark;
 
-  /* Graphite. Teal identifies actions and services. Warm tones mark severity. */
-  --primary: #126C63;
-  --accent: #2DD4BF;
+  /* Carbon. Neutral controls and type-specific property colours. Warm tones mark severity. */
+  --primary: #414141;
+  --accent: #E8E8E8;
   --brand-gradient: linear-gradient(135deg, var(--primary), var(--accent));
 
-  --bg-main: #191919;
-  --bg-sidebar: #151515;
-  --bg-secondary: #212121;
-  --bg-card: #262626;
-  --bg-elevated: #303030;
-  --bg-hover: #292929;
+  --bg-main: #101010;
+  --bg-sidebar: #131313;
+  --bg-secondary: #191919;
+  --bg-card: #202020;
+  --bg-elevated: #262626;
+  --bg-hover: #232323;
 
   --text-primary: #F5F5F5;
   --text-secondary: #BBBBBB;
-  --text-muted: #A1A1AA;
+  --text-muted: #A1A1A1;
   --text-on-primary: #FFFFFF;
-  --text-on-accent: #10201E;
+  --text-on-accent: #101010;
 
-  --param-string: #DBE7EF;
-  --param-integer: #C8E0F2;
-  --param-bool: #D0E1DD;
+  --param-string: #C3CDDB;
+  --param-integer: #9DCBFF;
+  --param-bool: #B4D99D;
   --param-null: #B2B2B2;
-  --syn-keyword: #84D7CA;
+  --syn-keyword: #D4D4D4;
   --syn-function: #ADC8DF;
   --fmt-json: var(--syn-function);
   --fmt-xml: var(--syn-keyword);
 
   /* Shared by collapsed messages and structured details. */
-  --msg-tmpl: #F0F0F0;
-  --msg-str: #87E5D2;
-  --msg-num: #91CEFF;
+  --msg-tmpl: #E2E2E2;
+  --msg-str: var(--param-string);
+  --msg-num: var(--param-integer);
   --msg-key: var(--text-muted);
   --msg-val: var(--param-string);
   --msg-val-num: var(--param-integer);
   --msg-punct: var(--param-null);
-  --msg-null: var(--param-null);
+  --msg-null: var(--param-string);
   --json-key: var(--msg-key);
 
   --ev-new-flash: var(--accent);
   --row-ts-date: #909090;
   --row-ts-time: #909090;
-  --row-svc: #70C5BC;
+  --row-svc: #C9C9C9;
   --row-hover: var(--bg-hover);
-  --row-selected: #203633;
+  --row-selected: #292929;
 
-  --border: #333333;
-  --border-soft: #292929;
+  --border: #303030;
+  --border-soft: #232323;
   --success: #87C995;
   --warning: #E5B567;
   --error: #F07178;
@@ -126,7 +126,7 @@
   --radius-sm: 3px;
   --log-font-size: var(--fs-md);
   --log-line-height: var(--lh-body);
-  --log-row-h: 17px;          /* one collapsed log row; the virtual list sizes rows by it (events.ts) */
+  --log-row-h: 19px;          /* one collapsed log row; the virtual list sizes rows by it (events.ts) */
   --log-row-h-touch: 24px;    /* the same under a finger */
   --log-letter-spacing: var(--ls-0);
 
@@ -139,7 +139,7 @@
   --txt: var(--text-primary);
   --txt-muted: var(--text-secondary);
   --txt-dim: var(--text-muted);
-  --accent-hov: #77E6D7;
+  --accent-hov: #FFFFFF;
   --accent-dim: var(--accent-soft);
   --accent-bg: var(--accent-soft);
 
@@ -163,7 +163,7 @@
   --lvl-f-text: #FFFFFF;
   --lvl-w-row: #24211C;
   --lvl-e-row: #291E1F;
-  --lvl-i-bar: #748784;
+  --lvl-i-bar: #818181;
   --svc-color: var(--row-svc);
 
   /* What takes up the disk, in every legend of it. One set: each card used to have its own, and in

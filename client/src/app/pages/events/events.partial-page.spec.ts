@@ -17,6 +17,8 @@ describe('Events store — a page that ends in an error', () => {
   let store: InstanceType<typeof EventsStore>;
   let pages: number[];
   let searches: EventQueryParams[];
+  /** No answer comes to a search from now on. */
+  let held: boolean;
 
   beforeEach(() => {
     pages = [];
@@ -28,11 +30,13 @@ describe('Events store — a page that ends in an error', () => {
         return { id: `e${id}`, '@t': new Date(Date.UTC(2026, 0, 1) - id * 1000).toISOString() } as unknown as EventDto;
       })),
       throwError(() => new Error(Reason)));
+    held = false;
     const api: Partial<ApiService> = {
-      streamEvents: ((q: EventQueryParams) => { searches.push(q); return page(pages.shift() ?? 0); }) as ApiService['streamEvents'],
+      streamEvents: ((q: EventQueryParams) => { searches.push(q); return held ? NEVER : page(pages.shift() ?? 0); }) as ApiService['streamEvents'],
       streamLive: () => NEVER,
       streamEventCounts: () => NEVER,
       aggregate: () => NEVER,
+      getEventGroups: () => NEVER,
       getServiceNames: () => of([]),
       recordSearch: () => of(undefined as void),
     };
@@ -61,5 +65,26 @@ describe('Events store — a page that ends in an error', () => {
     store.loadMore();
     expect([store.events().length, store.hasMore()]).toEqual([2 * size + 3, false]);
     expect(store.error()).toBe(Reason);
+  });
+
+  it.each([
+    ['a new search', (s: typeof store) => s.applyFilter('Path = 1'), true],
+    ['a table', (s: typeof store) => s.applyFilter('select count(*) from events'), false],
+    ['the groups', (s: typeof store) => s.setView('groups'), false],
+    ['a tail', (s: typeof store) => s.toggleLive(), false],
+  ])('is no longer loading more once %s took the place of the list', (_, ask, list) => {
+    const size = store.pageSize();
+    pages = [size, size, size];
+    store.loadEvents();
+    held = true;
+    store.loadMore();
+    expect(store.loadingMore()).toBe(true);
+
+    held = false;
+    ask(store);
+    expect(store.loadingMore()).toBe(false);
+    if (!list) return;
+    store.loadMore();
+    expect(store.events().length).toBe(2 * size);
   });
 });

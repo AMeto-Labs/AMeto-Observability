@@ -88,7 +88,10 @@ export function columnLayout(ids: readonly string[]) {
 export const STANDARD_LAYOUT = columnLayout(STANDARD_COLUMNS);
 export type ColumnLayout = typeof STANDARD_LAYOUT;
 
-export function columnText(event: EventDto, column: ColumnLayout['extra'][number]): string {
+/** As much of a value as a cell and its title hold. The whole of it is in the event's detail. */
+export const CELL_TEXT_MAX = 1000;
+
+export function columnValue(event: EventDto, column: ColumnLayout['extra'][number]): string | number | boolean {
   if (column.id === 'trace') return event['@tr'] ?? '';
   if (column.id === 'span') return event['@sp'] ?? '';
   if (column.id === 'id') return event.id;
@@ -101,5 +104,7 @@ export function columnText(event: EventDto, column: ColumnLayout['extra'][number
   if (value === undefined) return '';
   if (Array.isArray(value)) return '[' + value.length + ']';
   if (value && typeof value === 'object') return '{…}';
-  return String(value);
+  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  const text = String(value);
+  return text.length > CELL_TEXT_MAX ? text.slice(0, CELL_TEXT_MAX) + '…' : text;
 }

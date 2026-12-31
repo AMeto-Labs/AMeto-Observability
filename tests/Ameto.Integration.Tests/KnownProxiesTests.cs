@@ -30,6 +30,14 @@ public sealed class KnownProxiesTests
     // Every entry is wrong (a name, a mistyped ::1, a network with an impossible length).
     [InlineData("proxy.internal :1 10.0.0.0/33", "", $"{Stranger} 127.0.0.1 ::1 10.0.0.5",
         "ignored: \"proxy.internal\", \":1\", \"10.0.0.0/33\". No entry is left, so X-Forwarded-* headers are ignored from every source.")]
+    // An IPv4 address written as IPv6, alone and in a network: a source that is it is seen as IPv4.
+    [InlineData("::ffff:10.0.0.5 ::ffff:172.18.0.0/112", "10.0.0.5 ::ffff:10.0.0.5 172.18.3.4", $"{Stranger} 172.19.0.1", null)]
+    // A short form of IPv4, which .NET reads as another address, is a wrong entry; so is an octal part.
+    [InlineData("172.18 10 010.0.0.5 172.18/16", "", $"172.0.0.18 0.0.0.10 8.0.0.5 172.0.3.4 {Stranger}",
+        "ignored: \"172.18\", \"10\", \"010.0.0.5\", \"172.18/16\". No entry is left")]
+    // A link-local address is one of its zone.
+    [InlineData("fe80::1%3", "fe80::1%3", $"fe80::1%4 {Stranger}", null)]
+    [InlineData("fe80::1", "", $"fe80::1%3 {Stranger}", "link-local addresses without a zone, and no source matches them: fe80::1.")]
     // No list at all still means any source, and still says so.
     [InlineData("", Stranger, "", "TrustForwardedHeaders is on with no Ameto:KnownProxies")]
     public Task Headers_are_taken_from_the_listed_proxies_only(string listed, string trusted, string refused, string? warning)
@@ -78,9 +86,14 @@ public sealed class KnownProxiesTests
         Assert.True(Read().TrustsAnySource);
         Assert.True(Read(("", null)).TrustsAnySource);
 
-        foreach (var proxies in new[] { Read((":0", null), (":1", "")), Read(("", ",")) })
+        // With nothing in it to quote, an entry is named by its place.
+        foreach (var (proxies, places) in new[]
+                 {
+                     (Read((":0", null), (":1", "")), new[] { "KnownProxies:0", "KnownProxies:1" }),
+                     (Read(("", ",")),                new[] { "KnownProxies", "KnownProxies" }),
+                 })
         {
-            Assert.Equal(["", ""], proxies.Rejected);
+            Assert.Equal(places, proxies.Rejected);
             Assert.False(proxies.TrustsAnySource);
             Assert.False(proxies.HasUsableEntry);
         }
@@ -95,7 +108,7 @@ public sealed class KnownProxiesTests
     {
         var proxies = Read((":0:ip", "10.0.0.5"));
 
-        Assert.Equal([""], proxies.Rejected);
+        Assert.Equal(["KnownProxies:0"], proxies.Rejected);
         Assert.False(proxies.TrustsAnySource);
         Assert.False(proxies.HasUsableEntry);
     }

@@ -205,6 +205,10 @@
   .events-footer.has-ticks .ev-footer-legend,
   .events-footer.has-ticks .ev-footer-nav { display: none; }
   .events-footer.has-ticks .ev-footer-select { margin-right: auto; }
+  /* The longest of the notes has a row of its own. */
+  .events-footer.ticked-most { padding-bottom: 4px; }
+  .events-footer.ticked-most .ev-footer-select { flex: 1 0 100%; }
+  .events-footer.ticked-most .ev-footer-export { margin-right: auto; }
   .events-footer.is-live .ev-footer-nav { display: none; }
   .events-footer.is-live .ev-footer-count { margin-right: auto; }
   .ev-footer-live {

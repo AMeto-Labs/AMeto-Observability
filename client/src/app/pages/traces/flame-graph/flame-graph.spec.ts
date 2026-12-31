@@ -145,7 +145,7 @@ async function render(tree: FlamegraphNode) {
   TestBed.configureTestingModule({
     imports: [FlamegraphComponent],
     providers: [
-      { provide: ApiService, useValue: { getFlamegraph: () => of(tree) } },
+      { provide: ApiService, useValue: { getFlamegraph: () => of({ root: tree, gap: null }) } },
       { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider(icons) },
     ],
   });

@@ -278,6 +278,9 @@ interface EventsState {
   ticked: ReadonlyMap<string, string>;
 }
 
+/** The most events one export takes: `EventExportEndpointMapper.MaxEvents`. No more than that can be ticked. */
+export const EXPORT_MAX = 2000;
+
 /** Shared empty selection, reused by identity so a patch that clears selection writes
  *  the same reference back and row bindings that read it are not invalidated. */
 const NONE_TICKED: ReadonlyMap<string, string> = new Map<string, string>();
@@ -612,7 +615,8 @@ export const EventsStore = signalStore(
     let volumeKey = '';
     /** What "Back to results" puts back; null outside a look-around. */
     let aroundSaved: {
-      events: EventDto[]; hasMore: boolean; hasNewer: boolean; reload: boolean; error: string | null;
+      events: EventDto[]; ticked: ReadonlyMap<string, string>;
+      hasMore: boolean; hasNewer: boolean; reload: boolean; error: string | null;
       selectedId: string | null; selectedEventPinned: EventDto | null; selectedEvent: EventDto | null;
       volume: EventCountsFrameDto | null; volumeState: VolumeState; volumeError: string;
       volumeLevels: readonly string[] | null; volumeKey: string; volumeAt: number;
@@ -1122,7 +1126,7 @@ export const EventsStore = signalStore(
         liveWasRunning = false;
         patchState(store, {
           loading: false, error: null, events: [], ticked: NONE_TICKED, aggregation: null, hasMore: false,
-          selectedId: null, selectedEventPinned: null, hasNewer: false, loadingNewer: false,
+          selectedId: null, selectedEventPinned: null, hasNewer: false, loadingNewer: false, loadingMore: false,
         });
         refreshVolume();
         loadGroups();
@@ -1165,7 +1169,8 @@ export const EventsStore = signalStore(
       patchState(store, {
         loading: true, error: null, events: [], ticked: NONE_TICKED, aggregation: null, hasMore: true,
         selectedId: null, selectedEventPinned: null,
-        hasNewer: top !== undefined, loadingNewer: false,
+        // An older page still on its way was cancelled above, and nothing else would take its flag down.
+        hasNewer: top !== undefined, loadingNewer: false, loadingMore: false,
       });
 
       const acc: EventDto[] = [];
@@ -1230,7 +1235,7 @@ export const EventsStore = signalStore(
       liveWasRunning = false;
       patchState(store, {
         loading: true, error: null, events: [], ticked: NONE_TICKED, aggregation: null, hasMore: false,
-        selectedId: null, selectedEventPinned: null, hasNewer: false, loadingNewer: false,
+        selectedId: null, selectedEventPinned: null, hasNewer: false, loadingNewer: false, loadingMore: false,
       });
 
       querySub = api.aggregate({
@@ -1427,7 +1432,7 @@ export const EventsStore = signalStore(
         // A read still out is cancelled below, so what it had not delivered is read again on
         // the way back — the whole list where its first page was the one in flight.
         aroundSaved = {
-          events: store.events(), hasMore: store.hasMore(), hasNewer: store.hasNewer(),
+          events: store.events(), ticked: store.ticked(), hasMore: store.hasMore(), hasNewer: store.hasNewer(),
           reload: store.loading(), error: store.error(),
           selectedId: store.selectedId(), selectedEventPinned: store.selectedEventPinned(),
           selectedEvent: store.selectedEvent(),
@@ -1653,7 +1658,7 @@ export const EventsStore = signalStore(
       volumeAt = saved.volumeAt;
       patchState(store, {
         around: null,
-        events: saved.events, ticked: NONE_TICKED, hasMore: saved.hasMore, hasNewer: saved.hasNewer,
+        events: saved.events, ticked: saved.ticked, hasMore: saved.hasMore, hasNewer: saved.hasNewer,
         loading: false, loadingMore: false, loadingNewer: false, error: saved.error,
         selectedId: saved.selectedId, selectedEventPinned: saved.selectedEventPinned,
         volume: saved.volume, volumeState: saved.volumeState, volumeError: saved.volumeError,
@@ -2144,23 +2149,30 @@ export const EventsStore = signalStore(
       selectEvent(store.selectedId() === id ? null : id);
     }
 
-    /** Tick or untick one event for export. */
+    /** Tick or untick one event for export. With {@link EXPORT_MAX} ticked no other can be. */
     function toggleSelection(ev: EventDto): void {
       const ticked = new Map(store.ticked());
-      if (!ticked.delete(ev.id)) ticked.set(ev.id, ev['@t']);
+      if (!ticked.delete(ev.id)) {
+        if (ticked.size >= EXPORT_MAX) return;
+        ticked.set(ev.id, ev['@t']);
+      }
       patchState(store, { ticked });
     }
 
-    /** Tick every event the list shows: not the rows a service draft or the quick search hides. */
+    /** Tick every event the list shows, the first {@link EXPORT_MAX} of them: not the rows a service draft or the quick search hides. */
     function selectAll(): void {
-      patchState(store, { ticked: new Map(store.displayedEvents().map(e => [e.id, e['@t']])) });
+      patchState(store, { ticked: new Map(store.displayedEvents().slice(0, EXPORT_MAX).map(e => [e.id, e['@t']])) });
     }
 
     /** Clears the ticks of these events. */
     function untick(ids: readonly string[]): void {
-      const ticked = new Map(store.ticked());
-      for (const id of ids) ticked.delete(id);
-      patchState(store, { ticked });
+      const without = (ticked: ReadonlyMap<string, string>) => {
+        const left = new Map(ticked);
+        for (const id of ids) left.delete(id);
+        return left;
+      };
+      patchState(store, { ticked: without(store.ticked()) });
+      if (aroundSaved) aroundSaved.ticked = without(aroundSaved.ticked);   // or they would be back with the results
     }
 
     /** Clear every tick. */
@@ -2192,7 +2204,15 @@ export const EventsStore = signalStore(
       if (width === null) delete widths[id];
       else if (Number.isFinite(width)) widths[id] = clampWidth(id, width);
       else return;
-      setColumns(store.columns(), widths);
+      patchState(store, { columnWidths: widths });
+      try {
+        // This width alone is the reader's own: the columns and the other widths may be a shared link's.
+        const own: Record<string, number> = { ...loadWidths(null) };
+        delete own[id];
+        if (id in widths) own[id] = widths[id];
+        localStorage.setItem(WIDTH_KEY, JSON.stringify(own));
+      } catch { /* private mode */ }
+      syncRoute();
     }
 
     function toggleSignalsPanel(): void {
@@ -2302,7 +2322,7 @@ export const EventsStore = signalStore(
       if (urlLevels) {
         // Legacy: old URLs carried a separate `levels=` param. Apply it only when the
         // filter has no @l clause yet (avoids a duplicate clause on reload).
-        const alreadyInFilter = /@l\s*(=|in)/i.test(urlFilter);
+        const alreadyInFilter = /@l\s*(=|<>|!=|(not\s+)?in\b)/i.test(urlFilter);
         if (!alreadyInFilter) {
           const lvlSet = new Set(urlLevels.split(',').filter(Boolean));
           if (lvlSet.size < LEVELS.length) {

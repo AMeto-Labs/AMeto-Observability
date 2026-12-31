@@ -30,6 +30,9 @@ internal sealed class QueryGuard
     /// <summary>The share of <see cref="_slots"/> that counts under a filter may hold at once; see <see cref="TryEnterCountNow"/>.</summary>
     private readonly SemaphoreSlim? _countSlots;
 
+    /// <summary>How many queries may run at once; <see cref="int.MaxValue"/> where there is no limit.</summary>
+    internal int Limit { get; }
+
     public TimeSpan Timeout   { get; }
     public TimeSpan QueueWait { get; }
 
@@ -46,6 +49,7 @@ internal sealed class QueryGuard
             _   => q.MaxConcurrent,
         };
         _slots = limit > 0 ? new SemaphoreSlim(limit, limit) : null;
+        Limit  = limit > 0 ? limit : int.MaxValue;
 
         // Half of the slots, and at least one: with a single slot a count and a search take turns.
         int counts  = Math.Max(1, limit / 2);

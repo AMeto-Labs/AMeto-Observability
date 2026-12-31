@@ -490,6 +490,10 @@ public sealed partial class StorageEngine
         // spill file is never asked to hold a longer one, and every flush is priced for the largest event
         // this admits (FlushBuildBytes). A replay or a despill of a log written under other limits cuts
         // by the same rule (CutToLimits).
+        // A caller may name the template by its pool row alone: the row is held to the limit as well.
+        if (template is null && header.MessageTemplatePoolIndex >= 0
+            && TemplatePool.Get(header.MessageTemplatePoolIndex) is { } pooled && MessageTooLong(pooled))
+            template = pooled;
         if (exception.Length > _maxExceptionBytes || MessageTooLong(template))
             return WriteCutLocked(in header, payload, template, exception, service);
 
