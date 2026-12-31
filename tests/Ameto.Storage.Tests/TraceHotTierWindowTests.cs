@@ -82,7 +82,7 @@ public sealed class TraceHotTierWindowTests : IDisposable
         using var parked  = new ManualResetEventSlim();
         using var release = new ManualResetEventSlim();
         bool readLockHeld = true;
-        engine._searchSnapshotTakenForTest = () =>
+        engine._searchSnapshotTakenForTest = _ =>
         {
             readLockHeld = engine.LockForTest.IsReadLockHeld;
             parked.Set();

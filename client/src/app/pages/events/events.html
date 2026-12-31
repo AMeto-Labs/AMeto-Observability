@@ -49,6 +49,7 @@
       @if (!store.aggregation() && !viewport.phone() && store.view() !== 'groups') {
       <div class="events-header">
         <span class="ev-h-stripe"></span>
+        <span class="ev-h-tick"></span>
         <!-- The rows hold the time alone: the day they are of stands here, over them. -->
         <span class="ev-h-col ev-h-ts" title="Local time">{{ topDay() ?? 'TIME' }} <lucide-icon name="arrow-up" [size]="10" /></span>
         <span class="ev-h-col ev-h-lvl" [class.ev-h-lvl--marked]="store.around()?.matches">LVL</span>
@@ -164,6 +165,8 @@
                 <app-event-list-row
                   [event]="ev"
                   [selected]="ev.id === store.selectedId() || ev.id === lastViewedMark()"
+                  [ticked]="store.selectedIds().has(ev.id)"
+                  [selectable]="!store.aggregation() && store.view() !== 'groups'"
                   [wrap]="store.wrapMessages()"
                   [phone]="viewport.phone()"
                   [dateless]="true"
@@ -174,6 +177,7 @@
                   (selectRequested)="store.toggleEvent(ev.id)"
                   (filterSelected)="store.applyFilter($event)"
                   (messageActionsRequested)="openMessageSheet(ev)"
+                  (toggled)="store.toggleSelection(ev.id)"
                 />
               }
             </div>
@@ -241,10 +245,40 @@
             <lucide-icon name="arrow-up" [size]="12" /><span class="ev-footer-btn-txt">Newer logs</span>
           </button>
         </div>
+        <!-- Selection controls: tick every row, or clear. Hidden outside a plain event list. -->
+        @if (!store.aggregation() && store.view() !== 'groups' && store.displayedEvents().length > 0) {
+          <div class="ev-footer-select">
+            <button class="ev-footer-btn" [class.tb-icon-btn--on]="store.selectedIds().size > 0"
+                    (click)="store.selectedIds().size > 0 ? store.clearSelection() : store.toggleSelectAll()"
+                    [attr.aria-label]="store.selectedIds().size > 0 ? 'Clear selection' : 'Select all'">
+              {{ store.selectedIds().size > 0 ? 'Clear all' : 'Select all' }}
+            </button>
+            @if (store.selectedIds().size > 0) {
+              <span class="ev-footer-divider"></span>
+              <button class="ev-footer-btn" (click)="store.clearSelection()" aria-label="Clear selection">
+                × {{ store.selectedIds().size }}
+              </button>
+            }
+          </div>
+        }
         <button class="ev-footer-live" [class.live-on]="store.live()"
                 [disabled]="!!store.tailless()" (click)="jumpToLive()">
           {{ store.live() ? 'Jump to live' : 'Go live' }} <lucide-icon name="arrow-right" [size]="12" />
         </button>
+        <!-- Export dropdown: only when something is ticked. -->
+        @if (store.selectedIds().size > 0) {
+          <div class="ev-footer-export">
+            <button class="ev-footer-btn ev-footer-btn--export" (click)="exportNow('json')">
+              <lucide-icon name="download" [size]="12" />JSON
+            </button>
+            <button class="ev-footer-btn ev-footer-btn--export" (click)="exportNow('jsonl')">
+              <lucide-icon name="download" [size]="12" />JSONL
+            </button>
+            <button class="ev-footer-btn ev-footer-btn--export" (click)="exportNow('csv')">
+              <lucide-icon name="download" [size]="12" />CSV
+            </button>
+          </div>
+        }
       </div>
       }
     </div>

@@ -417,7 +417,7 @@ public sealed class TraceEngineFaultTests : IDisposable
     {
         int merges = 0;
         _engine._aggregatePassForTest       = _ => Upheaval();
-        _engine._searchSnapshotTakenForTest = Upheaval;
+        _engine._searchSnapshotTakenForTest = _ => Upheaval();
         Assert.Equal($"{kind} {spans}", Answer(kind));
         Assert.Equal(1, merges);
         Assert.Equal($"{kind} {left}", Answer(kind));

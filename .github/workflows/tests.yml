@@ -83,14 +83,21 @@ jobs:
   # part and not the sum of them (on the slow day: Storage 22 minutes, Perf 15, Query 10), and no
   # part's timing probes share their cores with another project's tests.
   #
-  # A part is one test project, but for the three that take seconds: they share a job, so that
-  # their build is not paid three times. A NEW TEST PROJECT MUST BE PUT IN A PART — the `backend`
+  # THE LONG PROJECTS ARE CUT INTO PARTS OF THEIR OWN. Whole, the run took as long as Storage: 20 to
+  # 25 minutes. The tests of a project still run one at a time, because they read process-wide
+  # counters (each AssemblyInfo.cs), so it is separate processes on separate runners that make them
+  # shorter. .github/test-shards.json lists the classes of every part of such a project but one, and
+  # that one (`*-rest`) runs whatever no list has, so a new class needs no listing. The lists are
+  # balanced by the times of 2026-12-28; each job's summary has its slowest tests, to do it again by.
+  #
+  # Otherwise a part is one test project, but for the three that take seconds: they share a job, so
+  # that their build is not paid three times. A NEW TEST PROJECT MUST BE PUT IN A PART — the `backend`
   # job fails while Ameto.slnx holds a project under tests/ that no part names.
   backend-tests:
     name: backend (${{ matrix.part }})
     runs-on: windows-latest
     # The default is six hours. A test that hangs should cost a coffee, not a runner-day.
-    # 45: the longest part has taken 22 minutes, and a hang late in it needs its 15-minute blame
+    # 45: the longest part takes about 10 minutes (22 when it was a whole project), and a hang late in it needs its 15-minute blame
     # timeout (below) to fire and report before the job limit cancels everything silently — on
     # 2026-12-09 a limit of 40 on the whole suite cancelled main's run before Integration had finished.
     timeout-minutes: 45
@@ -102,13 +109,27 @@ jobs:
         include:
           - part: core-indexing-sink
             projects: tests/Ameto.Core.Tests tests/Ameto.Indexing.Tests tests/Serilog.Sinks.Ameto.Tests
-          - part: query
+          - part: query-groups
             projects: tests/Ameto.Query.Tests
-          - part: storage
+          - part: query-rest
+            projects: tests/Ameto.Query.Tests
+          - part: storage-amplification
             projects: tests/Ameto.Storage.Tests
-          - part: integration
+          - part: storage-segments
+            projects: tests/Ameto.Storage.Tests
+          - part: storage-spans
+            projects: tests/Ameto.Storage.Tests
+          - part: storage-rest
+            projects: tests/Ameto.Storage.Tests
+          - part: integration-streams
             projects: tests/Ameto.Integration.Tests
-          - part: perf
+          - part: integration-traces
+            projects: tests/Ameto.Integration.Tests
+          - part: integration-rest
+            projects: tests/Ameto.Integration.Tests
+          - part: perf-merge
+            projects: tests/Ameto.Perf
+          - part: perf-rest
             projects: tests/Ameto.Perf
     steps:
       - uses: actions/checkout@v4
@@ -161,10 +182,16 @@ jobs:
         shell: pwsh
         env:
           PROJECTS: ${{ matrix.projects }}
+          PART: ${{ matrix.part }}
         run: |
           $projects = @($env:PROJECTS -split ' ' | Where-Object { $_ })
           foreach ($project in $projects) {
-            dotnet test $project -c Debug --nologo -v minimal --blame-hang-timeout 15m --blame-hang-dump-type mini 2>&1 | Tee-Object -FilePath test-output.txt -Append
+            # Nothing for a project that is not cut into parts. A filter that matches no test exits 0
+            # and prints no summary, which the count of summaries below turns red.
+            $filter = ./.github/scripts/test-filter.ps1 -Project $project -Part $env:PART
+            $only   = if ($filter) { @('--filter', $filter) } else { @() }
+            Write-Host "$project, filter: $(if ($filter) { $filter } else { 'none' })"
+            dotnet test $project -c Debug --nologo -v minimal --logger trx --blame-hang-timeout 15m --blame-hang-dump-type mini @only 2>&1 | Tee-Object -FilePath test-output.txt -Append
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
 
@@ -201,6 +228,16 @@ jobs:
             exit 1
           }
           Write-Host "no skipped tests across $($summaries.Count) test projects"
+
+      # WHERE THE TIME WENT. `-v minimal` prints no test's duration, so nothing in a run said what made
+      # a part long. It reports and never fails the job.
+      - name: Report the slowest tests
+        if: ${{ !cancelled() && steps.seen.outputs.passed != 'true' }}
+        continue-on-error: true
+        shell: pwsh
+        env:
+          PART: ${{ matrix.part }}
+        run: ./.github/scripts/slowest-tests.ps1 -Root tests -Title $env:PART | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       # WHAT THE SUITE LEFT IN TEMP. Every test that builds an engine, a store or a host does it over
       # a directory under TEMP and deletes it in teardown, and for months most of those deletes failed
@@ -277,6 +314,7 @@ jobs:
           path: |
             **/TestResults/**/*.dmp
             **/TestResults/**/Sequence_*.xml
+            **/TestResults/**/*.trx
             test-output.txt
           if-no-files-found: ignore
           retention-days: 7
@@ -321,6 +359,27 @@ jobs:
           unknown=$(comm -13 <(echo "$in_solution") <(echo "$in_parts"))
           if [ -n "$missing" ]; then echo "::error::in Ameto.slnx and in no part of backend-tests: $(echo $missing)"; exit 1; fi
           if [ -n "$unknown" ]; then echo "::error::named by a part of backend-tests and not in Ameto.slnx: $(echo $unknown)"; exit 1; fi
+          # A project cut into parts: each part .github/test-shards.json names is a job of that project,
+          # and exactly one job of it is not named there, the one that runs the rest. Without a named
+          # job its tests would run nowhere; without the rest, every unlisted class would.
+          shards=.github/test-shards.json
+          jobs=$(sed -n '/^  backend-tests:/,/^    steps:/p' .github/workflows/tests.yml | tr -d '\r' \
+                 | awk '$1 == "-" && $2 == "part:" { part = $3 } $1 == "projects:" { for (i = 2; i <= NF; i++) print $i, part }')
+          unknown=$(comm -23 <(jq -r 'keys[]' "$shards" | tr -d '\r' | sort) <(echo "$in_parts"))
+          if [ -n "$unknown" ]; then echo "::error::$shards names what no part of backend-tests runs: $(echo $unknown)"; exit 1; fi
+          # An empty list would give its job no filter, and that job the whole project.
+          empty=$(jq -r '.[] | to_entries[] | select(.value | length == 0) | .key' "$shards" | tr -d '\r')
+          if [ -n "$empty" ]; then echo "::error::$shards lists no class for: $(echo $empty)"; exit 1; fi
+          for project in $in_parts; do
+            named=$(jq -r --arg p "$project" '.[$p] // {} | keys[]' "$shards" | tr -d '\r' | sort)
+            run=$(echo "$jobs" | awk -v p="$project" '$1 == p { print $2 }' | sort)
+            lost=$(comm -23 <(echo "$named") <(echo "$run") | sed '/^$/d')
+            rest=$(comm -13 <(echo "$named") <(echo "$run") | sed '/^$/d')
+            if [ -n "$lost" ]; then echo "::error::$shards names parts of $project that are not in the matrix: $(echo $lost)"; exit 1; fi
+            if [ "$(echo "$rest" | grep -c . || true)" -ne 1 ]; then
+              echo "::error::$project needs exactly one part that $shards does not name, to run the rest; it has: $(echo ${rest:-none})"; exit 1
+            fi
+          done
           if [ "$PARTS_RESULT" != "success" ]; then echo "::error::the parts of the suite ended as: $PARTS_RESULT"; exit 1; fi
           echo "every test project is in a part, and every part passed"
 

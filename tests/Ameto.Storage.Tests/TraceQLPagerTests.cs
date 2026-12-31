@@ -554,7 +554,7 @@ public sealed class TraceQLPagerTests(ITestOutputHelper output) : IDisposable
         using var stop = new CancellationTokenSource();
         // The store is looked at twice for a page: by its scan, and then by the read by id.
         int looks = 0;
-        if (inTheReadById) e._searchSnapshotTakenForTest = () => { if (++looks == 2) stop.Cancel(); };
+        if (inTheReadById) e._searchSnapshotTakenForTest = _ => { if (++looks == 2) stop.Cancel(); };
         else               stop.Cancel();
 
         var stopped = await pager.NextAsync(200, new SpanScanLimits(0, stop.Token), default);
@@ -654,7 +654,7 @@ public sealed class TraceQLPagerTests(ITestOutputHelper output) : IDisposable
         long asked = 0;
         int  looks = 0;
         e._pageReadForTest            = page => asked += file.Pages[page].Rows;
-        e._searchSnapshotTakenForTest = () => looks++;
+        e._searchSnapshotTakenForTest = _ => looks++;
 
         await ListOf(e, Traces, Budget);
         long free = asked;
@@ -676,7 +676,7 @@ public sealed class TraceQLPagerTests(ITestOutputHelper output) : IDisposable
         const int Traces = 40, Spans = 300, Budget = 60;
         var (e, _) = LongTraces(Traces, Spans, apart: 1, errorEvery: 100);
         int looks = 0;
-        e._searchSnapshotTakenForTest = () => looks++;
+        e._searchSnapshotTakenForTest = _ => looks++;
 
         await ListOf(e, Traces, Budget, query: "{ status = error }");
         int free = looks;
@@ -737,7 +737,7 @@ public sealed class TraceQLPagerTests(ITestOutputHelper output) : IDisposable
         for (int i = 0; i < 9_000; i++) Write(e, Trace(i % 3_000), (ulong)(i + 1), BaseNano + i * Ms, parent: i < 3_000 ? 0UL : (ulong)(i % 3_000 + 1));
         Flush(e);
         int looks = 0;
-        e._searchSnapshotTakenForTest = () => looks++;
+        e._searchSnapshotTakenForTest = _ => looks++;
 
         Task<List<TraceRowDto>> List(long maxRows) => TraceQueryEndpointMapper.NewestTracesAsync(
             e, TruePredicate.Instance, DateTimeOffset.FromUnixTimeMilliseconds(BaseNano / Ms),

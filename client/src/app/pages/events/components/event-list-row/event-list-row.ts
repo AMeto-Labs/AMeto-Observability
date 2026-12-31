@@ -55,6 +55,7 @@ import { excludeLikeFilter, findLikeFilter } from '../../store/events-filter.uti
     '[class.ev-touch]':       'touch()',
     '[class.ev-marked]':      'mark() !== null',
     '[class.ev-anchor]':      'anchor()',
+    '[class.ev-selectable]':  'selectable()',
   },
 })
 export class EventListRowComponent {
@@ -62,6 +63,10 @@ export class EventListRowComponent {
   readonly event = input.required<EventDto>();
   /** Highlight when this row is the one currently open in the detail drawer. */
   readonly selected = input<boolean>(false);
+  /** Ticked for export. */
+  readonly ticked = input<boolean>(false);
+  /** Whether the row shows a selection checkbox: only where the parent has something to do with it. */
+  readonly selectable = input<boolean>(false);
   /** Wrap the message across multiple lines (the row grows to fit) instead of truncating. */
   readonly wrap = input<boolean>(false);
   /** True for ~1s after the event arrives on the live tail — plays a highlight flash. */
@@ -89,6 +94,8 @@ export class EventListRowComponent {
   readonly filterSelected = output<string>();
   /** A long press on a touch screen: the parent shows the message action sheet for this event. */
   readonly messageActionsRequested = output<void>();
+  /** The selection checkbox was clicked. */
+  readonly toggled = output<void>();
 
   private readonly sanitizer = inject(DomSanitizer);
   private readonly contextMenu = inject(ContextMenuService);
@@ -132,6 +139,12 @@ export class EventListRowComponent {
     // The release after a long press clicks too; that press has already been answered.
     if (this.press.consumeFired()) return;
     this.selectRequested.emit();
+  }
+
+  /** The selection checkbox: stop it opening the row, and tell the parent. */
+  onTick(e: MouseEvent): void {
+    e.stopPropagation();
+    this.toggled.emit();
   }
 
   onPointerDown(e: PointerEvent): void {

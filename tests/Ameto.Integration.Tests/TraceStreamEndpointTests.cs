@@ -479,19 +479,24 @@ public sealed class TraceStreamEndpointTests : IClassFixture<AmetoWebAppFactory>
         var restore = TraceQueryEndpointMapper.StreamKeepalive;
         TraceQueryEndpointMapper.StreamKeepalive = TimeSpan.FromMilliseconds(40);
         int calls = 0;
+        // The page is held until two keepalives have been READ, not for a time: a busy runner got one
+        // timer tick out in the 400 ms this slept. A silent stream holds it to the limit, and fails below.
+        using var twoOnTheWire = new ManualResetEventSlim();
         _traces._beforeTraceListScan = _ =>
         {
-            if (Interlocked.Increment(ref calls) == 1) Thread.Sleep(400);   // ~10 intervals
+            if (Interlocked.Increment(ref calls) == 1) twoOnTheWire.Wait(TimeSpan.FromSeconds(20));
         };
         try
         {
             var capture = await TestHelpers.CaptureSseAsync(_client,
-                $"/api/traces/stream?service={Service}&max=100&{Window(baseNano, baseNano + 3 * Ms)}");
+                $"/api/traces/stream?service={Service}&max=100&{Window(baseNano, baseNano + 3 * Ms)}",
+                timeout: TimeSpan.FromSeconds(60),
+                onKeepalive: n => { if (n >= 2) twoOnTheWire.Set(); });
 
             Assert.Equal(3, capture.Rows.Count);            // the page still arrives intact
             Assert.Equal("done", capture.Terminal);
             Assert.True(capture.KeepalivesBeforeFirstRow >= 2,
-                $"a 400 ms first page under a 40 ms keepalive put {capture.KeepalivesBeforeFirstRow} " +
+                $"a first page held for up to 20 s under a 40 ms keepalive put {capture.KeepalivesBeforeFirstRow} " +
                 "keepalives on the wire before the first row — the stream is silent while the first " +
                 "page is in flight and a proxy will close it");
         }

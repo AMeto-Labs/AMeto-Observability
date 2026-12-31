@@ -399,7 +399,7 @@ public sealed class TraceBatchReadTests : IDisposable
     public async Task A_merge_under_the_read_is_no_loss()
     {
         var e = TwoSegments();
-        e._searchSnapshotTakenForTest = () =>
+        e._searchSnapshotTakenForTest = _ =>
         {
             e._searchSnapshotTakenForTest = null;
             e.CompactSmallSegments();

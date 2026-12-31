@@ -67,7 +67,7 @@ public sealed partial class TraceStorageEngine
         var (unflushed, files) = TakeAll();
         try
         {
-            _searchSnapshotTakenForTest?.Invoke();
+            _searchSnapshotTakenForTest?.Invoke(ct);
             foreach (var some in TakeUnflushed(unflushed, run))
             {
                 foreach (var s in some) yield return s;
