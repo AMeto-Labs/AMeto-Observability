@@ -104,7 +104,7 @@ public sealed class OtlpMalformedBatchNotifyTests
     private static string GoodPrefixThenCutInAString(int good)
     {
         var sb = new StringBuilder(good * 200 + 256);
-        sb.Append("""{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"Etisalat.API"}}]},"scopeLogs":[{"logRecords":[""");
+        sb.Append("""{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"Cobaltix.API"}}]},"scopeLogs":[{"logRecords":[""");
         for (int i = 0; i < good; i++)
         {
             if (i > 0) sb.Append(',');

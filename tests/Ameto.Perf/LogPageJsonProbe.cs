@@ -257,7 +257,7 @@ public sealed class LogPageJsonProbe
                     {
                         Type       = "System.InvalidOperationException",
                         Message    = "the handler refused the command",
-                        StackTrace = "   at Common.MediatR.LoggingBehavior.Handle()\n   at Office.API.Controller.Post()",
+                        StackTrace = "   at Common.MediatR.LoggingBehavior.Handle()\n   at Bureau.API.Controller.Post()",
                         Inner      = new ExceptionInfo { Type = "System.TimeoutException", Message = "timed out" },
                     },
                 });
@@ -324,7 +324,7 @@ public sealed class LogPageJsonProbe
     }
 
     /// <summary>
-    /// A segment of fat events — the Office.API shape that hurts on this stand. Internal so the
+    /// A segment of fat events — the Bureau.API shape that hurts on this stand. Internal so the
     /// live-tail frame probe weighs the same rows.
     /// </summary>
     internal static string BuildSegment(string dir)
@@ -334,7 +334,7 @@ public sealed class LogPageJsonProbe
 
         int tmplIdx = pool.Intern("----- Command {0} handled; Response: {@1}");
         string tmpl = pool.Get(tmplIdx);
-        int svcIdx  = pool.Intern("Office.API");
+        int svcIdx  = pool.Intern("Bureau.API");
         long baseTicks = DateTimeOffset.UtcNow.UtcTicks;
 
         var buf = new ArrayBufferWriter<byte>(4096);
@@ -344,12 +344,12 @@ public sealed class LogPageJsonProbe
             var w = new MessagePackWriter(buf);
             w.WriteMapHeader(4);
             w.Write("SourceContext");      w.Write("Common.MediatR.LoggingBehavior");
-            w.Write("ApplicationContext"); w.Write("Office.API");
+            w.Write("ApplicationContext"); w.Write("Bureau.API");
             w.Write("Environment");        w.Write("Test");
             w.Write("1");
             w.WriteMapHeader(3);
             w.Write("$type");   w.Write("MergeCreateCommand");
-            w.Write("AppName"); w.Write("KioskAgent");
+            w.Write("AppName"); w.Write("BoothAgent");
             w.Write("Permissions");
             w.WriteArrayHeader(30);
             for (int k = 0; k < 30; k++)

@@ -58,7 +58,7 @@ public sealed class MetricReaderStreamingProbe
         {
             var labels = new LabelSet(new Dictionary<string, string>
             {
-                ["service.name"] = "MintRoute.API",
+                ["service.name"] = "OrderDesk.API",
                 ["route"]        = "/api/r" + (s % 211),
                 ["pod"]          = "pod-" + s,
             });

@@ -113,7 +113,7 @@ public sealed class OtlpLogProtoLimitsTests
 
         var sink = Parse(OtlpProtoPayloads.Logs_Realistic(records: 3), out int ingested);
         Assert.Equal(3, ingested);
-        Assert.Equal("Etisalat.API", sink.Records[0].Svc);
+        Assert.Equal("Cobaltix.API", sink.Records[0].Svc);
         Assert.Equal(13, Props(sink.Records[0].Props).Count);   // 6 resource less service.name (the header) + 6 record + @tr + @sp
     }
 

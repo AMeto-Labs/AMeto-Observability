@@ -167,13 +167,13 @@ public sealed class MsgPackJsonTranscoderParityTests
             var w = new MessagePackWriter(b);
             w.WriteMapHeader(5);
             w.Write("SourceContext");      w.Write("Common.MediatR.LoggingBehavior");
-            w.Write("ApplicationContext"); w.Write("Office.API");
+            w.Write("ApplicationContext"); w.Write("Bureau.API");
             w.Write("Environment");        w.Write("Test");
             w.Write("0");                  w.Write("MergeCreateCommand");
             w.Write("1");
             w.WriteMapHeader(3);
             w.Write("$type");   w.Write("MergeCreateCommand");
-            w.Write("AppName"); w.Write("KioskAgent");
+            w.Write("AppName"); w.Write("BoothAgent");
             w.Write("Permissions");
             w.WriteArrayHeader(40);
             for (int i = 0; i < 40; i++)

@@ -48,7 +48,7 @@ public sealed class OtlpMetricProtoParityTests
 
         // Guard the label formatting itself, not just that the two paths agree.
         var labels = span[0].Labels.Pairs.ToDictionary(p => p.Key, p => p.Value);
-        Assert.Equal("Etisalat.API", labels["service.name"]);
+        Assert.Equal("Cobaltix.API", labels["service.name"]);
         Assert.Equal("42",           labels["int.attr"]);
         Assert.Equal("true",         labels["bool.attr"]);
         Assert.Equal("-7",           labels["negative.attr"]);

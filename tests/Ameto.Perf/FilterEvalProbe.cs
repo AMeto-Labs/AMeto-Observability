@@ -170,7 +170,7 @@ public sealed class FilterEvalProbe
                 Timestamp       = DateTimeOffset.UtcNow.AddSeconds(-i),
                 Level           = error ? Ameto.Core.LogLevel.Error : Ameto.Core.LogLevel.Information,
                 MessageTemplate = template,
-                ServiceName     = "Office.API",
+                ServiceName     = "Bureau.API",
                 RawProperties   = buf.WrittenMemory,
             });
         }

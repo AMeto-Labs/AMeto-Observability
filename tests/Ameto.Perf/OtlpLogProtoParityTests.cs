@@ -59,7 +59,7 @@ public sealed class OtlpLogProtoParityTests
 
         // Guard the mapping itself, not only that the two paths agree.
         var first = sink.Records[0];
-        Assert.Equal("Etisalat.API", first.Svc);
+        Assert.Equal("Cobaltix.API", first.Svc);
         Assert.Equal((byte)LogLevel.Error, first.Level);     // record 0: severity_number 17
         Assert.Equal((byte)LogLevel.Information, sink.Records[1].Level);
         Assert.StartsWith("HTTP {Method}", first.Tmpl);
