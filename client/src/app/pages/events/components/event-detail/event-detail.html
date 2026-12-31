@@ -50,6 +50,9 @@
       </button>
     </div>
   </div>
+  @if (exportError(); as why) {
+    <div class="d-export-err" role="alert">{{ why }}</div>
+  }
 
   <!-- ── Tabs ───────────────────────────────────────────────────────── -->
   <nav class="ev-tabs">

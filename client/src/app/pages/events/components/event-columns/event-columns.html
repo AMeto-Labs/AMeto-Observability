@@ -1,0 +1,47 @@
+<button #trigger cdkOverlayOrigin #origin="cdkOverlayOrigin" type="button"
+        aria-label="Choose columns" title="Choose columns" [attr.aria-expanded]="open()"
+        (click)="open.set(true)">
+  <lucide-icon name="eye" [size]="15" [strokeWidth]="1.5" />
+</button>
+<ng-template cdkConnectedOverlay [cdkConnectedOverlayOrigin]="origin"
+             [cdkConnectedOverlayOpen]="open()" [cdkConnectedOverlayHasBackdrop]="true"
+             cdkConnectedOverlayBackdropClass="cdk-overlay-transparent-backdrop"
+             [cdkConnectedOverlayPositions]="[{originX:'end',originY:'bottom',overlayX:'end',overlayY:'top',offsetY:4}]"
+             (backdropClick)="close()" (detach)="close()">
+  <section aria-label="Columns" (keydown.escape)="$event.stopPropagation(); close(); trigger.focus()">
+    <header>Columns <button type="button" (click)="store.setColumns(defaults, {}); search.set('')">Reset</button></header>
+    <input #searchBox type="search" placeholder="Find a property" aria-label="Find a property"
+           [value]="search()" (input)="search.set(searchBox.value)" />
+    <div class="options">
+      <div class="caption">Visible columns</div>
+      <div cdkDropList (cdkDropListDropped)="move($event.previousIndex, $event.currentIndex)">
+        @for (id of store.columns(); track id; let i = $index) {
+          <div class="chosen" cdkDrag cdkDragLockAxis="y" cdkDragPreviewContainer="parent">
+            <span cdkDragHandle class="handle" title="Drag to reorder" aria-hidden="true">&#x283f;</span>
+            <label [title]="label(id)">
+              <input type="checkbox" checked [disabled]="selected().size === 1" (change)="toggle(id)" />
+              <span>{{ label(id) }}</span>
+            </label>
+            <button type="button" [disabled]="$first" [attr.aria-label]="'Move ' + label(id) + ' up'" (click)="move(i, i - 1)">&#8593;</button>
+            <button type="button" [disabled]="$last" [attr.aria-label]="'Move ' + label(id) + ' down'" (click)="move(i, i + 1)">&#8595;</button>
+          </div>
+        }
+      </div>
+      @if (visibleFields().length) {
+        <div class="caption">Event fields</div>
+        @for (field of visibleFields(); track field.id) {
+          <label><input type="checkbox" (change)="toggle(field.id)" />{{ field.label }}</label>
+        }
+      }
+      <div class="caption">Properties</div>
+      @for (path of properties(); track path) {
+        <label [title]="path">
+          <input type="checkbox" (change)="toggle('prop:' + path)" />
+          <span>{{ path }}</span>
+        </label>
+      } @empty {
+        <p>No matching properties</p>
+      }
+    </div>
+  </section>
+</ng-template>

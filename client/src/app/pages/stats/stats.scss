@@ -41,9 +41,9 @@
   cursor: pointer;
   transition: background .12s, color .12s;
 }
-.seg-btn:hover { color: var(--txt); }
+.seg-btn:hover { color: var(--txt); background: var(--surface-hover); }
 .seg-btn.active {
-  background: var(--surface-hover);
+  background: var(--accent-bg);
   color: var(--accent);
   font-weight: var(--fw-semibold);
 }

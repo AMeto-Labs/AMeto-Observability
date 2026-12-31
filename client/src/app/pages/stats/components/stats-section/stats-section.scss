@@ -18,7 +18,7 @@
   height: 22px;
   min-width: 0;
 }
-.sh-icon { color: var(--txt-muted); flex-shrink: 0; }
+.sh-icon { color: var(--accent); flex-shrink: 0; }
 .sh-title {
   margin: 0;
   font-size: var(--fs-md);
@@ -89,7 +89,7 @@
   padding: 8px 10px;
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: var(--radius-card);
+  border-radius: var(--radius);
   min-width: 0;
 }
 .tl {
@@ -102,7 +102,12 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.ct-win { color: var(--row-svc); }
+.tile.store { background: var(--bg); }
+.tile.store .tv { color: var(--txt-muted); }
 .tv {
+  font-family: var(--font-code);
+  letter-spacing: -.035em;
   font-size: var(--fs-xl);
   font-weight: var(--fw-semibold);
   line-height: var(--lh-tight);
@@ -110,7 +115,8 @@
   color: var(--txt);
   white-space: nowrap;
 }
-.tv.muted { color: var(--txt-dim); }
+.tile .tv.muted { color: var(--txt-dim); }
+.tv.has-errors { color: var(--error); }
 
 /* ── Cards: the chart and the breakdown ───────────────────────────── */
 /* The tiles set the band's height: the two cards are sized as if empty (`contain: size`), so
@@ -125,7 +131,7 @@
   padding: 10px 12px;
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: var(--radius-card);
+  border-radius: var(--radius);
   overflow: hidden;
   contain: size;
 }
@@ -178,7 +184,7 @@
   padding: 0;
   border: 0;
   border-radius: 2px 2px 0 0;
-  background: var(--surface-up);
+  background: transparent;
   cursor: pointer;
   transition: filter .1s, background .1s;
 }
@@ -198,7 +204,8 @@ button.bar:hover .fill { filter: brightness(1.2); }
   height: 16px;
   margin-top: 6px;
   border-top: 1px solid var(--border);
-  font-size: var(--fs-3xs);
+  font-family: var(--font-code);
+  font-size: var(--fs-2xs);
   color: var(--txt-dim);
   flex-shrink: 0;
 }
@@ -224,8 +231,8 @@ button.bar:hover .fill { filter: brightness(1.2); }
 }
 .tab:hover { color: var(--txt); }
 .tab[aria-selected="true"] {
-  color: var(--txt);
-  background: var(--surface-2);
+  color: var(--accent);
+  background: var(--accent-bg);
   font-weight: var(--fw-semibold);
 }
 

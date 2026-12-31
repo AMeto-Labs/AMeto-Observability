@@ -8,6 +8,7 @@
   min-width: 0;
   display: block;
   font-family: var(--font-code);
+  font-weight: var(--fw-log);
   font-size: var(--log-font-size);
   line-height: var(--log-line-height);
   letter-spacing: var(--log-letter-spacing);
@@ -53,10 +54,7 @@
 .filter-hl ::ng-deep .fh-op    { color: var(--txt-dim);     }
 .filter-hl ::ng-deep .fh-num   { color: var(--param-integer); }
 .filter-hl ::ng-deep .fh-paren { color: var(--txt-muted);   }
-/* No font-weight here: the highlight div and the transparent textarea must stay
-   glyph-for-glyph identical. The expression is set in --font-code (IBM Plex Mono), whose
-   advance does not change with weight, but only its 400 ships, so a heavier run would be
-   a synthesized bold. Identifiers are set apart by colour alone. */
+/* Highlighting must preserve the metrics of the textarea underneath. */
 .filter-hl ::ng-deep .fh-ident { color: var(--txt); }
 
 .filter-input {
@@ -97,6 +95,13 @@
   z-index: 50;
   font-family: var(--font-code);
   font-size: var(--fs-sm);
+}
+.suggest-group {
+  padding: 5px 10px 3px;
+  color: var(--txt-dim);
+  font: var(--fs-xs) var(--font-ui);
+  text-transform: uppercase;
+  letter-spacing: var(--ls-caps);
 }
 .suggest-item {
   padding: 3px 10px;

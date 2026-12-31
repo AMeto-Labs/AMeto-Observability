@@ -306,7 +306,7 @@
       }
     </div>
 
-    <div class="stat-card stat-error">
+    <div class="stat-card" [class.stat-error]="st && st.errorRate > 0">
       <div class="stat-info">
         <span class="stat-label">Error rate</span>
         <span class="stat-value">{{ st ? fmtStat(st.errorRate, 'pct') : '—' }}</span>
@@ -314,7 +314,7 @@
       @if (st) {
         <svg class="sparkline" viewBox="0 0 80 28" preserveAspectRatio="none">
           <polyline [attr.points]="sparkline(st.errorSparkline)"
-                    fill="none" stroke="var(--error)" stroke-width="1.5" stroke-linejoin="round" />
+                    fill="none" [attr.stroke]="st.errorRate > 0 ? 'var(--error)' : 'var(--txt-dim)'" stroke-width="1.5" stroke-linejoin="round" />
         </svg>
       }
     </div>
@@ -341,7 +341,7 @@
       @if (st) {
         <svg class="sparkline" viewBox="0 0 80 28" preserveAspectRatio="none">
           <polyline [attr.points]="sparkline(st.totalSparkline)"
-                    fill="none" stroke="var(--success)" stroke-width="1.5" stroke-linejoin="round" />
+                    fill="none" stroke="var(--row-svc)" stroke-width="1.5" stroke-linejoin="round" />
         </svg>
       }
     </div>
@@ -509,10 +509,7 @@
                       <!-- Service chips -->
                       <div class="trace-svc-chips">
                         @for (svc of traceServicesLabel(trace); track svc) {
-                          <span class="trace-svc-chip"
-                                [style.background]="'color-mix(in srgb, ' + svcColor(svc) + ' 9%, var(--bg-main))'"
-                                [style.color]="svcColor(svc)"
-                                [style.border-color]="svcColor(svc) + '44'">
+                          <span class="trace-svc-chip">
                             {{ svc }}
                           </span>
                         }
@@ -848,10 +845,7 @@
                 <span class="di-k">Services</span>
                 <span class="di-v svc-chips">
                   @for (svc of uniqueServices(); track svc) {
-                    <span class="svc-chip"
-                          [style.background]="'color-mix(in srgb, ' + svcColor(svc) + ' 9%, var(--bg-main))'"
-                          [style.color]="svcColor(svc)"
-                          [style.border-color]="svcColor(svc) + '55'">
+                    <span class="svc-chip">
                       {{ svc }}
                     </span>
                   }
