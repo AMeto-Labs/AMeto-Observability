@@ -154,7 +154,7 @@ public sealed class ServiceInternProbe
     private static string BuildBatch(int records)
     {
         var sb = new StringBuilder(records * 400);
-        sb.Append("""{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"Etisalat.API"}},{"key":"host.name","value":{"stringValue":"load-gen"}}]},"scopeLogs":[{"scope":{"name":"k6"},"logRecords":[""");
+        sb.Append("""{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"Cobaltix.API"}},{"key":"host.name","value":{"stringValue":"load-gen"}}]},"scopeLogs":[{"scope":{"name":"k6"},"logRecords":[""");
         for (int i = 0; i < records; i++)
         {
             if (i > 0) sb.Append(',');

@@ -50,7 +50,7 @@ public sealed class ColumnarPageTests
     }
 
     private static Ev Event(int i, byte[] props, string template = "Request {Path} took {Elapsed} ms",
-                            string? service = "Wallet.API", byte[]? exception = null, LogLevel level = LogLevel.Information,
+                            string? service = "Ledger.API", byte[]? exception = null, LogLevel level = LogLevel.Information,
                             ulong traceHi = 0, ulong traceLo = 0, ulong span = 0) =>
         new((ulong)(1_000_000 + i), Day + i * 10_000L, level, traceHi, traceLo, span, template, service, props, exception ?? []);
 

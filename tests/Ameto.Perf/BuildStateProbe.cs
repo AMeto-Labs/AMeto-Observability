@@ -694,7 +694,7 @@ public sealed class BuildStateProbe : IDisposable
     {
         var hot = new HotTierSegment(HotTierSegment.EventCapacityFor(tierBytes), tierBytes);
         int tmplIdx = pool.Intern("HTTP {Method} {Route} responded {Status} in {Elapsed} ms");
-        int svcIdx  = pool.Intern("Etisalat.API");
+        int svcIdx  = pool.Intern("Cobaltix.API");
 
         var rng = new Random(seed);
         string[] methods = ["GET", "POST", "PUT", "DELETE"];

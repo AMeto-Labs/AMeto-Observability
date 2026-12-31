@@ -95,7 +95,7 @@ public sealed class OtlpStreamingParityTests
         string escaped = string.Concat(Enumerable.Repeat("a\\\"b\\\\", repeats));
         string json =
             "{\"resourceLogs\":[{\"resource\":{\"attributes\":[" +
-            "{\"key\":\"service.name\",\"value\":{\"stringValue\":\"Etisalat.API\"}}]}," +
+            "{\"key\":\"service.name\",\"value\":{\"stringValue\":\"Cobaltix.API\"}}]}," +
             "\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"1783953780000000000\"," +
             "\"severityNumber\":9,\"body\":{\"stringValue\":\"escaped\"}," +
             "\"attributes\":[{\"key\":\"payload\",\"value\":{\"stringValue\":\"" +
@@ -124,7 +124,7 @@ public sealed class OtlpStreamingParityTests
         {
           "resource": {
             "attributes": [
-              { "key": "service.name", "value": { "stringValue": "Etisalat.API" } },
+              { "key": "service.name", "value": { "stringValue": "Cobaltix.API" } },
               { "key": "host.name",     "value": { "stringValue": "load-gen" } }
             ]
           },

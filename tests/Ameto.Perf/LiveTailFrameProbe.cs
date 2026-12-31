@@ -16,7 +16,7 @@ namespace Ameto.Perf;
 
 /// <summary>
 /// What one live-tail POLL costs to put on the wire, per frame: a full page (LiveTail.PageSize, 500
-/// rows) through <see cref="SseJsonWriter"/>, in two shapes — the fat Office.API rows of
+/// rows) through <see cref="SseJsonWriter"/>, in two shapes — the fat Bureau.API rows of
 /// <see cref="LogPageJsonProbe"/> with half of them carrying an exception tree, and small rows (a short
 /// template and one property).
 ///
@@ -287,7 +287,7 @@ public sealed class LiveTailFrameProbe
                 {
                     Type       = "System.InvalidOperationException",
                     Message    = "the handler refused the command",
-                    StackTrace = "   at Common.MediatR.LoggingBehavior.Handle()\n   at Office.API.Controller.Post()",
+                    StackTrace = "   at Common.MediatR.LoggingBehavior.Handle()\n   at Bureau.API.Controller.Post()",
                     Inner      = new ExceptionInfo { Type = "System.TimeoutException", Message = "timed out" },
                 },
             });

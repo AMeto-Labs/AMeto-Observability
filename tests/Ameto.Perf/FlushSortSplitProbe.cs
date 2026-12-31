@@ -191,7 +191,7 @@ public sealed class FlushSortSplitProbe
         var hot = new HotTierSegment(Events + 1, (long)Events * 256 + 1024 * 1024);
         int tmplIdx  = pool.Intern("HTTP request handled");
         string tmpl  = pool.Get(tmplIdx);
-        int svcIdx   = pool.Intern("Wallet.API");
+        int svcIdx   = pool.Intern("Ledger.API");
         long baseTicks = DateTimeOffset.UtcNow.UtcTicks;
         var rng = new Random(7);
 

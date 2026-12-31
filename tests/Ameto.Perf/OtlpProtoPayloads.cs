@@ -66,7 +66,7 @@ internal static class OtlpProtoPayloads
 
     private static byte[] StandardResource() => Msg(c =>
     {
-        Nested(c, 1, StringAttr("service.name", "Etisalat.API"));
+        Nested(c, 1, StringAttr("service.name", "Cobaltix.API"));
         Nested(c, 1, StringAttr("deployment.environment", "Test"));
         Nested(c, 1, StringAttr("host.name", "sandbox-kz02"));
         // Excluded by the mapper — present so the parity test covers the exclusion rules.
@@ -305,7 +305,7 @@ internal static class OtlpProtoPayloads
         Nested(e, 3, StringAttr("exception.type", "System.InvalidOperationException"));
         Nested(e, 3, StringAttr("exception.message", "The connection pool has been exhausted."));
         Nested(e, 3, StringAttr("exception.stacktrace",
-            "   at Wallet.Api.PayController.PostAsync(PayRequest r)\n"
+            "   at Ledger.Api.PayController.PostAsync(PayRequest r)\n"
           + "   at lambda_method7(Closure, Object, Object[])\n"
           + "   at Microsoft.AspNetCore.Mvc.Infrastructure.ActionMethodExecutor.Execute()"));
         Nested(e, 3, BoolAttr("exception.escaped", false));
@@ -402,7 +402,7 @@ internal static class OtlpProtoPayloads
     public static byte[] Traces_DropRules() => Msg(c =>
         Nested(c, 1, Msg(rs =>
         {
-            Nested(rs, 1, Msg(res => Nested(res, 1, StringAttr("service.name", "Wallet.API"))));
+            Nested(rs, 1, Msg(res => Nested(res, 1, StringAttr("service.name", "Ledger.API"))));
             Nested(rs, 2, Msg(ss =>
             {
                 Nested(ss, 2, DropSpan("short-trace-id", "0af7651916cd43dd", "b7ad6b7169203331", 2, null, null));
@@ -451,7 +451,7 @@ internal static class OtlpProtoPayloads
     public static byte[] Traces_OversizedSelfIngestUrl() => Msg(c =>
         Nested(c, 1, Msg(rs =>
         {
-            Nested(rs, 1, Msg(res => Nested(res, 1, StringAttr("service.name", "Wallet.API"))));
+            Nested(rs, 1, Msg(res => Nested(res, 1, StringAttr("service.name", "Ledger.API"))));
             Nested(rs, 2, Msg(ss => Nested(ss, 2, DropSpan(
                 "oversized-self-ingest", "6af7651916cd43dd8448eb211c80319c", "b7ad6b7169203337", 3,
                 "http://ameto-host:8555/v1/traces?q=" + new string('x', 520), null))));
@@ -539,7 +539,7 @@ internal static class OtlpProtoPayloads
     public static byte[] Traces_NestedToDepth(int depth, Nesting nesting = Nesting.Arrays) => Msg(c =>
         Nested(c, 1, Msg(rs =>
         {
-            Nested(rs, 1, Msg(res => Nested(res, 1, StringAttr("service.name", "Wallet.API"))));
+            Nested(rs, 1, Msg(res => Nested(res, 1, StringAttr("service.name", "Ledger.API"))));
             Nested(rs, 2, Msg(ss => Nested(ss, 2, Msg(sp =>
             {
                 sp.WriteTag(1, WireFormat.WireType.LengthDelimited);
@@ -565,7 +565,7 @@ internal static class OtlpProtoPayloads
     public static byte[] Traces_HugeAttribute(int valueChars) => Msg(c =>
         Nested(c, 1, Msg(rs =>
         {
-            Nested(rs, 1, Msg(res => Nested(res, 1, StringAttr("service.name", "Wallet.API"))));
+            Nested(rs, 1, Msg(res => Nested(res, 1, StringAttr("service.name", "Ledger.API"))));
             Nested(rs, 2, Msg(ss => Nested(ss, 2, HugeSpan(valueChars))));
         })));
 
@@ -577,7 +577,7 @@ internal static class OtlpProtoPayloads
     public static byte[] Traces_HugeAttributeThenOverDeepValue(int valueChars) => Msg(c =>
         Nested(c, 1, Msg(rs =>
         {
-            Nested(rs, 1, Msg(res => Nested(res, 1, StringAttr("service.name", "Wallet.API"))));
+            Nested(rs, 1, Msg(res => Nested(res, 1, StringAttr("service.name", "Ledger.API"))));
             Nested(rs, 2, Msg(ss => Nested(ss, 2, HugeSpan(valueChars, overDeep: true))));
         })));
 
@@ -746,7 +746,7 @@ internal static class OtlpProtoPayloads
     public static byte[] Logs_NestedAndBytes() => Msg(c =>
         Nested(c, 1, Msg(rl =>
         {
-            Nested(rl, 1, Msg(res => Nested(res, 1, StringAttr("service.name", "Etisalat.API"))));
+            Nested(rl, 1, Msg(res => Nested(res, 1, StringAttr("service.name", "Cobaltix.API"))));
             Nested(rl, 2, Msg(sl => Nested(sl, 2, Msg(lr =>
             {
                 lr.WriteTag(1, WireFormat.WireType.Fixed64); lr.WriteFixed64(1_785_300_060_000_000_000UL);
@@ -813,7 +813,7 @@ internal static class OtlpProtoPayloads
     public static byte[] Logs_NestedToDepth(int depth, Nesting nesting = Nesting.Arrays) => Msg(c =>
         Nested(c, 1, Msg(rl =>
         {
-            Nested(rl, 1, Msg(res => Nested(res, 1, StringAttr("service.name", "Etisalat.API"))));
+            Nested(rl, 1, Msg(res => Nested(res, 1, StringAttr("service.name", "Cobaltix.API"))));
             Nested(rl, 2, Msg(sl => Nested(sl, 2, Msg(lr =>
             {
                 lr.WriteTag(1, WireFormat.WireType.Fixed64); lr.WriteFixed64(1_785_300_060_000_000_000UL);

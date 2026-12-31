@@ -35,7 +35,7 @@ public sealed class IndexHintKeyTests : IDisposable
     private const string InvalidOpType = "System.InvalidOperationException";
     private const string ShippedTpl    = "Order {OrderId} shipped to {Region}";
     private const string ExMessage     = "The operation has timed out after 30s";
-    private const string ExStack       = "   at Wallet.Api.Ship(Order o) in Ship.cs:line 42";
+    private const string ExStack       = "   at Ledger.Api.Ship(Order o) in Ship.cs:line 42";
     private const string InnerMessage  = "Connection reset by peer";
 
     private const ulong  TraceHi = 0x0123456789ABCDEFUL;
@@ -60,7 +60,7 @@ public sealed class IndexHintKeyTests : IDisposable
             Inner      = new ExceptionInfo { Type = SocketType, Message = InnerMessage },
         };
 
-        Write(id: 9001, LogLevel.Error, ShippedTpl, "Wallet.API", boom,
+        Write(id: 9001, LogLevel.Error, ShippedTpl, "Ledger.API", boom,
               trace: true, props: Props(("Region", "ae-dxb"), ("Tags", new[] { "urgent", "ops" }),
                                         ("Score", 12345L), ("Ratio", 2.5d), ("Enabled", true),
                                         ("Mirror", "ae-dxb")));
@@ -73,7 +73,7 @@ public sealed class IndexHintKeyTests : IDisposable
                                          ("db.system", "postgresql")));
 
         // The same names as a nested map — the reading the grammar always had.
-        Write(id: 9003, LogLevel.Warning, "Retrying {Attempt}", "Wallet.API",
+        Write(id: 9003, LogLevel.Warning, "Retrying {Attempt}", "Ledger.API",
               new ExceptionInfo { Type = InvalidOpType },
               trace: false, props: Props(("Region", "ae-shj"),
                                          ("http", new Dictionary<string, object>
@@ -330,11 +330,11 @@ public sealed class IndexHintKeyTests : IDisposable
     [Fact] public void ContainsSpanId()       => AssertIndexPath($"contains(@sp, '{SpanHex[..6]}')", 9001);
     [Fact] public void ContainsLevel()        => AssertIndexPath("contains(@l, 'rro')", 9001);
     [Fact] public void ContainsEventId()      => AssertIndexPath("contains(@id, '900')", 9001, 9002, 9003);
-    [Fact] public void ContainsStackTrace()   => AssertIndexPath("contains(@x.stack, 'Wallet.Api')", 9001);
-    [Fact] public void ContainsServiceName()  => AssertIndexPath("contains(service.name, 'allet')", 9001, 9003);
-    [Fact] public void LikeServiceName()      => AssertIndexPath("service.name like 'Wallet%'", 9001, 9003);
-    [Fact] public void ContainsService()      => AssertIndexPath("contains(@service, 'allet')", 9001, 9003);
-    [Fact] public void StartsWithService()    => AssertIndexPath("startsWith(@service, 'Walle')", 9001, 9003);
+    [Fact] public void ContainsStackTrace()   => AssertIndexPath("contains(@x.stack, 'Ledger.Api')", 9001);
+    [Fact] public void ContainsServiceName()  => AssertIndexPath("contains(service.name, 'edger')", 9001, 9003);
+    [Fact] public void LikeServiceName()      => AssertIndexPath("service.name like 'Ledger%'", 9001, 9003);
+    [Fact] public void ContainsService()      => AssertIndexPath("contains(@service, 'edger')", 9001, 9003);
+    [Fact] public void StartsWithService()    => AssertIndexPath("startsWith(@service, 'Ledge')", 9001, 9003);
     [Fact] public void ContainsInnerType()    => AssertIndexPath("contains(@x.inner.type, 'Sockets')", 9001);
 
     /// <summary>A msgpack integer is not a string, and the scan stringifies it anyway.</summary>

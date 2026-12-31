@@ -56,7 +56,7 @@ public sealed class LogEventJsonParityTests
                 Timestamp       = new DateTimeOffset(2026, 11, 5, 10, 0, 0, TimeSpan.Zero),
                 Level           = Ameto.Core.LogLevel.Error,
                 MessageTemplate = "failed {Id}",
-                ServiceName     = "Office.API",
+                ServiceName     = "Bureau.API",
                 RawException    = asBytes ? raw : default,
                 Exception       = asBytes ? null : ExceptionInfo.FromBytes(raw.AsMemory()),
                 RawProperties   = FatProps(),
@@ -198,7 +198,7 @@ public sealed class LogEventJsonParityTests
 
     private static readonly string GoldenFrames =
         Frame("""{"@t":"2026-09-11T12:00:00.0000000\u002B00:00","@mt":"plain","@l":"Information","id":"1"}""") +
-        Frame("""{"@t":"2026-09-11T12:00:00.1234567\u002B05:00","@mt":"Handled {Command} \u0022quoted\u0022  \u00FCn\u00EFc\u00F8d\u00E9 \uD83D\uDE00","@l":"Error","@x":{"type":"System.InvalidOperationException","message":"outer \u0022boom\u0022\n\ttab","stack":"   at A.B() in /src/A.cs:line 1\n   at C.D()","inner":{"type":"System.NullReferenceException","inner":{"type":"System.Exception"}}},"id":"18446744073709551615","@tr":"0123456789abcdeffedcba9876543210","@sp":"00000000000000ff","@service":"Office.API","props":{"SourceContext":"Common.MediatR.LoggingBehavior","Unicode":"\u043A\u043B\u044E\u0447 \uD83D\uDE00 \u0022q\u0022","Nil":null,"Number":-1.25,"Flag":false,"Response":{"$type":"MergeCreateCommand","Items":[{"Name":"Resource0"},{"Name":"Resource1"},{"Name":"Resource2"}]}}}""") +
+        Frame("""{"@t":"2026-09-11T12:00:00.1234567\u002B05:00","@mt":"Handled {Command} \u0022quoted\u0022  \u00FCn\u00EFc\u00F8d\u00E9 \uD83D\uDE00","@l":"Error","@x":{"type":"System.InvalidOperationException","message":"outer \u0022boom\u0022\n\ttab","stack":"   at A.B() in /src/A.cs:line 1\n   at C.D()","inner":{"type":"System.NullReferenceException","inner":{"type":"System.Exception"}}},"id":"18446744073709551615","@tr":"0123456789abcdeffedcba9876543210","@sp":"00000000000000ff","@service":"Bureau.API","props":{"SourceContext":"Common.MediatR.LoggingBehavior","Unicode":"\u043A\u043B\u044E\u0447 \uD83D\uDE00 \u0022q\u0022","Nil":null,"Number":-1.25,"Flag":false,"Response":{"$type":"MergeCreateCommand","Items":[{"Name":"Resource0"},{"Name":"Resource1"},{"Name":"Resource2"}]}}}""") +
         Frame("""{"@t":"2026-05-05T05:05:05.0000000\u002B00:00","@mt":"dictionary props","@l":"Warning","id":"8201","props":{"str":"str\u00E4ng \uD835\uDD4F","nul":null,"i64":9223372036854775807,"i32":-17,"u64":18446744073709551615,"dbl":1.5,"flt":2.5,"bool":true,"arr":[1,null,"x",{"k":"v"}],"nested":{"deep":[true,3]}}}""");
 
     // ── the page ──────────────────────────────────────────────────────────────
@@ -223,7 +223,7 @@ public sealed class LogEventJsonParityTests
             Timestamp       = new DateTimeOffset(2026, 9, 11, 12, 0, 0, 123, TimeSpan.FromHours(5)).AddTicks(4567),
             Level           = Ameto.Core.LogLevel.Error,
             MessageTemplate = "Handled {Command} \"quoted\"  ünïcødé 😀",
-            ServiceName     = "Office.API",
+            ServiceName     = "Bureau.API",
             TraceIdHi       = 0x0123456789abcdefUL,
             TraceIdLo       = 0xfedcba9876543210UL,
             SpanId          = 0x00000000000000ffUL,
