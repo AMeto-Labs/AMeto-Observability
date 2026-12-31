@@ -169,10 +169,11 @@ public static class EndpointMapper
                 ctx.Response.ContentType = "text/event-stream";
                 ctx.Response.Headers.CacheControl = "no-cache";
                 ctx.Response.Headers.Connection   = "keep-alive";
+                using var packed = GzipResponseStream.For(ctx);
                 await ctx.Response.Body.FlushAsync(ctx.RequestAborted);
 
                 using var deadline = guard.StartDeadline(ctx.RequestAborted);
-                using var sse      = new SseJsonWriter(ctx.Response.Body);
+                using var sse      = new SseJsonWriter(packed ?? ctx.Response.Body);
                 try
                 {
                     // Straight from the event: no DTO, no reflection resolver, no
