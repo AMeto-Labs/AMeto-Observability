@@ -346,6 +346,7 @@ public sealed class OtlpTraceMoreTests
     public void An_exception_finds_room_where_other_events_have_it_all()
     {
         Event Big(int i) => new(i, "big", ("text", new string('b', 3_990)));                         // eleven of them fit
+        Event Few(int i) => new(i, "e", ("text", new string('b', 400)));                             // 421 bytes, and a hundred and seven fit
         string stack = string.Concat(Enumerable.Repeat(Frame, 700));
         var kept = Kept(new() { Events = [.. Enumerable.Range(0, 12).Select(Big), SpanMoreSample.Exception(100, "T", "m", stack), SpanMoreSample.Exception(101, "U", "m", Frame)] });
         Assert.Equal([0L, 1, 2, 3, 4, 5, 100, 101], kept.Events.Select(static e => e.At!.Value));
@@ -353,17 +354,29 @@ public sealed class OtlpTraceMoreTests
         Assert.InRange(((string)kept.Events[6].Attributes[2].Value!).Length, SpanMoreBuilder.RoomOfAnException - 400, SpanMoreBuilder.RoomOfAnException + 4_096);
         Assert.Equal(Frame, kept.Events[7].Attributes[2].Value);
 
-        // No more of them than it takes, whatever they weigh: 421 bytes each of these, and a hundred and seven fit.
-        kept = Kept(new() { Events = [.. Enumerable.Range(0, 107).Select(static i => new Event(i, "e", ("text", new string('b', 400)))), SpanMoreSample.Exception(200, "T", "m", stack)] });
+        // No more of them than it takes, whatever they weigh.
+        kept = Kept(new() { Events = [.. Enumerable.Range(0, 107).Select(Few), SpanMoreSample.Exception(200, "T", "m", stack)] });
         Assert.Equal((SpanMoreBuilder.EventsRoom - SpanMoreBuilder.RoomOfAnException) / 421, kept.Events.Count - 1);
 
         // One that needs little takes little.
         kept = Kept(new() { Events = [.. Enumerable.Range(0, 11).Select(Big), SpanMoreSample.Exception(100, "T", "m", new string('s', 1_000))] });
         Assert.Equal((11, 1L), (kept.Events.Count, kept.LeftOutEvents));
         // And exceptions do not make room for one another: this one has less than is worth cutting to.
-        kept = Kept(new() { Events = [.. Enumerable.Range(0, 11).Select(static i => SpanMoreSample.Exception(i, "T", "m", new string('s', 3_900))), SpanMoreSample.Exception(100, "T", "m", new string('s', 3_900))] });
+        Event[] exceptions = [.. Enumerable.Range(0, 11).Select(static i => SpanMoreSample.Exception(i, "T", "m", new string('s', 3_900)))];
+        kept = Kept(new() { Events = [.. exceptions, SpanMoreSample.Exception(100, "T", "m", new string('s', 3_900))] });
         Assert.Equal((11, 1L), (kept.Events.Count, kept.LeftOutEvents));
         Assert.DoesNotContain(kept.Events, static e => e.At == 100);
+        // Of one that is no longer than that the others leave as many as it needs, little as they have.
+        kept = Kept(new() { Events = [.. exceptions, Few(20), Few(21), SpanMoreSample.Exception(100, "T", "m", new string('s', 500))] });
+        Assert.Equal((13, 1L), (kept.Events.Count, kept.LeftOutEvents));
+        Assert.Equal([20L, 100], kept.Events[11..].Select(static e => e.At!.Value));
+
+        // What those had that have left is not there to be had again: the texts of the last one would not fit into what is, so it keeps its own three.
+        Event wide = new(203, "exception", [("exception.type", "T"), ("exception.stacktrace", Frame), .. Enumerable.Range(0, 40).Select(static i => ("local." + i, (object?)new string('v', 400)))]);
+        kept = Kept(new() { Events = [.. Enumerable.Range(0, 107).Select(Few), SpanMoreSample.Exception(200, "T", "m", stack), SpanMoreSample.Exception(201, "T", "m", stack), SpanMoreSample.Exception(202, "T", "m", new string('s', 7_000)), wide] });
+        Assert.Equal([200L, 201, 202, 203], kept.Events[^4..].Select(static e => e.At!.Value));
+        Assert.Equal([("exception.type", (object?)"T"), ("exception.stacktrace", Frame)], kept.Events[^1].Attributes);
+        Assert.InRange(kept.Events.Count, 4 + 10, 4 + 13);
     }
 
     /// <summary>
@@ -378,6 +391,7 @@ public sealed class OtlpTraceMoreTests
         Event wide = new(500, "exception", [("first", 1), own[0], ("exception.frames", frames), own[1], ("exception.type", "another"), own[2]]);
         Event many = new(500, "exception", [.. own, .. Enumerable.Range(0, 200).Select(static i => ("local." + i, (object?)new string('v', 300)))]);
         Event[] others = [.. Enumerable.Range(0, 107).Select(static i => new Event(i, "e", ("text", new string('b', 400))))];       // which have all the room there is
+        Event[] exceptions = [.. Enumerable.Range(0, 11).Select(static i => SpanMoreSample.Exception(i, "T", "m", new string('s', 3_900)))];      // all but a kilobyte
         foreach (var exception in new[] { wide, many })
         {
             var kept = Kept(new() { Events = [exception, Small(501)] });
@@ -391,10 +405,17 @@ public sealed class OtlpTraceMoreTests
             Assert.Equal(own, kept.Events[106].Attributes);
 
             // Exceptions have left it less than an event is cut to; it needs less than that.
-            kept = Kept(new() { Events = [.. Enumerable.Range(0, 11).Select(static i => SpanMoreSample.Exception(i, "T", "m", new string('s', 3_900))), exception] });
+            kept = Kept(new() { Events = [.. exceptions, exception] });
             Assert.Equal((12, 0L), (kept.Events.Count, kept.LeftOutEvents));
             Assert.Equal(own, kept.Events[11].Attributes);
         }
+
+        // Nor is it cut to as little as that where its texts would fit then: it is reduced.
+        Event noted = new(500, "exception", [.. own, ("note", new string('n', 2_000))]);
+        var last = Kept(new() { Events = [.. exceptions, noted] });
+        Assert.Equal((12, 0L), (last.Events.Count, last.LeftOutEvents));
+        Assert.Equal(own, last.Events[11].Attributes);
+        Assert.Equal(noted.Attributes, Kept(new() { Events = [.. exceptions[..10], noted] }).Events[10].Attributes);
 
         // They are cut as they are of any other. What is no text is not one of the three.
         string stack = string.Concat(Enumerable.Repeat(Frame, 6_000));
@@ -405,6 +426,24 @@ public sealed class OtlpTraceMoreTests
         of = Kept(new() { Events = [new Event(1, "exception", ("exception.message", frames), ("exception.message", "late"), ("exception.type", "T"))] }).Events.Single().Attributes;
         Assert.Equal([("exception.type", (object?)"T")], of);
         Assert.Empty(Kept(new() { Events = [new Event(1, "exception", ("exception.frames", frames))] }).Events.Single().Attributes);
+    }
+
+    /// <summary>But where its texts fit cut, it has all that it came with: in half the room there is no place for so many of them, and there is all of it.</summary>
+    [Fact]
+    public void An_exception_whose_texts_fit_cut_has_all_its_attributes()
+    {
+        (string, object?)[] many = [.. Enumerable.Range(0, 140).Select(static i => ("local." + i, (object?)new string('v', 400)))];
+        (string, object?)[] own  = [("exception.type", "T"), ("retry", 3L), ("exception.stacktrace", string.Concat(Enumerable.Repeat(Frame, 1_500))), ("user", "u")];
+        foreach (var sent in new[] { many, own })
+        {
+            var kept = Kept(new() { Events = [new Event(1, "exception", sent)] }).Events.Single().Attributes;
+            Assert.Equal(sent.Select(static a => a.Item1), kept.Select(static a => a.Key));
+            foreach (var ((_, whole), (_, value)) in sent.Zip(kept))
+            {
+                if (whole is string { Length: > 300 } text) AssertStartOf(text, (string)value!);
+                else                                        Assert.Equal(whole, value);
+            }
+        }
     }
 
     /// <summary>Nor does anybody leave for an exception that is left out itself.</summary>

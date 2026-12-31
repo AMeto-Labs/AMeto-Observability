@@ -164,7 +164,7 @@ internal sealed class SpanMoreBuilder
             attributes = KeepWhatMakesItOne(attributes);
             bytes      = WholeBytes(name, attributes);
         }
-        if (_eventCount - _otherCount == MaxEvents || most < Math.Min(bytes, LeastRoomToCut)) return;
+        if (most < Math.Min(bytes, LeastRoomToCut)) return;
         while ((_eventCount == MaxEvents || EventsRoom - _eventBytes < Math.Min(bytes, RoomOfAnException)) && TryLeaveOutLastOther()) { }
     }
 
