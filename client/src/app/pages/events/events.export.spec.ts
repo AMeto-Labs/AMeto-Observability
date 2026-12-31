@@ -156,7 +156,9 @@ describe('ApiService — a refused export', () => {
     const req = TestBed.inject(HttpTestingController).expectOne('/api/events/export');
     expect(req.request.method).toBe('POST');
     expect(req.request.body).toEqual({ events: [{ id: '1', t: 't' }], format: 'csv' });
-    req.flush(new Blob(['{"error":"An export takes at most 2000 events."}']), { status: 400, statusText: 'Bad Request' });
+    const refusal = '{"error":"An export takes at most 2000 events."}';
+    // jsdom's Blob cannot be read: it has no text().
+    req.flush(Object.assign(new Blob([refusal]), { text: () => Promise.resolve(refusal) }), { status: 400, statusText: 'Bad Request' });
     expect((await failed).message).toBe('An export takes at most 2000 events.');
   });
 });
