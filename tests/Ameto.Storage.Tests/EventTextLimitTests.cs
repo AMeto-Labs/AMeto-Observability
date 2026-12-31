@@ -315,8 +315,8 @@ public sealed partial class EventTextLimitTests : IDisposable
     }
 
     /// <summary>
-    /// A template cut at the door is the event's own text in the log too: a start over what a kill left reads it as it was cut,
-    /// and neither cuts it again nor counts it again. By its pool row it would be the whole text once more.
+    /// A template cut at the door is in the log as it was cut: a start over what a kill left reads it so, and neither cuts it
+    /// again nor counts it again.
     /// </summary>
     [Fact]
     public async Task ATemplateCutAtTheDoorComesBackFromTheLogAsItWasCut()
