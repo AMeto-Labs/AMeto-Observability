@@ -91,7 +91,7 @@ public sealed class OtlpTraceAllocProbe
         var sb = new StringBuilder(spans * 700);
         sb.Append("""
         {"resourceSpans":[{"resource":{"attributes":[
-          {"key":"service.name","value":{"stringValue":"Wallet.API"}},
+          {"key":"service.name","value":{"stringValue":"Ledger.API"}},
           {"key":"host.name","value":{"stringValue":"srv-01"}}
         ]},"scopeSpans":[{"scope":{"name":"otel.sdk"},"spans":[
         """);

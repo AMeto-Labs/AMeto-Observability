@@ -101,7 +101,7 @@ public sealed class OtlpTraceRouteParityTests
         // A duplicate resource service.name: the FIRST string-valued one is the service, and
         // NEITHER copy reaches the attribute map.
         Assert.Equal("last",        fromProto[2].Name);
-        Assert.Equal("Wallet.API",  fromProto[2].ServiceName);
+        Assert.Equal("Ledger.API",  fromProto[2].ServiceName);
         Assert.Equal((short)404,    fromProto[2].HttpStatusCode);   // a new-key status as a string
 
         var attrs = Attrs(fromProto[2].AttributesBytes);
@@ -127,7 +127,7 @@ public sealed class OtlpTraceRouteParityTests
         Assert.Equal("partial",     fromDom[1].Name);
         Assert.Equal((short)0,      fromDom[1].HttpStatusCode);     // short.TryParse on "200abc"
         Assert.Equal("last",        fromDom[2].Name);
-        Assert.Equal("Wallet.API",  fromDom[2].ServiceName);
+        Assert.Equal("Ledger.API",  fromDom[2].ServiceName);
         Assert.Equal((short)404,    fromDom[2].HttpStatusCode);
 
         // The blob as well, for the two spans whose values the DOM decoder can state at all.
@@ -339,7 +339,7 @@ public sealed class OtlpTraceRouteParityTests
     /// </summary>
     private static byte[] ProtoPayload() => Request(
         Resource(
-            StringAttr("service.name", "Wallet.API"),
+            StringAttr("service.name", "Ledger.API"),
             StringAttr("service.name", "Ignored.Second"),
             StringAttr("host.name", "srv-01")),
         Span("latched", 2, "11111111111111111111111111111111", "1111111111111111",
@@ -360,7 +360,7 @@ public sealed class OtlpTraceRouteParityTests
         {
           "resource": {
             "attributes": [
-              { "key": "service.name", "value": { "stringValue": "Wallet.API" } },
+              { "key": "service.name", "value": { "stringValue": "Ledger.API" } },
               { "key": "service.name", "value": { "stringValue": "Ignored.Second" } },
               { "key": "host.name",    "value": { "stringValue": "srv-01" } }
             ]

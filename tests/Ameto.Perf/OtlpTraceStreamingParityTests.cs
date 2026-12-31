@@ -108,7 +108,7 @@ public sealed class OtlpTraceStreamingParityTests
         {
           "resource": {
             "attributes": [
-              { "key": "service.name", "value": { "stringValue": "Wallet.API" } },
+              { "key": "service.name", "value": { "stringValue": "Ledger.API" } },
               { "key": "host.name",    "value": { "stringValue": "srv-01" } }
             ]
           },

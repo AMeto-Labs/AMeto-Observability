@@ -93,7 +93,7 @@ public sealed class WalReservationTests : IDisposable
         Name              = "cpu",
         Kind              = MetricKind.Gauge,
         Unit              = "ms",
-        Labels            = new LabelSet([new("service.name", "MintRoute.API")]),
+        Labels            = new LabelSet([new("service.name", "OrderDesk.API")]),
         TimestampUnixNano = 1_785_300_000_000_000_000L + i,
         ScalarValue       = i,
     };
