@@ -1,7 +1,4 @@
-/* Fixed-height collapsed log row (design canvas, page "logs-calm": 11px of text in 17px, forty
-   rows on a laptop). The height is pinned to --log-row-h (events.ts estimates the virtual list
-   with the same number, so the two move together) and overflow is clipped so rows stay uniform
-   for virtual scrolling; the detail panel lives in a separate drawer. */
+/* Keep collapsed height in sync with virtual scrolling. */
 :host {
   display: block;
   position: relative;
@@ -14,7 +11,8 @@
   --lc-bg: var(--lvl-i-bg);
   --lc-text: var(--lvl-i);
   font-family: var(--font-log);
-  font-size: var(--fs-xs);
+  font-weight: var(--fw-log);
+  font-size: var(--fs-sm);
   line-height: var(--log-row-h);
   letter-spacing: var(--log-letter-spacing);
   font-variant-ligatures: none;
@@ -61,7 +59,7 @@
 :host.ev-anchor {
   --row-ts-date: var(--txt-muted);
   --row-ts-time: var(--txt);
-  --row-svc: var(--txt-muted);
+  --row-svc: var(--accent-hov);
   --msg-punct: var(--txt-muted);
   --msg-null: var(--txt-muted);
   --msg-key: var(--txt-muted);
@@ -124,6 +122,8 @@
    line as they always did — and the line over the message in the phone layout below. */
 .ev-meta { display: contents; }
 
+:host.ev-error .ev-stripe,
+:host.ev-fatal .ev-stripe { width: 3px; margin-right: 7px; }
 .ev-stripe {
   width: 2px;
   min-width: 2px;
@@ -149,7 +149,8 @@
    smaller. */
 .ev-ts {
   flex-shrink: 0;
-  width: 148px;
+  width: 162px;
+  font-family: var(--font-code);
   font-size: var(--fs-meta);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -193,8 +194,9 @@
 :host.ev-phone .ev-anchor-tag { order: 4; }
 
 .ev-lvl-badge {
-  font-size: 9.5px;  /* one-off: 13px of badge in a 17px row leaves 2px above and below */
-  font-weight: var(--fw-medium);
+  font-family: var(--font-code);
+  font-size: var(--fs-2xs);
+  font-weight: 500;
   letter-spacing: .04em;
   line-height: 13px;
   padding: 0 4px;
@@ -204,8 +206,7 @@
   white-space: nowrap;
 }
 
-/* Service name is a single fixed, neutral colour — deliberately not the per-service hash used
-   elsewhere, and not a hue at all: in this row a hue means a level or a value. */
+
 /* One width for the column, the SERVICE header's: sized to its own name it was a different
    width on every row, and the message after it started somewhere else on each. The Events page
    sets --svc-col from its longest service name, up to 140px; a longer name ends in an ellipsis
@@ -219,10 +220,8 @@
   padding-right: 10px;
 }
 .ev-svc-name {
-  font-size: var(--fs-meta);
-  /* The column is sized from a canvas measurement (events.ts), and a canvas has no tabular
-     figures — while Inter's tnum also widens hyphens. A name is not a number: keep its
-     proportional forms, so what is drawn is exactly what was measured. */
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-log);
   font-variant-numeric: normal;
   white-space: nowrap;
   overflow: hidden;
@@ -230,10 +229,22 @@
   color: var(--row-svc);
 }
 
-/* The message's own words are the brightest text of the row; its values stand out of them by
-   hue, one for all of them (.msg-* in _base.scss). */
+
+.ev-field {
+  width: var(--event-field-width);
+  font-size: var(--fs-xs);
+  color: var(--msg-val);
+  padding-right: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .ev-msg {
+  --font-log: var(--font-mono);
   flex: 1;
+  font-family: var(--font-log);
+  font-weight: var(--fw-regular);
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
@@ -242,8 +253,6 @@
   // The message is the row's last column now, so its ellipsis needs its own gap from the edge.
   padding-right: 8px;
   color: var(--msg-tmpl);
-  // Running text, not a column of figures: a number in it is measured by its own widths.
-  font-variant-numeric: normal;
 }
 :host.ev-warning .ev-msg,
 :host.ev-error   .ev-msg,
@@ -285,11 +294,8 @@
   padding-right: 8px;
 }
 
-/* ── The Events table: the TIME column holds the time alone ──────────────────────────────────
-   80px instead of 148 — the date is in the header and the day separators, in the cell's title
-   and in the detail. events.scss sizes the header's TIME to the same 80px. An input, not the
-   rule: the Traces page uses this row too, has no header, and keeps its date. */
-:host.ev-dateless .ev-ts { width: 80px; }
+/* Match the time header in events.scss. */
+:host.ev-dateless .ev-ts { width: 88px; }
 :host.ev-dateless .ev-ts-date { display: none; }
 
 /* ── Touch: the long press is the row's menu, so the browser must not select its text ─────── */
@@ -344,12 +350,14 @@
   line-height: 14px;
 }
 :host.ev-phone .ev-ts {
+  font-size: var(--fs-xs);
   order: 2;
   width: auto;
   padding: 0;
   cursor: pointer;
 }
 :host.ev-phone .ev-ts-date { display: none; }
+:host.ev-phone .ev-svc-name { font-size: var(--fs-sm); }
 :host.ev-phone .ev-svc {
   order: 3;
   width: auto;

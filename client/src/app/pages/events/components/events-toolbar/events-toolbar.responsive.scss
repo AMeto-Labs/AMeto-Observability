@@ -45,7 +45,7 @@
 // The three header buttons are 32px: a finger's control at the design's size.
 .ph-range,
 .ph-live,
-.ph-bell {
+.ph-signals {
   display: inline-flex;
   align-items: center;
   height: 32px;
@@ -80,13 +80,13 @@
   opacity: .45;
   cursor: default;
 }
-.ph-bell {
+.ph-signals {
   width: 32px;
   justify-content: center;
   padding: 0;
   color: var(--txt-dim);
 }
-.ph-bell.on {
+.ph-signals.on {
   color: var(--accent);
   border-color: var(--accent);
   background: var(--accent-soft);

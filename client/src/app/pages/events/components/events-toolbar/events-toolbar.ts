@@ -1,5 +1,5 @@
 import {
-  Component, signal, computed, inject, viewChild,
+  Component, OnInit, signal, computed, inject, viewChild,
   ChangeDetectionStrategy,
 } from '@angular/core';
 import { NgTemplateOutlet } from '@angular/common';
@@ -41,11 +41,11 @@ const PHONE_RECENT_MAX = 5;
   host: { style: 'display: contents' },
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
-export class EventsToolbarComponent {
+export class EventsToolbarComponent implements OnInit {
   readonly store = inject(EventsStore);
   readonly viewport = inject(ViewportService);
   private readonly router = inject(Router);
-  private readonly history = inject(SearchHistoryService).forScope('logs');
+  readonly history = inject(SearchHistoryService).forScope('logs');
   /** Rules are an admin's to write; the Alert button is shown to those who can save one. */
   readonly canCreateAlert = inject(AuthService).isAdmin;
 
@@ -95,11 +95,14 @@ export class EventsToolbarComponent {
     this.store.search();
   }
 
+  ngOnInit(): void {
+    this.history.load();
+  }
+
   onFocusChange(focused: boolean): void {
     if (!focused) { this.phoneFocused.set(false); return; }
     if (!this.phone()) return;
     this.phoneFocused.set(true);
-    this.history.load();
   }
 
   selectSuggestion(item: string): void {

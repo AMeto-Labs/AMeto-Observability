@@ -6,6 +6,7 @@ import { DatePipe } from '@angular/common';
 import { DomSanitizer } from '@angular/platform-browser';
 import { LucideAngularModule } from 'lucide-angular';
 
+import { ColumnLayout, STANDARD_LAYOUT, columnText } from '../../store/event-columns';
 import { EventDto, levelShort } from '../../../../core/models/event.model';
 import { renderMessageRowHtml } from '../../../../shared/utils/clef-renderer';
 import { LongPress } from '../../../../shared/utils/long-press';
@@ -61,6 +62,9 @@ import { excludeLikeFilter, findLikeFilter } from '../../store/events-filter.uti
 export class EventListRowComponent {
   // ── Inputs ────────────────────────────────────────────────────────────
   readonly event = input.required<EventDto>();
+  readonly columns = input<ColumnLayout>(STANDARD_LAYOUT);
+  readonly cells = computed(() => new Map(this.columns().extra.map(column =>
+    [column.id, columnText(this.event(), column)] as const)));
   /** Highlight when this row is the one currently open in the detail drawer. */
   readonly selected = input<boolean>(false);
   /** Ticked for export. */

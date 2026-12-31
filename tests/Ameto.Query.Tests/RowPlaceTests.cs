@@ -29,6 +29,9 @@ public sealed class RowPlaceTests
         Assert.Equal(Noon.UtcTicks + 2, rows[1].Ticks);
         Assert.Equal(Noon.UtcTicks + 1, rows[3].Ticks);
         Assert.Equal(rows[2], RowPlace.OfEvent(Noon.UtcTicks + 1, new EventId(0u, 9).RawValue));
+
+        // The trace is asked only when all the rest is the same.
+        for (ulong trace = 1; trace < 20; trace++) Assert.True(Span(1, trace, 6).CompareTo(Span(1, 20 - trace, 5)) > 0);
     }
 
     /// <summary>Two spans of two traces may have one id, and small numbers for ids are what many a test of an exporter sends.</summary>

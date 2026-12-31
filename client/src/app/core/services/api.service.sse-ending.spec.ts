@@ -144,10 +144,9 @@ describe('SSE endings: what the done frame is allowed to tell a subscriber', () 
 
   it('the historical log stream is unchanged: rows only, and it still completes on done', () => {
     const log = watch<EventDto>(api.streamEvents({ filter: 'x' }));
-    const es  = grantTicket();
 
-    es.emit('message', JSON.stringify({ id: '1' }));
-    es.emit('done', '{"complete":true,"reason":"exhausted"}');
+    http.expectOne('/api/events?filter=x').flush(
+      'data: {"id":"1"}\n\nevent: done\ndata: {"complete":true,"reason":"exhausted"}\n\n');
 
     // The ending frame is filtered out for a caller with nowhere to put one — the events store
     // subscribes to this and would have taken an ending for a row.

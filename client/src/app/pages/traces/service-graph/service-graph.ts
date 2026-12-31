@@ -583,8 +583,8 @@ export class ServiceGraphComponent implements OnChanges {
   // ── Node colors ───────────────────────────────────────────────────────────
 
   nodeFill(n: LayoutNode): string {
-    if (n.errorRate > 0.3) return '#7f1d1d';
-    if (n.errorRate > 0.1) return '#451a03';
+    if (n.errorRate > 0.3) return 'var(--lvl-e-row)';
+    if (n.errorRate > 0.1) return 'var(--lvl-w-row)';
     return 'var(--bg-elevated)';
   }
 
