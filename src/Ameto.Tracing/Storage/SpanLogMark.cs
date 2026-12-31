@@ -17,7 +17,8 @@ namespace Ameto.Tracing.Storage;
 /// <para>Two places written in turn, each with a number and a checksum: a write cut off leaves the one before.</para>
 ///
 /// <para><b>It keeps a second server off the directory</b>: it is opened once, stays so, and nobody else can open it to write
-/// meanwhile. Two servers would each delete what the other is still writing to. (Only Windows knows a file that others
+/// meanwhile. Two servers would each delete what the other is still writing to. One of a release that has no such log yet does not look
+/// at it, and is not kept off. (Only Windows knows a file that others
 /// may read and not write. Elsewhere the lock is for this one alone, and only who asks for a lock meets it: a copy of the
 /// directory can be made as before.)</para>
 ///
