@@ -1,0 +1,77 @@
+<ng-template #attributes let-pairs>
+  @for (pair of pairs; track pair.key) {
+    <span class="pair"><b>{{ pair.key }}:</b> {{ pair.value }}</span>&ngsp;
+  }
+</ng-template>
+
+@switch (tab()) {
+  @case ('exception') {
+    @for (thrown of exceptions(); track $index) {
+      <div class="exc-frame">
+        <div class="exc-head">
+          <span class="exc-says">
+            @if (thrown.type || !thrown.message) { <span class="exc-type">{{ thrown.type || 'exception' }}</span> }
+            @if (thrown.message) { <span class="exc-msg">{{ thrown.type ? ': ' : '' }}{{ thrown.message }}</span> }
+          </span>
+          @if (thrown.at !== null) { <span class="exc-at">{{ offsetLabel(thrown.at) }}</span> }
+          <button type="button" class="exc-copy" title="Copy" (click)="copy(thrown)">
+            <lucide-icon [name]="copied() === thrown ? 'check' : 'copy'" [size]="12" />
+          </button>
+        </div>
+        @if (thrown.stack) { <pre class="exc-stack">{{ thrown.stack }}</pre> }
+      </div>
+    }
+  }
+
+  @case ('events') {
+    <table class="more-table">
+      <thead><tr><th>At</th><th>Event</th><th>Attributes</th></tr></thead>
+      <tbody>
+        @for (event of events(); track $index) {
+          <tr [class.exc]="event.thrown" (click)="event.thrown && exceptionAsked.emit()">
+            <td class="ev-at">{{ event.at }}</td>
+            <td class="ev-name"><span>{{ event.name }}</span></td>
+            <td class="ev-more">
+              @if (event.text) { <span class="pair">{{ event.text }}</span>&ngsp; }
+              <ng-container [ngTemplateOutlet]="attributes" [ngTemplateOutletContext]="{ $implicit: event.pairs }" />
+            </td>
+          </tr>
+        }
+      </tbody>
+    </table>
+  }
+
+  @case ('links') {
+    @if (links().length) {
+      <table class="more-table links">
+        <thead><tr><th>Trace</th><th>Span</th><th>Attributes</th></tr></thead>
+        <tbody>
+          @for (to of links(); track $index) {
+            <tr>
+              <td class="ev-name">
+                <button type="button" class="link-id" [title]="to.link.traceId" (click)="linkAsked.emit(to.link)">
+                  {{ to.trace }}<lucide-icon name="arrow-up-right" [size]="11" />
+                </button>
+              </td>
+              <td class="ev-name"><span class="link-id span-id">{{ to.link.spanId }}</span></td>
+              <td class="ev-more">
+                <ng-container [ngTemplateOutlet]="attributes" [ngTemplateOutletContext]="{ $implicit: to.pairs }" />
+              </td>
+            </tr>
+          }
+        </tbody>
+      </table>
+    }
+  }
+}
+
+@for (note of leftOut(); track note) { <div class="ev-foot">{{ note }}</div> }
+
+@if (whole() === 'reading') {
+  <div class="more-state" role="status" aria-label="Loading"><lucide-icon name="loader" [size]="14" class="spin" /></div>
+} @else if (whole() === 'unread') {
+  <div class="more-state">
+    <span role="status">The rest of this span could not be read</span>
+    <app-read-again (again)="readAgain.emit()" />
+  </div>
+}

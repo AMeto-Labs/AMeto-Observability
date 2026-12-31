@@ -637,6 +637,9 @@
                            [style.width.%]="waterfallWidth(span)"
                            [style.background]="svcColor(span.serviceName)">
                       </div>
+                      @for (mark of eventMarks().get(span); track $index) {
+                        <span class="wf-mark" [class.exc]="mark.thrown" [style.left.%]="mark.left" [title]="mark.title"></span>
+                      }
                     </div>
 
                     <div class="wf-dur-col">{{ fmtDurNs(span.durationNanos) }}</div>
@@ -684,6 +687,20 @@
                     </span>
                     <span class="sd-val">{{ span.name }}</span>
                   </div>
+                  @if (span.status === 'Error') {
+                    <div class="sd-field sd-field--status">
+                      <span class="sd-key">
+                        <button class="tag-menu-btn" (click)="openFieldMenu($event, 'Status', statusText(span) || span.status, null, null)" title="Copy">
+                          <lucide-icon name="list-filter" [size]="12" />
+                        </button>
+                        Status
+                      </span>
+                      <span class="sd-val">
+                        <span class="sd-status">Error</span>
+                        @if (statusText(span); as text) { <span class="sd-status-text">{{ text }}</span> }
+                      </span>
+                    </div>
+                  }
                   @if (span.httpStatusCode) {
                     <div class="sd-field sd-field--http">
                       <span class="sd-key">
@@ -739,6 +756,20 @@
 
                 <div class="span-detail-right">
                   <div class="span-tab-bar">
+                    @if (span.exception) {
+                      <button class="stab exc" [class.active]="activeSpanTab === 'exception'"
+                              (click)="activeSpanTab = 'exception'">
+                        <lucide-icon name="circle-alert" [size]="12" />Exception
+                      </button>
+                    }
+                    @if (span.eventCount) {
+                      <button class="stab" [class.active]="activeSpanTab === 'events'"
+                              (click)="activeSpanTab = 'events'">Events ({{ span.eventCount }})</button>
+                    }
+                    @if (span.linkCount) {
+                      <button class="stab" [class.active]="activeSpanTab === 'links'"
+                              (click)="activeSpanTab = 'links'">Links ({{ span.linkCount }})</button>
+                    }
                     <button class="stab" [class.active]="activeSpanTab === 'tags'"
                             (click)="activeSpanTab = 'tags'">
                       Tags ({{ selectedSpanTags().length }})
@@ -751,6 +782,12 @@
                       }
                     </button>
                   </div>
+
+                  @if (moreTab(); as tab) {
+                    <app-span-more class="tags-wrap" [span]="span" [whole]="wholeSpan.of(span)" [tab]="tab"
+                                   (exceptionAsked)="activeSpanTab = 'exception'" (linkAsked)="openLink($event)"
+                                   (readAgain)="wholeSpan.read(span)" />
+                  }
 
                   @if (activeSpanTab === 'tags') {
                     <div class="tags-wrap">

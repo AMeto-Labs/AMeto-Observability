@@ -1,0 +1,120 @@
+@use '../panel-table' as *;
+
+:host { display: block; container-type: inline-size; }
+
+// ── Exceptions: as the details of a log draw one, with its time and a button to copy it ──────
+.exc-frame {
+  font-size: var(--fs-xs);
+
+  & + & { margin-top: 10px; padding-top: 8px; border-top: 1px solid var(--border); }
+}
+
+.exc-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  color: var(--lvl-e);
+  font-weight: var(--fw-semibold);
+}
+
+.exc-says { flex: 1; min-width: 0; word-break: break-word; }
+
+.exc-msg { color: var(--txt); font-weight: var(--fw-regular); }
+.exc-at  { color: var(--text-muted); font-weight: var(--fw-regular); white-space: nowrap; }
+
+.exc-copy {
+  display: inline-flex;
+  align-self: center;
+  padding: 0;
+  background: none;
+  border: none;
+  color: var(--text-muted);
+  cursor: pointer;
+
+  &:hover { color: var(--text-primary); }
+}
+
+.exc-stack {
+  margin: 4px 0;
+  padding: 6px 10px;
+  background: var(--bg);
+  border-left: 2px solid var(--border);
+  border-radius: 4px;
+  color: var(--txt-muted);
+  font-family: var(--font-code);
+  font-size: var(--fs-dense);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+// ── Events and links ─────────────────────────────────────────────────────────
+.more-table {
+  @include panel-table;
+
+  td {
+    &.ev-at   { width: 1%; white-space: nowrap; color: var(--text-secondary); }
+    &.ev-name { width: 1%; white-space: nowrap; }
+    // On a line of its own; but some senders put a whole sentence there, and that one wraps.
+    &.ev-name > span { display: block; width: max-content; max-width: min(36ch, 40cqi); white-space: normal; overflow-wrap: break-word; }
+    &.ev-more { word-break: break-word; }
+  }
+
+  // The row of an exception leads to its tab.
+  tr.exc {
+    cursor: pointer;
+    td.ev-name, td.ev-more { color: var(--lvl-e-text); }
+  }
+}
+
+.pair {
+  margin-right: 4px;
+
+  b { font-weight: var(--fw-regular); font-style: italic; color: var(--msg-key); }
+}
+
+.ev-foot { padding: 6px; color: var(--text-muted); font-size: var(--fs-xs); }
+
+.link-id {
+  padding: 0;
+  background: none;
+  border: none;
+  color: var(--info);
+  font-family: var(--font-code);
+  font-size: var(--fs-dense);
+  white-space: nowrap;
+
+  &.span-id { color: var(--text-secondary); }
+  lucide-icon { display: inline-block; margin-left: 4px; vertical-align: -1px; }
+}
+
+button.link-id { cursor: pointer; }
+
+// Beside two ids a narrow panel has no room for the attributes, and they go under them.
+@container (max-width: 420px) {
+  .links {
+    &, thead, tbody { display: block; }
+    tr { display: grid; grid-template-columns: minmax(152px, max-content) 1fr; }
+    th:last-child { display: none; }
+    td.ev-name { border-bottom: none; }
+    td.ev-more { grid-column: 1 / -1; padding-top: 0; }
+  }
+}
+
+// ── Not all of it is there ────────────────────────────────────────────────────
+.more-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px;
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+}
+
+.spin { animation: span-more-spin 1s linear infinite; }
+@keyframes span-more-spin { to { transform: rotate(360deg); } }
+
+@media (max-width: 639px), (pointer: coarse) {
+  .exc-copy { padding: 6px; margin: -6px 0 -6px -6px; }   // to the edge and not over it: the tab would scroll sideways
+  .link-id  { padding: 4px 0; }
+}

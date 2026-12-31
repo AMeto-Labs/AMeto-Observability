@@ -7,7 +7,7 @@ import {
   // Curated icon set — only the icons the app actually renders. Registering the
   // full lucide `icons` barrel (~2.5 MB source) eagerly was the single biggest
   // contributor to the initial bundle. Add an icon here when you use a new one.
-  Activity, AlertCircle, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Asterisk, Ban,
+  Activity, AlertCircle, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, Asterisk, Ban,
   Bell, BellOff, BellPlus, BellRing, BookOpen, Bot, Box, Boxes, Braces, Brackets,
   Calendar, CalendarClock, ChartBar, ChartColumn, ChartLine, ChartPie, Check, CheckCheck, CheckCircle,
   ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsLeft, ChevronsRight, CircleAlert, Clock, Copy,
@@ -25,7 +25,7 @@ import { baseHrefInterceptor } from './core/interceptors/base-href.interceptor';
 import { routes } from './app.routes';
 
 const APP_ICONS = {
-  Activity, AlertCircle, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Asterisk, Ban,
+  Activity, AlertCircle, ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpRight, Asterisk, Ban,
   Bell, BellOff, BellPlus, BellRing, BookOpen, Bot, Box, Boxes, Braces, Brackets,
   Calendar, CalendarClock, ChartBar, ChartColumn, ChartLine, ChartPie, Check, CheckCheck, CheckCircle,
   ChevronDown, ChevronLeft, ChevronRight, ChevronUp, ChevronsLeft, ChevronsRight, CircleAlert, Clock, Copy,

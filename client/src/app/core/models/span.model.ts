@@ -59,6 +59,45 @@ export interface SpanDto {
   startTimeUnixNano: number;
   durationNanos:     number;
   attributes:        Record<string, string>;
+  // What it says besides, in short. Each is there only when it says something, and a server older than these sends none.
+  /** Why it failed, in the words of its sender. */
+  statusMessage?:    string;
+  /** How many events it has: `events` are the first of them. */
+  eventCount?:       number;
+  events?:           SpanEventMark[];
+  /** The first exception among its events. A part that did not come is empty. */
+  exception?:        { type: string; message: string };
+  linkCount?:        number;
+}
+
+/** An event of a span: `at` in nanoseconds from the start of the span, before it when negative; null — it came without a time. */
+export interface SpanEventMark {
+  name: string;
+  at:   number | null;
+}
+
+/** All a span says besides its attributes (GET /api/traces/{traceId}/spans/{spanId}/events). */
+export interface SpanMoreDto {
+  statusMessage: string | null;
+  events:        SpanEventDto[];
+  links:         SpanLinkDto[];
+  /** How many more its sender had and did not send. */
+  droppedEvents: number;
+  droppedLinks:  number;
+  /** How many more came, and were over what the server takes of one span. */
+  leftOutEvents: number;
+  leftOutLinks:  number;
+}
+
+export interface SpanEventDto extends SpanEventMark {
+  attributes: Record<string, string>;
+}
+
+/** A span this one has to do with without being its child: of another trace as a rule, as the message a batch was made of. */
+export interface SpanLinkDto {
+  traceId:    string;
+  spanId:     string;
+  attributes: Record<string, string>;
 }
 
 /** The trace's root span, the one with no parent, or undefined when it is not among `spans`. */
