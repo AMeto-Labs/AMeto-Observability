@@ -2129,6 +2129,11 @@ public sealed class OldFormatMigrationTests : IDisposable
         finally { StorageEngine.ListFailsForTest.Value = null; }
 
         var run = Assert.IsType<StorageLimitRun>(await engine.EnforceStorageLimitAsync(limit, now, CancellationToken.None));
+        // Listed once in between, a failure is a new one and is said at once.
+        StorageEngine.ListFailsForTest.Value = static _ => true;
+        try { Assert.Null(await engine.EnforceStorageLimitAsync(limit, now, CancellationToken.None)); }
+        finally { StorageEngine.ListFailsForTest.Value = null; }
+        Assert.Equal(2, log.Warnings.Count(static w => w.Contains("could not be listed", StringComparison.Ordinal)));
         Assert.Equal(0, run.RemovedFiles);
         Assert.Empty(Directory.GetFiles(SegDir, "*.migrated"));
         Assert.Single(engine.ListSegments());
