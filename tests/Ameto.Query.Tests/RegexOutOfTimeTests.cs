@@ -249,6 +249,21 @@ public sealed class RegexOutOfTimeTests
         Assert.Equal(new object?[] { 20L, 0L }, Assert.Single(whole.Rows)[1..]);
     }
 
+    /// <summary>And with them the filter's: a subquery that spent the sixteen leaves the columns none.</summary>
+    [Fact]
+    public async Task A_subquery_spends_the_repeats_of_the_columns()
+    {
+        var events    = new Events([.. Enumerable.Repeat(Word(new string('a', 40) + "!"), 8)]);
+        var statement = AggregationParser.ParseStatement(
+            $"select K, count(* where {P}) as a where K = 1 or K in (select K where regexMatch(W, '^(?=a)(a+)+$')) group by K");
+        int read = 0;
+        statement.Groups!.Values[0].Where!.Tries!.RunsOutForTest = (_, _) => { read++; return true; };
+
+        var table = await new StatementExecutor(events).ExecuteAsync(statement, null, null);
+        Assert.Equal(8, table.Scanned);
+        Assert.Equal(8, read);
+    }
+
     /// <summary>The windows of a history check are parts of one query: each has its own mark, and all of them one budget.</summary>
     [Fact]
     public void The_parts_of_a_read_spend_one_budget_and_are_marked_apart()
