@@ -19,8 +19,8 @@ internal static class ChildProcessEntry
     /// <summary>Prints <see cref="MemoryBudgets.Current"/> as <c>key=value</c> lines.</summary>
     internal const string MemoryBudgetsCommand = "memory-budgets";
 
-    /// <summary>Writes the bloom fold probe's segment into a directory and prints its path.</summary>
-    internal const string WriteFoldSegmentCommand = "write-fold-segment";
+    /// <summary>Writes the file of spans <see cref="CaseFoldTests"/> asks into a directory, and prints whether this process runs without ICU.</summary>
+    internal const string WriteFoldCorpusCommand = "write-fold-corpus";
 
     public static int Main(string[] args)
     {
@@ -47,16 +47,15 @@ internal static class ChildProcessEntry
             return 0;
         }
 
-        // Writes SpanBloomCanonicalTests.FoldProbeCorpus as a segment and prints its path — so a test
-        // can read, in its own globalization mode, a segment flushed under the other one.
-        if (args.Length == 2 && args[0] == WriteFoldSegmentCommand)
+        // A file of spans written in this process's globalization mode, for a test to read in its own.
+        if (args.Length == 2 && args[0] == WriteFoldCorpusCommand)
         {
-            var info = Ameto.Tracing.Storage.SpanWriter.Write(args[1], SpanBloomCanonicalTests.FoldProbeCorpus());
-            Console.WriteLine(info.FilePath);
+            CaseFoldTests.WriteCorpus(args[1]);
+            Console.WriteLine($"invariant={CaseFoldTests.RunsInvariant()}");
             return 0;
         }
 
-        Console.Error.WriteLine($"usage: {MemoryBudgetsCommand} | {WriteFoldSegmentCommand} <dir> | "
+        Console.Error.WriteLine($"usage: {MemoryBudgetsCommand} | {WriteFoldCorpusCommand} <dir> | "
                               + $"{ProcessLimitsProcessTests.Command} <cores> <megabytes> | "
                               + $"{MetricRewriteUnderStandLimitsTests.Command} <sources> <engine dir> <ballast MiB> [rollup]");
         return 2;

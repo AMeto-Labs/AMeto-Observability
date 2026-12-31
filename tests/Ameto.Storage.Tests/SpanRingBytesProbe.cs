@@ -128,7 +128,7 @@ public sealed class SpanRingBytesProbe : IDisposable
         long liveBefore = GC.GetTotalMemory(forceFullCollection: true);
 
         var pools   = new SpanStringPools();
-        var engine  = new TraceStorageEngine(dir, NullLogger<TraceStorageEngine>.Instance, false, true, null, pools);
+        var engine  = new TraceStorageEngine(dir, NullLogger<TraceStorageEngine>.Instance, null, pools);
         var ring    = new SpanRingBuffer(1 << 16, 64L * 1024 * 1024, pools);
         var sink    = new SpanIngestionEndpoint(ring, NullLogger<SpanIngestionEndpoint>.Instance);
         var drainer = new SpanDrainer(ring, engine, NullLogger<SpanDrainer>.Instance, startLoop: false);

@@ -185,7 +185,7 @@ public sealed class MemoryBudgetTests
         Assert.Equal(MemoryBudgets.NativeTierCapBytes,       b.NativeTierBytes);
         Assert.Equal(MemoryBudgets.MetricHotTierCapBytes,    b.MetricHotTierBytes);
         Assert.Equal(MemoryBudgets.TraceHotTierCapBytes,     b.TraceHotTierBytes);
-        Assert.Equal(MemoryBudgets.TraceMergeCapBytes,       b.TraceMergeBytes);
+        Assert.Equal(MemoryBudgets.RewriteCapBytes,          b.RewriteBytes);
         Assert.Equal(MemoryBudgets.RegexCacheCapBytes,       b.RegexCacheBytes);
         Assert.False(b.IsConstrained);
         // The live tier's own text has no cap of its own: its share is past a tier as it ships, so the tier keeps its size.
@@ -197,7 +197,7 @@ public sealed class MemoryBudgetTests
         double bar = MemoryBudgets.ManagedBuildCapBytes / (double)(hostGb * GB);
         foreach (double f in (double[])[MemoryBudgets.ManagedBuildFraction,
                                         MemoryBudgets.IngestBufferFraction, MemoryBudgets.MetricHotTierFraction,
-                                        MemoryBudgets.TraceHotTierFraction, MemoryBudgets.TraceMergeFraction,
+                                        MemoryBudgets.TraceHotTierFraction, MemoryBudgets.RewriteFraction,
                                         MemoryBudgets.RegexCacheFraction])
             Assert.True(f > bar, $"a fraction of {f:P0} is below {bar:P1}, so a {hostGb} GB host no longer takes the caps");
     }
@@ -239,8 +239,8 @@ public sealed class MemoryBudgetTests
 
     /// <summary>
     /// IS-CONSTRAINED IS A DISJUNCTION OVER EVERY CEILING A HOST CAN CUT, and it listed three of
-    /// the six that <c>Derive</c> can cut: the metric tier, the trace tier and the trace merge
-    /// pass went into the struct without going into it. The word is what <c>StorageEngine</c>
+    /// the six that <c>Derive</c> can cut: the metric tier, the trace tier and the background
+    /// rewrite went into the struct without going into it. The word is what <c>StorageEngine</c>
     /// prints beside the budgets at startup — "host-constrained" or "fixed ceilings" — and its
     /// reader is an operator asking why this install behaves unlike the last one.
     ///
@@ -248,7 +248,7 @@ public sealed class MemoryBudgetTests
     /// Every managed share comes off the same base, so the budget cut first and capped last is
     /// whichever cap is the largest multiple of its own fraction: index builds, at
     /// 640 MB / 0.25 = 2 560 MB of managed limit, against 610 MB for the metric tier, 515 MB for
-    /// the trace tier and 1 160 MB for the merge pass. Every host small enough to have a tier cut
+    /// the trace tier and 1 160 MB for the rewrite. Every host small enough to have a tier cut
     /// had its build budget cut too. One fraction change breaks that, which is why the second row
     /// here is a 2 GB host — where the build budget is still a share at 512 of 640 MB while all
     /// three tier budgets are already at their caps, the narrowest gap the ordering leaves — and
@@ -284,7 +284,7 @@ public sealed class MemoryBudgetTests
                     || b.NativeTierBytes    < MemoryBudgets.NativeTierCapBytes
                     || b.MetricHotTierBytes < MemoryBudgets.MetricHotTierCapBytes
                     || b.TraceHotTierBytes  < MemoryBudgets.TraceHotTierCapBytes
-                    || b.TraceMergeBytes    < MemoryBudgets.TraceMergeCapBytes
+                    || b.RewriteBytes       < MemoryBudgets.RewriteCapBytes
                     || b.RegexCacheBytes    < MemoryBudgets.RegexCacheCapBytes;
 
             Assert.True(cut == b.IsConstrained,

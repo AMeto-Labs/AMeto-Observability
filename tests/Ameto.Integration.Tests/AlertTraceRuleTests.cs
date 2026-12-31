@@ -11,6 +11,7 @@ using Ameto.Metrics;
 using Ameto.Testing;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
+using Ameto.Tracing.Storage.Segments;
 
 namespace Ameto.Integration.Tests;
 
@@ -237,7 +238,7 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         var stored = new List<SpanRecord>();
         for (int k = 0; k < 50; k++) stored.Add(Record("x", k));
         for (int k = 20; k < 50; k++) stored.Add(Record("gone", k));
-        SpanWriter.Write(dir, stored);
+        SpanFiles.Write(dir, stored);
         var traces = new TraceStorageEngine(dir, NullLogger<TraceStorageEngine>.Instance);
         _moreTraces.Add(traces);
         traces.LoadColdSegments();
@@ -338,9 +339,10 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
     /// window, one in 2 500 an error on /pay: a count of <c>status = error</c> — a filter its hints express whole —
     /// reads the window to its end, past the read's budget of 200 000, and fires on the hundred errors, exactly. A
     /// count of the route — a filter its hints do not express, and one no block can be stepped over by, since every
-    /// span carries the key — asks about the newest 200 000 and stops there: its read is a sample, its eighty a
-    /// floor — past 50, and it fires on it, saying how it was read; proving nothing about 95, and that rule waits.
-    /// Counted before the hints, the first stopped at the same 200 000, and never fired.
+    /// span carries the key — asks about the newest 200 000 and stops there, or at the end of the page of a file they
+    /// end in: its read is a sample, its eighty or few more a floor — past 50, and it fires on it, saying how it was
+    /// read; proving nothing about 95, and that rule waits. Counted before the hints, the first stopped at the same
+    /// 200 000, and never fired.
     /// </summary>
     [Fact]
     public async Task A_count_its_hints_express_reads_past_the_budget_exactly_and_one_they_do_not_is_a_sample()
@@ -362,16 +364,19 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         Assert.Equal(["errors", "pay-floor"], _sent.Select(f => f.Rule.Id).Order(StringComparer.Ordinal).ToArray());
         var errors = _sent.Single(f => f.Rule.Id == "errors");
         Assert.Equal((100.0, (string?)null), (errors.Value, errors.ReadNote));
-        // From the first span not asked about — 200 001 ms before the newest, which started a minute before the check.
-        var floor = _sent.Single(f => f.Rule.Id == "pay-floor");
-        Assert.Equal((80.0, "by the newest 80 spans of the window — its last 4 min 20 s"), (floor.Value, floor.ReadNote));
         Assert.Equal(new AlertSkip("partial", _now), State("pay").Skipped);
 
         var reading = await Read(pay);
-        Assert.Equal((true, true, (int?)80, 200_000L), (reading.Partial, reading.Sampled, reading.SpansRead, reading.Scanned));
+        Assert.InRange(reading.Scanned, 200_000, 200_000 + PageSize.Standard.Rows - 1);
+        int found = (int)(reading.Scanned / Every);
+        Assert.Equal((true, true, (int?)found), (reading.Partial, reading.Sampled, reading.SpansRead));
         Assert.True(double.IsNaN(AlertEvaluator.RuleValue(pay, reading)));   // a floor of 80 proves nothing about 95
-        Assert.Equal("only the newest 80 spans of the window were read", reading.PartialReason);
-        Assert.Equal("by the newest 80 spans of the window — its last 4 min 20 s", reading.ReadNote);
+        Assert.Equal($"only the newest {found} spans of the window were read", reading.PartialReason);
+        // From the first span not asked about: they are a millisecond apart, and the newest started a minute before the check.
+        string note = $"by the newest {found} spans of the window — its last 4 min {(reading.Scanned + 60_000) / 1000 - 240} s";
+        Assert.Equal(note, reading.ReadNote);
+        var floor = _sent.Single(f => f.Rule.Id == "pay-floor");
+        Assert.Equal((found, note), (floor.Value, floor.ReadNote));
     }
 
     /// <summary>
@@ -1069,7 +1074,6 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         Assert.Equal(100, ValueOf(rate, reading));   // the segment's two Ok spans are not in it
     }
 
-    /// <summary>A segment whose header names a format newer than this build reads — one it keeps on disk, unread.</summary>
     /// <summary>A segment of ten spans from <paramref name="at"/> on, its format's version made one this build does not read.</summary>
     private static void WriteNewerFormatSegment(string dir, DateTimeOffset at)
     {
@@ -1082,7 +1086,7 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
                 StartTimeUnixNano = start + i * 1_000_000L, DurationNanos = 1_000_000L,
                 Name = "GET /old", ServiceName = "billing", Kind = SpanKind.Server, Status = SpanStatusCode.Ok,
             });
-        string path = SpanWriter.Write(dir, spans).FilePath;
+        string path = SpanFiles.Write(dir, spans);
         byte[] raw = File.ReadAllBytes(path);
         System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(raw.AsSpan(4), 9);
         File.WriteAllBytes(path, raw);
@@ -3130,45 +3134,37 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
     }
 
     /// <summary>
-    /// The store's own statistics over a window whose edge cuts more blocks than one read counts by
-    /// their spans: the blocks past that budget are counted whole, their spans said to be possibly
-    /// outside the window. A rule they can answer then reads its spans — exact — and when a span read
-    /// cannot take the window, decides by the statistics only where those spans leave the threshold.
+    /// However many files the window's edge cuts, each with a span on either side of it, the store's own
+    /// statistics count those inside and place every one. So a rule they can answer reads them, and has
+    /// no need of a span read, whatever that one may take.
     /// </summary>
     [Fact]
-    public async Task Statistics_that_count_blocks_past_their_budget_whole_send_a_rule_to_its_spans_and_bound_it_after()
+    public async Task Statistics_of_a_window_whose_edge_cuts_many_files_are_exact_and_decide_the_rule()
     {
+        const int Files = 40;
         string dir = Path.Combine(_root, "traces-edges");
         Directory.CreateDirectory(dir);
-        // Segments of one block, two spans apiece: one started half a minute before the window, one half a
-        // minute into it. Four more than one read cuts: their eight spans are counted, four of them outside.
-        // The spans in the window each at a millisecond of its own: a span limit hands one instant over
-        // whole (Д1), and so would read all of them.
-        var from    = _now - TimeSpan.FromMinutes(10);
-        int cut     = StatsSidecar.MaxCutBlocksPerRead, whole = 4;
-        for (int k = 0; k < cut + whole; k++)
-            SpanWriter.Write(dir, [RecordAt("edge", from.AddSeconds(-30)), RecordAt("edge", from.AddSeconds(30).AddMilliseconds(k))]);
+        // Two spans a file: one started half a minute before the window, one half a minute into it.
+        var from = _now - TimeSpan.FromMinutes(10);
+        for (int k = 0; k < Files; k++)
+            SpanFiles.Write(dir, [RecordAt("edge", from.AddSeconds(-30)), RecordAt("edge", from.AddSeconds(30).AddMilliseconds(k))]);
         var traces = new TraceStorageEngine(dir, NullLogger<TraceStorageEngine>.Instance);
         _moreTraces.Add(traces);
         traces.LoadColdSegments();
+        Assert.Equal(Files, traces.ColdSegmentCountForTest);
 
         var read = await traces.GetWindowStatsAsync(from, _now);
-        Assert.Equal(((long)cut + 2 * whole, 2L * whole, false),
-            ((long)Assert.Single(read.Services).SpanCount, read.OutsideAtMost, read.Unreadable));
+        Assert.Equal((Files, true), ((int)Assert.Single(read.Services).SpanCount, read.Exact));
 
-        var spans  = NewEvaluator(traces: traces);
         var narrow = NewEvaluator(traces: traces);
         narrow.TraceSpanLimit = 5;
-        _more.Add(spans);
         _more.Add(narrow);
-        var past  = TraceRule("past",  "{}", AlertMeasureKind.Count, 10);   // 16 to 24 counted, 20 in the window
-        var close = TraceRule("close", "{}", AlertMeasureKind.Count, 20);
-
-        var exact = await Read(past, spans);
-        Assert.Equal((AlertReadRoad.Spans, (double)(cut + whole), 0L), (exact.Road, ValueOf(past, exact), exact.OutsideAtMost));
-        var held = await Read(past, narrow);
-        Assert.Equal((AlertReadRoad.Stats, (double)(cut + 2 * whole), 2L * whole), (held.Road, ValueOf(past, held), held.OutsideAtMost));
-        Assert.Equal(double.NaN, ValueOf(close, await Read(close, narrow)));
+        foreach (int threshold in new[] { Files - 1, Files })
+        {
+            var rule = TraceRule("edge-" + threshold, "{}", AlertMeasureKind.Count, threshold);
+            var held = await Read(rule, narrow);
+            Assert.Equal((AlertReadRoad.Stats, (double)Files, 0L, false), (held.Road, ValueOf(rule, held), held.OutsideAtMost, held.Partial));
+        }
     }
 
     // ── Rules saved before measures existed ─────────────────────────────────────
@@ -3627,7 +3623,7 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
     /// The span store, but for the reads a test picks: on those, the segment that holds the spans
     /// written <see cref="SegmentAgoMs"/> before the check is not read — the store could not open it
     /// right now (<see cref="SpanScanFloor.StoppedAbove(long, SpanScanStop)"/> with <see cref="SpanScanStop.Fault"/>: ask again), or cannot read it at all
-    /// (<see cref="SpanScanFloor.StoppedAboveUnreadable"/>) — and the scan goes on past it to the
+    /// (<see cref="SpanScanFloor.MetUnreadable"/>) — and the scan goes on past it to the
     /// older spans, as the store's own does.
     /// </summary>
     private sealed class SegmentFaults : ITraceProvider
@@ -3676,7 +3672,7 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
                 if (fault is not null && s.StartTimeUnixNano > _bottom && s.StartTimeUnixNano <= _top) continue;
                 yield return s;
             }
-            if (fault == true)  scanFloor?.StoppedAboveUnreadable(_top);
+            if (fault == true)  scanFloor?.MetUnreadable(_top);
             if (fault == false) scanFloor?.StoppedAbove(_top, SpanScanStop.Fault);
         }
     }
@@ -3711,8 +3707,8 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
     /// <summary>
     /// The trace store as it reads a window with a segment it cannot open above the point its limit
     /// stops it (<c>TraceStorageEngine.SearchSpansAsync</c>): the segment's spans are not handed over
-    /// and do not count to the limit; the top of the segment — permanent fault or not — is recorded as
-    /// a point the scan stopped at, and the scan goes on to older spans until the limit stops it ON a
+    /// and do not count to the limit; the top of the segment is recorded — of one it could open later as
+    /// a point the scan stopped at — and the scan goes on to older spans until the limit stops it ON a
     /// span, which is recorded too. The floor keeps the higher.
     /// </summary>
     private sealed class FaultAboveTheLimit(ITraceProvider store, DateTimeOffset now, long topAgoMs, long bottomAgoMs, bool permanent)
@@ -3739,7 +3735,7 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
                 if (s.StartTimeUnixNano <= _top && !metFault)
                 {
                     metFault = true;
-                    if (permanent) scanFloor?.StoppedAboveUnreadable(_top);
+                    if (permanent) scanFloor?.MetUnreadable(_top);
                     else           scanFloor?.StoppedAbove(_top, SpanScanStop.Fault);
                 }
                 if (s.StartTimeUnixNano > _bottom && s.StartTimeUnixNano <= _top) continue;

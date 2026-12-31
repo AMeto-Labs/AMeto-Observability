@@ -20,11 +20,9 @@ public readonly struct TraceId : IEquatable<TraceId>
     /// <summary>
     /// The top 64 bits, big-endian — the first eight bytes of the id as it arrived.
     ///
-    /// <para>Exposed for the trace-id index, which keys on exactly these bytes rather than all
-    /// sixteen: ids are uniformly random, so a 64-bit prefix collides about once in 2e-7 at this
-    /// engine's trace counts, and a collision there costs one wasted segment read rather than a
-    /// wrong answer — the full id is still checked against the spans. Half the key is half the
-    /// index. Sorting by it is also sorting by the id, since it is the most significant half.</para>
+    /// <para>Sorting by it is sorting by the id, since it is the most significant half. Ids are
+    /// uniformly random, or meant to be: two traces of a store hardly ever have it in common, but a
+    /// producer of 64-bit ids has it 0 in all of them.</para>
     /// </summary>
     public ulong High => _hi;
 
@@ -465,10 +463,10 @@ public sealed class SpanRecord
 
     /// <summary>
     /// THE DRAFT A SPAN SCAN ASKS ITS FILTER ABOUT (Д1): this one instance, filled in again for every
-    /// row of a segment the scan reads, its attributes a slice of the block they sit in — so a row the
-    /// filter turns away costs no record, no copy of its map and no strings. A row the scan keeps is
-    /// copied into a record of its own (<c>SpanReader.ScanSegment</c>); the draft itself never leaves
-    /// the reader, because its next row overwrites it and its map is a pooled buffer's.
+    /// row whose filter cannot be asked of columns alone — so a row the
+    /// filter turns away costs no record. A row the scan keeps is
+    /// read into a record of its own; the draft itself never leaves
+    /// the filter, because its next row overwrites it and its map is a pooled buffer's.
     /// </summary>
     internal void Redraft(TraceId traceId, SpanId spanId, SpanId parentSpanId, long start, long duration,
                           string name, string service, SpanKind kind, SpanStatusCode status, short httpStatusCode,
@@ -580,19 +578,15 @@ internal struct SpanAttrValue
 }
 
 /// <summary>
-/// THE HTTP SEMCONV KEY LISTS, IN ONE PLACE, because three places is three answers. A trace row's
-/// method and path are read on THREE paths — <c>TraceStorageEngine.MergeSpanInto</c> builds the
-/// trace list from a hot span, <c>TraceQLExecutor.BuildRow</c> builds a TraceQL page, and
-/// <c>TraceSummarySidecar.Write</c> resolves them ONCE at flush time into
-/// <c>TraceSummary.RootMethod</c>/<c>RootPath</c>, which is where every later trace-list page reads
-/// them back — and each kept its own copy of the lists. They had drifted: the engine looked under
-/// five path keys, the executor and the sidecar under three, so a span whose path arrived as
+/// THE HTTP SEMCONV KEY LISTS, IN ONE PLACE, because two places is two answers. A trace row's
+/// method and path are read on TWO paths — the trace list (<c>TraceOutline</c>) and a TraceQL page
+/// (<c>TraceQLExecutor.BuildRow</c>) — and each once kept its own copy of the lists. They had
+/// drifted: one looked under five path keys, the other under three, so a span whose path arrived as
 /// <c>url.full</c> or <c>http.url</c> showed its path in the trace list and an empty path in a
-/// TraceQL row FOR THE SAME TRACE — and an empty one in the trace list too, from the moment its
-/// tier flushed.
+/// TraceQL row FOR THE SAME TRACE.
 ///
 /// <para>Order is the semantics: the first key present with a non-null value wins, so these are
-/// most-specific-first. Adding a key means adding it here, and all three readers get it.</para>
+/// most-specific-first. Adding a key means adding it here, and both readers get it.</para>
 ///
 /// <para>The lists must stay DISJOINT — a key in both would be found at its first rank only, and
 /// the second list would read it as absent. <c>TraceHotTierProbe.The_semconv_key_lists_are_disjoint</c>
@@ -615,13 +609,9 @@ internal static class HttpSemconvKeys
     /// list is on the span, when every value is null, or when the record has no map at all —
     /// three cases a caller has no reason to tell apart.
     ///
-    /// <para><b>It lives here because the lists do.</b> The same nine lines stood in
-    /// <c>TraceStorageEngine</c>, <c>TraceSummarySidecar</c> and <c>TraceQLExecutor</c>, byte for
-    /// byte, each beside its own alias of <see cref="MethodKeys"/> / <see cref="PathKeys"/>. The
-    /// lists were pulled into one place because three copies had already drifted two keys apart
-    /// and put a different path on the same trace in the trace list and in a TraceQL row; the
-    /// RULE that reads them is the other half of that answer, and leaving it in three copies
-    /// leaves the same defect one edit away — first-match becomes last-match, or <c>v is not
+    /// <para><b>It lives here because the lists do.</b> The RULE that reads them is the other half
+    /// of one answer: left in a copy beside each reader it is one edit away from the same defect —
+    /// first-match becomes last-match, or <c>v is not
     /// null</c> becomes a null-or-empty test, in one reader and not the others.</para>
     ///
     /// <para>A <c>ReadOnlySpan&lt;string&gt;</c> and not <c>params string[]</c>, so the key list
@@ -741,10 +731,10 @@ internal static class HttpSemconvKeys
 /// Reads a span's msgpack attribute map — either into a dictionary, or one key at a time with
 /// neither a dictionary nor a boxed value in sight.
 ///
-/// <para>THE BOXING RULES HERE ARE A COMPATIBILITY CONTRACT, not a choice. They are the rules
-/// <c>SpanReader</c>'s v3 block decoder has always applied — integer to <c>long</c>, float to
+/// <para>THE BOXING RULES HERE ARE A COMPATIBILITY CONTRACT, not a choice — integer to
+/// <c>long</c>, float to
 /// <c>double</c>, everything it does not understand to <c>null</c> — so that a span read back out
-/// of a segment and the same span still sitting in the hot tier answer a TraceQL predicate
+/// of a file and the same span still sitting in the hot tier answer a TraceQL predicate
 /// identically. The hot tier used to go through <c>MessagePackSerializer.Deserialize</c> into a
 /// <c>Dictionary</c> instead, whose primitive formatter hands back the NARROWEST integer type
 /// (1433 comes back as <c>ushort</c>), and <c>AttributePredicate</c> has no case for <c>ushort</c>
@@ -814,7 +804,7 @@ internal static class SpanAttributeBlob
     /// <summary>
     /// THE TEXT OF A VALUE msgpack HAS NO TYPE FOR — a <c>DateTime</c>, a <c>decimal</c>, a <c>ulong</c>,
     /// whatever a dictionary-built record carries — and the ONE definition of it: what
-    /// <see cref="Write"/> stores as a string, what <c>SpanBloom.AddAttr</c> hashes, and
+    /// <see cref="Write"/> stores as a string, and
     /// what <c>AttributePredicate</c> compares for the same value still in the hot tier. Invariant for
     /// anything that formats (review F2 of #86): with the process culture, a ru-KZ writer stored
     /// <c>0.5m</c> as "0,5" while the hot tier compared "0.5", so one query answered differently for a
@@ -826,8 +816,7 @@ internal static class SpanAttributeBlob
             : value.ToString() ?? string.Empty;
 
     /// <summary>
-    /// One attribute value, boxed exactly as <c>SpanReader</c>'s block decoder boxes it. Used by
-    /// <see cref="Decode"/> and <see cref="TryWalk{TState}"/>.
+    /// One attribute value, boxed.
     /// </summary>
     internal static object? ReadBoxedValue(ref MessagePackReader r)
     {
@@ -1043,38 +1032,6 @@ internal static class SpanAttributeBlob
                 return true;
             }
             key = default;
-            return false;
-        }
-    }
-
-    /// <summary>
-    /// Walks the map and hands every pair to <paramref name="onPair"/>, boxing one value at a time
-    /// instead of a whole dictionary. False when the blob is not exactly one well-formed msgpack
-    /// map.
-    ///
-    /// <para>NO LONGER ON THE FLUSH PATH: the flush feeds the bloom from the bytes
-    /// (<c>SpanBloom.TryAddBlob</c>, #86/TS#12). Kept as the REFERENCE for what that walk must
-    /// accept — its answer decides whether a blob is copied through verbatim, so the two are held
-    /// to the same verdict by <c>SpanBloomCanonicalTests</c>.</para>
-    /// </summary>
-    internal static bool TryWalk<TState>(
-        ReadOnlyMemory<byte> blob, TState state, Action<TState, string, object?> onPair)
-    {
-        try
-        {
-            var reader = new MessagePackReader(blob);
-            int count  = reader.ReadMapHeader();
-            for (int i = 0; i < count; i++)
-            {
-                string key = reader.ReadString() ?? string.Empty;
-                onPair(state, key, ReadBoxedValue(ref reader));
-            }
-            // Trailing bytes would be copied through by a verbatim write and would corrupt the
-            // span array around them, so "one map" has to mean the WHOLE blob and nothing after it.
-            return reader.End;
-        }
-        catch
-        {
             return false;
         }
     }

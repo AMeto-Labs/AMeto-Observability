@@ -20,10 +20,10 @@ internal sealed class SpanDrainer : IAsyncDisposable
     private const int BatchSize = 512;
 
     /// <summary>
-    /// How often the engine is asked whether the hot tier has earned a cold segment.
+    /// How often the engine is asked whether the hot tier has earned a file.
     /// This is a CHECK interval, not a flush interval: durability is the write-ahead log's
-    /// job now, so a tick with only a handful of spans buffered correctly does nothing
-    /// rather than writing a segment (plus its .stats sidecar) for them.
+    /// job, so a tick with only a handful of spans buffered correctly does nothing
+    /// rather than writing a file for them.
     /// </summary>
     private static readonly TimeSpan FlushCheckInterval = TimeSpan.FromSeconds(30);
 
@@ -72,6 +72,9 @@ internal sealed class SpanDrainer : IAsyncDisposable
 
     /// <summary>What the last pass took, as <see cref="DrainOnce"/> leaves it: the final drain's cap counts passes that took nothing.</summary>
     private int _lastPassTook;
+
+    /// <summary>Passes in a row, up to the last, that had spans and took none of them.</summary>
+    private int _idlePasses;
 
     /// <summary>Test observer: the spans of the last run the engine did not take, waiting for the next pass.</summary>
     internal int HeldForTest => _held;
@@ -144,14 +147,17 @@ internal sealed class SpanDrainer : IAsyncDisposable
     /// — acknowledged to the exporter, which never retries a 200, and gone: 2 165 of 3 000 spans in a
     /// probe on a 12 MB volume. Now the taken prefix goes back to the arena and the rest move to the
     /// front of the run's arrays, their payloads still reserved, and the next pass offers them again
-    /// after a pause. A ring whose tail is stuck fills, and the receivers then turn a batch it has no
-    /// room for away with 503 / UNAVAILABLE, which exporters retry: acknowledged means written.</para>
+    /// after a pause. From the second pass in a row on that takes nothing the ring is held up
+    /// (<see cref="SpanRingBuffer.IsHeldUp"/>): the receivers turn new batches away with 503 / UNAVAILABLE, which
+    /// exporters retry, and do not fill it with spans that are acknowledged and in no log. One failure alone may be a hiccup,
+    /// and the next pass is a tenth of a second away.</para>
     ///
     /// <para>An engine that has closed its write path takes nothing and throws nothing, so its run stays
     /// held and every later call answers the same count: a caller that loops on the count must stop on
     /// <paramref name="taken"/> &lt; the count, as the loop and the final drain do.</para>
     /// </summary>
-    internal int DrainOnce(out int taken)
+    /// <param name="isLast">There is no pass after this one to offer them again: see <see cref="TraceStorageEngine.WriteRaw{TBatch}(ref TBatch, ref int, bool)"/>.</param>
+    internal int DrainOnce(out int taken, bool isLast = false)
     {
         taken = 0;
         int count = _held > 0 ? _held : _ring.TryDequeueMany(_headers, _apart);
@@ -165,7 +171,7 @@ internal sealed class SpanDrainer : IAsyncDisposable
             // advanced hold by hold inside the engine, so it is right when the engine throws.
             var batch = _ring.Drained(new ReadOnlySpan<SpanHeader>(_headers, 0, count),
                                       new ReadOnlySpan<byte[]?>(_apart, 0, count), _services);
-            _storage.WriteRaw(ref batch, ref written);
+            _storage.WriteRaw(ref batch, ref written, isLast);
         }
         finally
         {
@@ -183,8 +189,10 @@ internal sealed class SpanDrainer : IAsyncDisposable
                 Array.Copy(_apart,   written, _apart,   0, left);
                 Array.Clear(_apart, left, written);
             }
-            _held         = left;
-            _lastPassTook = written;
+            _held          = left;
+            _lastPassTook  = written;
+            _idlePasses    = written > 0 ? 0 : _idlePasses + 1;
+            _ring.IsHeldUp = _idlePasses > 1;
         }
         taken = written;
         return count;
@@ -208,7 +216,7 @@ internal sealed class SpanDrainer : IAsyncDisposable
                     MaybeFlush();
                     // The tail is still ours (DrainOnce). Offered again after a pause that doubles while the
                     // engine keeps refusing, 100 ms to a second: a volume that is full is not hammered, and
-                    // meanwhile the ring fills behind the held tail until the receivers turn batches away
+                    // meanwhile the receivers turn batches away
                     // for the exporters to retry (#138). A shutdown that lands in the pause goes to the
                     // final drain below, which offers the tail again.
                     try { await Task.Delay(_retryPauseMs, ct).ConfigureAwait(false); }
@@ -268,13 +276,17 @@ internal sealed class SpanDrainer : IAsyncDisposable
         // SAME tail again, less whatever the engine took of it; a run of failures that long is an
         // engine that will not take spans at all, and the pass stops there and says how many it
         // left — the held tail and what is still in the ring.
+        //
+        // WHETHER THE ENGINE HAS ROOM IN MEMORY OR NOT (isLast): the wait for it would be one of those
+        // failures, and while segments cannot be written eight of them are over at once. What is in the ring would be
+        // lost, and the log, which can be written, takes it.
         int consecutiveFailures = 0;
         while (true)
         {
             int remaining, taken;
             try
             {
-                remaining = DrainOnce(out taken);
+                remaining = DrainOnce(out taken, isLast: true);
             }
             catch (Exception ex)
             {

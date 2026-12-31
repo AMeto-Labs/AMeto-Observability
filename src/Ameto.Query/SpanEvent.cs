@@ -96,7 +96,9 @@ public interface ISpanSource
     /// The spans of the window that <paramref name="filter"/> matches, newest first, until the caller has enough. A
     /// cancellation ends the scan where it is, without an exception.
     /// </summary>
+    /// <param name="reads">What the caller looks at of the spans (<see cref="QueryRequest.PropertiesRead"/>): they may come without their other attributes.</param>
     /// <param name="count">How many the caller may take.</param>
     IAsyncEnumerable<SpanEvent> ScanAsync(
-        CompiledFilter filter, DateTimeOffset? fromUtc, DateTimeOffset? toUtc, int count, SpanScanReport report, CancellationToken ct);
+        CompiledFilter filter, IReadOnlyCollection<string>? reads, DateTimeOffset? fromUtc, DateTimeOffset? toUtc, int count,
+        SpanScanReport report, CancellationToken ct);
 }

@@ -27,6 +27,25 @@ public static class SpanFields
 
     internal static readonly string[] All = [Name, Duration, Status, Kind, Parent];
 
+    /// <summary>
+    /// The keys of a span's attributes a reader of these properties looks at; null for any of them, as the properties are. A
+    /// field of the span itself is no attribute. <c>http.route</c> is two: the attribute of that name, and one called
+    /// <c>http</c> that has a <c>route</c> in it.
+    /// </summary>
+    public static IReadOnlyCollection<string>? AttributesOf(IReadOnlyCollection<string>? properties)
+    {
+        if (properties is null) return null;
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string path in properties)
+        {
+            if (IsOwn(path) || BuiltinFields.TryResolve(path, out _)) continue;
+            int first = path.IndexOf(PropertyPath.Separator);
+            keys.Add(first < 0 ? path : PropertyPath.SegmentValue(path.AsSpan(0, first)).ToString());
+            if (PropertyPath.MayBeFlatKey(path)) keys.Add(path.Replace(PropertyPath.Separator, '.'));
+        }
+        return keys;
+    }
+
     /// <summary>Whether a field of the events is one a span has too.</summary>
     internal static bool Shares(BuiltinField field) =>
         field is BuiltinField.Timestamp or BuiltinField.TraceId or BuiltinField.SpanId or BuiltinField.ServiceName;

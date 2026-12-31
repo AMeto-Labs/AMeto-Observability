@@ -8,7 +8,7 @@ A high-performance, self-hosted observability server — **logs, traces and metr
 - **Three signals, one server** — structured logs, distributed traces and metrics share the same storage and query primitives
 - **OTLP ingestion** — native `POST /v1/{logs,traces,metrics}` over HTTP (JSON or protobuf) and OTLP/gRPC on an optional port, no collector required
 - **Seq-compatible Filter Expressions** — use the same query syntax you know
-- **Off-heap storage** — ring buffer + hot-tier arena in `NativeMemory`, compressed cold segments (columnar zstd pages for logs)
+- **Off-heap storage** — ring buffer + hot-tier arena in `NativeMemory`, compressed cold segments (columnar zstd pages for logs and traces)
 - **Page index** — small per-page filters skip the pages a search cannot match, without decompressing them
 - **Alert rules** — threshold-based signals with webhook / SMTP / chat dispatch; a log rule takes a Logs page filter (or a `select … group by` straight from the Logs page's Alert button), watches a count or a property's sum / average / min / max, can raise a separate alert per group, and is checked against the last hours of history before it is saved; a trace rule takes a TraceQL filter from the Traces page and watches a span count, error rate, percentile, max or mean duration, per service, route or any span attribute — in a window of more than 10 000 spans, those of its newest 10 000, as the alert says; a metric rule filters by labels and can alert per label value ([docs/API.md](docs/API.md#alerts))
 - **Symmetric replication** — each node replicates its own flushed segments to all peers, no leader election
@@ -28,7 +28,7 @@ A high-performance, self-hosted observability server — **logs, traces and metr
 | Auth storage | SQLite (`Microsoft.Data.Sqlite`) |
 | Ingest protocols | Seq-compatible CLEF (MessagePack) + OTLP (Google.Protobuf) |
 | Wire format | MessagePack (`application/x-msgpack`) |
-| Compression | Zstandard, built into .NET (logs); LZ4 (K4os.Compression.LZ4) for traces and metrics |
+| Compression | Zstandard, built into .NET (logs and traces); LZ4 (K4os.Compression.LZ4) for metrics |
 | Frontend | Angular 21, standalone components, Vitest |
 | Serilog sink | `Serilog.Sinks.Ameto` (net8.0 / net9.0 / net10.0, on NuGet) |
 
@@ -191,7 +191,7 @@ Ameto.slnx
 └── tests/
     ├── Ameto.Core.Tests/
     ├── Ameto.Storage.Tests/
-    ├── Ameto.Indexing.Tests/ — the page index and what it files, case folding, bloom sizing
+    ├── Ameto.Indexing.Tests/ — the page index and what it files, case folding
     ├── Ameto.Query.Tests/
     ├── Ameto.Integration.Tests/
     └── Ameto.Perf/           — BenchmarkDotNet benchmarks + allocation/parity probes

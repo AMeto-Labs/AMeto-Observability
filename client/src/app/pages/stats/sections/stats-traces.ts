@@ -37,9 +37,9 @@ interface HistogramBar { heightPct: number; color: string; title: string; }
 /**
  * The Traces band: `GET /api/traces/stats?store=true` with the page's bucket count (the sparklines
  * then share the Logs chart's grid), its merged duration histogram and store counters, plus
- * `GET /api/traces/latency` for the per-service rows. Both answer from the `.stats` and
- * `.tracesum` sidecars — three reads per segment in the window, no span read — so a quarter costs
- * its segment count. The chart stacks the error traces, red, under the rest of each bucket.
+ * `GET /api/traces/latency` for the per-service rows. Both answer from the figures each file keeps
+ * of itself and of its pages — no span is read but those of a page the window cuts — so a quarter
+ * costs its file count. The chart stacks the error traces, red, under the rest of each bucket.
  */
 @Component({
   selector: 'app-stats-traces',

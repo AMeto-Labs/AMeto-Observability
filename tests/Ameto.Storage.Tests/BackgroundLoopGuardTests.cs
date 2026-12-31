@@ -93,7 +93,7 @@ public sealed class BackgroundLoopGuardTests : IDisposable
     {
         var pools = new SpanStringPools();
         using var ring   = new SpanRingBuffer(capacity: 1_024, maxBytes: 8 * 1024 * 1024, pools);
-        using var engine = new TraceStorageEngine(Sub("drainer"), NullLogger<TraceStorageEngine>.Instance, false, true, null, pools);
+        using var engine = new TraceStorageEngine(Sub("drainer"), NullLogger<TraceStorageEngine>.Instance, null, pools);
         var logger = new ThrowingLogger<SpanDrainer>(static line => line.Contains("error writing a drained batch"));
         var first  = new TraceId(0xD137, 1);
         var second = new TraceId(0xD137, 2);

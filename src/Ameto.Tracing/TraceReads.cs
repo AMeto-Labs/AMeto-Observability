@@ -59,8 +59,8 @@ public sealed class TraceReadReport
     }
 
     /// <summary>
-    /// The read's soft stop (<see cref="TraceRead.Stop"/>) ended it part-way: no trace of it was read to its end,
-    /// and what was handed over is a part of each.
+    /// The read's soft stop (<see cref="TraceRead.Stop"/>) ended it part-way: of no trace is it known that it was read
+    /// to its end, and what was handed over may be a part of each.
     /// </summary>
     public bool Stopped => _stopped;
 
@@ -151,14 +151,13 @@ public sealed class TraceRead
     public int MaxSpans { get; init; } = DefaultMaxSpans;
 
     /// <summary>
-    /// The most rows of segments gone through, whosever they are: a block is read whole for one span in it, and a
-    /// segment the trace-id index cannot answer for — the index switched off, or not written yet for an older
-    /// segment — is read whole to find a trace, so without a bound one page of rows could read the store. Past it the
-    /// read ends, and says <see cref="TraceReadGaps.Limit"/> of every trace. The newest segments are read first.
+    /// The most spans of the traces gone through, whether the filter selects them or not: without a bound a filter
+    /// that selects a span in a thousand could read a few long traces for as long as they are. Past it the
+    /// read ends, and says <see cref="TraceReadGaps.Limit"/> of every trace. The newest files are read first.
     /// </summary>
     public int MaxRows { get; init; } = DefaultMaxRows;
 
-    /// <summary>False: the spans come without their attributes — for a caller that reads none, as <see cref="SpanScan.WithAttributes"/>.</summary>
+    /// <summary>False: the spans come without their attributes — for a caller that reads none.</summary>
     public bool WithAttributes { get; init; } = true;
 
     /// <summary>

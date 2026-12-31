@@ -410,7 +410,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
 
     private readonly long _rewriteBudgetBytes;
 
-    /// <summary>The turn rewrite chunks take with the trace compaction pass (#125).</summary>
+    /// <summary>The turn rewrite chunks take with the merge of trace files (#125).</summary>
     private readonly BackgroundRewriteGate _rewriteGate;
 
     /// <summary>Test hook: the gate this engine's rewrites take their turn through.</summary>
@@ -420,7 +420,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
         Message = "Metric budgets: hot tier {HotTierBytes} B (a flush is forced above it), periodic flush above {MinFlushBytes} B, "
                 + "metrics.wal opened at {WalInitialBytes} B, exemplars {ExemplarsPerMetric} per metric in at most "
                 + "{MaxExemplarMetrics} rings ({ExemplarRingBytes} B resident at most), a rewrite chunk {RewriteBudgetBytes} B "
-                + "(in turn with trace compaction); derived from a {ManagedLimitMB} MB managed-heap limit, explicit "
+                + "(in turn with the merge of trace files); derived from a {ManagedLimitMB} MB managed-heap limit, explicit "
                 + "Ameto:Metrics values win")]
     private static partial void LogBudgets(ILogger logger, long hotTierBytes, long minFlushBytes, long walInitialBytes,
                                            int exemplarsPerMetric, int maxExemplarMetrics, long exemplarRingBytes,
@@ -607,7 +607,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
     private int _ingestClosed;
 
     /// <param name="rewriteGate">
-    /// The turn the metric rewrites take with the trace compaction pass (#125) — the process's one
+    /// The turn the metric rewrites take with the merge of trace files (#125) — the process's one
     /// instance, from DI. Null: this engine's own, shared with nothing.
     /// </param>
     public MetricStorageEngine(string dataDir, ILogger<MetricStorageEngine> logger,
@@ -2945,7 +2945,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
     /// BYTES (#125): a chunk ends at <see cref="SeriesChunk"/> series or at
     /// <see cref="RewriteBudgetBytes"/> of what its points weigh decoded, written and compressed —
     /// whichever comes first — and each chunk is held under <see cref="BackgroundRewriteGate"/>, in
-    /// turn with the trace compaction pass, so the two never stack. A chunk used to end at 512
+    /// turn with the merge of trace files, so the two never stack. A chunk used to end at 512
     /// series and at nothing else, so it weighed whatever those series' histories weighed: on the
     /// 512 MB stand one FiveMin chunk of <c>http.server.request.duration</c> reached ~200 MB at peak
     /// and the compaction failed with an OutOfMemoryException on every pass. It is NOT fully
@@ -3081,8 +3081,8 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
                 var keyOrder  = new List<int>();
 
                 // The planning walk takes its turn as well (#125 review F4): it inflates each source's
-                // whole block, the largest thing a rewrite reads. Source by source, so a trace pass
-                // gets in between two of them.
+                // whole block, the largest thing a rewrite reads. Source by source, so a merge of
+                // trace files gets in between two of them.
                 ct.ThrowIfCancellationRequested();
                 using var turn = _rewriteGate.Enter();
                 foreach (var item in ReadingFrom(seg, MetricReader.PlanForRewrite(seg.FilePath, keyOf, keepFromNano, scratch, ct)))

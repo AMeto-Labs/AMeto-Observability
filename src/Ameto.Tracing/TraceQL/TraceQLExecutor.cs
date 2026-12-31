@@ -22,10 +22,9 @@ namespace Ameto.Tracing.TraceQL;
 /// thing that turns a short list into a wrong one.</para>
 /// </param>
 /// <param name="Unreadable">
-/// True when the scan met a segment it COULD NOT READ rather than one it had no room to open —
-/// the same bit, for the same reason, as <see cref="TraceListPage.Unreadable"/>: the engine heals
-/// a vanished segment out of its snapshot on the page that discovers it, so the floor is recorded
-/// once and a stream that treats it as an ordinary budget floor ends by calling a half-read
+/// True when the scan met what CANNOT BE READ, now or later, rather than what the next one may read —
+/// the same bit, for the same reason, as <see cref="TraceListPage.Unreadable"/>: there is nothing left
+/// to ask again, and a stream that treats it as an ordinary budget floor ends by calling a half-read
 /// window exhausted.
 /// </param>
 public readonly record struct TraceQueryPage(
@@ -67,6 +66,9 @@ public readonly record struct TraceQueryPage(
     /// </summary>
     public long SpansExamined { get; init; }
 
+    /// <summary>Of them, those above the floor of the scan (<see cref="SpanScanFloor.Passed"/>): how deep the page has looked.</summary>
+    public long SpansPassed { get; init; }
+
     /// <summary>
     /// The instant at <see cref="StopFloorNano"/> was cut by the scan (<see cref="SpanScanFloor.InstantCut"/>): more of
     /// its spans were selected than the scan keeps, and the rows of it here are some of its traces, not all. A
@@ -87,7 +89,7 @@ public sealed class SearchHints
     public long?            MinDurationNanos { get; set; }
     public long?            MaxDurationNanos { get; set; }
     public short?           HttpStatusCode   { get; set; }
-    /// <summary>Necessary attribute conditions (AND-chain only) — drive per-block bloom skip.</summary>
+    /// <summary>Necessary attribute conditions (AND-chain only): what a store that is searched by hints may step over data by.</summary>
     public List<AttrHint>?  AttrHints        { get; set; }
 
     /// <summary>
@@ -171,8 +173,8 @@ public static partial class TraceQLExecutor
 
             // Every attribute predicate in an AND-chain requires the KEY to exist
             // on the span (a missing attribute never matches, whatever the op);
-            // string equality additionally pins the value. Both drive the
-            // per-block bloom skip in the cold reader.
+            // string equality additionally pins the value. A store may step
+            // over data by both.
             case AttributePredicate anyAttr:
                 AddAttrHint(h, anyAttr);
                 break;
@@ -181,12 +183,10 @@ public static partial class TraceQLExecutor
             //
             // `{ .foo != nil }` requires the key to EXIST, which is exactly what a value-less
             // AttrHint means and the same probe AddAttrHint already emits for <, >, >= and numeric
-            // equality. Without this case the new syntax arrived without the block skip its
-            // neighbours get, so `{ .foo != nil && duration > 1s }` read every block.
+            // equality.
             //
             // `{ .foo = nil }` requires the key to be ABSENT and must therefore emit NOTHING: the
-            // hint would tell the cold reader to keep only blocks whose bloom has the key, which is
-            // precisely the set that cannot contain the answer. It falls through to no case at all,
+            // hint would have a store step over the very spans that are the answer. It falls through to no case at all,
             // deliberately — see A_presence_test_contributes_no_attribute_hint.
             case AttributePresencePredicate presence when presence.Present:
                 (h.AttrHints ??= new List<AttrHint>(2)).Add(new AttrHint(presence.Key, null));
@@ -201,7 +201,7 @@ public static partial class TraceQLExecutor
 
             // A regular expression on an attribute answers unknown — never true — where the key is
             // absent, under =~ and !~ alike, so it requires the key as every attribute comparison
-            // does. Only the key: what a pattern matches cannot be looked up in a bloom of values.
+            // does. Only the key: what a pattern matches cannot be looked up in an index of values.
             // On the name or the service it gives nothing — a pattern is no service to look up.
             case RegexPredicate { Target: RegexTarget.Attribute } regex:
                 (h.AttrHints ??= new List<AttrHint>(2)).Add(new AttrHint(regex.Key!, null));
@@ -211,11 +211,10 @@ public static partial class TraceQLExecutor
 
     private static void AddAttrHint(SearchHints h, AttributePredicate attr)
     {
-        // Equality on a string value → key+value probe. The bloom stores a case-folded,
-        // culture-invariant text of every value because TraceQL string comparison is
-        // OrdinalIgnoreCase over that text (SpanBloom, #86); the literal travels lowercased and
-        // the probe folds it the same way. Numeric equality matches across representations
-        // (long/double/numeric string), so only the key-presence probe is safe there.
+        // Equality on a string value → the key and the value: TraceQL compares texts
+        // OrdinalIgnoreCase, so the literal travels lowercased. Numeric equality matches across
+        // representations (long/double/numeric string), so only the presence of the key is
+        // necessary there.
         string? lower = attr.Op == TraceQLOp.Eq && !attr.Value.IsNumber
             ? attr.Value.StringVal?.ToLowerInvariant()
             : null;
@@ -473,6 +472,7 @@ public static partial class TraceQLExecutor
             RetryAboveNano      = scanFloor.RetryAboveNano,
             UnreadableAboveNano = scanFloor.UnreadableAboveNano,
             SpansExamined       = scanFloor.Examined,
+            SpansPassed         = scanFloor.Passed,
             // The page's own cut above the scan's leaves none of the cut instant on the page.
             InstantCut          = scanFloor.InstantCut && stopFloorNano == scanFloor.StopFloorNano,
         };
@@ -505,22 +505,26 @@ public static partial class TraceQLExecutor
     /// </summary>
     private static TraceRowDto BuildRow(List<SpanRecord> spans, HashSet<string> services)
     {
-        SpanRecord? root = null;
+        SpanRecord  first = spans[0];
+        SpanRecord? root  = null;
         bool hasErr = false;
-        long place  = long.MaxValue;
         services.Clear();
 
         foreach (var s in spans)
         {
-            if (s.StartTimeUnixNano < place) place = s.StartTimeUnixNano;
-            if (s.ParentSpanId.IsEmpty) root = s;
+            if (IsBefore(s, first)) first = s;
+            if (s.ParentSpanId.IsEmpty && (root is null || IsBefore(s, root))) root = s;
             if (s.Status == SpanStatusCode.Error) hasErr = true;
             services.Add(s.ServiceName);
         }
-        bool ofRoot = root is not null;
-        root ??= spans.MinBy(s => s.StartTimeUnixNano)!;
-        return RowOf(root, ofRoot, hasErr, [.. services], spans.Count, place, partial: null);
+        return RowOf(root ?? first, root is not null, hasErr, [.. services], spans.Count, first.StartTimeUnixNano, partial: null);
     }
+
+    /// <summary>As the spans of a trace stand and its root is chosen: the earlier one, of two at once the longer, of two as long the one with the lower id.</summary>
+    private static bool IsBefore(SpanRecord a, SpanRecord b) =>
+        a.StartTimeUnixNano != b.StartTimeUnixNano ? a.StartTimeUnixNano < b.StartTimeUnixNano
+        : a.DurationNanos != b.DurationNanos       ? a.DurationNanos > b.DurationNanos
+        : a.SpanId.RawValue < b.SpanId.RawValue;
 
     /// <summary>
     /// The row of a trace whose matching spans are known: <paramref name="root"/> — the span it shows — and what the
@@ -536,7 +540,7 @@ public static partial class TraceQLExecutor
         // a key string and a box per attribute (~987 B against the blob's 375 B for an ordinary
         // eight-attribute span), MEMOISED on the record, so the tier stayed that much heavier
         // until it flushed. Every TraceQL page put back onto the live tier exactly what
-        // MergeSpanInto was rewritten to stop putting there.
+        // the trace list had been rewritten to stop putting there.
         HttpSemconvKeys.Resolve(root, out string httpMethod, out string httpPath);
 
         return new TraceRowDto
@@ -567,7 +571,7 @@ public static partial class TraceQLExecutor
     ///
     /// <para>They are <see cref="HttpSemconvKeys"/>' lists and not this file's own: the trace list
     /// reads the same two attributes of the same span through
-    /// <c>TraceStorageEngine.MergeSpanInto</c>, and a second copy here had already drifted two path
+    /// <c>TraceOutline</c>, and a second copy here had already drifted two path
     /// keys short of the engine's.</para>
     /// </summary>
     internal static readonly string[] MethodKeys = HttpSemconvKeys.MethodKeys;

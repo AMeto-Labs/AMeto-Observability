@@ -143,14 +143,15 @@ public sealed class TraceStoreUnavailableTests
     }
 
     /// <summary>
-    /// THE RESTART WHOSE COLD SCAN FAILS (#94). The rule was Firing over 20 spans; the restarted
-    /// engine's cold scan fails as a whole, so its reads answer nothing on disk until the NEXT restart
-    /// — a load that ended short, not one still running. That ended Loading in Available, and the
-    /// first tick read 0, resolved the "&gt;" rule and fired the "&lt;" one. The store is Degraded
-    /// instead, and both rules are left as they were, tick after tick.
+    /// THE RESTART WHOSE DIRECTORY DOES NOT LIST (#94). The rule was Firing over 20 spans; the
+    /// restarted engine finds no file, so its reads answer nothing of what is on disk — a load that
+    /// ended short, not one still running. That ended Loading in Available, and the first tick read 0,
+    /// resolved the "&gt;" rule and fired the "&lt;" one. The store is Degraded instead, and both rules
+    /// are left as they were, tick after tick — until the directory lists: it is asked for again in the
+    /// background, and the rules are checked again with no restart.
     /// </summary>
     [Fact]
-    public async Task A_restart_whose_cold_scan_fails_leaves_the_trace_rules_alone()
+    public async Task A_restart_whose_directory_does_not_list_leaves_the_trace_rules_alone_until_it_does()
     {
         using var dir = new TempDir();
         string traces = Path.Combine(dir.Path, "traces"), alerts = Path.Combine(dir.Path, "alerts");
@@ -168,10 +169,12 @@ public sealed class TraceStoreUnavailableTests
         }
         await before.DisposeAsync();   // the final flush: every span is now cold
 
-        var after = new TraceStorageEngine(traces, NullLogger<TraceStorageEngine>.Instance);
+        var clock = new ManualTimeProvider();
+        var after = new TraceStorageEngine(traces, NullLogger<TraceStorageEngine>.Instance, options: null, pools: null, clock: clock);
         try
         {
-            after._failColdScanForTest = new IOException("injected: the data directory would not list");
+            var list = after.StoreForTest.ListFiles;
+            after.StoreForTest.ListFiles = static _ => throw new IOException("injected: the data directory would not list");
             after.LoadColdSegments();
             Assert.Equal(QueryAvailability.Degraded, after.Availability);
             Assert.Empty(await after.GetAggregateStatsAsync(DateTimeOffset.UtcNow.AddHours(-1), DateTimeOffset.UtcNow));
@@ -184,6 +187,17 @@ public sealed class TraceStoreUnavailableTests
             Assert.Equal(AlertState.Ok,     rig.StateOf("below"));
             Assert.Empty(rig.Dispatched);
             Assert.Equal(AlertState.Firing, rig.PersistedStateOf("above"));
+
+            after.StoreForTest.ListFiles = list;
+            clock.Advance(TimeSpan.FromSeconds(10));
+            after.RetryColdSegments();
+            Assert.Equal(QueryAvailability.Available, after.Availability);
+            await rig.Evaluator.EvaluateOnceAsync();
+
+            Assert.Equal(AlertState.Firing, rig.StateOf("above"));
+            Assert.Equal(Spans, rig.Evaluator.GetStates().Single(s => s.RuleId == "above").LastValue);
+            Assert.Equal(AlertState.Ok, rig.StateOf("below"));
+            Assert.Empty(rig.Dispatched);   // the incident it was, not a new one
         }
         finally { await after.DisposeAsync(); }
     }
@@ -233,9 +247,9 @@ public sealed class TraceStoreUnavailableTests
     /// restart, and its 503 says so — a log store too, unless all it waits for is an interrupted merge's
     /// output; the trace store reads what its load could not again in the background, and its rules come
     /// back with no restart — a window that held a file it settled without reading it is read in part
-    /// from then on, and said so, not "whole again" (#186) — only a load that failed as a whole, as
-    /// here, waits for one. The trace store's sentence used to be theirs, and sent the operator of a
-    /// file an antivirus held for twenty seconds to restart a server that would have mended itself.
+    /// from then on, and said so, not "whole again" (#186). So does a directory that would not list, as
+    /// here. The trace store's sentence used to be theirs, and sent the operator of a file an antivirus
+    /// held for twenty seconds to restart a server that would have mended itself.
     /// No Retry-After: the retries are ten seconds to ten minutes apart, so no time can be promised.
     /// </summary>
     [Fact]
@@ -258,14 +272,14 @@ public sealed class TraceStoreUnavailableTests
         string error = System.Text.Json.JsonDocument.Parse(body).RootElement.GetProperty("error").GetString()!;
         Assert.Equal(
             "The trace store could not load all of its data at startup, so the rule's value would be partial "
-          + "and rules over it are not evaluated. If it left files behind that it could not read, it tries them "
-          + "again in the background, and its rules are evaluated again once none is left to try, with no restart "
-          + "— a window that held a file it settled as damaged or gone is read in part from then on, and said so; if "
-          + "its startup read failed as a whole, only a restart ends it (see Ameto:Alerts:EvaluateOnDegradedStore).", error);
+          + "and rules over it are not evaluated. What it could not read it tries again in the background, and its "
+          + "rules are evaluated again once nothing is left to try, with no restart — a window that held a file it "
+          + "settled as damaged or gone is read in part from then on, and said so (see "
+          + "Ameto:Alerts:EvaluateOnDegradedStore).", error);
         Assert.Null(res.Headers.RetryAfter);
     }
 
-    /// <summary>The host's trace store, made by the host's own factory, with its cold scan set to fail as a whole.</summary>
+    /// <summary>The host's trace store, made by the host's own factory, over a directory that does not list.</summary>
     private sealed class FailedColdScanFactory : AmetoWebAppFactory
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
@@ -278,7 +292,7 @@ public sealed class TraceStoreUnavailableTests
                 services.AddSingleton(sp =>
                 {
                     var engine = (TraceStorageEngine)made.ImplementationFactory!(sp);
-                    engine._failColdScanForTest = new IOException("injected: the data directory would not list");
+                    engine.StoreForTest.ListFiles = static _ => throw new IOException("injected: the data directory would not list");
                     return engine;
                 });
             });

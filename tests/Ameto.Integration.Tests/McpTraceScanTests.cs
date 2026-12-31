@@ -309,7 +309,7 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
                 Limit          = divisor > 0 ? Math.Max(1, scan.Limit / divisor) : scan.Limit,
                 Budget         = budget > 0 ? budget : scan.Budget,
                 Stop           = scan.Stop,
-                WithAttributes = scan.WithAttributes,
+                AttributesRead = scan.AttributesRead,
                 Evaluator      = scan.Evaluator,
             };
             var fault = serviceName is not null && _faults.TryGetValue(serviceName, out var set) && set.Nano != long.MinValue
@@ -324,7 +324,7 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
                 else                floor.StoppedAbove(at, SpanScanStop.Fault);
             }
             if (serviceName is not null && _lost.TryGetValue(serviceName, out int lost) && (lost < 0 || lost == page))
-                floor.MetUnreadableRegion();
+                floor.MetUnreadable(scan.ToNano);
             asked.StoppedBy  = floor.StoppedBy;
             asked.Floor      = floor.FloorNano;
             asked.InstantCut = floor.InstantCut;
@@ -346,14 +346,17 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
                                maxDurationNanos, httpStatusCode, limit, attrHints, rootOnly, scanFloor, ct))
                 yield return span;
 
-            if (serviceName is not null && _faults.TryGetValue(serviceName, out var fault) && to is { } ceiling)
+            if (serviceName is not null && to is { } ceiling)
             {
-                long at = Math.Min(fault.Nano, ceiling.ToUnixTimeMilliseconds() * Ms);
-                if (fault.Permanent) scanFloor?.StoppedAboveUnreadable(at);
-                else                 scanFloor?.StoppedAbove(at);
+                long highest = ceiling.ToUnixTimeMilliseconds() * Ms;
+                if (_faults.TryGetValue(serviceName, out var fault))
+                {
+                    long at = Math.Min(fault.Nano, highest);
+                    if (fault.Permanent) scanFloor?.MetUnreadable(at);
+                    else                 scanFloor?.StoppedAbove(at);
+                }
+                if (_lost.TryGetValue(serviceName, out int lost) && (lost < 0 || lost == page)) scanFloor?.MetUnreadable(highest);
             }
-            if (serviceName is not null && _lost.TryGetValue(serviceName, out int lost) && (lost < 0 || lost == page))
-                scanFloor?.MetUnreadableRegion();
         }
     }
 
@@ -3270,8 +3273,50 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
         OutsideAtMost   = read.OutsideAtMost + outside,
     };
 
+    /// <summary>
+    /// Services of as many spans stand by their names, and so do the calls made as often. The store counts both in the order it
+    /// meets them in, which spans of services the profile does not see have a part in: in that order the answer would tell of them.
+    /// </summary>
+    [Theory]
+    [InlineData(460, "012")]
+    [InlineData(465, "210")]
+    [InlineData(470, "120")]
+    public async Task ServicesAndCallsOfOneCount_StandByTheirNames_NotAsTheStoreMetThem(int minutesAgo, string met)
+    {
+        await McpTraceTesting.ReadyAsync(host);
+        var admin = host.CreateClient();
+        string[] names = [.. Enumerable.Range(0, 3).Select(static _ => McpTesting.NewService()).Order(StringComparer.Ordinal)];
+        long t0 = McpTraceTesting.Ago(TimeSpan.FromMinutes(minutesAgo));
+        foreach (int i in met.Select(static c => c - '0'))
+        {
+            // Each calls both others, the one after it first: four spans of every service, and six calls between them.
+            foreach (int step in new[] { 1, 2 })
+            {
+                var call = One(names[i], "call", t0);
+                McpTraceTesting.Write(host, call,
+                    new McpTraceTesting.Span(call.Trace, McpTraceTesting.NewSpanId(), names[(i + step) % 3], "called", t0) { Parent = call.Id });
+            }
+        }
+        // The profile names them last first, and is read service by service in that order.
+        var (_, key) = await McpTraceTesting.ProfileAsync(admin, "rows of one count", [.. Enumerable.Reverse(names)]);
+        await using var client = await McpTesting.ConnectAsync(host, key);
+        string any = $"(?:{string.Join('|', names.Select(Regex.Escape))})";
+
+        var (overview, overviewError) = await McpTraceTesting.Call(client, "traces_overview", Around(t0));
+        Assert.False(overviewError, overview);
+        Assert.Equal(names, Matches(overview, $@"^({any})\s+4\s+0\s"));
+        Assert.Equal(names.SelectMany(from => names.Where(to => to != from).Select(to => from + " " + to)), Matches(overview, $@"^({any}\s+{any})\s+1\s+0\s"));
+
+        var (fields, fieldsError) = await McpTraceTesting.Call(client, "traces_fields", Around(t0));
+        Assert.False(fieldsError, fields);
+        Assert.Contains($"\nservices in these spans: {names[0]} 4 · {names[1]} 4 · {names[2]} 4\n", fields);
+
+        static string[] Matches(string text, string pattern) =>
+            [.. Regex.Matches(text, pattern, RegexOptions.Multiline).Select(static m => Regex.Replace(m.Groups[1].Value, @"\s+", " "))];
+    }
+
     [Fact]
-    public async Task AnOverview_SaysWhatItsCountsByServiceVouchFor_AsTheStoresReadOfTheWindowSaysIt_AndThatItsCallsAreCountedWhole()
+    public async Task AnOverview_SaysWhatItsCountsByServiceVouchFor_AsTheStoresReadOfTheWindowSaysIt()
     {
         await McpTraceTesting.ReadyAsync(host);
         var admin = host.CreateClient();
@@ -3290,17 +3335,12 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
         await using var every = await McpTesting.ConnectAsync(host, everyKey);
         const string Exact = "\nnote: the counts by service are exact: each span counted started in the window, and the whole window was read.\n";
         const string UpTo2 = "\nnote: up to 2 of the spans counted by service may have started outside the window";
-        const string Why   = ": the store counted a stored segment, or a block of one, whole across an edge of the window, where it could not place its spans one by one.\n";
+        const string Why   = ": the store counted a part of its spans whole across an edge of the window, where it could not place them one by one.\n";
         const string Unread = "\nnote: a part of the window could not be read (a stored file lost or unreadable, or not yet loaded after a start): " +
-                              "the spans there are missing from the counts by service, not estimated — but a stored block an edge of the window " +
-                              "cuts, whose spans would not read or read other than the totals kept with it say, is counted whole, among the spans " +
-                              "that may have started outside the window.\n";
-        const string Calls = "\nnote: the calls from one service to another include whole stored segments that overlap the window, so they may " +
-                             "hold calls from outside it: a segment holds a few minutes of a busy server's spans, up to an hour of a quiet " +
-                             "server's, and up to a day once small segments are merged.\n";
+                              "the spans there are missing from the counts by service, not estimated.\n";
 
-        // Each span placed by its own start: the counts by service are exact. The calls between
-        // services are added up from whole segments, which is said when a call is shown.
+        // Each span placed by its own start: the counts by service are exact, and so are the calls
+        // from one service to another, of which nothing is said.
         var (all, allError) = await McpTraceTesting.Call(client, "traces_overview", Around(t0));
         Assert.False(allError, all);
         Assert.Matches($@"(?m)^{service}\s+2\s+0\s+0%\s", all);
@@ -3308,10 +3348,9 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
         Assert.Matches($@"(?m)^{callee}\s+1\s+0\s+0%\s", all);
         Assert.Matches($@"(?m)^{caller}\s+{callee}\s+1\s+0\s", all);
         Assert.Contains(Exact, all);
-        Assert.Contains(Calls, all);
+        Assert.DoesNotContain("calls from one service to another include", all);
         Assert.DoesNotContain(other, all);
 
-        // No call shown, nothing said of calls.
         var (exact, exactError) = await McpTraceTesting.Call(client, "traces_overview", Around(t0, ("service", service)));
         Assert.False(exactError, exact);
         Assert.Matches($@"(?m)^{service}\s+2\s+0\s+0%\s", exact);
@@ -3359,9 +3398,7 @@ public sealed class McpTraceScanTests(McpTraceScanTests.Host host) : IClassFixtu
             Assert.False(halfError, half);
             Assert.Contains(UpTo2 + Why, half);
 
-            // A part of the window not read: said, beside what was counted whole — a block an edge
-            // cuts that would not read, or did not agree with its sidecar, is among the spans counted
-            // whole, not missing...
+            // A part of the window not read: said, beside what was counted whole...
             host.Stats.Reading = read => Outside(read, service, 2, coveredFrom, coveredTo) with { Unreadable = true };
             var (both, bothError) = await McpTraceTesting.Call(every, "traces_overview", Around(t0, ("service", service)));
             Assert.False(bothError, both);

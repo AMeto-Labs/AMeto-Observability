@@ -24,8 +24,8 @@ import { StatsRangeSheetComponent } from './components/stats-range-sheet/stats-r
  * three tabs, and the range in a sheet. Every number is an aggregate the server computes, and no
  * raw event, point or span reaches the page — but the aggregates are not all alike in cost: the
  * log counts are a header scan of every event in the window (cached 20 s, run as a search past
- * seven days), the trace stats three sidecar reads per segment in the window, the metric stats one
- * pass over the in-memory catalogue.
+ * seven days), the trace stats the figures each file in the window keeps of itself and of its
+ * pages, the metric stats one pass over the in-memory catalogue.
  */
 @Component({
   selector: 'app-stats',

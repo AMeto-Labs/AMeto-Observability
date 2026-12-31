@@ -15,7 +15,7 @@ namespace Ameto.Tracing;
 /// <para><b>Only CLOSED is refused, not LOADING.</b> A store still scanning its cold tier after a
 /// start answers from its hot tier, and that is the design, not an accident of it: ingest and
 /// queries work from second zero and cold data joins the answers as soon as the scan completes
-/// (<c>TraceCompactionWorker</c>). A page shown for those seconds shows fewer rows, and the next
+/// (<c>TraceFilesWorker</c>). A page shown for those seconds shows fewer rows, and the next
 /// refresh shows all of them; the alert evaluator, which ACTS on an answer, is the caller that must
 /// not take a part for the whole, and it skips a loading store itself. Nor DEGRADED (#94): a store
 /// whose scan left segments unread answers from what it loaded, and the list and search reads

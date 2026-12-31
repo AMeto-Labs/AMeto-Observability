@@ -50,12 +50,7 @@ public sealed class FileBoundsConventionTests
     /// <summary>Whole files the rule does not apply to. Each needs a why.</summary>
     private static readonly Dictionary<string, string> Exempt = new()
     {
-        ["SpanWriter.cs"]  = "writes files rather than reading them; every size is our own",
         ["SpanStats.cs"]   = "a static table of bucket bounds; no file involved",
-        ["SpanWriteScratch.cs"] = "the segment WRITER's scratch arrays: every size is a batch's own span count or a body "
-                                + "sized from in-memory counts; it reads no file",
-        ["PooledLz4Pickler.cs"] = "the segment WRITER's LZ4 frame buffer: sized by the widest frame header plus the raw block "
-                                + "this process just serialised (SpanWriter.WriteBlock, the index stream); it reads no file",
         ["PooledBuffers.cs"] = "the buffers columns are written into and unpacked into: each grows to what its user asks for, and "
                              + "ColumnPage asks for a length out of a file only past the page's checksum, MaxRows and MaxStreamBytes",
         ["MetricWriter.cs"] = "writes files rather than reading them",
@@ -69,22 +64,8 @@ public sealed class FileBoundsConventionTests
     /// </summary>
     private static readonly Dictionary<string, string> ExemptSite = new()
     {
-        ["SpanBloom.cs:var bitset = new byte[bits / 8]"] =
-            "bits is the filter geometry this process chose, not a number read back from a file",
-        ["SpanReader.cs:var arr = new byte[(int)totalLen]"] =
-            "ReadBytesFixed refuses totalLen over 1 KB three lines above",
         ["SpanWriteAheadLog.cs:attrs = new byte[eh.AttrLength]"] =
             "AttrLength is bounded by the WAL entry header check in ReadEntry",
-        ["SpanReader.cs:var dict = new Dictionary<string, object?>(cnt, StringComparer.Ordinal)"] =
-            "cnt is a MessagePack map header inside a block already bounded by MaxBlockBytes",
-        ["TraceStorageEngine.cs:var merged = new Dictionary<TraceId, MergedTrace>(scanCap)"] =
-            "scanCap is derived from the caller's limit, not from any file",
-        ["TraceStorageEngine.cs:var total = new double[buckets]"] =
-            "buckets is the resolution the caller asked for; the API clamps it to 1..1000",
-        ["TraceStorageEngine.cs:var error = new double[buckets]"] =
-            "buckets is the resolution the caller asked for; the API clamps it to 1..1000",
-        ["SpanReader.cs:if (seq is null) return new byte[expectedLen]"] =
-            "expectedLen is a call-site constant (8 or 16, an id width), never a file field",
         ["MetricStorageEngine.cs:public ExemplarRing(int capacity) => _buf = new ExemplarSample[capacity]"] =
             "the ring is a hot-tier structure sized by config; nothing reads it back off disk",
         ["MetricStorageEngine.cs:heap ??= new ExemplarSample[size]"] =
@@ -108,78 +89,10 @@ public sealed class FileBoundsConventionTests
             "hi and lo are binary-search indices into the hot series' own in-memory point list",
         ["MetricStorageEngine.cs:var result = new List<MetricDataPoint>(count)"] =
             "count is the number of the hot series' own in-memory points found in range, counted above",
-        // COPY CONSTRUCTORS, NOT CAPACITIES. `new List<T>(someCollection)` and
-        // `new List<T>(someCount)` are one shape to a textual scan and opposites in fact — the
-        // first copies what is already in memory, the second reserves for a number a file may have
-        // supplied, which is the only one this rule is about. The manifest rebuilds its whole state
-        // on every mutation (immutable snapshots, swapped under a lock), so it does this a lot; the
-        // three helpers below are the ONLY places it does, deliberately, so this list stays three
-        // arguable claims instead of seven unarguable ones. Sizes that really do come out of the
-        // manifest file go through Cursor.Count → FileBounds.RequireCountFits.
-        ["TraceManifest.cs:public Dictionary<ulong, TraceSegmentEntry> CopySegments() => new(Segments)"] =
-            "copies the segment map already in memory; not a capacity",
-        ["TraceManifest.cs:public List<TraceIndexRun>                  CopyRuns()     => new(Runs)"] =
-            "copies the run list already in memory; not a capacity",
-        ["TraceManifest.cs:public HashSet<ulong>                       CopyCovered()  => new(Covered)"] =
-            "copies the coverage set already in memory; not a capacity",
-        ["TraceManifest.cs:var drop = new HashSet<string>(removedPaths, StringComparer.Ordinal)"] =
-            "copies the caller's own collection; not a capacity",
-        ["TraceManifest.cs:var drop = new HashSet<string>(paths, StringComparer.Ordinal)"] =
-            "copies the caller's own collection; not a capacity",
-        // The .tix WRITER, whose sizes are all this process's own. Its READER is the half that
-        // touches untrusted lengths, and every one of those goes through FileBounds — the block's
-        // compressed size against the bytes left in the file, its uncompressed size against
-        // MaxBlockBytes, the sparse-index and offset counts against what remains.
-        ["TraceIndexFile.cs:byte[] c = ArrayPool<byte>.Shared.Rent(max)"] =
-            "max is LZ4Codec.MaximumOutputSize of a buffer this process just filled",
-        ["TraceIndexFile.cs:private byte[] _buf = new byte[capacity]"] =
-            "capacity is TargetBlockBytes * 2, a constant, at the one call site",
-        ["TraceIndexFile.cs:var offsets = new uint[end - i]"] =
-            "TraceIndexWriter.AddSegment: end - i is one trace's run in the flush's own in-memory refs (TS#7(c))",
-        ["TraceIndexFile.cs:var pairs = new uint[2 * _blocks]"] =
-            "TraceIndexReader.BlockTally: _blocks is how many of its counters are not zero, counted here; the counters "
-          + "themselves are one for each 4 096 rows a 32-bit offset can name, 4 MB for the worst offset a damaged file holds",
-        ["TraceIndexStore.cs:private Dictionary<string, TraceIndexReader> CopyOpen() => new(_open, StringComparer.Ordinal)"] =
-            "copies the open-run map already in memory; not a capacity",
-        ["TraceStorageEngine.cs:var live = new HashSet<ulong>(_manifest.Segments.Keys)"] =
-            "copies the catalog's key set already in memory; not a capacity",
-        ["TraceStorageEngine.HotTierReads.cs:var blocks      = ArrayPool<HotBlock>.Shared.Rent(Math.Max(1, BlockCount(flushing.Length, flushingStarts) + BlockCount(hot.Length, hotStarts)))"] =
-            "the block count of the two in-memory unflushed runs (#94)",
-        ["TraceStorageEngine.HotTierReads.cs:var flushingOut = ArrayPool<HotOutlier>.Shared.Rent(Math.Max(1, OutliersIn(flushingStarts, match.FromNano, match.ToNano)))"] =
-            "the in-window outliers of the snapshot's in-memory start index, never past its cap (#127)",
-        ["TraceStorageEngine.HotTierReads.cs:var hotOut      = ArrayPool<HotOutlier>.Shared.Rent(Math.Max(1, OutliersIn(hotStarts,      match.FromNano, match.ToNano)))"] =
-            "the in-window outliers of the live tier's in-memory start index, never past its cap (#127)",
-        ["TraceStorageEngine.HotTierReads.cs:var grown = new PriorityQueue<SpanRecord, HotKey>(capacity)"] =
-            "capacity is the hot pass's own heap size from NextHeapCapacity, never past the page's limit; no file (#122)",
-        // The .stats sidecar, format 2 (D2). Its reader's file-sized rents are bounded where the scan
-        // can see it (FileBounds on the body count, the head and the blocks' length); these are the
-        // claims it cannot check.
-        ["StatsSidecar.cs:private static T[] RentPerService<T>(int slots) => ArrayPool<T>.Shared.Rent(Math.Max(1, slots))"] =
-            "slots is the service count TryParseBody passed, or a multiple of it: FileBounds.CountFits refuses a "
-          + "count the body's own bytes could not hold, and the body is at most MaxBodyBytes. Every rent sized "
-          + "by that count goes through this helper, so this is the one claim for all of them",
-        ["StatsSidecar.cs:Span<char> chars = max <= 256 ? stackalloc char[256] : (rented = ArrayPool<char>.Shared.Rent(max))"] =
-            "max is GetMaxCharCount of a service name whose length is a 16-bit field of the parsed body: 65 536 at most",
-        ["StatsSidecar.cs:name = ArrayPool<byte>.Shared.Rent(need)"] =
-            "the .stats WRITER (Builder.WriteTo): need is the UTF-8 length of a service name this process holds",
-        ["StatsSidecar.cs:byte[] head    = ArrayPool<byte>.Shared.Rent(headLen + CrcBytes)"] =
-            "the .stats WRITER (Builder.WriteTo): headLen is the section head of this process's own services, and its checksum",
-        ["StatsSidecar.cs:_name = ArrayPool<byte>.Shared.Rent(max)"] =
-            "CutProof.AsWritten: max is GetMaxByteCount of a service name WalkScalars decoded out of a block "
-          + "ReadBlockAt has already bounded by the file and by MaxBlockBytes; one buffer serves the block's "
-          + "spans, grown only for a longer name",
-        ["StatsSidecar.cs:var sums = new Int128[Math.Max(1, count)]"] =
-            "CutProofForTest, a test hook: count is the service count TryLoadBody passed, which FileBounds.CountFits "
-          + "held to the body's own bytes",
-        ["SpanReader.cs:rented = ArrayPool<char>.Shared.Rent(length)"] =
-            "WalkScalars: length is GetMaxCharCount of a service name inside a block ReadBlockAt has already bounded "
-          + "by the file and by MaxBlockBytes; one buffer serves the block's spans",
-        // The span scan (Д1). Its reader's file-sized lengths are bounded where the scan can see it
-        // (FileBounds in ReadBlock); these are the claims it cannot check.
-        ["SpanReader.Scan.cs:buffer = ArrayPool<T>.Shared.Rent(Math.Max(length, 1))"] =
-            "Grow, the one helper for the scan's pooled block buffers: every caller bounds length first — the "
-          + "compressed and the raw size by FileBounds and MaxBlockBytes in ReadBlock, the row count by the "
-          + "50 000-span block bound in IndexRows",
+        ["TraceStorageEngine.HotTierReads.cs:_flushingOut = ArrayPool<HotOutlier>.Shared.Rent(Math.Max(1, OutliersIn(flushingStarts, fromNano, toNano)))"] =
+            "the scan's hot pass: the in-window outliers of the snapshot's in-memory start index, never past its cap (#127)",
+        ["TraceStorageEngine.HotTierReads.cs:_hotOut      = ArrayPool<HotOutlier>.Shared.Rent(Math.Max(1, OutliersIn(hotStarts,      fromNano, toNano)))"] =
+            "the scan's hot pass: the in-window outliers of the live tier's in-memory start index, never past its cap (#127)",
         // The segment files of version 5. Their readers take every column through ColumnPage, which
         // checks the count a column says it has against the bytes it unpacks to; these sizes are of
         // what is unpacked already, or of nothing in a file.
@@ -206,24 +119,15 @@ public sealed class FileBoundsConventionTests
             "the index WRITER (SpanPageIndexBuilder): its own set of entries, doubled",
         ["WindowRead.cs:_traces = new double[Math.Max(1, columns)]"] =
             "columns is the resolution the caller asked for; the API clamps it to 1..1000",
+        ["TraceStorageEngine.Reads.cs:var met = new bool[figures.ServiceCount]"] =
+            "the services this read has added up so far, out of tables unpacked before: no number of a file's",
+        ["TraceStorageEngine.Reads.cs:var place  = new int[figures.ServiceCount]"] =
+            "the services this read has added up so far, out of tables unpacked before: no number of a file's",
         ["SpanSegment.cs:var services = new string[figures.ServiceCount]"] =
             "the services of a table that is unpacked and added up on the line above",
         ["SpanScanRun.cs:var all = new List<SpanRecord>(Kept)"] =
             "Kept is the count of the spans the run already holds in memory — its heap and its oldest instant's "
           + "other spans; no file",
-        ["TraceStorageEngine.SpanScan.cs:_flushingOut = ArrayPool<HotOutlier>.Shared.Rent(Math.Max(1, OutliersIn(flushingStarts, fromNano, toNano)))"] =
-            "the scan's hot pass: the in-window outliers of the snapshot's in-memory start index, never past its cap (#127)",
-        ["TraceStorageEngine.SpanScan.cs:_hotOut      = ArrayPool<HotOutlier>.Shared.Rent(Math.Max(1, OutliersIn(hotStarts,      fromNano, toNano)))"] =
-            "the scan's hot pass: the in-window outliers of the live tier's in-memory start index, never past its cap (#127)",
-        // The start comparing an uncatalogued segment with the catalogued ones before it adopts it (a merge's
-        // leftover goes aside). The bound is this process's memory, not the file: the scan cannot see it.
-        ["TraceStorageEngine.SetAside.cs:own = new SpanIdentity[seg.SpanCount]"] =
-            "HoldersOf: the header's span count, refused a few lines above unless it is at most SetAsideMaxSpansFor of "
-          + "the merge budget — one compaction pass's memory at 33 bytes a span (MergeSourceLeftoverTests, \"too large\", "
-          + "fails without that refusal); a walk of the file that reads more spans than its header counts, or fewer, "
-          + "ends the comparison as a doubt (SpanCountUnlikeHeader) and the file is adopted",
-        ["TraceStorageEngine.SetAside.cs:seen  = new bool[count]"] =
-            "HoldersOf: count is how many distinct identities the read put into the array above — at most its length",
     };
 
     /// <summary>What "a bound is in view" looks like.</summary>
@@ -232,8 +136,7 @@ public sealed class FileBoundsConventionTests
 
     private static readonly string[] BoundMarkers =
     [
-        "FileBounds.", "MaxBlockBytes", "MergeBlockBytes", "MaxBodyBytes", "MaxListPrealloc",
-        "MaxTotalBytes",
+        "FileBounds.", "MaxBlockBytes",
     ];
 
     /// <summary>

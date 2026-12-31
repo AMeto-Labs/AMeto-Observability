@@ -22,8 +22,8 @@ namespace Ameto.Storage.Tests;
 ///
 /// <para>The fix must not reintroduce the growth 3fc5472 removed: the identity set is bounded by
 /// what the heap HOLDS, never by what the scan reads — which is why
-/// <see cref="SpanSearchBoundTests.Reading_a_huge_segment_does_not_retain_it"/> has to stay green
-/// alongside these.</para>
+/// <see cref="SpanSearchBoundTests.The_peak_inside_one_segment_is_a_page_not_the_segment"/> has to
+/// stay green alongside these.</para>
 /// </summary>
 public sealed class SpanSearchDuplicateSlotTests : IDisposable
 {

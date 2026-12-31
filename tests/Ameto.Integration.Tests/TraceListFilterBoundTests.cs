@@ -163,8 +163,9 @@ public sealed class TraceListFilterBoundTests : IClassFixture<AmetoWebAppFactory
     /// <summary>
     /// A trace lasts as long as its root, so of a row without one the list does not know how long: it
     /// passes neither bound, and says <c>hasRoot: false</c> (#210). It was carried as 0, which every maximum
-    /// let through. The root has not arrived yet — a span is written when it ends, and a root ends last — or
-    /// it began before <c>from</c>, and the list, reading a window's spans by their start, did not read it.
+    /// let through. The root has not arrived yet: a span is written when it ends, and a root ends last.
+    /// <para>One whose root is there and began before <c>from</c> is a trace of that time, and none of this
+    /// window's, whatever of it started inside.</para>
     /// </summary>
     [Fact]
     public async Task A_row_without_its_root_passes_no_bound()
@@ -183,7 +184,10 @@ public sealed class TraceListFilterBoundTests : IClassFixture<AmetoWebAppFactory
         await AssertListsAsync($"maxDurationMs=10000&{window}",  Ids(6, 2));
         await AssertListsAsync($"minDurationMs=0&{window}",      Ids(6, 2));
         await AssertListsAsync($"minDurationMs=0.000001&{window}", Ids(6, 2));
-        await AssertListsAsync(window, Ids(6, 0, 1, 2));   // no bound: every one, as before
+        await AssertListsAsync(window, Ids(6, 0, 2));      // no bound: every one of the window
+        string wider = $"from={Uri.EscapeDataString(from.AddSeconds(-5).ToString("O"))}&to={Uri.EscapeDataString(to.ToString("O"))}";
+        await AssertListsAsync(wider, Ids(6, 0, 1, 2));
+        await AssertListsAsync($"minDurationMs=10000&{wider}", Ids(6, 1));
 
         var whole = new TraceId(0, Id(6, 2)).ToString();
         foreach (var row in await RowsAsync($"/api/traces?{window}&limit=100", $"/api/traces/stream?{window}&max=100"))

@@ -405,8 +405,8 @@ public sealed class McpTraceToolsTests(AmetoWebAppFactory host) : IClassFixture<
         NothingForeign(fields);
         Assert.Contains("a.key", fields);
 
-        // The overview counts from the segments' sidecars — the per-service numbers and the
-        // calls between services — so the spans are flushed to them first. A's numbers are its
+        // The overview counts from what the files say of themselves — the per-service numbers and
+        // the calls between services — so the spans are flushed to one first. A's numbers are its
         // one span's; no call is shown, since each of them has an end the profile does not see.
         McpTraceTesting.Engine(host).FlushHotTier();
         var (overview, overviewError) = await Call(client, "traces_overview");

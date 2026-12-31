@@ -161,7 +161,7 @@ public sealed class SpanReadsTests(ITestOutputHelper log) : IDisposable
     // ── The newest spans a filter selects ───────────────────────────────────────
 
     /// <summary>The walk of the engine over the pages, what no file has yet read before them.</summary>
-    private static (List<SpanRecord> Kept, SpanScanFloor Floor) Scan(Store store, SpanScan scan, Action<SpanScanFloor, long, Exception>? unread = null, Action<int>? pageRead = null)
+    private static (List<SpanRecord> Kept, SpanScanFloor Floor) Scan(Store store, SpanScan scan, Action<SpanSegment, SpanScanFloor, long, Exception>? unread = null, Action<int>? pageRead = null)
     {
         var floor = new SpanScanFloor();
         var run   = new SpanScanRun(scan, scan.Evaluator ?? new SpanPredicateEvaluator(scan.Predicate), SpanServiceScope.Of(scan.Predicate), TraceQLExecutor.ExtractHints(scan.Predicate), scan.Budget, default) { PageRead = pageRead };
@@ -174,7 +174,7 @@ public sealed class SpanReadsTests(ITestOutputHelper log) : IDisposable
             if (run.ClosedAt(top)) { floor.StoppedAbove(top, SpanScanStop.Limit); break; }
             if (run.Spent && top < run.SpentAt) { floor.StoppedAbove(top, SpanScanStop.Budget); break; }
             try { pages.ReadNext(); }
-            catch (Exception ex) when (unread is not null && SpanSegment.IsReadFault(ex)) { unread(floor, top, ex); }
+            catch (Exception ex) when (unread is not null && SpanSegment.IsReadFault(ex)) { unread(pages.Reading!, floor, top, ex); }
             run.NoteSpent(top);
         }
         return (TraceStorageEngine.Finish(run, floor), floor);
@@ -1109,9 +1109,10 @@ public sealed class SpanReadsTests(ITestOutputHelper log) : IDisposable
         Type fault    = forGood ? typeof(InvalidDataException) : typeof(IOException);
 
         // The scan goes on past the page, and says how high it reached.
-        var (came, floor) = Scan(store, new SpanScan { FromNano = long.MinValue, ToNano = long.MaxValue, Predicate = TruePredicate.Instance, Limit = 100_000 }, (floor, top, ex) =>
+        var (came, floor) = Scan(store, new SpanScan { FromNano = long.MinValue, ToNano = long.MaxValue, Predicate = TruePredicate.Instance, Limit = 100_000 }, (its, floor, top, ex) =>
         {
             Assert.IsType(fault, ex);
+            Assert.Same(store.Files[file], its);
             if (forGood) floor.MetUnreadable(top);
             else floor.StoppedAbove(top, SpanScanStop.Fault);
         });

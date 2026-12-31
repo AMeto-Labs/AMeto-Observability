@@ -13,11 +13,7 @@ namespace Ameto.Storage.Tests;
 /// no parent, and storage hands over those and only those — and spends the limit on them alone.
 ///
 /// <para>Each fact compares the hinted read with the read without the hint, filtered here: a root the
-/// hint loses, or a child it lets through, is a difference. Asked of the hot tier, of a v3 and a v4
-/// segment — where a child is turned away on its parent id, the row's third field, before its name
-/// and service are read, and its start is read all the same, since the next row's start is a delta
-/// from it: a start skipped there would move every later root of the block, which the comparison
-/// of starts sees — and of a v2 segment, whose root carries eight zero bytes for a parent.</para>
+/// hint loses, or a child it lets through, is a difference. Asked of the hot tier and of a segment.</para>
 ///
 /// <para>The corpus: 500 traces of a root and nine children, the children starting both before and
 /// after their root, so a block holds the two in every order; and, newest of all, 30 traces whose
@@ -83,10 +79,9 @@ public sealed class TraceRootOnlyScanTests : IDisposable
         };
     }
 
-    private TraceStorageEngine Fill(bool flush, bool v4 = false)
+    private TraceStorageEngine Fill(bool flush)
     {
-        var engine = new TraceStorageEngine(Path.Combine(_dir, v4 ? "v4" : "v3"), NullLogger<TraceStorageEngine>.Instance,
-                                            writeSegmentFormatV4: v4);
+        var engine = new TraceStorageEngine(Path.Combine(_dir, "store"), NullLogger<TraceStorageEngine>.Instance);
         foreach (var s in Corpus())
             engine.WriteSpan(new SpanIngestItem
             {
@@ -122,7 +117,7 @@ public sealed class TraceRootOnlyScanTests : IDisposable
         return spans;
     }
 
-    /// <summary>What a span is, field for field: a start moved by a broken delta chain, or a name read from the wrong row, is a different span.</summary>
+    /// <summary>What a span is, field for field: a name read from the wrong row is a different span.</summary>
     private static string Print(SpanRecord s) =>
         $"{s.TraceId}/{s.SpanId} parent={s.ParentSpanId} start={s.StartTimeUnixNano} dur={s.DurationNanos} " +
         $"'{s.Name}' '{s.ServiceName}' {s.Kind} {s.Status} {s.HttpStatusCode}";
@@ -138,11 +133,10 @@ public sealed class TraceRootOnlyScanTests : IDisposable
 
     [Theory]
     [InlineData("hot tier")]
-    [InlineData("v3 segment")]
-    [InlineData("v4 segment")]
+    [InlineData("segment")]
     public async Task The_hint_hands_over_every_root_and_nothing_else(string where)
     {
-        using var engine = Fill(flush: where != "hot tier", v4: where == "v4 segment");
+        using var engine = Fill(flush: where != "hot tier");
 
         var all   = await Read(engine, rootOnly: false);
         var roots = await Read(engine, rootOnly: true);
@@ -164,35 +158,15 @@ public sealed class TraceRootOnlyScanTests : IDisposable
     /// </summary>
     [Theory]
     [InlineData("hot tier")]
-    [InlineData("v3 segment")]
-    [InlineData("v4 segment")]
+    [InlineData("segment")]
     public async Task The_limit_counts_roots_alone(string where)
     {
-        using var engine = Fill(flush: where != "hot tier", v4: where == "v4 segment");
+        using var engine = Fill(flush: where != "hot tier");
 
         var all    = await Read(engine, rootOnly: false);
         var newest = await Read(engine, rootOnly: true, limit: 100);
 
         AssertSame(all.Where(s => s.ParentSpanId.IsEmpty).OrderByDescending(s => s.StartTimeUnixNano).Take(100), newest);
-    }
-
-    /// <summary>
-    /// A v2 SEGMENT — a string-keyed map per span, read whole before anything is decided — writes a
-    /// root's parent as eight zero bytes; it reads back as no parent, as the trace list reads it.
-    /// </summary>
-    [Fact]
-    public async Task A_v2_segment_answers_as_a_v3_one()
-    {
-        var corpus = Corpus().ToList();
-        string path = Path.Combine(_dir, "legacy-v2.trc");
-        SpanFormatV3Tests.WriteV2File(path, corpus);
-
-        var roots = new List<SpanRecord>();
-        await foreach (var s in SpanReader.SearchAsync(path, long.MinValue, long.MaxValue,
-                           null, null, null, null, null, null, null, rootOnly: true, CancellationToken.None))
-            roots.Add(s);
-
-        AssertSame(corpus.Where(s => s.ParentSpanId.IsEmpty), roots);
     }
 
     /// <summary>
@@ -231,12 +205,11 @@ public sealed class TraceRootOnlyScanTests : IDisposable
     }
 
     /// <summary>
-    /// A REGULAR EXPRESSION ON AN ATTRIBUTE REQUIRES ITS KEY, and the key only — a block whose spans do
-    /// not carry it is stepped over by its bloom, and none of its spans is lost by it: they could not
-    /// have answered true. A value hint here would ask the bloom for the text <c>a.*</c>.
+    /// A REGULAR EXPRESSION ON AN ATTRIBUTE REQUIRES ITS KEY, and the key only: a hint of the value would
+    /// ask for the text <c>a.*</c>, which no span carries.
     /// </summary>
     [Fact]
-    public async Task A_pattern_on_an_attribute_asks_the_bloom_for_its_key_only()
+    public async Task A_pattern_on_an_attribute_hints_at_its_key_only()
     {
         var hints = TraceQLExecutor.ExtractHints(TraceQLParser.Parse("""{ .tenant =~ "a.*" && .region !~ "eu.*" }"""));
         Assert.Equal(new[] { new AttrHint("tenant", null), new AttrHint("region", null) }, hints.AttrHints);

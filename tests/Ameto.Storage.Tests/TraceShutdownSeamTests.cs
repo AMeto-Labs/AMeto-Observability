@@ -52,7 +52,7 @@ public sealed class TraceShutdownSeamTests : IDisposable
     }
 
     /// <summary>
-    /// A teardown that runs out of its budget frees nothing — the lock, the index and the span WAL
+    /// A teardown that runs out of its budget frees nothing — the lock, the files and the span WAL
     /// stay as they are under whatever is still running — and the server leaves them to the exit of
     /// the process. The fact that drives an engine there on purpose leaves one for the rest of THIS
     /// process, and on Windows its mapped <c>spans.wal</c> (8 MB) with it: nothing could delete the
@@ -174,7 +174,7 @@ public sealed class TraceShutdownSeamTests : IDisposable
             wedge.TrySetResult();
             released.Task.GetAwaiter().GetResult();
         };
-        var compaction = Task.Run(engine.CompactSmallSegments);
+        var compaction = Task.Run(() => engine.CompactSmallSegments());
         await wedge.Task.WaitAsync(HangGuard);
         Assert.Equal(1, engine.HeavyPhasesInFlight);
 
@@ -233,9 +233,9 @@ public sealed class TraceShutdownSeamTests : IDisposable
     // ── The heavy-phase wait ──────────────────────────────────────────────────
 
     /// <summary>
-    /// A compaction wedged on a slow volume. Shutdown must WAIT for it — the pass is holding the
-    /// engine lock, the index and the manifest — and must then give up rather than hang the host,
-    /// leaving all three allocated instead of freeing them underneath it.
+    /// A compaction wedged on a slow volume. Shutdown must WAIT for it — the pass is reading and
+    /// writing files — and must then give up rather than hang the host,
+    /// leaving the lock, the files and the log allocated instead of freeing them underneath it.
     ///
     /// <para>THE FINAL FLUSH IS SLOW HERE ON PURPOSE, and that is the case that used to flake. The
     /// teardown's budget is one span of time shared by the final flush and both waits, and this fact
@@ -261,7 +261,7 @@ public sealed class TraceShutdownSeamTests : IDisposable
             wedge.TrySetResult();
             released.Task.GetAwaiter().GetResult();
         };
-        var compaction = Task.Run(engine.CompactSmallSegments);
+        var compaction = Task.Run(() => engine.CompactSmallSegments());
         await wedge.Task.WaitAsync(HangGuard);
 
         // The final flush, parked inside its segment write: the slow fsync, held open.
@@ -297,7 +297,7 @@ public sealed class TraceShutdownSeamTests : IDisposable
         budget.Cancel();
         await dispose.WaitAsync(HangGuard);
         Assert.False(engine.ResourcesFreedForTest,
-            "the lock, the index and the WAL were freed while a compaction was still inside them");
+            "the lock, the files and the WAL were freed while a compaction was still inside them");
         Assert.Equal(1, engine.HeavyPhasesInFlight);
 
         released.TrySetResult();
@@ -323,7 +323,7 @@ public sealed class TraceShutdownSeamTests : IDisposable
             wedge.TrySetResult();
             released.Task.GetAwaiter().GetResult();
         };
-        var compaction = Task.Run(engine.CompactSmallSegments);
+        var compaction = Task.Run(() => engine.CompactSmallSegments());
         await wedge.Task.WaitAsync(HangGuard);
 
         var atWait = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -355,17 +355,101 @@ public sealed class TraceShutdownSeamTests : IDisposable
         bool compactionRan = false;
         engine._inCompactionRunForTest = () => compactionRan = true;
 
-        engine.CompactSmallSegments();
+        Assert.Equal(0, engine.CompactSmallSegments());
         engine.LoadColdSegments();
-        engine.AdoptUnnamedSegments();
-        Assert.False(engine.BackfillNextSegment());
-        Assert.False(engine.CompactIndexOnce());
+        engine.RetryColdSegments();
         engine.FlushHotTier();
 
         Assert.False(compactionRan);
         Assert.Equal(0, engine.HeavyPhasesInFlight);
         // The segment the final flush wrote is still there: nothing ran that could unlink it.
         Assert.NotEmpty(Directory.GetFiles(dir, "*.trc"));
+    }
+
+    /// <summary>
+    /// The search for the files, and what asks again for those that were refused, begin no more either: what they opened
+    /// then would be open for good. The live half is that they do look while the engine lives.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task No_file_is_looked_for_after_the_close(bool hasLookedInVain)
+    {
+        string dir    = Directory.CreateDirectory(Path.Combine(_root, Guid.NewGuid().ToString("N"))).FullName;
+        var    clock  = new ManualTimeProvider();
+        var    engine = new TraceStorageEngine(dir, NullLogger<TraceStorageEngine>.Instance, null, null, null, clock);
+        _engines.Add(engine);
+        int looked = 0;
+        engine.StoreForTest.ListFiles = _ => { looked++; throw new IOException("not now"); };
+        if (hasLookedInVain)
+        {
+            engine.LoadColdSegments();
+            clock.Advance(TimeSpan.FromMinutes(1));
+            engine.RetryColdSegments();
+            Assert.Equal(2, looked);
+        }
+        await engine.DisposeAsync();
+
+        int before = looked;
+        clock.Advance(TimeSpan.FromHours(1));
+        if (hasLookedInVain) engine.RetryColdSegments(); else engine.LoadColdSegments();
+        Assert.Equal(before, looked);
+    }
+
+    /// <summary>
+    /// A stop ends the merges: the one being written is given up, with its sources all there, and no other is begun. Waited
+    /// for, they would take up the time a stop has.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task A_stop_ends_the_merges(bool isOneWritten)
+    {
+        var engine = NewEngine(out string dir);
+        for (int day = 0; day < 2; day++)                 // two files of each of two days that are over: two merges
+            for (int file = 0; file < 2; file++)
+            {
+                for (int i = 0; i < 10; i++)
+                    Assert.True(engine.WriteSpan(new SpanIngestItem
+                    {
+                        TraceId = new TraceId(0x5709, (ulong)(day * 100 + file * 10 + i + 1)), SpanId = new SpanId(1), DurationNanos = 1, Name = "n", ServiceName = "s",
+                        StartTimeUnixNano = Base.AddDays(-2 - day).AddSeconds(file * 10 + i).ToUnixTimeMilliseconds() * 1_000_000L, AttributesBytes = [],
+                    }));
+                engine.FlushHotTier();
+            }
+        engine.LoadColdSegments();
+        Assert.Equal(4, engine.ColdSegmentCountForTest);
+
+        using var atWait = new ManualResetEventSlim();
+        engine._onWaitingForHeavyPhases = atWait.Set;
+        Task? stop = null;
+        if (isOneWritten) engine.StoreForTest.MergedForTest = Stop; else engine.StoreForTest.WritingForTest = _ => Stop();
+
+        int merges = engine.CompactSmallSegments();
+        await stop!.WaitAsync(HangGuard);
+        Assert.Equal(isOneWritten ? (1, 3) : (0, 4), (merges, Directory.GetFiles(dir, "*.trc").Length));
+
+        void Stop()
+        {
+            if (stop is not null) return;
+            stop = engine.DisposeAsync().AsTask();
+            Assert.True(atWait.Wait(HangGuard), "the stop does not wait for the merge");
+        }
+    }
+
+    /// <summary>What an engine had open is nobody's when it has ended: whoever copies the files, or the next server, may have them to itself.</summary>
+    [Fact]
+    public async Task The_files_of_an_engine_that_has_ended_are_closed()
+    {
+        var engine = NewEngine(out string dir);
+        Fill(engine, 600);
+        engine.FlushHotTier();
+        string path = Assert.Single(Directory.GetFiles(dir, "*.trc"));
+        Assert.Throws<IOException>(HaveItAlone);
+        await engine.DisposeAsync();
+        HaveItAlone();
+
+        void HaveItAlone() => new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None).Dispose();
     }
 
     // ── Retention ─────────────────────────────────────────────────────────────
@@ -384,24 +468,30 @@ public sealed class TraceShutdownSeamTests : IDisposable
         engine.FlushHotTier();
         engine.LoadColdSegments();
 
+        // A file of an earlier version goes by its term as well, and needs no list of files to be found.
+        string earlier = Path.Combine(dir, "spans-1-2-3.trc.old");
+        File.WriteAllBytes(earlier, [1, 2, 3]);
+
         int live = Directory.GetFiles(dir, "*.trc").Length;
         Assert.True(live > 0, "setup: the flush must have written a segment");
-        Assert.Equal(live, await engine.PruneAsync(TimeSpan.Zero));
-        Assert.Empty(Directory.GetFiles(dir, "*.trc"));
+        Assert.Equal(live + 1, await engine.PruneAsync(TimeSpan.Zero));
+        Assert.Empty(Directory.GetFiles(dir, "*.trc*"));
 
         Fill(engine, 600);
         await engine.DisposeAsync();                  // the final flush writes another segment
 
+        File.WriteAllBytes(earlier, [1, 2, 3]);
         int after = Directory.GetFiles(dir, "*.trc").Length;
         Assert.True(after > 0, "setup: the final flush must have written a segment");
         Assert.Equal(0, await engine.PruneAsync(TimeSpan.Zero));
         Assert.Equal(after, Directory.GetFiles(dir, "*.trc").Length);
+        Assert.True(File.Exists(earlier));
     }
 
     // ── The reader wait ───────────────────────────────────────────────────────
 
     /// <summary>
-    /// A cold walk parked between its snapshot and its first segment open, which is where a query
+    /// A walk of the files parked at its first read of one, which is where a query
     /// really is when Kestrel — still serving, because it outlives the hosted services — hands one
     /// in during shutdown. The teardown must reach the reader wait and stay there.
     /// </summary>
@@ -412,12 +502,12 @@ public sealed class TraceShutdownSeamTests : IDisposable
         Fill(engine, 600);
         engine.FlushHotTier();
         engine.LoadColdSegments();
-        Assert.True(engine.ColdSegmentCountForTest > 0, "setup: the walk needs a cold segment to park before");
+        var file = Assert.Single(engine.ColdSegmentsForTest);   // the walk needs one to park in
 
         var parked   = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var released = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var releaseOnExit = Seam.ReleasedOnExit(released);
-        engine._beforeColdSegmentRead = _ =>
+        file.ReadingForTest = _ =>
         {
             parked.TrySetResult();
             released.Task.GetAwaiter().GetResult();
@@ -443,7 +533,7 @@ public sealed class TraceShutdownSeamTests : IDisposable
 
     /// <summary>
     /// After the teardown every read path answers empty. An <see cref="ObjectDisposedException"/>
-    /// out of the middle of a response is the failure — the lock, the index and the log are gone
+    /// out of the middle of a response is the failure — the lock, the files and the log are gone
     /// by then, and Kestrel is still routing requests at them.
     /// </summary>
     [Fact]

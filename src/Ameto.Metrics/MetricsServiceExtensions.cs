@@ -29,8 +29,8 @@ public static class MetricsServiceExtensions
         // the derived defaults, which is what it would have got anyway.
         //
         // The rewrite gate is the process's ONE instance, whichever of AddAmetoMetrics and
-        // AddAmetoTracing registers it first (#125): a metric rewrite chunk and a trace compaction
-        // pass are bounded by the same share of the heap and take turns through it.
+        // AddAmetoTracing registers it first (#125): a metric rewrite chunk and a merge of trace
+        // files take turns through it.
         services.TryAddSingleton<BackgroundRewriteGate>();
         services.AddSingleton(sp =>
             new MetricStorageEngine(

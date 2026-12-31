@@ -17,8 +17,9 @@ public sealed class McpTraceGuardTests
     [Fact]
     public void EveryKindOfSpanPredicate_IsOneTheGuardJudges()
     {
+        // One the store keeps for itself, inside its own class, is of no filter.
         var kinds = typeof(SpanPredicate).Assembly.GetTypes()
-            .Where(static t => t.IsSubclassOf(typeof(SpanPredicate)) && !t.IsAbstract)
+            .Where(static t => t.IsSubclassOf(typeof(SpanPredicate)) && !t.IsAbstract && t.DeclaringType != typeof(Ameto.Tracing.Storage.TraceStorageEngine))
             .ToHashSet();
 
         // A kind added to the engine is refused by the guard until someone decides what part of a
