@@ -74,7 +74,7 @@ public sealed class MetricWalV2Tests : IAsyncLifetime
         Name              = name,
         Kind              = MetricKind.Gauge,
         Unit              = "ms",
-        Labels            = new LabelSet([new("service.name", "MintRoute.API")]),
+        Labels            = new LabelSet([new("service.name", "OrderDesk.API")]),
         TimestampUnixNano = BaseNano + i,
         ScalarValue       = value,
     };
@@ -199,7 +199,7 @@ public sealed class MetricWalV2Tests : IAsyncLifetime
         BinaryPrimitives.WriteUInt32LittleEndian(file.AsSpan(56),
             Crc32c.Append(Crc32c.Append(0, file.AsSpan(0, 8)), file.AsSpan(16, 40)));
 
-    private static readonly byte[] CpuBody     = PoolBody("cpu",     MetricKind.Gauge,     "ms", [("service.name", "MintRoute.API")], null);
+    private static readonly byte[] CpuBody     = PoolBody("cpu",     MetricKind.Gauge,     "ms", [("service.name", "OrderDesk.API")], null);
     private static readonly byte[] LatencyBody = PoolBody("latency", MetricKind.Histogram, "s",  [("service.name", "KioskAgent.API")], Bounds);
 
     /// <summary>
@@ -228,7 +228,7 @@ public sealed class MetricWalV2Tests : IAsyncLifetime
         Assert.Equal(17, h.Point.Count);
         Assert.Equal(42.5, h.Point.Sum);
         Assert.Equal(BaseNano + 4, replayed[3].Point.TimestampUnixNano);
-        Assert.Contains(("service.name", "MintRoute.API"), replayed[0].Labels.Pairs);
+        Assert.Contains(("service.name", "OrderDesk.API"), replayed[0].Labels.Pairs);
     }
 
     private static ushort VersionOnDisk(string path) => BinaryPrimitives.ReadUInt16LittleEndian(ReadShared(path).AsSpan(4));

@@ -207,7 +207,7 @@ public sealed class MetricWalTests : IAsyncLifetime
     [Fact]
     public void Replays_scalar_points_with_their_series_identity()
     {
-        var labels = Labels(("service", "MintRoute.API"), ("route", "/api/pay"));
+        var labels = Labels(("service", "OrderDesk.API"), ("route", "/api/pay"));
 
         var wal = OpenWal();
         for (int i = 0; i < 20; i++)
@@ -301,7 +301,7 @@ public sealed class MetricWalTests : IAsyncLifetime
     {
         // The whole point of the companion file: a label set is registered once, and the
         // 500 points that follow reference it by index.
-        var labels = Labels(("service", "MintRoute.API"), ("pod", "a-very-long-pod-name-0123456789"));
+        var labels = Labels(("service", "OrderDesk.API"), ("pod", "a-very-long-pod-name-0123456789"));
 
         var wal = OpenWal();
         for (int i = 0; i < 500; i++)
@@ -996,7 +996,7 @@ public sealed class MetricWalTests : IAsyncLifetime
     public async Task Unflushed_points_come_back_after_a_crash()
     {
         long baseNano = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L;
-        var labels = Labels(("service", "MintRoute.API"));
+        var labels = Labels(("service", "OrderDesk.API"));
 
         // A log left behind by a process that died before any flush.
         var crashed = OpenWal();
@@ -1027,7 +1027,7 @@ public sealed class MetricWalTests : IAsyncLifetime
     public async Task A_wal_whose_replay_fails_fails_the_start_and_the_next_start_replays_it()
     {
         long baseNano = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() * 1_000_000L;
-        var labels = Labels(("service", "MintRoute.API"));
+        var labels = Labels(("service", "OrderDesk.API"));
         var crashed = OpenWal();
         for (int i = 0; i < 10; i++)
             Append(crashed, Scalar("cpu.utilisation", baseNano + i * 1_000_000L, i, labels));
