@@ -56,6 +56,7 @@ describe('a trace that was not read whole', () => {
   async function boot(rows: TraceRowDto[] = []) {
     const reads: [string, Subject<TraceRead>][] = [];
     const graphs: string[] = [];
+    let graph = new Subject<any>();
     const api: Partial<ApiService> = {
       streamTraceList:  () => of(
         ...rows.map(r => ({ kind: 'row', row: r }) as StreamFrame<TraceRowDto>),
@@ -68,7 +69,7 @@ describe('a trace that was not read whole', () => {
       getTrace:         (id: string) => { const answer = new Subject<TraceRead>(); reads.push([id, answer]); return answer; },
       getTraceLogs:     () => NEVER as any,
       getServiceGraph:  () => NEVER as any,
-      getFlamegraph:    (id: string) => { graphs.push(id); return NEVER as any; },
+      getFlamegraph:    (id: string) => { graphs.push(id); return graph = new Subject<any>(); },
     };
     TestBed.configureTestingModule({
       imports: [TracesComponent],
@@ -80,6 +81,7 @@ describe('a trace that was not read whole', () => {
       ],
     });
     const fixture = TestBed.createComponent(TracesComponent);
+    document.body.append(fixture.nativeElement);   // for a focus to be somewhere
     const settle = async () => { fixture.detectChanges(); await fixture.whenStable(); fixture.detectChanges(); };
     await settle();
     const root = fixture.nativeElement as HTMLElement;
@@ -88,11 +90,16 @@ describe('a trace that was not read whole', () => {
     const tabs = () => [...root.querySelectorAll<HTMLElement>('.detail-tabs .tab-btn')];
     return {
       reads, graphs,
+      draw:     async (gap: TraceGap | null) => { graph.next({ root: { spanId: 'r', name: 'op r', service: 'gateway', kind: '', status: 'Ok', totalMs: 1, selfMs: 1, children: [] }, gap }); await settle(); },
+      loseGraph: async (word: string | null) => { graph.error({ headers: { get: () => word } }); await settle(); },
+      graphSays: () => text(root.querySelector('.fg-empty, .fg-stat')),
+      focus:    () => { const at = document.activeElement; return at === document.body ? 'nothing' : at!.className.split(' ')[0]; },
+      words:    () => root.querySelector('.trace-detail-panel [role=status] > span'),
       open:   async (id: string) => { (fixture.componentInstance as any).openTrace(id); await settle(); },
       close:  async () => { root.querySelector<HTMLElement>('.detail-close')!.click(); await settle(); },
       answer: async (spans: SpanDto[], gap: TraceGap | null) => { const s = reads.at(-1)![1]; s.next({ spans, gap }); s.complete(); await settle(); },
       fail:   async () => { reads.at(-1)![1].error(new Error('no')); await settle(); },
-      again:  async () => { button()!.click(); await settle(); },
+      again:  async () => { button()!.focus(); button()!.click(); await settle(); },
       tab:    async (name: string) => { tabs().find(t => text(t) === name)!.click(); await settle(); },
       select: async (n: number) => { root.querySelectorAll<HTMLElement>('.wf-row')[n].click(); await settle(); },
       selected: () => text(root.querySelector('.wf-row.selected-span .wf-op')),
@@ -319,6 +326,81 @@ describe('a trace that was not read whole', () => {
       expect([page.none(), page.button()!.busy, page.chips()]).toEqual([[NONE_RETRY, true], null, chips]);
       await page.again();
       expect(page.reads.length).toBe(3);
+    });
+  });
+
+  describe('from the keyboard and by ear', () => {
+    it('leaves the focus in the card when the button goes, or on the one that came in its place', async () => {
+      const page = await boot();
+      await page.open('t');
+      await page.answer([], 'retry');
+      await page.again();
+      await page.answer([ROOT], 'retry');          // another button, over the tabs now
+      expect(page.focus()).toBe('read-again');
+      await page.again();
+      await page.answer([ROOT, A], null);
+      expect([page.button(), page.focus()]).toEqual([null, 'trace-detail-panel']);
+    });
+
+    it('does not take a focus that went elsewhere meanwhile', async () => {
+      const page = await boot();
+      await page.open('t');
+      await page.answer([ROOT], 'retry');
+      await page.again();
+      const other = document.querySelector<HTMLElement>('.detail-close')!;
+      other.focus();
+      await page.answer([ROOT, A], null);
+      expect(document.activeElement).toBe(other);
+    });
+
+    it('says the same words again after a read that changed nothing', async () => {
+      const page = await boot();
+      await page.open('t');
+      for (const spans of [[], [ROOT]]) {
+        await page.answer(spans, 'retry');
+        const words = page.words(), said = page.told();
+        await page.again();
+        expect(page.words()).toBe(words);
+        await page.answer(spans, 'retry');
+        expect(page.told()).toEqual(said);
+        expect(page.words()).not.toBe(words);
+        await page.again();
+      }
+    });
+  });
+
+  describe('in its flame graph alone', () => {
+    it('says so while the graph is shown, and reads both again', async () => {
+      const page = await boot();
+      await page.open('t');
+      await page.answer([ROOT, A], null);
+      await page.tab('Flamegraph');
+      await page.draw('retry');
+      expect(page.notes()).toEqual([[RETRY, true, true]]);
+      await page.tab('Timeline');
+      expect(page.notes()).toEqual([]);
+
+      await page.tab('Flamegraph');
+      await page.again();
+      expect([page.reads.length, page.graphs.length]).toEqual([2, 2]);
+      await page.answer([ROOT, A], null);          // the spans have nothing new; the graph is asked for all the same
+      expect(page.graphs.length).toBe(3);
+      await page.draw(null);
+      expect(page.notes()).toEqual([]);
+    });
+
+    it('says why there is no graph at all', async () => {
+      const page = await boot();
+      await page.open('t');
+      await page.answer([ROOT, A], null);
+      await page.tab('Flamegraph');
+      await page.loseGraph('unreadable');
+      expect([page.notes(), page.graphSays()]).toEqual([[[DEAD, true, false]], 'Failed to load flamegraph']);
+      await page.open('t2');                       // another trace has none of it
+      await page.answer([ROOT, A], null);
+      expect(page.notes()).toEqual([]);
+      await page.loseGraph(null);
+      expect(page.notes()).toEqual([]);
     });
   });
 

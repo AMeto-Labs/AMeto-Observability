@@ -170,13 +170,15 @@ export class EventsComponent implements OnInit {
 
   readonly columns = computed(() => this.viewport.phone() ? STANDARD_LAYOUT : columnLayout(this.store.columns()));
   private readonly resizing = signal<{ id: string; pointer: number; start: number; original: number; width: number } | null>(null);
+  /** The look-around's dots with no level badge to stand after: they have a place of their own before the columns. */
+  readonly markAlone = computed(() => !!this.store.around()?.matches && !this.columns().level);
   readonly sizing = computed(() => {
     const styles: Record<string, string> = {};
     if (this.viewport.phone()) return { styles, min: null };
     const drag = this.resizing();
     const widths = this.store.columnWidths();
     const marked = !!this.store.around()?.matches;
-    let total = 10 + (this.viewport.coarse() ? 28 : 21) + 8;
+    let total = 10 + (this.viewport.coarse() ? 28 : 21) + 8 + (this.markAlone() ? 12 : 0);
     const { ordered } = this.columns();
     ordered.forEach(({ id }, index) => {
       const width = drag?.id === id ? drag.width : widths[id];
@@ -762,10 +764,26 @@ export class EventsComponent implements OnInit {
     return `${aggRowSummary(agg)} · ${agg.scanned.toLocaleString()} events read`;
   }
 
+  /** Where the list last put its header. */
+  private headerLeft = 0;
+
+  /**
+   * The header has no scrollbar, but Tab to a grip past its edge scrolls it: the rows go with it. Its
+   * scrolls after the list's own are told by where the list put it, for the list may be further by now.
+   */
+  onHeaderScroll(e: Event): void {
+    const left = (e.target as HTMLElement).scrollLeft;
+    if (left === this.headerLeft) return;
+    this.headerLeft = left;
+    const list = this.eventsScroll()?.nativeElement;
+    if (list) list.scrollLeft = left;
+  }
+
   onEventsScroll(e: Event): void {
     const el = e.target as HTMLElement;
     const header = this.columnHeader()?.nativeElement;
     if (header && header.scrollLeft !== el.scrollLeft) header.scrollLeft = el.scrollLeft;
+    this.headerLeft = header?.scrollLeft ?? 0;
     // A repeat set with the same value is free (signal equality), which matters because the
     // anchor path writes the real scrollTop from the library's own after-render pass, and that
     // fires a scroll event of its own.

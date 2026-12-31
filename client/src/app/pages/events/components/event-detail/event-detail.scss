@@ -421,7 +421,7 @@
 }
 
 /* ── Trace waterfall ─────────────────────────────────────────────── */
-.tr-block--wf { padding-bottom: 0; }
+.tr-block--wf { padding-bottom: 0; outline: none; }
 .tr-wf-loading {
   font-size: var(--fs-2xs);
   color: var(--txt-muted);

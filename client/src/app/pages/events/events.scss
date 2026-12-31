@@ -105,6 +105,8 @@
 /* The room of the row's checkbox and the gap after it (event-list-row.scss, .ev-tick). */
 .ev-h-tick { width: 21px; flex-shrink: 0; }
 @media (pointer: coarse) { .ev-h-tick { width: 28px; } }
+/* A look-around's dot where there is no level column (event-list-row.scss, .ev-dot.alone). */
+.ev-h-mark { width: 12px; flex-shrink: 0; }
 /* 20px tall rather than --icon-btn: it is the one icon button inside the 22px header row, and a 24px
    button would overhang the row by a pixel on each side — over its border and the first log row. */
 .tb-icon-btn.ev-h-wrap-btn { opacity: 0.5; height: 20px; }

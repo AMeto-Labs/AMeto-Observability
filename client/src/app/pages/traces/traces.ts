@@ -198,6 +198,10 @@ export class TracesComponent implements OnInit, OnDestroy {
   traceUnread     = signal(false);
   /** Why the open trace may have spans that are not shown; null — it was read whole. */
   readonly traceGap     = signal<TraceGap | null>(null);
+  /** The same of its flame graph, which is read apart from the spans. */
+  readonly graphGap     = signal<TraceGap | null>(null);
+  /** Counts the answers: the same words after another read are said to a screen reader again. */
+  readonly traceAnswers = signal(0);
   /** The open trace is being read, its spans on screen or not. */
   readonly traceReading = signal(false);
   selectedSpan    = signal<SpanDto | null>(null);
@@ -1804,6 +1808,7 @@ export class TracesComponent implements OnInit, OnDestroy {
     this.selectedTraceId.set(traceId);
     this.traceSpans.set([]);
     this.traceGap.set(null);
+    this.graphGap.set(null);
     this.selectedSpan.set(null);
     this.resetLogs();
     this.lateRootRead = false;
@@ -1827,9 +1832,13 @@ export class TracesComponent implements OnInit, OnDestroy {
       next: ({ spans, gap }) => {
         this.traceLoading.set(false);
         this.traceReading.set(false);
+        this.traceAnswers.update(n => n + 1);
         this.traceGap.set(gap);
         const all = spansAfterReading(spans, gap, before);
-        if (all === before) return;   // nothing new
+        if (all === before) {   // nothing new, but for a graph that lacked some
+          if (this.graphGap()) this.traceReads.update(n => n + 1);
+          return;
+        }
         this.traceSpans.set(all);
         if (shown) {
           const selected = this.selectedSpan()?.spanId;
@@ -1842,6 +1851,7 @@ export class TracesComponent implements OnInit, OnDestroy {
       error: () => {
         this.traceLoading.set(false);
         this.traceReading.set(false);
+        this.traceAnswers.update(n => n + 1);
         // A trace that was not found for a file that did not open is still that: the words and the button stay.
         this.traceUnread.set(!shown && !this.traceGap());
         this.lateRootRead = false;
@@ -2191,6 +2201,11 @@ export class TracesComponent implements OnInit, OnDestroy {
   }
 
   readonly gapNote = gapNote;
+
+  /** What the line over the tabs is about: the spans' gap, or that of the graph where it is what is shown. */
+  shownGap(): TraceGap | null {
+    return this.traceGap() ?? (this.activeTraceTab === 'flamegraph' ? this.graphGap() : null);
+  }
 
   /** In place of the open trace when there is no span of it to show. */
   noSpansNote(): string {

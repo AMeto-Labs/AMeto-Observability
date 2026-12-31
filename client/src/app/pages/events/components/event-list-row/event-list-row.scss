@@ -177,6 +177,9 @@
   flex-shrink: 0;
 }
 .ev-dot.on { background: var(--accent); }
+/* With the level column hidden: the same 12px, before the first column. */
+.ev-dot.alone { margin-right: 6px; }
+:host.ev-wrap-mode .ev-dot.alone { margin-top: 6px; }
 .ev-anchor-tag {
   flex-shrink: 0;
   align-self: center;

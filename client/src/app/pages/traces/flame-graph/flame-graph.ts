@@ -1,10 +1,11 @@
 import {
-  Component, input, signal, computed, inject, OnChanges, SimpleChanges,
+  Component, input, output, signal, computed, inject, OnChanges, SimpleChanges,
   ChangeDetectionStrategy, ChangeDetectorRef,
 } from '@angular/core';
 import { LucideAngularModule } from 'lucide-angular';
 import { Subscription } from 'rxjs';
 import { ApiService } from '../../../core/services/api.service';
+import { TRACE_GAP_HEADER, TraceGap, traceGapOf } from '../../../core/models/span.model';
 import { chartServiceColor } from '../../../shared/utils/service-color';
 
 export interface FlamegraphNode {
@@ -397,6 +398,9 @@ export class FlamegraphComponent implements OnChanges {
   readonly extent = input('');
 
   private api = inject(ApiService);
+  /** Why the graph may lack spans; null — it was read whole. It is read apart from the card's spans, and may lack what they do not. */
+  readonly gap = output<TraceGap | null>();
+
   private cdr = inject(ChangeDetectorRef);
   private sub: Subscription | null = null;
 
@@ -521,13 +525,15 @@ export class FlamegraphComponent implements OnChanges {
     this.loading.set(true);
     this.error.set('');
     this.sub = this.api.getFlamegraph(traceId).subscribe({
-      next: node => {
-        this.root.set(node);
+      next: ({ root, gap }) => {
+        this.root.set(root);
+        this.gap.emit(gap);
         this.loading.set(false);
         this.cdr.markForCheck();
       },
       error: err => {
         this.error.set(err?.error?.message ?? 'Failed to load flamegraph');
+        this.gap.emit(traceGapOf(err?.headers?.get(TRACE_GAP_HEADER)));
         this.loading.set(false);
         this.cdr.markForCheck();
       },
