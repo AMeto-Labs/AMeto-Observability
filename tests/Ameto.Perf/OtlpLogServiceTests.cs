@@ -25,7 +25,7 @@ namespace Ameto.Perf;
 /// </summary>
 public sealed class OtlpLogServiceTests
 {
-    private const string Svc = "Etisalat.API";
+    private const string Svc = "Cobaltix.API";
 
     // ── Shapes ───────────────────────────────────────────────────────────────
 

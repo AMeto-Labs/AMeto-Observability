@@ -491,7 +491,7 @@ public sealed class MergeCompressionProbe : IDisposable
         var pool = new StringInternPool();
         using var hot = new HotTierSegment(events + 1, (long)events * 1024 + (32L << 20));
         int tmplIdx = pool.Intern("Settlement {Stage} for wallet {Wallet} finished with {Status} in {Elapsed} ms");
-        int svcIdx  = pool.Intern("Etisalat.Payments.Settlement");
+        int svcIdx  = pool.Intern("Cobaltix.Payments.Settlement");
 
         var rng = new Random(4242 + sourceIndex);
         string[] stages   = ["authorize", "capture", "reconcile", "refund"];
@@ -550,12 +550,12 @@ public sealed class MergeCompressionProbe : IDisposable
         var pool = new StringInternPool();
         using var hot = new HotTierSegment(events + 1, (long)events * 2048 + (32L << 20));
         int tmplIdx = pool.Intern("Outbound {Verb} to {Host} returned {Status}");
-        int svcIdx  = pool.Intern("Etisalat.Payments.Gateway");
+        int svcIdx  = pool.Intern("Cobaltix.Payments.Gateway");
 
         var rng = new Random(99 + sourceIndex);
         string[] verbs  = ["POST", "PUT"];
-        string[] hosts  = ["mintroute.ae", "ledger.internal", "kyc.internal"];
-        string[] cities = ["Dubai", "Abu Dhabi", "Sharjah", "Riyadh"];
+        string[] hosts  = ["orderdesk.io", "ledger.internal", "kyc.internal"];
+        string[] cities = ["Dubai", "Abu Dhabi", "Laketon", "Riyadh"];
 
         long baseTicks = new DateTimeOffset(2026, 7, 30, 0, 0, 0, TimeSpan.Zero).UtcTicks
                        + sourceIndex * (events / 2L) * TimeSpan.TicksPerMillisecond;

@@ -27,7 +27,7 @@ public sealed class OversizedDropMarkerTests : IClassFixture<AmetoWebAppFactory>
             {
                 ["0"]           = "GetWallet",
                 ["1"]           = big,
-                ["service.name"] = "Wallet.API",
+                ["service.name"] = "Ledger.API",
             });
 
         var resp = await TestHelpers.IngestAsync(client, ev);

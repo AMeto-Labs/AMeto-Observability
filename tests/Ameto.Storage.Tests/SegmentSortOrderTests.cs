@@ -43,7 +43,7 @@ public sealed class SegmentSortOrderTests
         var hot = new HotTierSegment(rows.Count + 1, (long)rows.Count * 512 + 1024 * 1024);
         int tmplIdx = pool.Intern("evt {n} for {cust}");
         string tmpl = pool.Get(tmplIdx);
-        int svcIdx  = pool.Intern("Wallet.API");
+        int svcIdx  = pool.Intern("Ledger.API");
 
         foreach (var r in rows)
         {

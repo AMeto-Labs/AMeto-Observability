@@ -12,7 +12,7 @@ namespace Ameto.Storage.Tests;
 /// </summary>
 public sealed class TraceQLDottedIntrinsicTests
 {
-    private static SpanRecord Span(string service = "dealer.Gateway", string name = "POST", SpanKind kind = SpanKind.Server) =>
+    private static SpanRecord Span(string service = "broker.Gateway", string name = "POST", SpanKind kind = SpanKind.Server) =>
         new()
         {
             TraceId = new TraceId(1, 2), SpanId = new SpanId(3),
@@ -21,13 +21,13 @@ public sealed class TraceQLDottedIntrinsicTests
         };
 
     [Theory]
-    [InlineData("{ service.name = \"dealer.Gateway\" }", true)]
+    [InlineData("{ service.name = \"broker.Gateway\" }", true)]
     [InlineData("{ service.name = \"other\" }",          false)]
     [InlineData("{ service.name != \"other\" }",         true)]
-    [InlineData("{ service = \"dealer.Gateway\" }",      true)]    // the undotted spelling, as before
+    [InlineData("{ service = \"broker.Gateway\" }",      true)]    // the undotted spelling, as before
     [InlineData("{ span.name = \"POST\" }",              true)]
     [InlineData("{ span.kind = server }",                true)]
-    [InlineData("{ service.name = \"dealer.Gateway\" && span.name = \"POST\" }", true)]
+    [InlineData("{ service.name = \"broker.Gateway\" && span.name = \"POST\" }", true)]
     public void A_dotted_intrinsic_is_read_as_the_intrinsic(string query, bool expected) =>
         Assert.Equal(expected, TraceQLParser.Parse(query).Evaluate(Span()));
 

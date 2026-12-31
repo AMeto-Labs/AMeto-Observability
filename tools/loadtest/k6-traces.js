@@ -36,8 +36,8 @@ export const options = {
 const ingested = new Counter('ameto_ingested');
 const dropped  = new Counter('ameto_dropped');
 
-const SERVICES = ['Wallet.API', 'Processing.API', 'Etisalat.API', 'dealer.Gateway'];
-const ROUTES   = ['/api/pay', '/api/topup', '/api/status', '/dealer/api/wallet'];
+const SERVICES = ['Ledger.API', 'Processing.API', 'Cobaltix.API', 'broker.Gateway'];
+const ROUTES   = ['/api/pay', '/api/topup', '/api/status', '/broker/api/ledger'];
 const METHODS  = ['POST', 'GET', 'POST', 'PUT'];
 
 function hex(n, width) {

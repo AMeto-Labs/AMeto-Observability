@@ -299,13 +299,13 @@ public sealed class WalServiceProbe
         var w   = new MessagePackWriter(buf);
         w.WriteMapHeader(9);
         w.Write("SourceContext");      w.Write("Common.MediatR.LoggingBehavior");
-        w.Write("ApplicationContext"); w.Write("Office.API");
+        w.Write("ApplicationContext"); w.Write("Bureau.API");
         w.Write("RequestPath");        w.Write("/api/v1/orders/48213");
         w.Write("RequestId");          w.Write("0HN7M3QK4C1S2:00000004");
         w.Write("ConnectionId");       w.Write("0HN7M3QK4C1S2");
         w.Write("Elapsed");            w.Write(12.874);
         w.Write("StatusCode");         w.Write(200);
-        w.Write("MachineName");        w.Write("office-api-7d9f8b6c4-xk2lp");
+        w.Write("MachineName");        w.Write("bureau-api-7d9f8b6c4-xk2lp");
         w.Write("EnvironmentName");    w.Write("Production");
         w.Flush();
         return buf.WrittenSpan.ToArray();

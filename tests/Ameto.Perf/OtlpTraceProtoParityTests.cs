@@ -35,7 +35,7 @@ public sealed class OtlpTraceProtoParityTests
 
         // Guard the mapping itself, not only that the two paths agree.
         var first = spans[0];
-        Assert.Equal("Etisalat.API", first.ServiceName);
+        Assert.Equal("Cobaltix.API", first.ServiceName);
         Assert.Equal("GET /api/v1/resource/0", first.Name);
         Assert.Equal(SpanKind.Server, first.Kind);
         Assert.Equal(SpanStatusCode.Error, first.Status);          // span 0: status code 2

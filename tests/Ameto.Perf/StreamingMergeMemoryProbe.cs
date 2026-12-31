@@ -325,7 +325,7 @@ public sealed class StreamingMergeMemoryProbe : IDisposable
         var pool = new StringInternPool();
         using var hot = new HotTierSegment(events + 1, (long)events * 768 + (16L << 20));
         int tmplIdx = pool.Intern("HTTP {Method} {Route} responded {Status} in {Elapsed} ms");
-        int svcIdx  = pool.Intern("Etisalat.API");
+        int svcIdx  = pool.Intern("Cobaltix.API");
 
         var rng = new Random(1000 + sourceIndex);
         string[] methods = ["GET", "POST", "PUT", "DELETE"];

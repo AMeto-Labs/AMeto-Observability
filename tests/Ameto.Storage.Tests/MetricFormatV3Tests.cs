@@ -38,7 +38,7 @@ public sealed class MetricFormatV3Tests : IDisposable
             {
                 ["Environment"]                 = "Development",
                 ["PR"]                          = "pr7170",
-                ["service.name"]                = "MintRoute.API",
+                ["service.name"]                = "OrderDesk.API",
                 ["service.instance.id"]         = new Guid(s, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0).ToString(),
                 ["http.route"]                  = routes[s % routes.Length],
                 ["http.request.method"]         = s % 3 == 0 ? "GET" : "POST",
@@ -95,7 +95,7 @@ public sealed class MetricFormatV3Tests : IDisposable
             {
                 ["Environment"]         = "Development",
                 ["PR"]                  = "pr7170",
-                ["service.name"]        = "MintRoute.API",
+                ["service.name"]        = "OrderDesk.API",
                 ["service.instance.id"] = new Guid(s, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0).ToString(),
             });
             var pts = new List<MetricDataPoint>(pointsPerSeries);

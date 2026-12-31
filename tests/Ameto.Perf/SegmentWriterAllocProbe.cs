@@ -119,7 +119,7 @@ public sealed class SegmentWriterAllocProbe
 
         int    tmplIdx   = pool.Intern("request failed");
         string tmpl      = pool.Get(tmplIdx);
-        int    svcIdx    = pool.Intern("Wallet.API");
+        int    svcIdx    = pool.Intern("Ledger.API");
         long   baseTicks = DateTimeOffset.UtcNow.UtcTicks;
 
         // A realistic stack: ~20 frames of ~48 chars, i.e. about a kilobyte of UTF-16.
@@ -165,7 +165,7 @@ public sealed class SegmentWriterAllocProbe
 
         int    tmplIdx = pool.Intern("HTTP request handled");
         string tmpl    = pool.Get(tmplIdx);
-        int    svcIdx  = pool.Intern("Wallet.API");
+        int    svcIdx  = pool.Intern("Ledger.API");
         long   baseTicks = DateTimeOffset.UtcNow.UtcTicks;
 
         var buf = new ArrayBufferWriter<byte>(256);

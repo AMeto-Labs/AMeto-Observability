@@ -35,7 +35,7 @@ export const options = {
 const ingested = new Counter('ameto_ingested');
 const dropped  = new Counter('ameto_dropped');
 
-const ROUTES = ['/api/pay', '/api/topup', '/api/status', '/dealer/api/wallet', '/api/orders'];
+const ROUTES = ['/api/pay', '/api/topup', '/api/status', '/broker/api/ledger', '/api/orders'];
 
 function attrs(s) {
   return [
