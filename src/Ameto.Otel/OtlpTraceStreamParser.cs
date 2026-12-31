@@ -22,6 +22,9 @@ namespace Ameto.Otel;
 /// rules (missing/invalid ids; outbound CLIENT spans targeting Ameto's own endpoints), and
 /// the same duplicate-<c>service.name</c> rule as the protobuf parser (first string wins).
 ///
+/// A span's status text, its events and its links go to <see cref="SpanMoreBuilder"/>, which both streaming parsers have in
+/// common and the DOM path does not know. What is not of the kind it should be in them is passed by, as all of it was while nobody read it.
+///
 /// Reads the standard OTLP document order in one pass (<c>resource</c> precedes <c>scopeSpans</c>;
 /// a KeyValue's <c>key</c> precedes its <c>value</c>) — true for conformant exporters. The order of an
 /// object's members means nothing in JSON, so what comes the other way round is looked for ahead, on a
@@ -119,6 +122,9 @@ public static class OtlpTraceStreamParser
         if (_tName     is { Length: > MaxKeptAttrScratch }) _tName     = null;
         if (_tSvcBlock is { Length: > MaxKeptAttrScratch }) _tSvcBlock = null;
         if (_tSvcEntry is { Length: > MaxKeptAttrScratch }) _tSvcEntry = null;
+        if (_tStatus   is { Length: > MaxKeptAttrScratch }) _tStatus   = null;
+        if (_tEvent    is { Length: > MaxKeptAttrScratch }) _tEvent    = null;
+        SpanMoreBuilder.ReleaseScratch();
 
         if (_tNest is not { } nest) return;
         for (int d = 0; d < nest.Length; d++)
@@ -214,6 +220,7 @@ public static class OtlpTraceStreamParser
         public int                Refused;
         public ReadOnlySpan<byte> Service;
         public int                ServiceIdx;
+        public SpanMoreBuilder?   More;        // of the span being read, from the first event, link or status text it has
     }
 
     private const int ServiceNotInterned = -2;
@@ -227,6 +234,10 @@ public static class OtlpTraceStreamParser
     [ThreadStatic] private static byte[]? _tSvcBlock;
     [ThreadStatic] private static byte[]? _tSvcEntry;
     [ThreadStatic] private static byte[]? _tName;
+
+    // The text of a span's status, and the name of the event being read, which may come before its attributes or after them.
+    [ThreadStatic] private static byte[]? _tStatus;
+    [ThreadStatic] private static byte[]? _tEvent;
 
     private static (int Ingested, int Refused) ParseBatch(ReadOnlySpan<byte> json, ISpanSink sink)
     {
@@ -533,6 +544,7 @@ public static class OtlpTraceStreamParser
         int trLen = 0, spLen = 0, paLen = 0;
 
         int     nameLen    = 0;            // the name, valid UTF-8, in _tName
+        int     statusLen  = 0;            // the text of the status, valid UTF-8, in _tStatus
         int     kind       = 0;
         int     statusCode = 0;
         long    startNano  = 0, endNano = 0;
@@ -544,6 +556,7 @@ public static class OtlpTraceStreamParser
         // Every promotion a span attribute makes, in one place shared with the protobuf parser —
         // see SpanPromotion for the two divergences this route was carrying.
         SpanPromotion promo = default;
+        st.More = null;
 
         while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
         {
@@ -564,17 +577,41 @@ public static class OtlpTraceStreamParser
                     {
                         if (reader.TokenType != JsonTokenType.PropertyName) { reader.Skip(); continue; }
                         if (JsonStringText.NameIs(ref reader, "code"u8)) { reader.Read(); reader.TryGetInt32(out statusCode); }
+                        else if (JsonStringText.NameIs(ref reader, "message"u8))
+                        {
+                            reader.Read();
+                            if (reader.TokenType == JsonTokenType.String) statusLen = CaptureUtf8(ref reader, ref _tStatus);
+                            else reader.Skip();
+                        }
                         else reader.Skip();
                     }
                 }
                 else reader.Skip();
             }
-            else if (JsonStringText.NameIs(ref reader, "attributes"u8) && reader.Read() && reader.TokenType == JsonTokenType.StartArray)
+            else if (JsonStringText.NameIs(ref reader, "attributes"u8))
             {
-                while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
-                    if (WriteSpanKeyValue(ref reader, ref w, ref promo))
-                        attrCount++;
+                if (reader.Read() && reader.TokenType == JsonTokenType.StartArray)
+                {
+                    while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+                        if (WriteSpanKeyValue(ref reader, ref w, ref promo))
+                            attrCount++;
+                }
+                else reader.Skip();
             }
+            else if (JsonStringText.NameIs(ref reader, "events"u8))
+            {
+                if (reader.Read() && reader.TokenType == JsonTokenType.StartArray)
+                    while (reader.Read() && reader.TokenType != JsonTokenType.EndArray) ReadEvent(ref reader, ref st);
+                else reader.Skip();
+            }
+            else if (JsonStringText.NameIs(ref reader, "links"u8))
+            {
+                if (reader.Read() && reader.TokenType == JsonTokenType.StartArray)
+                    while (reader.Read() && reader.TokenType != JsonTokenType.EndArray) ReadLink(ref reader, ref st);
+                else reader.Skip();
+            }
+            else if (JsonStringText.NameIs(ref reader, "droppedEventsCount"u8)) More(ref st).SenderDroppedEvents = ReadCount(ref reader);
+            else if (JsonStringText.NameIs(ref reader, "droppedLinksCount"u8))  More(ref st).SenderDroppedLinks  = ReadCount(ref reader);
             else
             {
                 reader.Skip();
@@ -605,6 +642,9 @@ public static class OtlpTraceStreamParser
             attrBytes = outBuf.WrittenSpan;   // the sink copies it before the next span reuses the buffer
         }
 
+        ReadOnlySpan<byte> more = default;
+        if (st.More is not null || statusLen > 0) more = More(ref st).Finish(startNano, _tStatus.AsSpan(0, statusLen));
+
         // Interned at the block's FIRST span, once: every later span of the block reuses the index.
         if (st.ServiceIdx == ServiceNotInterned) st.ServiceIdx = st.Sink.InternService(st.Service);
 
@@ -621,10 +661,100 @@ public static class OtlpTraceStreamParser
             statusCode switch { 1 => SpanStatusCode.Ok, 2 => SpanStatusCode.Error, _ => SpanStatusCode.Unset },
             promo.HttpStatus,
             attrBytes,
-            resCount > 0 ? resBuf.WrittenCount : 0);
+            resCount > 0 ? resBuf.WrittenCount : 0,
+            more);
 
         if (taken) st.Ingested++;
         else       st.Refused++;
+    }
+
+    // ── What a span has besides its attributes ─────────────────────────────────
+
+    /// <summary>What the events, the links and the status text of this span go to. A span with none of them never asks.</summary>
+    private static SpanMoreBuilder More(ref BatchState st) => st.More ??= SpanMoreBuilder.OfNewSpan();
+
+    /// <summary>One event. Its attributes are written like the span's own, and promote nothing: a status in them is that of something else.</summary>
+    private static void ReadEvent(ref Utf8JsonReader reader, ref BatchState st)
+    {
+        if (reader.TokenType != JsonTokenType.StartObject) { reader.Skip(); return; }
+
+        SpanMoreBuilder more = More(ref st);
+        long time       = 0;
+        int  nameLen    = 0;               // in _tEvent
+        int  attributes = 0;
+
+        var w = new MessagePackWriter(more.Attributes());
+        while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+        {
+            if (reader.TokenType != JsonTokenType.PropertyName) { reader.Skip(); continue; }
+
+            if (JsonStringText.NameIs(ref reader, "timeUnixNano"u8))
+            {
+                reader.Read();
+                if (reader.TokenType is JsonTokenType.String or JsonTokenType.Number) time = ReadUnixNano(ref reader);
+                else reader.Skip();
+            }
+            else if (JsonStringText.NameIs(ref reader, "name"u8))
+            {
+                reader.Read();
+                if (reader.TokenType == JsonTokenType.String) nameLen = CaptureUtf8(ref reader, ref _tEvent);
+                else reader.Skip();
+            }
+            else if (JsonStringText.NameIs(ref reader, "attributes"u8)) attributes += WriteAttributes(ref reader, ref w);
+            else reader.Skip();
+        }
+        w.Flush();
+        more.Event(time, _tEvent.AsSpan(0, nameLen), attributes);
+    }
+
+    /// <summary>One link. One whose ids are not ids leads nowhere, and is left out.</summary>
+    private static void ReadLink(ref Utf8JsonReader reader, ref BatchState st)
+    {
+        if (reader.TokenType != JsonTokenType.StartObject) { reader.Skip(); return; }
+
+        SpanMoreBuilder more = More(ref st);
+        Span<byte> trHex = stackalloc byte[32];
+        Span<byte> spHex = stackalloc byte[16];
+        int trLen = 0, spLen = 0, attributes = 0;
+
+        var w = new MessagePackWriter(more.Attributes());
+        while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+        {
+            if (reader.TokenType != JsonTokenType.PropertyName) { reader.Skip(); continue; }
+
+            if      (JsonStringText.NameIs(ref reader, "traceId"u8))    { reader.Read(); trLen = CopyFixed(ref reader, trHex); reader.Skip(); }
+            else if (JsonStringText.NameIs(ref reader, "spanId"u8))     { reader.Read(); spLen = CopyFixed(ref reader, spHex); reader.Skip(); }
+            else if (JsonStringText.NameIs(ref reader, "attributes"u8)) attributes += WriteAttributes(ref reader, ref w);
+            else reader.Skip();
+        }
+        w.Flush();
+        if (trLen == 32 && TraceIdHelper.TryParseTraceId(trHex, out ulong hi, out ulong lo) &&
+            spLen == 16 && TraceIdHelper.TryParseSpanId(spHex, out ulong id))
+            more.Link(new TraceId(hi, lo), new SpanId(id), attributes);
+        else
+            more.LeaveOutLink();
+    }
+
+    /// <summary>The attributes of an event or a link, the reader on their name; says how many pairs were written.</summary>
+    private static int WriteAttributes(ref Utf8JsonReader reader, ref MessagePackWriter w)
+    {
+        if (!reader.Read() || reader.TokenType != JsonTokenType.StartArray) { reader.Skip(); return 0; }
+        SpanPromotion none = default;
+        int count = 0;
+        while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+            if (WriteSpanKeyValue(ref reader, ref w, ref none)) count++;
+        return count;
+    }
+
+    /// <summary>A count, the reader on its name: a number, or the text of one. Anything else is none.</summary>
+    private static uint ReadCount(ref Utf8JsonReader reader)
+    {
+        reader.Read();
+        long count = 0;
+        if      (reader.TokenType == JsonTokenType.Number) reader.TryGetInt64(out count);
+        else if (reader.TokenType == JsonTokenType.String) JsonStringText.TryReadInt64(ref reader, out count);
+        else reader.Skip();
+        return (uint)Math.Clamp(count, 0, uint.MaxValue);
     }
 
     // ── span attribute KeyValue with promotion hooks ───────────────────────────

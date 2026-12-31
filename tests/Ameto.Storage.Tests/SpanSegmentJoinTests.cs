@@ -870,7 +870,7 @@ public sealed partial class SpanSegmentJoinTests : IDisposable
             Span(Job, 2, 1, "back", Noon + 2 * Second), Span(Job, 3, 1, "store", Noon + 3 * Second),
             Span(Job, 1, 0, "front", Noon + started * Second + 1, 9 * Second, "the request", SpanStatusCode.Error), Span(Job, 4, 1, "mail", Noon + 4 * Second),
         ];
-        var others = new RandomSpans(3);
+        var others = new RandomSpans(3, more: false);
         foreach (string then in new[] { "flush", "merge", "merge two, flush", "one page" })
         {
             var life = new Life();
@@ -1074,7 +1074,7 @@ public sealed partial class SpanSegmentJoinTests : IDisposable
     {
         var life    = new Life();
         ulong next  = 1;
-        var  others = new RandomSpans(3);
+        var  others = new RandomSpans(3, more: false);
         long at     = Noon;
         Flush(life, Go(spans));
         Flush(life, Go(1));

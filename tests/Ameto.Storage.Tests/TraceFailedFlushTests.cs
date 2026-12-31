@@ -453,7 +453,7 @@ public sealed class TraceFailedFlushTests : IDisposable
         while (refused < 3)
         {
             var h = TraceStorageEngine.HeaderOf(Spans(sent + 1, 1)[0]);
-            if (ring.TryEnqueueRaw(in h, "GET /kept"u8, -1, "gateway"u8, [])) sent++;
+            if (ring.TryEnqueueRaw(in h, "GET /kept"u8, -1, "gateway"u8, [], [])) sent++;
             else refused++;
             Assert.True(sent < 10_000, "nobody is ever refused");
             if (sent % 100 != 0 && refused == 0) continue;
@@ -527,7 +527,7 @@ public sealed class TraceFailedFlushTests : IDisposable
         for (long until = Environment.TickCount64 + (long)HangGuard.TotalMilliseconds; !ring.IsHeldUp;)
         {
             var h = TraceStorageEngine.HeaderOf(Spans(sent + 1, 1)[0]);
-            if (ring.TryEnqueueRaw(in h, "GET /kept"u8, -1, "gateway"u8, [])) sent++;
+            if (ring.TryEnqueueRaw(in h, "GET /kept"u8, -1, "gateway"u8, [], [])) sent++;
             else                                                             Thread.Sleep(1);
             ring.EndBatch();
             Assert.True(Environment.TickCount64 < until, $"nobody is ever refused: {sent} were sent, {engine.UnflushedSpansForTest.Count} are in memory");

@@ -339,7 +339,7 @@ public sealed class SpanLogTests : IDisposable
         {
             using var again = SpanLog.Open(_dir, _lines);
             int taken = 0;
-            Assert.Same(fault, Record.Exception(() => again.Replay((in span, name, service, attributes) => { if (++taken == 2) throw fault; })));
+            Assert.Same(fault, Record.Exception(() => again.Replay((in span, name, service, attributes, more) => { if (++taken == 2) throw fault; })));
             Assert.Equal(2, taken);
         }
         Assert.Empty(_lines.Above(LogLevel.Warning));
@@ -1244,6 +1244,34 @@ public sealed class SpanLogTests : IDisposable
         Restart(null, out found);
         Assert.Empty(found);
         Assert.Empty(LogFiles());
+    }
+
+    /// <summary>
+    /// A log of version 4 has the same rows, but that none of them says there is more behind its attributes. What a server of that release had not flushed is read
+    /// by this one, which goes on in a file of its own.
+    /// </summary>
+    [Fact]
+    public void The_log_of_version_4_is_read()
+    {
+        var log = Open();
+        var spans = SpanLogFiles.Random(new Random(3), 40, more: false);
+        Append(log, spans);
+        log.Dispose();
+        byte[] earlier = File.ReadAllBytes(PathOf(1));
+        Assert.Equal(5, BinaryPrimitives.ReadUInt16LittleEndian(earlier.AsSpan(4)));
+        BinaryPrimitives.WriteUInt16LittleEndian(earlier.AsSpan(4), 4);
+        BinaryPrimitives.WriteUInt32LittleEndian(earlier.AsSpan(SpanLog.FileHead - 4), Crc32c.Append(0, earlier.AsSpan(0, SpanLog.FileHead - 4)));
+        File.WriteAllBytes(PathOf(1), earlier);
+
+        log = Restart(null, out var found);
+        SpanLogFiles.AssertSame(spans, found);
+        Assert.Empty(_lines.Above(LogLevel.Information));
+        var more = SpanLogFiles.Random(new Random(4), 40);
+        Assert.Contains(more, static s => s.MoreBytes.Length > 0);
+        Append(log, more);
+        Restart(log, out found);
+        SpanLogFiles.AssertSame([.. spans, .. more], found);
+        Assert.Equal(earlier, ReadShared(PathOf(1)));
     }
 
     /// <summary>

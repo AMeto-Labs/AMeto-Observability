@@ -1155,7 +1155,7 @@ public sealed class SpanReadsTests(ITestOutputHelper log) : IDisposable
                     var open  = other.OpenPage(p, read);
                     var first = open.FirstRows;
                     for (int t = 0; t + 1 < first.Length; t++)
-                        for (int row = first[t]; row < first[t + 1]; row++) into.Add(open.ReadSpan(row, t, null));
+                        for (int row = first[t]; row < first[t + 1]; row++) into.Add(open.ReadSpan(row, t, null, more: SpanMorePart.Whole));
                 }
         });
         return kept;
@@ -1176,7 +1176,7 @@ public sealed class SpanReadsTests(ITestOutputHelper log) : IDisposable
         var lost  = new List<SpanRecord>();
         var kept  = Without(store, store.Files[file], page, lost).DistinctBy(static s => (s.TraceId, s.SpanId)).ToList();
         lost      = lost.ExceptBy(kept.Select(static s => (s.TraceId, s.SpanId)), static s => (s.TraceId, s.SpanId)).ToList();
-        if (forGood) Damage(store, file, f => f.Pages[page].Offset + f.Pages[page].Length / 2);
+        if (forGood) Damage(store, file, f => f.Pages[page].Offset + 9);         // where whoever reads the page looks, whatever it is after
         else store.Files[file].ReadingForTest = at => { if (at == store.Files[file].Pages[page].Offset) throw new IOException("not now"); };
         ref var entry = ref store.Files[file].Pages[page];
         Type fault    = forGood ? typeof(InvalidDataException) : typeof(IOException);

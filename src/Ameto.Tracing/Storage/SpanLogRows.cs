@@ -5,8 +5,8 @@ using Ameto.Tracing.Ingestion;
 
 namespace Ameto.Tracing.Storage;
 
-/// <summary>A span read back from the log. What the texts and the attributes lie in is used again once the call returns.</summary>
-internal delegate void LoggedSpan(in SpanHeader span, ReadOnlySpan<byte> name, ReadOnlySpan<byte> service, ReadOnlySpan<byte> attributes);
+/// <summary>A span read back from the log. What the texts, the attributes and the rest lie in is used again once the call returns.</summary>
+internal delegate void LoggedSpan(in SpanHeader span, ReadOnlySpan<byte> name, ReadOnlySpan<byte> service, ReadOnlySpan<byte> attributes, ReadOnlySpan<byte> more);
 
 /// <summary>
 /// THE ROWS OF A FRAME of the <see cref="SpanLog"/>. A row is a whole span, and says only THAT it has in common with the row
@@ -33,7 +33,10 @@ internal delegate void LoggedSpan(in SpanHeader span, ReadOnlySpan<byte> name, R
 ///                the head of the map, and the bytes that are its own
 ///   resource     varint: how many bytes of the attributes the resource's are (<see cref="SpanHeader.ResourceByteLength"/>);
 ///                unless as many as the row before's, or none in the first
+///   more         varint, bytes: what the span has besides its attributes (<see cref="SpanMore"/>), when it has something
 /// </code>
+///
+/// <para>A row of version 4 of the log never has the last of these, and is read as any other.</para>
 /// </summary>
 internal static class SpanLogRows
 {
@@ -47,13 +50,11 @@ internal static class SpanLogRows
         SameService   = 16,
         HasHttpStatus = 32,
         OtherResource = 64,     // of another length than that of the row before
+        HasMore       = 128,
     }
 
-    /// <summary>All of them. The bit that is left is for what a row may have to say one day.</summary>
-    private const Row Known = (Row)127;
-
-    /// <summary>The most a row takes beside its texts and attributes.</summary>
-    public const int MostFixedBytes = 1 + 16 + 8 + 8 + 10 + 10 + 2 + 3 + 5 + 5 + 5 + 5 + 3;
+    /// <summary>The most a row takes beside its texts, its attributes and what else it has.</summary>
+    public const int MostFixedBytes = 1 + 16 + 8 + 8 + 10 + 10 + 2 + 3 + 5 + 5 + 5 + 5 + 3 + 5;
 
     /// <summary>Appends rows for the spans of a batch from <paramref name="from"/> on.</summary>
     /// <param name="scratch">Is cleared, and holds the service of the row before: a batch may use its bytes again for the next.</param>
@@ -71,12 +72,14 @@ internal static class SpanLogRows
         {
             var span    = batch.Header(i);
             var service = batch.ServiceUtf8(i);
+            var more    = batch.More(i);
 
             Row what = 0;
             if (!isFirst && span.TraceId.Equals(trace))                 what |= Row.SameTrace;
             if (!isFirst && service.SequenceEqual(scratch.Written))     what |= Row.SameService;
             if (span.HttpStatusCode != 0)                               what |= Row.HasHttpStatus;
             if (span.ResourceByteLength != resource)                    what |= Row.OtherResource;
+            if (!more.IsEmpty)                                          what |= Row.HasMore;
             if (!span.ParentSpanId.IsEmpty)
                 what |= span.ParentSpanId.Equals(parent) ? Row.SameParent : span.ParentSpanId.Equals(id) ? Row.ParentIsLast : Row.HasParent;
 
@@ -116,6 +119,11 @@ internal static class SpanLogRows
                 to.Write(attributes[(HeadBytes(head) + common)..]);
             }
             if ((what & Row.OtherResource) != 0) to.WriteVarUInt(span.ResourceByteLength);
+            if ((what & Row.HasMore) != 0)
+            {
+                to.WriteVarUInt((ulong)more.Length);
+                to.Write(more);
+            }
 
             (trace, id, parent, start, resource, isFirst) = (span.TraceId, span.SpanId, span.ParentSpanId, span.StartTimeUnixNano, span.ResourceByteLength, false);
         }
@@ -138,7 +146,6 @@ internal static class SpanLogRows
         for (int i = 0; i < count; i++)
         {
             var what = (Row)row.Byte();
-            if (what > Known) throw new InvalidDataException("A row of the span log says what this version of it does not know.");
             if (i == 0 && (what & (Row.SameTrace | Row.SameService | Row.SameParent | Row.ParentIsLast)) != 0)
                 throw new InvalidDataException("The first row of a frame of the span log speaks of one before it.");
 
@@ -185,8 +192,9 @@ internal static class SpanLogRows
             }
             if ((what & Row.OtherResource) != 0) resource = row.UInt16();
             span.ResourceByteLength = resource;
+            var more = (what & Row.HasMore) != 0 ? row.Text() : default;
 
-            each(in span, name, service, now.Written);
+            each(in span, name, service, now.Written, more);
             (before, now) = (now, before);
         }
         if (!row.IsAtEnd) throw new InvalidDataException("A frame of the span log goes on after its last row.");

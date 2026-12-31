@@ -381,7 +381,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
     private static SpanRecord[] RecordsOf(SpanTierView tier)
     {
         var records = new SpanRecord[tier.Count];
-        for (int i = 0; i < records.Length; i++) records[i] = tier.Spans.Rows.RecordOf(in tier.Spans[i]);
+        for (int i = 0; i < records.Length; i++) records[i] = tier.Spans.Rows.RecordOf(in tier.Spans[i], more: SpanMorePart.Whole);
         return records;
     }
 
@@ -504,12 +504,12 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         try
         {
             if (ReplayFailsForTest.Value?.Invoke() is { } failure) throw failure;
-            recovered = _log.Replay((in span, nameUtf8, serviceUtf8, attributes) =>
+            recovered = _log.Replay((in span, nameUtf8, serviceUtf8, attributes, more) =>
             {
                 string name = _pools.Name(nameUtf8, out bool namePooled);
                 _pools.ServiceIndex(serviceUtf8);           // what a receiver asks for it: the line below only looks it up
                 string service = _pools.Service(serviceUtf8, out bool servicePooled);
-                _live.Add(in span, name, namePooled, service, servicePooled, attributes);
+                _live.Add(in span, name, namePooled, service, servicePooled, attributes, more);
 
                 if (span.StartTimeUnixNano <= 0) return;
                 var at = DateTimeOffset.FromUnixTimeMilliseconds(span.StartTimeUnixNano / 1_000_000L).UtcDateTime;
@@ -672,7 +672,7 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
                         // back and the tier held [0, j) twice (#138 review).
                         for (int j = 0; j < n; j++)
                         {
-                            _live.Add(batch.Header(taken + j), names[j], pooled[2 * j], services[j], pooled[2 * j + 1], batch.Attributes(taken + j));
+                            _live.Add(batch.Header(taken + j), names[j], pooled[2 * j], services[j], pooled[2 * j + 1], batch.Attributes(taken + j), batch.More(taken + j));
                             takenSoFar = taken + j + 1;   // in the log and the tier: what the caller keeps if the next line is the last thing it hears
                         }
                         taken += n;
@@ -1555,6 +1555,9 @@ internal interface ISpanBatch
     /// <summary>The msgpack attribute blob. It may lie in memory that is used again (the ring's arena): who keeps it copies it.</summary>
     ReadOnlySpan<byte> Attributes(int i);
 
+    /// <summary>What the span has besides them (<see cref="SpanMore"/>), empty when it has nothing. It lies where they do.</summary>
+    ReadOnlySpan<byte> More(int i);
+
     /// <summary>The name as the tier keeps it: through the pools.</summary>
     string Name(int i, SpanStringPools pools, out bool pooled);
 
@@ -1584,6 +1587,8 @@ internal ref struct ItemSpanBatch : ISpanBatch
     public ReadOnlySpan<byte> ServiceUtf8(int i) => Utf8(_items[i].ServiceName, ref _serviceScratch);
 
     public readonly ReadOnlySpan<byte> Attributes(int i) => _items[i].AttributesBytes;
+
+    public readonly ReadOnlySpan<byte> More(int i) => _items[i].MoreBytes;
 
     public readonly string Name(int i, SpanStringPools pools, out bool pooled) =>
         pools.Name(_items[i].Name ?? string.Empty, out pooled);

@@ -96,7 +96,8 @@ internal static class PageFormat
 /// below 64, for a reader names the kinds it takes as bits of one word. Up to
 /// <see cref="Exceptions"/> they are the columns of an event; from <see cref="Schema"/> to
 /// <see cref="GroupedColumns"/>, what the properties of any page are kept in; from
-/// <see cref="TraceTable"/> to <see cref="TimeUnit"/>, the columns of a span.
+/// <see cref="TraceTable"/> to <see cref="TimeUnit"/>, the columns of a span. From 48 on lies what a span may have
+/// besides, which a reader that does not know a kind of it passes by.
 /// </summary>
 internal enum ChunkKind : byte
 {
@@ -160,6 +161,11 @@ internal enum ChunkKind : byte
 
     /// <summary>A column of a table that is not rows with properties; its column number says which, and the owner of the table what that is.</summary>
     TableColumn       = 33,
+
+    /// <summary>Which rows have something in <see cref="More"/>. Left out, as that is, when none has.</summary>
+    MorePresence      = 48,
+    /// <summary>A span's status text, its events and its links, as one value a row that has any.</summary>
+    More              = 49,
 }
 
 internal enum ChunkEncoding : byte

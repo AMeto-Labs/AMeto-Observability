@@ -48,6 +48,10 @@ internal sealed class SpanPageBuilder : IDisposable
     private SpanResource? _last;
     private int           _lastCode;
 
+    // What spans have besides their attributes (SpanMore), of those that have something, and which rows those are.
+    private readonly StringColumnBuilder _more    = new();
+    private readonly Pooled<byte>        _hasMore = new();
+
     // The trace being added: its spans' parents, which of them were apart from theirs, and where its ids are when it has many.
     private readonly Pooled<ulong>          _parentIds = new();
     private readonly Pooled<bool>           _apart     = new();
@@ -75,8 +79,8 @@ internal sealed class SpanPageBuilder : IDisposable
     public int TraceCount => _traceIds.Count;
 
     /// <summary>
-    /// The attributes in bytes, those the spans share as one sender's counted once: what a page is cut by when they are large, and what
-    /// it takes to have its spans in memory.
+    /// The attributes in bytes, those the spans share as one sender's counted once, and what the spans have besides them: what a page is
+    /// cut by when they are large, and what it takes to have its spans in memory.
     /// </summary>
     public long AttributeBytes { get; private set; }
 
@@ -137,7 +141,11 @@ internal sealed class SpanPageBuilder : IDisposable
         int at  = 0;
         if (span.Resource.Count > 0 && MsgPackCanon.TryReadMapHeader(own, ref at, out int pairs)) _attributes.Add(pairs - span.Resource.Count, own[at..]);
         else _attributes.Add(own);
-        AttributeBytes += own.Length - at;
+
+        var more = spans.MoreOf(in span);
+        _hasMore.Add(more.IsEmpty ? (byte)0 : (byte)1);
+        if (!more.IsEmpty) _more.Add(more);
+        AttributeBytes += own.Length - at + more.Length;
     }
 
     /// <summary>The number of the pairs a sender has. Two senders may have the same.</summary>
@@ -273,6 +281,11 @@ internal sealed class SpanPageBuilder : IDisposable
         StringColumnBuilder.EncodeDictionary(_page, ChunkKind.SpanServices, 0, _services.Texts, _services.Codes);
         WriteResources();
         _attributes.WriteTo(_page, groups: true);
+        if (_more.Count > 0)
+        {
+            _page.BitChunk(ChunkKind.MorePresence, 0, _hasMore.Span);
+            _more.Encode(_page, ChunkKind.More, 0);
+        }
 
         int length = _page.Finish(rows, min, max, output);
         Clear();
@@ -334,6 +347,8 @@ internal sealed class SpanPageBuilder : IDisposable
         _last = null;
         _parentIds.Clear();
         _attributes.Clear();
+        _more.Clear();
+        _hasMore.Clear();
         AttributeBytes = 0;
     }
 
@@ -359,6 +374,8 @@ internal sealed class SpanPageBuilder : IDisposable
         _resourcePairs.Dispose();
         _resourceCodes.Dispose();
         _parentIds.Dispose();
+        _more.Dispose();
+        _hasMore.Dispose();
         _scaled.Dispose();
         _bytes.Dispose();
     }

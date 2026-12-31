@@ -2,7 +2,7 @@ using Ameto.Columnar;
 
 namespace Ameto.Tracing.Storage;
 
-/// <summary>A span in memory (<see cref="SpanRows"/>). 80 bytes, and its own attributes beside them.</summary>
+/// <summary>A span in memory (<see cref="SpanRows"/>). 80 bytes, and beside them its own attributes and what else it has.</summary>
 internal struct SpanRow
 {
     public TraceId TraceId;
@@ -17,9 +17,9 @@ internal struct SpanRow
     /// <summary>What sent it: its service, and the attributes it has like all other spans from there.</summary>
     public SpanResource Resource;
 
-    /// <summary>Where its own attributes are, and how many bytes (<see cref="SpanRows.OwnOf"/>).</summary>
+    /// <summary>Where its own attributes are, with what it has besides them behind (<see cref="SpanRows.OwnOf"/>, <see cref="SpanRows.MoreOf"/>), and how long that is, as <see cref="SpanTail"/> keeps it.</summary>
     public uint Place;
-    public int  Length;
+    public int  TailLength;
 
     /// <summary>For the index of the traces (<see cref="SpanTier"/>): the span before it in its bucket, its number and one. 0 of the first.</summary>
     public int  Before;
@@ -99,19 +99,21 @@ internal sealed class SpanRows
     /// </summary>
     /// <param name="attributes">Its map, which begins with the attributes of its resource.</param>
     /// <param name="resourceBytes">How many bytes behind the header those are. 0 when nobody has said.</param>
+    /// <param name="more">What it has besides them (<see cref="SpanMore"/>), empty when it has nothing.</param>
     /// <returns>What it came from, for <see cref="Add"/>.</returns>
-    public SpanResource MakeRoom(string service, bool isServicePooled, ReadOnlySpan<byte> attributes, int resourceBytes)
+    public SpanResource MakeRoom(string service, bool isServicePooled, ReadOnlySpan<byte> attributes, int resourceBytes, ReadOnlySpan<byte> more)
     {
         var resource = ResourceOf(service, isServicePooled, attributes, resourceBytes);
         if (!Has(_rows, Count >> RowBits)) Put(ref _rows, Count >> RowBits, new SpanRow[RowsEach]);
 
-        int own = attributes.Length - resource.Pairs.Length;
-        if (own > LongFrom)
+        int bytes = SpanTail.Bytes(TailLengthOf(attributes, resource, more));
+        if (bytes > LongFrom)
         {
-            int header = HeaderOf(attributes, resource);
-            Put(ref _long, _longs, [.. attributes[..header], .. attributes[(header + resource.Pairs.Length)..]]);
+            var own = GC.AllocateUninitializedArray<byte>(bytes);
+            Write(attributes, resource, more, own);
+            Put(ref _long, _longs, own);
         }
-        else if (own > BytesEach - _used)
+        else if (bytes > BytesEach - _used)
         {
             if (_piece == ushort.MaxValue) throw new InvalidOperationException("There are as many attributes as can be told apart by their place.");
             if (!Has(_bytes, _piece + 1)) Put(ref _bytes, _piece + 1, GC.AllocateUninitializedArray<byte>(BytesEach));
@@ -124,19 +126,17 @@ internal sealed class SpanRows
 
     /// <summary>The second half, after <see cref="MakeRoom"/> with the same attributes. It cannot fail.</summary>
     /// <param name="before"><see cref="SpanRow.Before"/>.</param>
-    public void Add(in SpanHeader span, string name, bool isNamePooled, SpanResource resource, ReadOnlySpan<byte> attributes, int before = 0)
+    public void Add(in SpanHeader span, string name, bool isNamePooled, SpanResource resource, ReadOnlySpan<byte> attributes, ReadOnlySpan<byte> more, int before = 0)
     {
-        int  own   = attributes.Length - resource.Pairs.Length;
-        uint place = 0;
-        if (own > LongFrom) place = (uint)_longs++;
-        else if (own > 0)
+        int  length = TailLengthOf(attributes, resource, more);
+        int  bytes  = SpanTail.Bytes(length);
+        uint place  = 0;
+        if (bytes > LongFrom) place = (uint)_longs++;
+        else if (bytes > 0)
         {
-            int header = HeaderOf(attributes, resource);
-            var to     = _bytes[_piece].AsSpan(_used, own);
-            attributes[..header].CopyTo(to);
-            attributes[(header + resource.Pairs.Length)..].CopyTo(to[header..]);
+            Write(attributes, resource, more, _bytes[_piece].AsSpan(_used, bytes));
             place  = (uint)_piece << 16 | (uint)_used;
-            _used += own;
+            _used += bytes;
         }
         _rows[Count >> RowBits][Count & (RowsEach - 1)] = new SpanRow
         {
@@ -148,14 +148,27 @@ internal sealed class SpanRows
             Name              = name,
             Resource          = resource,
             Place             = place,
-            Length            = own,
+            TailLength        = length,
             Before            = before,
             HttpStatusCode    = span.HttpStatusCode,
             Kind              = span.Kind,
             Status            = span.Status,
         };
         Count++;
-        Bytes += BytesOfRow + own + (isNamePooled ? 0 : SpanStringPools.UnpooledStringBytes(name));
+        Bytes += BytesOfRow + bytes + (isNamePooled ? 0 : SpanStringPools.UnpooledStringBytes(name));
+    }
+
+    private static int TailLengthOf(ReadOnlySpan<byte> attributes, SpanResource resource, ReadOnlySpan<byte> more) =>
+        SpanTail.LengthOf(attributes.Length - resource.Pairs.Length, more.Length);
+
+    /// <summary>What is kept of a span beside its row: its map without the pairs of its resource, and what it has besides.</summary>
+    private static void Write(ReadOnlySpan<byte> attributes, SpanResource resource, ReadOnlySpan<byte> more, Span<byte> to)
+    {
+        int header = HeaderOf(attributes, resource);
+        var own    = attributes[(header + resource.Pairs.Length)..];
+        attributes[..header].CopyTo(to);
+        own.CopyTo(to[header..]);
+        SpanTail.Write(more, to[(header + own.Length)..]);
     }
 
     /// <summary>Forgets the spans and keeps the room they took, for more of the same: when nobody has a run of them any more.</summary>
@@ -234,10 +247,17 @@ internal sealed class SpanRows
     /// The attributes a span does not share: its map as it came, without the pairs of its resource behind the header. The header
     /// counts those too.
     /// </summary>
-    public ReadOnlySpan<byte> OwnOf(in SpanRow span) =>
-        span.Length == 0       ? default
-        : span.Length > LongFrom ? _long[span.Place]
-        : _bytes[span.Place >> 16].AsSpan((int)(span.Place & 0xFFFF), span.Length);
+    public ReadOnlySpan<byte> OwnOf(in SpanRow span) => SpanTail.Attributes(TailOf(in span), span.TailLength);
+
+    /// <summary>What a span has besides its attributes, byte for byte as it came; empty when it has nothing (<see cref="SpanMore"/>).</summary>
+    public ReadOnlySpan<byte> MoreOf(in SpanRow span) => span.TailLength >= 0 ? default : SpanTail.More(TailOf(in span), span.TailLength);
+
+    private ReadOnlySpan<byte> TailOf(in SpanRow span) => SpanTail.Bytes(span.TailLength) switch
+    {
+        0                   => default,
+        > LongFrom          => _long[span.Place],
+        var bytes           => _bytes[span.Place >> 16].AsSpan((int)(span.Place & 0xFFFF), bytes),
+    };
 
     /// <summary>The span's whole map, byte for byte as it came.</summary>
     public byte[] MapOf(in SpanRow span)
@@ -264,8 +284,8 @@ internal sealed class SpanRows
     /// <returns>How many of the bytes behind the header are the resource's.</returns>
     public int WriteMap(in SpanRow span, SpanAttributeKeys keys, PooledBytes to)
     {
-        if (span.Length == 0) return 0;
         var own = OwnOf(in span);
+        if (own.IsEmpty) return 0;
         var pairs = span.Resource.Pairs.AsSpan();
         int at = 0, count = 0, shared = span.Resource.Count;
         if (!MsgPackCanon.TryReadMapHeader(own, ref at, out int all)
@@ -302,7 +322,8 @@ internal sealed class SpanRows
     /// <summary>The span as a record of its own, which is a reader's.</summary>
     /// <param name="attributes">Without them the record says it has none: for a reader that does not look at them.</param>
     /// <param name="keys">Those the reader looks at; null when it may look at any.</param>
-    public SpanRecord RecordOf(in SpanRow span, bool attributes = true, SpanAttributeKeys? keys = null)
+    /// <param name="more">How much of what it has besides them (<see cref="SpanRecord.MoreBytes"/>).</param>
+    public SpanRecord RecordOf(in SpanRow span, bool attributes = true, SpanAttributeKeys? keys = null, SpanMorePart more = SpanMorePart.None)
     {
         byte[] map = [];
         int shared = 0;
@@ -327,6 +348,7 @@ internal sealed class SpanRows
             HttpStatusCode    = span.HttpStatusCode,
             AttributesBytes   = map,
             ResourceBytes     = shared,
+            MoreBytes         = SpanMore.Copy(MoreOf(in span), more),
         };
     }
 }

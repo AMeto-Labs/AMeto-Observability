@@ -10,7 +10,7 @@ namespace Ameto.Tracing.Ingestion;
 /// <summary>
 /// THE RAW SPAN RING (TI#3): many producers (request threads, through <see cref="ISpanSink"/>),
 /// one consumer (<see cref="SpanDrainer"/>). A slot is a 72-byte <see cref="SpanHeader"/> plus its
-/// sequence, in native memory; a span's name, service and attribute blob are copied into a slab
+/// sequence, in native memory; a span's name, service, attribute blob and what else it has are copied into a slab
 /// arena. Nothing in the ring is a managed object, so a backlog is not a heap the GC must scan
 /// and promote — the old ring was a <c>SpanIngestItem?[65 536]</c> on the large object heap,
 /// holding up to 65 536 live graphs (35 MB of ordinary spans, <c>SpanRingBytesProbe</c>).
@@ -240,13 +240,13 @@ internal sealed unsafe class SpanRingBuffer : IDisposable
 
     /// <summary>
     /// What an ingest item weighs against <see cref="MaxBytes"/> once it is in the ring: its payload —
-    /// the name and service as UTF-8 and the attribute blob. The slot itself is fixed memory and is
+    /// the name and service as UTF-8, the attribute blob and what else the span has. The slot itself is fixed memory and is
     /// not charged.
     /// </summary>
     internal static long PayloadBytes(SpanIngestItem item) =>
         Encoding.UTF8.GetByteCount(item.Name ?? string.Empty)
       + Encoding.UTF8.GetByteCount(item.ServiceName ?? string.Empty)
-      + (item.AttributesBytes?.Length ?? 0);
+      + SpanTail.Bytes(SpanTail.LengthOf(item.AttributesBytes?.Length ?? 0, item.MoreBytes.Length));
 
     /// <summary>Bytes of the slot array — fixed, <see cref="Capacity"/> x 80.</summary>
     public long SlotBytes => (long)_capacity * sizeof(Slot);
@@ -294,15 +294,17 @@ internal sealed unsafe class SpanRingBuffer : IDisposable
     /// of an arena chunk, or because the store takes nothing (<see cref="IsHeldUp"/>); <see cref="LastRefusalWasForRoom"/> then says whether a retry could fit
     /// it. The calling thread must end its batch with <see cref="EndBatch"/>.
     /// </summary>
+    /// <param name="more">What the span has besides its attributes (<see cref="SpanMore"/>), empty when it has nothing.</param>
     public bool TryEnqueueRaw(
         in SpanHeader fields,
         ReadOnlySpan<byte> nameUtf8, int serviceIdx, ReadOnlySpan<byte> serviceUtf8,
-        ReadOnlySpan<byte> attributes)
+        ReadOnlySpan<byte> attributes, ReadOnlySpan<byte> more)
     {
         ref var st = ref Bind();
         if (st.Owner != this) return false;                              // disposed
 
-        int payload = nameUtf8.Length + serviceUtf8.Length + attributes.Length;
+        int tail    = SpanTail.LengthOf(attributes.Length, more.Length);
+        int payload = nameUtf8.Length + serviceUtf8.Length + SpanTail.Bytes(tail);
         if (st.IsTurnedAway)
         {
             Interlocked.Increment(ref _refusedHeldUp);
@@ -379,15 +381,18 @@ internal sealed unsafe class SpanRingBuffer : IDisposable
             {
                 var dst = park >= 0 ? _parked[park].AsSpan() : new Span<byte>(_base + offset, payload);
                 nameUtf8.CopyTo(dst);
-                serviceUtf8.CopyTo(dst[nameUtf8.Length..]);
-                attributes.CopyTo(dst[(nameUtf8.Length + serviceUtf8.Length)..]);
+                dst = dst[nameUtf8.Length..];
+                serviceUtf8.CopyTo(dst);
+                dst = dst[serviceUtf8.Length..];
+                attributes.CopyTo(dst);
+                SpanTail.Write(more, dst[attributes.Length..]);
             }
 
             ref var h = ref slot->Header;
             h                      = fields;
             h.NameByteLength       = nameUtf8.Length;
             h.ServiceByteLength    = serviceUtf8.Length;
-            h.AttributesByteLength = attributes.Length;
+            h.TailLength           = tail;
             h.ServiceNamePoolIndex = SpanHeader.ServiceIndex(serviceIdx);
             h.PayloadArenaOffset   = offset;
         }
@@ -431,7 +436,7 @@ internal sealed unsafe class SpanRingBuffer : IDisposable
             var svc = buf.Slice(n, s);
             int idx = Pools.ServiceIndex(svc);
             var h   = TraceStorageEngine.HeaderOf(item);
-            return TryEnqueueRaw(in h, buf[..n], idx, svc, item.AttributesBytes ?? []);
+            return TryEnqueueRaw(in h, buf[..n], idx, svc, item.AttributesBytes ?? [], item.MoreBytes);
         }
         finally
         {
@@ -865,7 +870,7 @@ internal sealed unsafe class SpanRingBuffer : IDisposable
         if (bytes != 0) Interlocked.Add(ref _bytesInFlight, -bytes);
     }
 
-    /// <summary>A drained span's payload: name, service and attributes, in that order.</summary>
+    /// <summary>A drained span's payload: name, service, attributes and what else it has, in that order.</summary>
     internal ReadOnlySpan<byte> Payload(in SpanHeader h, byte[]? apart) =>
         apart is not null              ? apart
       : h.PayloadArenaOffset >= 0      ? new ReadOnlySpan<byte>(_base + h.PayloadArenaOffset, h.PayloadByteLength)
@@ -963,8 +968,8 @@ internal sealed class ServiceIndexCache
 }
 
 /// <summary>
-/// A drained run of the raw ring as the engine's <see cref="ISpanBatch"/>: the name, service and
-/// attribute bytes are windows onto the ring's arena, valid until the drainer releases the run —
+/// A drained run of the raw ring as the engine's <see cref="ISpanBatch"/>: the name, service,
+/// attribute and other bytes are windows onto the ring's arena, valid until the drainer releases the run —
 /// which is why the tier copies them (<see cref="SpanTier.Add"/>).
 /// </summary>
 internal readonly ref struct DrainedSpans : ISpanBatch
@@ -994,10 +999,14 @@ internal readonly ref struct DrainedSpans : ISpanBatch
         return _ring.Payload(in h, _apart[i]).Slice(h.NameByteLength, h.ServiceByteLength);
     }
 
-    public ReadOnlySpan<byte> Attributes(int i)
+    public ReadOnlySpan<byte> Attributes(int i) => SpanTail.Attributes(Tail(i), _headers[i].TailLength);
+
+    public ReadOnlySpan<byte> More(int i) => SpanTail.More(Tail(i), _headers[i].TailLength);
+
+    private ReadOnlySpan<byte> Tail(int i)
     {
         ref readonly var h = ref _headers[i];
-        return _ring.Payload(in h, _apart[i]).Slice(h.NameByteLength + h.ServiceByteLength, h.AttributesByteLength);
+        return _ring.Payload(in h, _apart[i])[(h.NameByteLength + h.ServiceByteLength)..];
     }
 
     public string Name(int i, SpanStringPools pools, out bool pooled) => pools.Name(NameUtf8(i), out pooled);

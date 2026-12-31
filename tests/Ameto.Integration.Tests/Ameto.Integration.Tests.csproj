@@ -33,6 +33,7 @@
     <Compile Include="..\Shared\RandomSpanFilters.cs" Link="Shared\RandomSpanFilters.cs" />
     <!-- Records as spans in memory, which is what a flush takes. -->
     <Compile Include="..\Shared\SpansInMemory.cs" Link="Shared\SpansInMemory.cs" />
+    <Compile Include="..\Shared\SpanMoreSample.cs" Link="Shared\SpanMoreSample.cs" />
   </ItemGroup>
 
   <ItemGroup>

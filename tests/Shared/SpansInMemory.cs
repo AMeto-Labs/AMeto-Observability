@@ -17,8 +17,9 @@ internal static class SpansInMemory
     public static void Add(SpanRows rows, SpanRecord span)
     {
         var map      = SpanAttributeReading.BlobOf(span).Span;
-        var resource = rows.MakeRoom(span.ServiceName, isServicePooled: true, map, span.ResourceBytes);
-        rows.Add(HeaderOf(span), span.Name, isNamePooled: true, resource, map);
+        var more     = span.MoreBytes.Span;
+        var resource = rows.MakeRoom(span.ServiceName, isServicePooled: true, map, span.ResourceBytes, more);
+        rows.Add(HeaderOf(span), span.Name, isNamePooled: true, resource, map, more);
     }
 
     public static SpanHeader HeaderOf(SpanRecord span) => new()

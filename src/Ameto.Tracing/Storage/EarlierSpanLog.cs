@@ -142,7 +142,7 @@ internal static unsafe class EarlierSpanLog
                 Status            = (SpanStatusCode)fields[59],
             };
             byte* texts = entry + entryHead;
-            each(in span, new(texts, name), new(texts + name, service), new(texts + name + service, attributes));
+            each(in span, new(texts, name), new(texts + name, service), new(texts + name + service, attributes), more: default);   // nobody kept it then
         }
         return pos;
     }

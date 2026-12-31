@@ -27,8 +27,8 @@ public static class TraceQueryEndpointMapper
     /// On a trace read by its id — the detail, the flame graph — when it may lack spans (Д5): <c>unreadable</c>, a file
     /// that holds or held them is damaged or gone; <c>retry</c>, one could not be read right now, or the store is still
     /// loading; <c>limit</c> (<see cref="TraceReadReport.CodeOf"/>). On the compare view, which of the two:
-    /// <c>a=retry, b=unreadable</c>. Absent when the trace was read whole — and it is on the flame graph's 404 too, for
-    /// "not found" of a store with a hole in it is not "there is none".
+    /// <c>a=retry, b=unreadable</c>. Absent when the trace was read whole — and it is on the flame graph's 404 too, and on
+    /// that of one span, for "not found" of a store with a hole in it is not "there is none".
     /// </summary>
     internal const string TraceIncompleteHeader = "X-Ameto-Trace-Incomplete";
 
@@ -344,6 +344,11 @@ public static class TraceQueryEndpointMapper
         group.MapGet("/api/traces/{traceId}",
             static (HttpContext ctx, string traceId) =>
                 TraceStoreGate.RefuseIfClosed<ITraceProvider>(ctx) ?? WriteTraceDetailAsync(ctx, traceId));
+
+        // GET /api/traces/{traceId}/spans/{spanId}/events
+        group.MapGet("/api/traces/{traceId}/spans/{spanId}/events",
+            static (HttpContext ctx, string traceId, string spanId) =>
+                TraceStoreGate.RefuseIfClosed<ITraceProvider>(ctx) ?? WriteSpanEventsAsync(ctx, traceId, spanId));
     }
 
     // ── Trace detail and flame graph ──────────────────────────────────────────
@@ -422,6 +427,33 @@ public static class TraceQueryEndpointMapper
             await body.FlushAsync();
         }
         finally { json?.Dispose(); }
+    }
+
+    /// <summary>
+    /// <c>GET /api/traces/{traceId}/spans/{spanId}/events</c>: the status text, the events and the links of one span with all they
+    /// have. The answer about the trace has a brief of them (<see cref="SpanMoreJson"/>).
+    /// </summary>
+    internal static async Task WriteSpanEventsAsync(HttpContext ctx, string traceId, string spanId)
+    {
+        if (!TraceId.TryParseHex(traceId, out var tid) || !SpanId.TryParseHex(spanId, out var sid))
+        {
+            ctx.Response.StatusCode = 400;
+            return;
+        }
+        var provider = ctx.RequestServices.GetRequiredService<ITraceProvider>();
+        var report   = new TraceReadReport();
+        if (await provider.GetSpanAsync(tid, sid, report, ctx.RequestAborted) is not { } span)
+        {
+            // Asked again after the read (#95), as the flame graph asks before its 404.
+            if (TraceStoreGate.RefuseIfClosed(ctx, provider) is { } closed) { await closed; return; }
+            SayIncomplete(ctx, TraceReadReport.CodeOf(report.Gaps));
+            ctx.Response.StatusCode = 404;
+            return;
+        }
+        ctx.Response.ContentType = TraceDetailJson.ContentType;
+        using (var json = new Utf8JsonWriter(ctx.Response.BodyWriter, TraceDetailJson.WriterOptions(ctx)))
+            SpanMoreJson.WriteWhole(json, span.MoreBytes);
+        await ctx.Response.BodyWriter.FlushAsync();
     }
 
     /// <summary>
@@ -1530,7 +1562,8 @@ public sealed class TraceRowDto
 /// compare view. NO ENDPOINT SERIALISES IT ANY MORE: both are written by <see cref="TraceDetailJson"/>
 /// straight from the records. It stays as the definition of that shape and as the REFERENCE the
 /// writer is held to byte for byte (<c>TraceDetailTranscodeParityTests</c> serialises
-/// <see cref="From"/>'s output next to <see cref="TraceDetailJson.WriteSpan"/>'s).
+/// <see cref="From"/>'s output next to <see cref="TraceDetailJson.WriteSpan"/>'s). What some spans have behind
+/// these members is <see cref="SpanMoreJson.WriteBrief"/>'s to say.
 /// </summary>
 public sealed class SpanDto
 {
@@ -1701,7 +1734,7 @@ internal static class TraceDetailJson
         return json;
     }
 
-    /// <summary>One span, exactly as <c>SpanDto.From(s)</c> serialised.</summary>
+    /// <summary>One span, exactly as <c>SpanDto.From(s)</c> serialised; and behind that what it has besides, if it has anything.</summary>
     internal static void WriteSpan(Utf8JsonWriter w, SpanRecord s)
     {
         Span<byte> hex = stackalloc byte[32];
@@ -1722,6 +1755,7 @@ internal static class TraceDetailJson
         w.WriteNumber(PHttpStatusCode, (int)s.HttpStatusCode);
         w.WritePropertyName(PAttributes);
         WriteAttributes(w, s);
+        SpanMoreJson.WriteBrief(w, s.MoreBytes);
         w.WriteEndObject();
     }
 
@@ -1768,9 +1802,14 @@ internal static class TraceDetailJson
     internal static void WriteAttributes(Utf8JsonWriter w, SpanRecord s)
     {
         var blob = s.AttributesBytes;
-        if (blob.IsEmpty)                   { WriteDecoded(w, s.Attributes); return; }
-        if (TryWriteBlob(w, blob))          return;
-        WriteDecoded(w, SpanAttributeBlob.Decode(blob));   // not memoised: Decode, not .Attributes
+        if (blob.IsEmpty) WriteDecoded(w, s.Attributes);
+        else              WriteMap(w, blob);
+    }
+
+    /// <summary>A map of attributes as the DTO's dictionary serialised, from its bytes.</summary>
+    internal static void WriteMap(Utf8JsonWriter w, ReadOnlyMemory<byte> map)
+    {
+        if (!TryWriteBlob(w, map)) WriteDecoded(w, SpanAttributeBlob.Decode(map));   // not memoised: Decode, not .Attributes
     }
 
     /// <summary>

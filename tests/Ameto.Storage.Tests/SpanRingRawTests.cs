@@ -48,13 +48,17 @@ public sealed class SpanRingRawTests : IDisposable
     public void A_payload_goes_through_the_ring_and_comes_back_byte_for_byte()
     {
         using var ring = new SpanRingBuffer(capacity: 64, maxBytes: 4 * 1024 * 1024);
-        var shapes = new (string Name, string Service, byte[] Attrs)[]
+        var shapes = new (string Name, string Service, byte[] Attrs, byte[] More)[]
         {
-            ("", "", []),
-            ("GET /orders/{id}", "billing", Blob("/orders/1", "GET")),
-            ("x", "s", new byte[SpanRingBuffer.ChunkBytes - 2]),        // exactly one chunk of payload
-            ("big", "billing", Filled(100_000)),                         // larger than a chunk: kept apart
-            ("é ünïcode 名前", "サービス", Blob("/ü", "PUT")),
+            ("", "", [], []),
+            ("GET /orders/{id}", "billing", Blob("/orders/1", "GET"), []),
+            ("x", "s", new byte[SpanRingBuffer.ChunkBytes - 2], []),    // exactly one chunk of payload
+            ("big", "billing", Filled(100_000), []),                     // larger than a chunk: kept apart
+            ("é ünïcode 名前", "サービス", Blob("/ü", "PUT"), []),
+            ("POST /charge", "billing", Blob("/charge", "POST"), Stamp(7)),              // and what a span has besides its attributes
+            ("", "", [], [1]),
+            ("x", "s", Stamp(1), new byte[SpanRingBuffer.ChunkBytes - 2 - Stamp(1).Length - 4]),   // the three and a length: one chunk again
+            ("big", "billing", Stamp(2), Filled(60_000)),
         };
 
         for (int i = 0; i < shapes.Length; i++)
@@ -62,7 +66,7 @@ public sealed class SpanRingRawTests : IDisposable
             var h = Fields(i);
             int idx = shapes[i].Service.Length == 0 ? -1 : ring.Pools.Services.Intern(Encoding.UTF8.GetBytes(shapes[i].Service));
             Assert.True(ring.TryEnqueueRaw(in h, Encoding.UTF8.GetBytes(shapes[i].Name), idx,
-                                           Encoding.UTF8.GetBytes(shapes[i].Service), shapes[i].Attrs));
+                                           Encoding.UTF8.GetBytes(shapes[i].Service), shapes[i].Attrs, shapes[i].More));
         }
         ring.EndBatch();
 
@@ -78,6 +82,7 @@ public sealed class SpanRingRawTests : IDisposable
             Assert.Equal(shapes[i].Name,    Encoding.UTF8.GetString(batch.NameUtf8(i)));
             Assert.Equal(shapes[i].Service, Encoding.UTF8.GetString(batch.ServiceUtf8(i)));
             Assert.True(shapes[i].Attrs.AsSpan().SequenceEqual(batch.Attributes(i)), $"attributes of shape {i}");
+            Assert.True(shapes[i].More.AsSpan().SequenceEqual(batch.More(i)), $"what shape {i} has besides them");
         }
         Assert.NotNull(apart[3]);                                        // the big one never touched the arena
         Assert.True(headers[3].PayloadArenaOffset <= -2);                // parked apart, by place
@@ -154,7 +159,7 @@ public sealed class SpanRingRawTests : IDisposable
 
         Enqueue(ring, 0);
         var h = Fields(1);
-        Assert.Throws<OutOfMemoryException>(() => ring.TryEnqueueRaw(in h, "op"u8, -1, "svc"u8, Filled(blobBytes)));
+        Assert.Throws<OutOfMemoryException>(() => ring.TryEnqueueRaw(in h, "op"u8, -1, "svc"u8, Filled(blobBytes), []));
         for (int i = 2; i < 5; i++) Enqueue(ring, i);
         ring.EndBatch();
         ring._afterSlotClaimedForTest = null;
@@ -187,7 +192,7 @@ public sealed class SpanRingRawTests : IDisposable
         for (int i = first; i < first + count; i++)
         {
             var h = Fields(i);
-            Assert.True(ring.TryEnqueueRaw(in h, "op"u8, -1, "svc"u8, Stamp(i)));
+            Assert.True(ring.TryEnqueueRaw(in h, "op"u8, -1, "svc"u8, Stamp(i), []));
         }
         return count;
     }
@@ -445,7 +450,7 @@ public sealed class SpanRingRawTests : IDisposable
         for (int i = 0; i < 64; i++)
         {
             var h = Fields(i);
-            Assert.True(ring.TryEnqueueRaw(in h, "op"u8, -1, "svc"u8, Blob(wide, "GET")));
+            Assert.True(ring.TryEnqueueRaw(in h, "op"u8, -1, "svc"u8, Blob(wide, "GET"), []));
         }
         ring.EndBatch();
         Assert.Equal(64L * SpanRingBuffer.ChunkBytes, ring.ArenaHighWaterBytes);
@@ -492,7 +497,7 @@ public sealed class SpanRingRawTests : IDisposable
             producer = Task.Run(() =>
             {
                 var h = Fields(500);
-                bool ok = ring.TryEnqueueRaw(in h, "op"u8, -1, "svc"u8, Stamp(500));
+                bool ok = ring.TryEnqueueRaw(in h, "op"u8, -1, "svc"u8, Stamp(500), []);
                 ring.EndBatch();
                 return ok;
             });
@@ -537,7 +542,7 @@ public sealed class SpanRingRawTests : IDisposable
             producer = Task.Run(() =>
             {
                 var h = Fields(500);
-                bool ok = ring.TryEnqueueRaw(in h, "op"u8, -1, "svc"u8, Stamp(500));
+                bool ok = ring.TryEnqueueRaw(in h, "op"u8, -1, "svc"u8, Stamp(500), []);
                 ring.EndBatch();
                 return ok;
             });
@@ -591,7 +596,7 @@ public sealed class SpanRingRawTests : IDisposable
             producer = Task.Run(() =>
             {
                 var h = Fields(500);
-                bool ok = ring.TryEnqueueRaw(in h, "op"u8, -1, "svc"u8, Stamp(500));
+                bool ok = ring.TryEnqueueRaw(in h, "op"u8, -1, "svc"u8, Stamp(500), []);
                 ring.EndBatch();
                 return ok;
             });
@@ -637,7 +642,7 @@ public sealed class SpanRingRawTests : IDisposable
         while (true)
         {
             var h = Fields(filled);
-            if (!ring.TryEnqueueRaw(in h, "op"u8, -1, "svc"u8, Stamp(filled))) break;
+            if (!ring.TryEnqueueRaw(in h, "op"u8, -1, "svc"u8, Stamp(filled), [])) break;
             filled++;
             Assert.True(filled < 1_000, "the arena never filled");
         }
@@ -656,7 +661,7 @@ public sealed class SpanRingRawTests : IDisposable
         };
 
         var span = Fields(5_000);
-        bool taken = ring.TryEnqueueRaw(in span, "op"u8, -1, "svc"u8, Stamp(5_000));
+        bool taken = ring.TryEnqueueRaw(in span, "op"u8, -1, "svc"u8, Stamp(5_000), []);
         ring.EndBatch();
         ring._afterListsFoundEmptyForTest = null;
 
@@ -697,7 +702,7 @@ public sealed class SpanRingRawTests : IDisposable
         while (true)
         {
             var h = Fields(filled);
-            if (!ring.TryEnqueueRaw(in h, "op"u8, -1, "svc"u8, Stamp(filled))) break;
+            if (!ring.TryEnqueueRaw(in h, "op"u8, -1, "svc"u8, Stamp(filled), [])) break;
             filled++;
             Assert.True(filled < 1_000, "the arena never filled");
         }
@@ -725,13 +730,13 @@ public sealed class SpanRingRawTests : IDisposable
             Task.Run(() =>                                                // …and producer C takes L
             {
                 var c = Fields(6_000);
-                cTaken = ring.TryEnqueueRaw(in c, "op"u8, -1, "svc"u8, Stamp(6_000));
+                cTaken = ring.TryEnqueueRaw(in c, "op"u8, -1, "svc"u8, Stamp(6_000), []);
                 ring.EndBatch();
             }).Wait(HangGuard);
         };
 
         var span = Fields(5_000);
-        bool taken = ring.TryEnqueueRaw(in span, "op"u8, -1, "svc"u8, Stamp(5_000));
+        bool taken = ring.TryEnqueueRaw(in span, "op"u8, -1, "svc"u8, Stamp(5_000), []);
         ring.EndBatch();
         ring._betweenListLooksForTest     = null;
         ring._afterListsFoundEmptyForTest = null;
@@ -882,7 +887,7 @@ public sealed class SpanRingRawTests : IDisposable
             var name = Encoding.UTF8.GetBytes(i % 2 == 0 ? "GET /orders/{id}" : "SELECT orders");
             Assert.True(sink.TryIngestRaw(new TraceId(7, (ulong)(i / 10 + 1)), new SpanId((ulong)(i + 1)), default,
                 _baseNano + i, 1_000, name, svcIdx, svc, SpanKind.Server, SpanStatusCode.Ok, 200,
-                Blob($"/orders/{i}", "GET"), 0));
+                Blob($"/orders/{i}", "GET"), 0, []));
         }
         sink.EndBatch();
 
@@ -927,7 +932,7 @@ public sealed class SpanRingRawTests : IDisposable
         byte[] MapOf(int i) => [(byte)(0x81 + senders[i % 3].Length / 4), .. senders[i % 3], 0xA1, (byte)'k', (byte)(i & 0x7F)];
         for (int i = 0; i < 90; i++)
             Assert.True(sink.TryIngestRaw(new TraceId(9, (ulong)(i + 1)), new SpanId((ulong)(i + 1)), default, _baseNano + i, 1_000, "op"u8,
-                                          sink.InternService("s"u8), "s"u8, SpanKind.Server, SpanStatusCode.Unset, 0, MapOf(i), senders[i % 3].Length));
+                                          sink.InternService("s"u8), "s"u8, SpanKind.Server, SpanStatusCode.Unset, 0, MapOf(i), senders[i % 3].Length, []));
         sink.EndBatch();
         while (drainer.DrainOnce(out _) > 0) { }
         AssertKnown(engine.HotSpansForTest, "in memory");
@@ -973,7 +978,7 @@ public sealed class SpanRingRawTests : IDisposable
             byte[] svc = Encoding.UTF8.GetBytes($"svc-{i % 5}");
             Assert.True(sink.TryIngestRaw(new TraceId(9, (ulong)(i + 1)), new SpanId((ulong)(i + 1)), default,
                 _baseNano + i, 1_000, Encoding.UTF8.GetBytes($"GET /api/user/{i % 50}"),
-                sink.InternService(svc), svc, SpanKind.Server, SpanStatusCode.Unset, 0, [], 0));
+                sink.InternService(svc), svc, SpanKind.Server, SpanStatusCode.Unset, 0, [], 0, []));
         }
         sink.EndBatch();
         while (drainer.DrainOnce(out _) > 0) { }
@@ -1059,9 +1064,9 @@ public sealed class SpanRingRawTests : IDisposable
             var trace = new TraceId(0xA7E4, (ulong)(first + t + 1));
             var root  = new SpanId((ulong)(first + 2 * t + 1));
             Assert.True(sink.TryIngestRaw(trace, root, default, _baseNano + (first + t) * 1_000_000L, 5_000_000,
-                "GET /x"u8, idx, svc, SpanKind.Server, SpanStatusCode.Unset, 200, Blob($"{pathPrefix}{t:D4}", method), 0));
+                "GET /x"u8, idx, svc, SpanKind.Server, SpanStatusCode.Unset, 200, Blob($"{pathPrefix}{t:D4}", method), 0, []));
             Assert.True(sink.TryIngestRaw(trace, new SpanId((ulong)(first + 2 * t + 2)), root, _baseNano + (first + t) * 1_000_000L + 1,
-                1_000_000, "SELECT"u8, idx, svc, SpanKind.Client, SpanStatusCode.Unset, 0, Blob($"{pathPrefix}{t:D4}", method), 0));
+                1_000_000, "SELECT"u8, idx, svc, SpanKind.Client, SpanStatusCode.Unset, 0, Blob($"{pathPrefix}{t:D4}", method), 0, []));
         }
         sink.EndBatch();
 
@@ -1136,12 +1141,12 @@ public sealed class SpanRingRawTests : IDisposable
 
         // To its last span, though the store takes spans again meanwhile.
         var span = new SpanHeader { TraceId = new TraceId(1, 1), SpanId = new SpanId(1), StartTimeUnixNano = 1 };
-        Assert.False(ring.TryEnqueueRaw(in span, "n"u8, -1, "s"u8, []));
+        Assert.False(ring.TryEnqueueRaw(in span, "n"u8, -1, "s"u8, [], []));
         ring.IsHeldUp = false;
-        Assert.False(ring.TryEnqueueRaw(in span, "n"u8, -1, "s"u8, []));
+        Assert.False(ring.TryEnqueueRaw(in span, "n"u8, -1, "s"u8, [], []));
         Assert.True(ring.LastRefusalWasForRoom);
         ring.EndBatch();
-        Assert.True(ring.TryEnqueueRaw(in span, "n"u8, -1, "s"u8, []));
+        Assert.True(ring.TryEnqueueRaw(in span, "n"u8, -1, "s"u8, [], []));
         ring.EndBatch();
         Assert.Equal(3, ring.ApproximateCount);
         Assert.Equal(3, ring.RefusedHeldUp);
@@ -1180,12 +1185,12 @@ public sealed class SpanRingRawTests : IDisposable
     private void Enqueue(SpanRingBuffer ring, int i)
     {
         var h = Fields(i);
-        Assert.True(ring.TryEnqueueRaw(in h, "op"u8, -1, "svc"u8, Blob($"/r/{i}", "GET")));
+        Assert.True(ring.TryEnqueueRaw(in h, "op"u8, -1, "svc"u8, Blob($"/r/{i}", "GET"), []));
     }
 
     private bool Raw(SpanIngestionEndpoint sink, int i, byte[] attrs) =>
         sink.TryIngestRaw(new TraceId(3, (ulong)(i + 1)), new SpanId((ulong)(i + 1)), default,
-                          _baseNano + i, 1, "op"u8, -1, "svc"u8, SpanKind.Server, SpanStatusCode.Unset, 0, attrs, 0);
+                          _baseNano + i, 1, "op"u8, -1, "svc"u8, SpanKind.Server, SpanStatusCode.Unset, 0, attrs, 0, []);
 
     private static byte[] Filled(int n)
     {

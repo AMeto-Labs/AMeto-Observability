@@ -38,7 +38,7 @@ public sealed class SpanDrainerRetryTests : IDisposable
                 Kind              = SpanKind.Server,
             };
             ReadOnlySpan<byte> attrs = i + 1 == heavyAt && heavy is not null ? heavy.AsSpan() : ReadOnlySpan<byte>.Empty;
-            Assert.True(ring.TryEnqueueRaw(in h, "GET /kept"u8, -1, "gateway"u8, attrs));
+            Assert.True(ring.TryEnqueueRaw(in h, "GET /kept"u8, -1, "gateway"u8, attrs, []));
         }
         ring.EndBatch();
     }

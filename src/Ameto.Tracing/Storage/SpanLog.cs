@@ -44,8 +44,11 @@ namespace Ameto.Tracing.Storage;
 /// </summary>
 internal sealed partial class SpanLog : IDisposable
 {
-    /// <summary>The version of the log. 1 to 3 were those of the one file <c>spans.wal</c>, see <see cref="EarlierSpanLog"/>.</summary>
-    public const int Version = 4;
+    /// <summary>
+    /// The version of the log. 1 to 3 were those of the one file <c>spans.wal</c>, see <see cref="EarlierSpanLog"/>. The rows of 4 say
+    /// nothing of what a span has besides its attributes, and are read as those of 5 that have nothing to say of it.
+    /// </summary>
+    public const int Version = 5;
 
     private const uint Magic = 0x474F_4C53;                 // "SLOG"
     internal const int FileHead = 20, FrameHead = 16;
@@ -232,7 +235,7 @@ internal sealed partial class SpanLog : IDisposable
     public int Replay(LoggedSpan each)
     {
         int spans = 0;
-        LoggedSpan count = (in span, name, service, attributes) => { each(in span, name, service, attributes); spans++; };
+        LoggedSpan count = (in span, name, service, attributes, more) => { each(in span, name, service, attributes, more); spans++; };
         using var decoder = new ZstandardDecoder();
         LogFile? unread = null;
         foreach (var file in _files)
@@ -260,10 +263,10 @@ internal sealed partial class SpanLog : IDisposable
         using var now    = new PooledBytes(4096);
 
         bool isHandedOver = false;                          // what is thrown then says nothing of the file
-        LoggedSpan hand = (in span, name, service, attributes) =>
+        LoggedSpan hand = (in span, name, service, attributes, more) =>
         {
             isHandedOver = true;
-            each(in span, name, service, attributes);
+            each(in span, name, service, attributes, more);
             isHandedOver = false;
         };
         long length = RandomAccess.GetLength(handle), at = FileHead;
@@ -383,7 +386,7 @@ internal sealed partial class SpanLog : IDisposable
         int  to = Math.Min(batch.Count, from + MostSpans), i = from;
         long bytes = 0;
         for (; i < to && bytes < EnoughBytes; i++)
-            bytes += SpanLogRows.MostFixedBytes + batch.NameUtf8(i).Length + batch.ServiceUtf8(i).Length + batch.Attributes(i).Length;
+            bytes += SpanLogRows.MostFixedBytes + batch.NameUtf8(i).Length + batch.ServiceUtf8(i).Length + batch.Attributes(i).Length + batch.More(i).Length;
         return i - from;
     }
 

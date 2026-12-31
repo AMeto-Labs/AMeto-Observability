@@ -1,4 +1,5 @@
 using Ameto.Columnar;
+using Ameto.Testing;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
 using Ameto.Tracing.Storage.Segments;
@@ -192,14 +193,15 @@ internal sealed class SpanTruth(IEnumerable<SpanRecord> spans)
 /// threaded through one another.
 /// </summary>
 /// <param name="numbers">How many numbers the traces have between them, by which the directory of a file knows a trace (<see cref="TraceDirectory.HashOf"/>). 0: each has one of its own.</param>
-internal sealed class RandomSpans(int seed, int numbers = 0)
+/// <param name="more">Whether some have a status text, events and links, up to some kilobytes of them: for a test that goes by how many pages its spans take, false.</param>
+internal sealed class RandomSpans(int seed, int numbers = 0, bool more = true)
 {
     private static readonly string[] Services = ["orders", "Orders", "payments", "gateway", "склад", "mail"];
     private static readonly string[] Names    = ["GET /orders/{id}", "SELECT", "send", "charge", "Ünïcode 注文", ""];
 
     public static readonly long Noon = new DateTimeOffset(2026, 12, 1, 12, 0, 0, TimeSpan.Zero).ToUnixTimeMilliseconds() * 1_000_000L;
 
-    private readonly Random _rng = new(seed);
+    private readonly Random _rng = new(seed), _ofMore = new(seed ^ 0x2F6E2B1);          // the spans were these before some of them had more
     private ulong _traces;
 
     /// <summary>Spans of <paramref name="traces"/> traces that begin within <paramref name="seconds"/> after <paramref name="from"/>, in the order they arrive.</summary>
@@ -228,6 +230,7 @@ internal sealed class RandomSpans(int seed, int numbers = 0)
                     Status = _rng.Next(15) == 0 ? SpanStatusCode.Error : (SpanStatusCode)_rng.Next(2),
                     HttpStatusCode = _rng.Next(3) == 0 ? (short)(_rng.Next(2, 6) * 100) : (short)0,
                     AttributesBytes = Map(service, out int resource), ResourceBytes = resource,
+                    MoreBytes = more && _ofMore.Next(8) == 0 ? SpanMoreSample.BytesOf(_ofMore) : default,
                 });
             }
             foreach (var span in made)

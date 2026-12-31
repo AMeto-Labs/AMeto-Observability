@@ -84,12 +84,12 @@ public sealed class SpanPageTests
     private static SpanRecord Span(
         ulong trace, ulong id, ulong parent = 0, long start = 0, long duration = 1_500_000, string name = "GET /orders",
         string service = "orders", SpanKind kind = SpanKind.Server, SpanStatusCode status = SpanStatusCode.Unset, short http = 0,
-        (byte[] Map, int ResourceBytes) attributes = default) => new()
+        (byte[] Map, int ResourceBytes) attributes = default, byte[]? more = null) => new()
     {
         TraceId = new TraceId(trace * 0x9E3779B97F4A7C15UL, trace), SpanId = new SpanId(id), ParentSpanId = new SpanId(parent),
         StartTimeUnixNano = Noon + start, DurationNanos = duration, Name = name, ServiceName = service,
         Kind = kind, Status = status, HttpStatusCode = http,
-        AttributesBytes = attributes.Map, ResourceBytes = attributes.ResourceBytes,
+        AttributesBytes = attributes.Map, ResourceBytes = attributes.ResourceBytes, MoreBytes = more,
     };
 
     /// <summary>The spans as one page, those of a trace together in the order they come.</summary>
@@ -132,6 +132,7 @@ public sealed class SpanPageTests
         Assert.Equal(expected.Status, read.Status);
         Assert.Equal(expected.HttpStatusCode, read.HttpStatusCode);
         Assert.Equal(Convert.ToHexString(expected.AttributesBytes.Span), Convert.ToHexString(read.AttributesBytes.Span));
+        Assert.Equal(Convert.ToHexString(expected.MoreBytes.Span), Convert.ToHexString(read.MoreBytes.Span));
     }
 
     private static void AssertReads(SpanPage page, byte[] bytes, params SpanRecord[] spans)
@@ -151,7 +152,7 @@ public sealed class SpanPageTests
         {
             Assert.Equal(t, page.FindTrace(traces[t].Key));
             Assert.Equal(row, page.FirstRows[t]);
-            foreach (var span in traces[t]) AssertSame(span, page.ReadSpan(row++, t, pools: null));
+            foreach (var span in traces[t]) AssertSame(span, page.ReadSpan(row++, t, pools: null, more: SpanMorePart.Whole));
         }
         Assert.Equal(spans.Length, page.FirstRows[^1]);
         Assert.Equal(-1, page.FindTrace(new TraceId(7, 7)));
@@ -438,6 +439,52 @@ public sealed class SpanPageTests
         Assert.Equal(bytes.Length, sizes.Sum());
     }
 
+    /// <summary>
+    /// What spans have besides their attributes lies in two chunks of its own: which spans have any, and what. A page whose spans have none has neither, and a
+    /// reader that asks for none of it is not kept by what they hold.
+    /// </summary>
+    [Fact]
+    public void What_spans_have_besides_their_attributes_is_in_chunks_of_its_own()
+    {
+        var rng = new Random(11);
+        using var page = new SpanPage();
+        foreach (int oneOf in new[] { 1, 2, 9, 300 })
+        {
+            var spans = Enumerable.Range(0, 300).Select(i => Span((ulong)(i / 7 + 1), (ulong)i + 1, start: i, attributes: Attributes(Shop, ("k", i)),
+                                                                  more: (i + 1) % oneOf == 0 ? SpanMoreSample.BytesOf(rng) : null)).ToArray();
+            var bytes = WritePage(spans);
+            AssertReads(page, bytes, spans);
+            Assert.Equal(spans.Count(static s => !s.MoreBytes.IsEmpty), Enumerable.Range(0, 300).Count(r => !page.More(r).IsEmpty));
+            for (int row = 299; row >= 0; row--)
+            {
+                Assert.Equal(SpanMore.BriefOf(spans[row].MoreBytes.Span), page.ReadSpan(row, row / 7, pools: null, more: SpanMorePart.Brief).MoreBytes.ToArray());
+                Assert.True(page.ReadSpan(row, row / 7, pools: null).MoreBytes.IsEmpty);
+            }
+            AssertHasBoth(true, bytes);
+            AssertHasBoth(false, WritePage([.. spans.Where(static s => s.MoreBytes.IsEmpty), Span(99, 1)]));
+        }
+
+        // Each of the two is held against what the other says and how many spans there are.
+        (byte[] Flags, int Values)[] wrong = [([1, 0, 1, 0], 3), ([1, 0, 1, 0], 1), ([1, 0, 1, 0], 0), ([1, 0, 1], 2), ([1, 0, 1, 0, 0], 2)];
+        foreach (var (flags, values) in wrong)
+        {
+            page.Open(Made(besides: (flags, values)));
+            Assert.Equal([0UL, 77, 4, 0], page.ParentIds.ToArray());
+            Assert.Throws<InvalidDataException>(() => page.More(0).Length);
+        }
+        page.Open(Made(besides: ([1, 0, 1, 0], 2)));
+        Assert.Equal(["value 0", "", "value 1", ""], Enumerable.Range(0, 4).Select(r => Encoding.UTF8.GetString(page.More(r))));
+
+        void AssertHasBoth(bool has, byte[] bytes)
+        {
+            page.Open(bytes);
+            var sizes = new long[64];
+            page.AddSizes(sizes);
+            Assert.Equal((has, has), (sizes[(int)ChunkKind.MorePresence] > 0, sizes[(int)ChunkKind.More] > 0));
+            Assert.Equal(bytes.Length, sizes.Sum());
+        }
+    }
+
     [Fact]
     public void A_key_is_answered_from_its_column_whether_it_shares_a_stream_or_not()
     {
@@ -520,13 +567,19 @@ public sealed class SpanPageTests
         var spans = Statements(600);
         var bytes = WritePage(builder, [.. spans, Span(1000, 1, 77, 5, 5), Span(1000, 2, attributes: ([0xC1], 0))]);
         Assert.Equal("33190 79BCDA3C37ACBEBDE927CC6C0CBB8A898B993B7504B14FB0FD4CF88C7351BF65", bytes.Length + " " + Convert.ToHexString(SHA256.HashData(bytes)));
+
+        // And with what spans may have besides.
+        var rng = new Random(12);
+        bytes = WritePage(builder, [.. Enumerable.Range(1, 200).Select(i => Span(1, (ulong)i, start: i, more: i % 3 == 0 ? SpanMoreSample.Next(rng).Bytes() : null))]);
+        Assert.Equal("107202 73C8CC3AD3C19728EBB0BB91CC960510218C7B7284F647A990C7649DC9DD74F7", bytes.Length + " " + Convert.ToHexString(SHA256.HashData(bytes)));
     }
 
     // ── What a page may say ──────────────────────────────────────────────────
 
     /// <summary>A page of two traces of two spans each; its checksums hold, whatever it says.</summary>
     /// <param name="more">A chunk of this kind too.</param>
-    private static byte[] Made(long unit = 10, long[]? rows = null, int[]? parents = null, ulong[]? outside = null, int more = 0)
+    /// <param name="besides">Which spans it says have something besides their attributes, and for how many it holds that.</param>
+    private static byte[] Made(long unit = 10, long[]? rows = null, int[]? parents = null, ulong[]? outside = null, int more = 0, (byte[] Flags, int Values) besides = default)
     {
         using var page   = new PageAssembler(ZstdCodec.StoredOnly);
         using var output = new PooledBytes();
@@ -540,6 +593,13 @@ public sealed class SpanPageTests
         page.CodeChunk(ChunkKind.Parents, 0, parents ?? [0, 1, Row(-1), 0]);
         if (outside is not []) page.OpaqueChunk(ChunkKind.OutsideParents, 0, (outside ?? [77]).Length, BigEndian(outside ?? [77]));
         if (more != 0) page.IntChunk((ChunkKind)more, 0, [1, 2, 3], tryDelta: false);
+        if (besides.Flags is { } flags) page.BitChunk(ChunkKind.MorePresence, 0, flags);
+        if (besides.Values > 0)
+        {
+            using var values = new StringColumnBuilder();
+            for (int i = 0; i < besides.Values; i++) values.Add(Encoding.UTF8.GetBytes("value " + i));
+            values.Encode(page, ChunkKind.More, 0);
+        }
         page.Finish(4, 50, 110, output);
         return output.Written.ToArray();
 
@@ -588,7 +648,7 @@ public sealed class SpanPageTests
     public void What_else_a_later_build_keeps_of_a_span_is_passed_by()
     {
         using var page = new SpanPage();
-        foreach (int kind in new[] { 48, 49, 63 })
+        foreach (int kind in new[] { 50, 51, 63 })
         {
             page.Open(Made(more: kind));
             Assert.Equal([0UL, 77, 4, 0], page.ParentIds.ToArray());

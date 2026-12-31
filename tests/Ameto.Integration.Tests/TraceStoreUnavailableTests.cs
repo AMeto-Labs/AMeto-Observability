@@ -305,10 +305,11 @@ public sealed class TraceStoreUnavailableTests
     /// door of that read — after the route said "open" — so the read is refused and answers empty.
     /// Asked only on the route, that empty went out as a trace: 200 <c>[]</c> for the detail, 404
     /// "trace not found" for the flame graph, 200 with two empty arrays for compare. Each asks again
-    /// after its read and answers 503.
+    /// after its read and answers 503; so does the read of one span, whose empty is a 404.
     /// </summary>
     [Theory]
     [InlineData("/api/traces/{0}")]
+    [InlineData("/api/traces/{0}/spans/0000000000000001/events")]
     [InlineData("/api/traces/{0}/flamegraph")]
     [InlineData("/api/traces/compare?a={0}&b={0}")]
     public async Task A_store_closing_after_the_route_check_is_refused_after_the_read(string route)
@@ -342,6 +343,7 @@ public sealed class TraceStoreUnavailableTests
         ("GET",  "/api/traces/service-graph",                 null),
         ("GET",  $"/api/traces/{id}",                         null),
         ("GET",  $"/api/traces/{id}/flamegraph",              null),
+        ("GET",  $"/api/traces/{id}/spans/0000000000000001/events", null),
         ("GET",  $"/api/traces/compare?a={id}&b={id}",        null),
         ("GET",  "/api/traces/stream",                        null),
         ("GET",  "/api/traces/query/stream?ql=%7B%20duration%20%3E%200s%20%7D", null),

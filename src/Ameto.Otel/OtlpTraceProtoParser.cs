@@ -16,8 +16,7 @@ namespace Ameto.Otel;
 /// <c>CodedInputStream</c> plus a payload copy for every nested message — ScopeSpans, Span,
 /// Status, and a KeyValue AND an AnyValue per attribute, so roughly 15 parser objects and 45
 /// allocations on a six-attribute span (see <see cref="ProtoReader"/>); a throwaway OTLP
-/// object graph, <c>events[]</c> and <c>links[]</c> included, which
-/// <see cref="OtlpTraceMapper"/> never reads; and the quiet one, a number→string→number round
+/// object graph; and the quiet one, a number→string→number round
 /// trip, because the DOM models are shared with OTLP/JSON and type wire integers as
 /// <c>string</c> — <c>Convert.ToHexString().ToLowerInvariant()</c> per trace, span and parent
 /// id re-parsed character by character, <c>ReadFixed64().ToString()</c> per timestamp re-parsed
@@ -34,6 +33,9 @@ namespace Ameto.Otel;
 /// first, span pairs second, one <c>WriteMapHeader(resCount + spanCount)</c> in front, so a span
 /// attribute wins a key collision because it is written last.
 /// <c>OtlpTraceProtoParityTests</c> pins that, field by field and blob byte by blob byte.</para>
+///
+/// <para>A span's status text, its events and its links go to <see cref="SpanMoreBuilder"/>, which both streaming parsers
+/// have in common and the DOM path does not know: <c>OtlpTraceMoreTests</c> holds the two to one another in them.</para>
 ///
 /// <para>Deliberate differences from the DOM oracle, all asserted rather than papered over:</para>
 /// <list type="bullet">
@@ -141,6 +143,7 @@ public static class OtlpTraceProtoParser
         public int ServiceIdx;                    // what the sink interned it as, at the block's first span; ServiceNotInterned until then
         public bool ServiceSeen;
         public int Depth;                         // nested array_value / kvlist_value levels open
+        public SpanMoreBuilder? More;             // of the span being read, from the first event, link or status text it has
     }
 
     private enum AttrScope : byte { Resource, Span, Nested }
@@ -196,6 +199,7 @@ public static class OtlpTraceProtoParser
         if (_tOut  is { Capacity: > MaxKeptAttrScratch }) _tOut  = null;
         if (_tName    is { Length: > MaxKeptAttrScratch }) _tName    = null;
         if (_tService is { Length: > MaxKeptAttrScratch }) _tService = null;
+        SpanMoreBuilder.ReleaseScratch();
     }
 
     private static (int Ingested, int Refused) ParseBatch(ReadOnlySpan<byte> payload, ISpanSink sink)
@@ -292,10 +296,11 @@ public static class OtlpTraceProtoParser
 
     private static void ReadSpan(ReadOnlySpan<byte> bytes, ref ParseState st)
     {
-        ReadOnlySpan<byte> traceId = default, spanId = default, parentId = default, name = default;
+        ReadOnlySpan<byte> traceId = default, spanId = default, parentId = default, name = default, statusText = default;
         int   kind = 0, statusCode = 0;
         ulong startRaw = 0, endRaw = 0;
         SpanPromotion promo = default;
+        st.More = null;
 
         st.SpanBuf.ResetWrittenCount();
         var w = new MessagePackWriter(st.SpanBuf);
@@ -318,11 +323,12 @@ public static class OtlpTraceProtoParser
                     if (TryWriteKeyValue(r.ReadLengthDelimited(), ref w, ref st, ref promo, AttrScope.Span))
                         spanKeyCount++;
                     break;
-                case 122: statusCode = ReadStatusCode(r.ReadLengthDelimited()); break;   // 15 status
-                // 3 trace_state, 10/12/14 dropped counts, 11 events, 13 links, 16 flags: the DOM
-                // materialised events[] and links[] into objects with their own attribute lists
-                // and OtlpTraceMapper never looked at one of them.
-                default:  r.SkipField(tag); break;
+                case 90:  ReadEvent(r.ReadLengthDelimited(), ref st); break;     // 11 events
+                case 96:  More(ref st).SenderDroppedEvents = (uint)r.ReadVarint(); break;   // 12 dropped_events_count
+                case 106: ReadLink(r.ReadLengthDelimited(), ref st); break;      // 13 links
+                case 112: More(ref st).SenderDroppedLinks  = (uint)r.ReadVarint(); break;   // 14 dropped_links_count
+                case 122: ReadStatus(r.ReadLengthDelimited(), out statusCode, out statusText); break;   // 15 status
+                default:  r.SkipField(tag); break;                               // 3 trace_state, 10 dropped_attributes_count, 16 flags
             }
         }
         w.Flush();
@@ -346,10 +352,12 @@ public static class OtlpTraceProtoParser
             attrBytes = st.OutBuf.WrittenSpan;   // the sink copies it before the next span reuses the buffer
         }
 
-        // A fixed64 past long.MaxValue is not a timestamp: the mapper stringified it and
-        // long.TryParse refused it, landing 0. Duration then falls out of end > start.
-        long startNano = startRaw <= long.MaxValue ? (long)startRaw : 0;
-        long endNano   = endRaw   <= long.MaxValue ? (long)endRaw   : 0;
+        // Duration falls out of end > start when either is none.
+        long startNano = UnixNano(startRaw);
+        long endNano   = UnixNano(endRaw);
+
+        ReadOnlySpan<byte> more = default;
+        if (st.More is not null || !statusText.IsEmpty) more = More(ref st).Finish(startNano, statusText);
 
         // Interned at the block's FIRST span, once: every later span of the block reuses the index.
         if (st.ServiceIdx == ServiceNotInterned) st.ServiceIdx = st.Sink.InternService(st.Service);
@@ -372,10 +380,79 @@ public static class OtlpTraceProtoParser
             },
             promo.HttpStatus,
             attrBytes,
-            st.ResKeyCount > 0 ? st.ResBuf.WrittenCount : 0);
+            st.ResKeyCount > 0 ? st.ResBuf.WrittenCount : 0,
+            more);
 
         if (taken) st.Ingested++;
         else       st.Refused++;
+    }
+
+    /// <summary>
+    /// A fixed64 past long.MaxValue is not a timestamp: the mapper stringified it and long.TryParse refused it, landing 0.
+    /// </summary>
+    private static long UnixNano(ulong raw) => raw <= long.MaxValue ? (long)raw : 0;
+
+    // ── What a span has besides its attributes ─────────────────────────────────
+
+    /// <summary>What the events, the links and the status text of this span go to. A span with none of them never asks.</summary>
+    private static SpanMoreBuilder More(ref ParseState st) => st.More ??= SpanMoreBuilder.OfNewSpan();
+
+    /// <summary>One event. Its attributes are written like the span's own, and promote nothing: a status in them is that of something else.</summary>
+    private static void ReadEvent(ReadOnlySpan<byte> bytes, ref ParseState st)
+    {
+        SpanMoreBuilder    more = More(ref st);
+        SpanPromotion      none = default;
+        ReadOnlySpan<byte> name = default;
+        ulong time       = 0;
+        int   attributes = 0;
+
+        var w = new MessagePackWriter(more.Attributes());
+        var r = new ProtoReader(bytes);
+        uint tag;
+        while ((tag = r.ReadTag()) != 0)
+        {
+            switch (tag)
+            {
+                case 9:  time = r.ReadFixed64();         break;                  // 1 time_unix_nano
+                case 18: name = r.ReadLengthDelimited(); break;                  // 2 name
+                case 26:                                                         // 3 attributes
+                    if (TryWriteKeyValue(r.ReadLengthDelimited(), ref w, ref st, ref none, AttrScope.Nested))
+                        attributes++;
+                    break;
+                default: r.SkipField(tag); break;                                // 4 dropped_attributes_count
+            }
+        }
+        w.Flush();
+        more.Event(UnixNano(time), name, attributes);
+    }
+
+    /// <summary>One link. One whose ids are not of the length of ids leads nowhere, and is left out.</summary>
+    private static void ReadLink(ReadOnlySpan<byte> bytes, ref ParseState st)
+    {
+        SpanMoreBuilder    more = More(ref st);
+        SpanPromotion      none = default;
+        ReadOnlySpan<byte> trace = default, span = default;
+        int attributes = 0;
+
+        var w = new MessagePackWriter(more.Attributes());
+        var r = new ProtoReader(bytes);
+        uint tag;
+        while ((tag = r.ReadTag()) != 0)
+        {
+            switch (tag)
+            {
+                case 10: trace = r.ReadLengthDelimited(); break;                 // 1 trace_id
+                case 18: span  = r.ReadLengthDelimited(); break;                 // 2 span_id
+                case 34:                                                         // 4 attributes
+                    if (TryWriteKeyValue(r.ReadLengthDelimited(), ref w, ref st, ref none, AttrScope.Nested))
+                        attributes++;
+                    break;
+                default: r.SkipField(tag); break;                                // 3 trace_state, 5 dropped_attributes_count, 6 flags
+            }
+        }
+        w.Flush();
+        if (trace.Length == 16 && span.Length == 8) more.Link(TraceId.Parse(trace), SpanId.Parse(span), attributes);
+        else                                        more.LeaveOutLink();
     }
 
     /// <summary>
@@ -400,18 +477,22 @@ public static class OtlpTraceProtoParser
         return scratch.AsSpan(0, n);
     }
 
-    /// <summary>Status.code (field 3); status.message (field 2) is never read by the mapper.</summary>
-    private static int ReadStatusCode(ReadOnlySpan<byte> bytes)
+    /// <summary>The code and the text of a Status, the text as it came.</summary>
+    private static void ReadStatus(ReadOnlySpan<byte> bytes, out int code, out ReadOnlySpan<byte> text)
     {
-        int code = 0;
+        code = 0;
+        text = default;
         var r = new ProtoReader(bytes);
         uint tag;
         while ((tag = r.ReadTag()) != 0)
         {
-            if (tag == 24) code = (int)r.ReadVarint();
-            else r.SkipField(tag);
+            switch (tag)
+            {
+                case 18: text = r.ReadLengthDelimited(); break;                  // 2 message
+                case 24: code = (int)r.ReadVarint();     break;                  // 3 code
+                default: r.SkipField(tag); break;
+            }
         }
-        return code;
     }
 
     // ── KeyValue / AnyValue ────────────────────────────────────────────────────
@@ -682,7 +763,7 @@ internal sealed class SpanItemCollector : ISpanSink
         long startTimeUnixNano, long durationNanos,
         ReadOnlySpan<byte> nameUtf8, int serviceIdx, ReadOnlySpan<byte> serviceUtf8,
         SpanKind kind, SpanStatusCode status, short httpStatusCode,
-        ReadOnlySpan<byte> msgpackAttributes, int resourceBytes)
+        ReadOnlySpan<byte> msgpackAttributes, int resourceBytes, ReadOnlySpan<byte> more)
     {
         Items.Add(new SpanIngestItem
         {
@@ -699,6 +780,7 @@ internal sealed class SpanItemCollector : ISpanSink
             Status            = status,
             AttributesBytes   = msgpackAttributes.IsEmpty ? [] : msgpackAttributes.ToArray(),
             ResourceBytes     = resourceBytes,
+            MoreBytes         = more.IsEmpty ? [] : more.ToArray(),
             HttpStatusCode    = httpStatusCode,
         });
         return true;

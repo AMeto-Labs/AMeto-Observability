@@ -23,12 +23,12 @@ internal sealed class SpanPage : ColumnPage
         1UL << (int)ChunkKind.StartOffsets  | 1UL << (int)ChunkKind.Durations      | 1UL << (int)ChunkKind.RowIds         |
         1UL << (int)ChunkKind.Parents       | 1UL << (int)ChunkKind.OutsideParents | 1UL << (int)ChunkKind.Kinds          |
         1UL << (int)ChunkKind.Statuses      | 1UL << (int)ChunkKind.HttpStatuses   | 1UL << (int)ChunkKind.Names          |
-        1UL << (int)ChunkKind.SpanServices  | 1UL << (int)ChunkKind.Resources      | 1UL << (int)ChunkKind.TimeUnit;
+        1UL << (int)ChunkKind.SpanServices  | 1UL << (int)ChunkKind.Resources      | 1UL << (int)ChunkKind.TimeUnit       |
+        1UL << (int)ChunkKind.MorePresence  | 1UL << (int)ChunkKind.More;
 
     /// <summary>
-    /// The kinds kept for what a span may have beside this: its events, its links, the text of its
-    /// status. A build that stores them writes chunks of these kinds, and one that does not know
-    /// them reads the spans without.
+    /// The kinds kept for what a span may have besides its columns. Two of them are read here; a build that stores
+    /// something else writes chunks of the others, and one that does not know them reads the spans without.
     /// </summary>
     private const ulong MoreOfASpan = ulong.MaxValue << 48;
 
@@ -43,7 +43,8 @@ internal sealed class SpanPage : ColumnPage
     private readonly Pooled<long>    _starts = new(), _durations = new(), _http = new();
     private readonly Pooled<ulong>   _ids = new(), _parentIds = new();
     private readonly Pooled<int>     _parents = new(), _kinds = new(), _statuses = new();
-    private readonly Strings         _names = new(), _services = new(), _resources = new();
+    private readonly Strings         _names = new(), _services = new(), _resources = new(), _more = new();
+    private readonly Flags           _hasMore = new();
     private long _timeUnit;
     private bool _haveTraceIds, _haveRows, _haveStarts, _haveDurations, _haveHttp, _haveIds, _haveParents, _haveParentIds, _haveKinds, _haveStatuses;
 
@@ -57,7 +58,7 @@ internal sealed class SpanPage : ColumnPage
         base.Forget();
         _timeUnit = 0;
         _haveTraceIds = _haveRows = _haveStarts = _haveDurations = _haveHttp = _haveIds = _haveParents = _haveParentIds = _haveKinds = _haveStatuses = false;
-        _names.Loaded = _services.Loaded = _resources.Loaded = false;
+        _names.Loaded = _services.Loaded = _resources.Loaded = _more.Loaded = _hasMore.Loaded = false;
         Array.Clear(_nameStrings);
         Array.Clear(_serviceStrings);
     }
@@ -80,6 +81,8 @@ internal sealed class SpanPage : ColumnPage
         _names.Dispose();
         _services.Dispose();
         _resources.Dispose();
+        _more.Dispose();
+        _hasMore.Dispose();
         _nameStrings = _serviceStrings = [];
     }
 
@@ -362,12 +365,24 @@ internal sealed class SpanPage : ColumnPage
         return resource.Length - pairs;
     }
 
+    /// <summary>
+    /// What the span has besides its attributes (<see cref="SpanMore"/>), byte for byte as it was stored; empty when it has nothing. Good
+    /// while the page is open.
+    /// </summary>
+    public ReadOnlySpan<byte> More(int row)
+    {
+        if (!TryLoadFlags(ChunkKind.MorePresence, _hasMore) || !_hasMore.Get(row)) return default;
+        if (!_more.Loaded) LoadStrings(ChunkKind.More, _hasMore.SetCount, _more);
+        return _more.Get(_hasMore.Rank(row));
+    }
+
     // ── Whole spans ─────────────────────────────────────────────────────
 
     /// <summary>The span in <paramref name="row"/>, one of the rows of <paramref name="trace"/>, as a record of its own.</summary>
     /// <param name="attributes">Without them the record says it has none: for a caller that does not look at them.</param>
     /// <param name="maps">Of this page, for a caller that looks at a few of the attributes.</param>
-    public SpanRecord ReadSpan(int row, int trace, SpanStringPools? pools, bool attributes = true, NarrowMaps? maps = null)
+    /// <param name="more">How much of what it has besides them (<see cref="SpanRecord.MoreBytes"/>). None is not unpacked.</param>
+    public SpanRecord ReadSpan(int row, int trace, SpanStringPools? pools, bool attributes = true, NarrowMaps? maps = null, SpanMorePart more = SpanMorePart.None)
     {
         ReadOnlyMemory<byte> map = default;
         int resource = 0;
@@ -391,6 +406,7 @@ internal sealed class SpanPage : ColumnPage
             HttpStatusCode    = (short)HttpStatuses[row],
             AttributesBytes   = map,
             ResourceBytes     = resource,
+            MoreBytes         = more == SpanMorePart.None ? default : SpanMore.Copy(More(row), more),
         };
     }
 
@@ -413,8 +429,9 @@ internal sealed class SpanPage : ColumnPage
         // After all else: the columns above are read by way of the same bytes.
         _bytes.Clear();
         int shared   = WriteAttributes(row, _bytes);
-        var resource = spans.MakeRoom(service, isServicePooled: true, _bytes.Written, shared);
-        spans.Add(in span, name, isNamePooled: true, resource, _bytes.Written);
+        var more     = More(row);
+        var resource = spans.MakeRoom(service, isServicePooled: true, _bytes.Written, shared, more);
+        spans.Add(in span, name, isNamePooled: true, resource, _bytes.Written, more);
     }
 
     /// <summary>

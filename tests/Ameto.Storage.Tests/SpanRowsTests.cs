@@ -18,7 +18,7 @@ public sealed class SpanRowsTests(ITestOutputHelper output)
     private const long Noon = 1_785_000_000_000_000_000L;
 
     /// <summary>A span as it is given to the rows. <paramref name="Resource"/> is what was said of the resource's length, right or wrong.</summary>
-    private readonly record struct Given(SpanHeader Span, string Name, bool IsNamePooled, string Service, byte[] Map, int Resource);
+    private readonly record struct Given(SpanHeader Span, string Name, bool IsNamePooled, string Service, byte[] Map, int Resource, byte[] More);
 
     // ── What comes back ─────────────────────────────────────────────────
 
@@ -40,9 +40,9 @@ public sealed class SpanRowsTests(ITestOutputHelper output)
             for (int i = 0; i < count; i++)
             {
                 var one = maps.Next();
-                var resource = rows.MakeRoom(one.Service, isServicePooled: true, one.Map, one.Resource);
+                var resource = rows.MakeRoom(one.Service, isServicePooled: true, one.Map, one.Resource, one.More);
                 if (rng.Next(10) == 0) continue;                  // what the caller does between the halves has failed
-                rows.Add(one.Span, one.Name, one.IsNamePooled, resource, one.Map, before: given.Count);
+                rows.Add(one.Span, one.Name, one.IsNamePooled, resource, one.Map, one.More, before: given.Count);
                 given.Add(one);
                 if (given.Count % 512 < 2 || rng.Next(300) == 0) runs.Add(rows.All);
             }
@@ -67,7 +67,7 @@ public sealed class SpanRowsTests(ITestOutputHelper output)
         var given = Enumerable.Range(0, 2_000).Select(_ => maps.Next()).ToList();
         var rows  = new SpanRows();
         var first = Places();
-        Assert.Contains(Enumerable.Range(0, rows.Count), i => rows[i].Length > 1 << 14);   // long ones have places of their own
+        Assert.Contains(Enumerable.Range(0, rows.Count), i => SpanTail.Bytes(rows[i].TailLength) > 1 << 14);   // long ones have places of their own
         Assert.Contains(first, static place => place >> 16 > 2);              // and the others are more than one piece
         for (int life = 0; life < 2; life++)
         {
@@ -77,7 +77,7 @@ public sealed class SpanRowsTests(ITestOutputHelper output)
 
         uint[] Places()
         {
-            foreach (var one in given) rows.Add(one.Span, one.Name, one.IsNamePooled, rows.MakeRoom(one.Service, isServicePooled: true, one.Map, one.Resource), one.Map);
+            foreach (var one in given) rows.Add(one.Span, one.Name, one.IsNamePooled, rows.MakeRoom(one.Service, isServicePooled: true, one.Map, one.Resource, one.More), one.Map, one.More);
             return [.. Enumerable.Range(0, rows.Count).Select(i => rows[i].Place)];
         }
     }
@@ -103,19 +103,23 @@ public sealed class SpanRowsTests(ITestOutputHelper output)
         int at = 0;
         foreach (ref readonly var row in run)
         {
-            var (span, name, _, service, bytes, said) = given[at];
+            var (span, name, _, service, bytes, said, more) = given[at];
             Assert.Equal((span.TraceId, span.SpanId, span.ParentSpanId, span.StartTimeUnixNano, span.DurationNanos, span.Kind, span.Status, span.HttpStatusCode, name, service, at),
                          (row.TraceId, row.SpanId, row.ParentSpanId, row.StartTimeUnixNano, row.DurationNanos, row.Kind, row.Status, row.HttpStatusCode, row.Name, row.Resource.Service, row.Before));
             Assert.True(bytes.AsSpan().SequenceEqual(run.Rows.MapOf(in run[at])), $"span {at}");
 
-            // What a span has of its own and what it shares make up what it had.
-            Assert.Equal(bytes.Length, row.Length + row.Resource.Pairs.Length);
+            // What a span has of its own and what it shares make up what it had. What it has besides lies behind that, with its length.
+            Assert.True(more.AsSpan().SequenceEqual(run.Rows.MoreOf(in run[at])), $"span {at}");
+            Assert.Equal(bytes.Length + (more.Length == 0 ? 0 : more.Length + 4), SpanTail.Bytes(row.TailLength) + row.Resource.Pairs.Length);
+            Assert.Equal(bytes.Length, run.Rows.OwnOf(in row).Length + row.Resource.Pairs.Length);
             Assert.True(row.Resource.Pairs.Length == said || row.Resource.Pairs.Length == 0);
 
             var record = run.Rows.RecordOf(in row);
             Assert.Equal((span.TraceId, span.SpanId, span.ParentSpanId, span.StartTimeUnixNano, span.DurationNanos, span.Kind, span.Status, span.HttpStatusCode, name, service, row.Resource.Pairs.Length),
                          (record.TraceId, record.SpanId, record.ParentSpanId, record.StartTimeUnixNano, record.DurationNanos, record.Kind, record.Status, record.HttpStatusCode, record.Name, record.ServiceName, record.ResourceBytes));
             Assert.True(bytes.AsSpan().SequenceEqual(record.AttributesBytes.Span), $"span {at}");
+            Assert.True(record.MoreBytes.IsEmpty);
+            Assert.True(more.AsSpan().SequenceEqual(run.Rows.RecordOf(in row, more: SpanMorePart.Whole).MoreBytes.Span), $"span {at}");
 
             map.Clear();
             run.Rows.WriteMap(in row, map);
@@ -208,12 +212,13 @@ public sealed class SpanRowsTests(ITestOutputHelper output)
         for (int i = 0; i < given.Count; i++)
         {
             var row = rows[i];
-            expected += SpanRows.BytesOfRow + row.Length + (given[i].IsNamePooled ? 0 : SpanStringPools.UnpooledStringBytes(given[i].Name));
+            int length = SpanTail.Bytes(row.TailLength);
+            expected += SpanRows.BytesOfRow + length + (given[i].IsNamePooled ? 0 : SpanStringPools.UnpooledStringBytes(given[i].Name));
             resources.Add(row.Resource);
             distinct.Add((row.Resource.Service, Convert.ToHexString(row.Resource.Pairs), row.Resource.Count));
-            if (row.Length is 0 or > 1 << 14) continue;
+            if (length is 0 or > 1 << 14) continue;
             pieces = (int)(row.Place >> 16) + 1;
-            filled[pieces - 1] = (row.Place & 0xFFFF) + row.Length;
+            filled[pieces - 1] = (row.Place & 0xFFFF) + length;
         }
         for (int i = 0; i < pieces - 1; i++) expected += (1 << 16) - filled[i];
         Assert.Equal(distinct.Count, resources.Count);
@@ -228,13 +233,14 @@ public sealed class SpanRowsTests(ITestOutputHelper output)
     /// </summary>
     private sealed class RandomMaps
     {
-        private readonly Random _rng;
+        private readonly Random _rng, _ofMore;
         private readonly (string Service, byte[] Pairs, int Count)[] _resources = new (string, byte[], int)[14];
         private ulong _spans;
 
         public RandomMaps(Random rng)
         {
-            _rng = rng;
+            _rng    = rng;
+            _ofMore = new Random(11);
             for (int i = 0; i < _resources.Length; i++)
             {
                 int count = rng.Next(4) == 0 ? 0 : rng.Next(1, 14);
@@ -282,7 +288,13 @@ public sealed class SpanRowsTests(ITestOutputHelper output)
                 case 8:  header = []; pairs = []; own = []; break;                                        // none at all, whatever was said
                 case 9:  header = []; pairs = []; own = new byte[_rng.Next(200)]; _rng.NextBytes(own); break;
             }
-            byte[] map = [.. header, .. pairs, .. own];
+            byte[] map  = [.. header, .. pairs, .. own];
+            byte[] more = _ofMore.Next(5) switch
+            {
+                0 when _ofMore.Next(5) == 0 => new byte[Math.Max(1, 16_384 - 4 - header.Length - own.Length + _ofMore.Next(-1, 2))],       // again about where one gets an array to itself
+                0                           => SpanMoreSample.BytesOf(_ofMore, 60_000),
+                _                           => [],
+            };
             bool isPooled = _rng.Next(5) != 0;
             string name = "GET /orders/" + _rng.Next(30);
             return new Given(new SpanHeader
@@ -295,7 +307,7 @@ public sealed class SpanRowsTests(ITestOutputHelper output)
                 Kind              = (SpanKind)_rng.Next(8),
                 Status            = (SpanStatusCode)_rng.Next(3),
                 HttpStatusCode    = (short)_rng.Next(600),
-            }, name, isPooled, service, map, said);
+            }, name, isPooled, service, map, said, more);
         }
 
         private static byte[] Header(int count) => count < 16 ? [(byte)(0x80 | count)] : [0xde, (byte)(count >> 8), (byte)count];
@@ -331,7 +343,7 @@ public sealed class SpanRowsTests(ITestOutputHelper output)
 
     private static SpanResource Add(SpanRows rows, string service, byte[] map, int said)
     {
-        rows.Add(new SpanHeader { SpanId = new SpanId((ulong)rows.Count + 1) }, "op", isNamePooled: true, rows.MakeRoom(service, isServicePooled: true, map, said), map);
+        rows.Add(new SpanHeader { SpanId = new SpanId((ulong)rows.Count + 1) }, "op", isNamePooled: true, rows.MakeRoom(service, isServicePooled: true, map, said, []), map, []);
         Assert.True(map.AsSpan().SequenceEqual(rows.MapOf(in rows[rows.Count - 1])));
         return rows[rows.Count - 1].Resource;
     }
@@ -435,7 +447,7 @@ public sealed class SpanRowsTests(ITestOutputHelper output)
             byte[] map = Map(2, i % 5, "s" + i % 7);
             lock (gate)
                 tier.Add(new SpanHeader { TraceId = IdOf(traceOf[i]), SpanId = new SpanId((ulong)i + 1), StartTimeUnixNano = Noon + i, ResourceByteLength = (ushort)BytesOf(2, "s" + i % 7) },
-                         "op", isNamePooled: true, "orders", isServicePooled: true, map);
+                         "op", isNamePooled: true, "orders", isServicePooled: true, map, []);
         }
         Volatile.Write(ref over, true);
         int[] seen = await Task.WhenAll(readers);
@@ -491,7 +503,7 @@ public sealed class SpanRowsTests(ITestOutputHelper output)
         {
             byte[] map = maps[i % maps.Length];
             tier.Add(new SpanHeader { TraceId = new TraceId((ulong)i / 8, 1), SpanId = new SpanId((ulong)i + 1), StartTimeUnixNano = Noon + i * 1_000L, ResourceByteLength = (ushort)(resource > 0 ? map.Length - Rest(map, resource) : 0) },
-                     "op", isNamePooled: true, "orders", isServicePooled: true, map);
+                     "op", isNamePooled: true, "orders", isServicePooled: true, map, []);
         }
         long taken = GC.GetTotalMemory(forceFullCollection: true) - before;
         output.WriteLine($"{shape}: {count:N0} spans take {taken:N0} B and say {tier.Bytes:N0}: {(double)taken / count:N1} and {(double)tier.Bytes / count:N1} B a span; a map is {maps[0].Length} B, {said} of the resource");

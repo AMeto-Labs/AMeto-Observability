@@ -34,7 +34,7 @@ internal static class SpanLogFiles
     public static List<SpanIngestItem> ReadAll(SpanLog log)
     {
         var spans = new List<SpanIngestItem>();
-        int count = log.Replay((in span, name, service, attributes) => spans.Add(ItemOf(in span, name, service, attributes)));
+        int count = log.Replay((in span, name, service, attributes, more) => spans.Add(ItemOf(in span, name, service, attributes, more)));
         Assert.Equal(spans.Count, count);
         return spans;
     }
@@ -77,7 +77,7 @@ internal static class SpanLogFiles
         return bytes;
     }
 
-    public static SpanIngestItem ItemOf(in SpanHeader span, ReadOnlySpan<byte> name, ReadOnlySpan<byte> service, ReadOnlySpan<byte> attributes) => new()
+    public static SpanIngestItem ItemOf(in SpanHeader span, ReadOnlySpan<byte> name, ReadOnlySpan<byte> service, ReadOnlySpan<byte> attributes, ReadOnlySpan<byte> more) => new()
     {
         TraceId           = span.TraceId,
         SpanId            = span.SpanId,
@@ -91,12 +91,13 @@ internal static class SpanLogFiles
         HttpStatusCode    = span.HttpStatusCode,
         AttributesBytes   = attributes.ToArray(),
         ResourceBytes     = span.ResourceByteLength,
+        MoreBytes         = more.ToArray(),
     };
 
     /// <summary>All a span says, in one line: two spans are the same when theirs are. Not how long its resource is: an earlier log does not know it.</summary>
     public static string Text(SpanIngestItem s) =>
         $"{s.TraceId} {s.SpanId.RawValue:x16} {s.ParentSpanId.RawValue:x16} {s.StartTimeUnixNano} {s.DurationNanos} {(int)s.Kind} {(int)s.Status} {s.HttpStatusCode} "
-        + $"'{s.Name}' '{s.ServiceName}' {Convert.ToHexString(s.AttributesBytes ?? [])}";
+        + $"'{s.Name}' '{s.ServiceName}' {Convert.ToHexString(s.AttributesBytes ?? [])} {Convert.ToHexString(s.MoreBytes)}";
 
     public static void AssertSame(IReadOnlyList<SpanIngestItem> expected, IReadOnlyList<SpanIngestItem> found, string? what = null)
     {
@@ -111,7 +112,8 @@ internal static class SpanLogFiles
     /// Spans as they never come from one sender, for a log that must give back whatever it is given: every way in which one has
     /// something in common with the one before, bytes that are no map, numbers at both ends of their range.
     /// </summary>
-    public static SpanIngestItem[] Random(Random rng, int count)
+    /// <param name="more">Whether some have more than attributes, which a log of version 4 and before has no place for.</param>
+    public static SpanIngestItem[] Random(Random rng, int count, bool more = true)
     {
         var spans = new SpanIngestItem[count];
         byte[] resource = Pairs(rng, rng.Next(0, 12));
@@ -146,6 +148,7 @@ internal static class SpanLogFiles
                     _ => Map(rng, resource, Pairs(rng, rng.Next(0, 5))),
                 },
                 ResourceBytes     = rng.Next(6) switch { 0 => 0, 1 => rng.Next(ushort.MaxValue + 1), _ => resource.Length },
+                MoreBytes         = more && rng.Next(4) == 0 ? SpanMoreSample.BytesOf(rng) : [],
             };
         }
         return spans;

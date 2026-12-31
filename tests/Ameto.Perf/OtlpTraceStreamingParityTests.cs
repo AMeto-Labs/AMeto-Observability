@@ -221,7 +221,7 @@ internal sealed class CapturingSpanSink : ISpanSink
     internal readonly record struct Span(
         TraceId TraceId, SpanId SpanId, SpanId ParentSpanId, long Start, long Duration,
         byte[] Name, int ServiceIdx, byte[] Service, SpanKind Kind, SpanStatusCode Status,
-        short Http, byte[] Attrs, int Resource);
+        short Http, byte[] Attrs, int Resource, byte[] More);
 
     public readonly List<Span>   Spans    = [];
     public readonly List<byte[]> Interned = [];
@@ -241,7 +241,7 @@ internal sealed class CapturingSpanSink : ISpanSink
 
     public bool TryIngestRaw(TraceId traceId, SpanId spanId, SpanId parentSpanId, long startTimeUnixNano,
         long durationNanos, ReadOnlySpan<byte> nameUtf8, int serviceIdx, ReadOnlySpan<byte> serviceUtf8,
-        SpanKind kind, SpanStatusCode status, short httpStatusCode, ReadOnlySpan<byte> msgpackAttributes, int resourceBytes)
+        SpanKind kind, SpanStatusCode status, short httpStatusCode, ReadOnlySpan<byte> msgpackAttributes, int resourceBytes, ReadOnlySpan<byte> more)
     {
         Assert.True(System.Text.Unicode.Utf8.IsValid(nameUtf8),    "the sink was handed a name that is not valid UTF-8");
         Assert.True(System.Text.Unicode.Utf8.IsValid(serviceUtf8), "the sink was handed a service that is not valid UTF-8");
@@ -252,7 +252,7 @@ internal sealed class CapturingSpanSink : ISpanSink
         if (RefuseFrom >= 0 && _offered++ >= RefuseFrom) return false;
         Spans.Add(new Span(traceId, spanId, parentSpanId, startTimeUnixNano, durationNanos,
                            nameUtf8.ToArray(), serviceIdx, serviceUtf8.ToArray(), kind, status,
-                           httpStatusCode, msgpackAttributes.ToArray(), resourceBytes));
+                           httpStatusCode, msgpackAttributes.ToArray(), resourceBytes, more.ToArray()));
         return true;
     }
 

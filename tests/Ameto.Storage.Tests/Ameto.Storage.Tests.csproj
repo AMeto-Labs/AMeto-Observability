@@ -36,6 +36,7 @@
     <Compile Include="..\Shared\OldFormatSegmentFile.cs" Link="Shared\OldFormatSegmentFile.cs" />
     <!-- Records as spans in memory, which is what a flush, a merge and a page builder take. -->
     <Compile Include="..\Shared\SpansInMemory.cs" Link="Shared\SpansInMemory.cs" />
+    <Compile Include="..\Shared\SpanMoreSample.cs" Link="Shared\SpanMoreSample.cs" />
   </ItemGroup>
 
   <ItemGroup>
