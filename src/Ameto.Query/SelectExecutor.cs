@@ -428,7 +428,7 @@ public sealed class SelectExecutor(
         private Row Read(LogEvent ev, SelectFieldReader fields, SortKey[] keys)
         {
             var  cells = new object?[_columns.Count];
-            long bytes = 112 + 8L * cells.Length;
+            long bytes = 64 + 8L * cells.Length;
             for (int i = 0; i < cells.Length; i++)
             {
                 cells[i] = fields.Read(_columns[i]);

@@ -385,6 +385,9 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         return records;
     }
 
+    /// <summary>Test hook: what the live tier's spans lie in, by a reference that does not hold it.</summary>
+    internal WeakReference HotRowsForTest { get { _lock.EnterReadLock(); try { return new(_live.View.Spans.Rows); } finally { _lock.ExitReadLock(); } } }
+
     /// <summary>Test hook: what the live tier weighs.</summary>
     internal long HotBytesForTest { get { _lock.EnterReadLock(); try { return _live.Bytes; } finally { _lock.ExitReadLock(); } } }
 

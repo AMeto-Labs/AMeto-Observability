@@ -14,10 +14,11 @@ public interface ISpanFold
 {
     /// <summary>
     /// Shows <paramref name="take"/> the spans of the window that <see cref="SpanFold.Predicate"/> selects, one after
-    /// another, until it answers false: those no file has yet, then the pages of the files from the newest down, and the
-    /// spans of a page in the order they lie. <paramref name="report"/> says, when this returns, what of the window could
-    /// not be read, and whether <see cref="SpanFold.Stop"/> ended it, or the most spans that may be known again
-    /// (<see cref="SpanCopies.Most"/>).
+    /// another, until it answers false: those no file has yet, then the pages of the files, and of either the newest first.
+    /// That goes by the blocks and the pages they lie in, and by the traces of a page: they come in about the order of their
+    /// time, so that a reader that ends early, or has room for some of them only, has seen the newest.
+    /// <paramref name="report"/> says, when this returns, what of the window could not be read, and whether
+    /// <see cref="SpanFold.Stop"/> ended it, or the most spans that may be known again (<see cref="SpanCopies.Most"/>).
     /// </summary>
     /// <param name="ct">The caller's end, an <see cref="OperationCanceledException"/>. The soft stop is <see cref="SpanFold.Stop"/>.</param>
     void FoldSpans(SpanFold fold, SpanTake take, TraceReadReport report, CancellationToken ct = default);
@@ -62,10 +63,11 @@ public sealed class SpanFold
 public sealed class SpanCopies : IDisposable
 {
     /// <summary>
-    /// The most spans remembered at one time, in 25 megabytes. So many are asked about only of traces that go on for as long as
-    /// the window, and the reading ends with them (<see cref="TraceReadGaps.Limit"/>).
+    /// The most spans remembered at one time, in 25 megabytes: more than the two million a query reads, whose own limit ends it
+    /// before this one does. So many are asked about only of traces that go on for as long as the window. The reading of
+    /// another reader ends with them (<see cref="TraceReadGaps.Limit"/>).
     /// </summary>
-    public const int Most = MostPlaces / 4 * 3;
+    public const int Most = MostPlaces / 32 * 31;
 
     private const int MostPlaces = 1 << 21, FirstPlaces = 1 << 10;
 
@@ -93,11 +95,17 @@ public sealed class SpanCopies : IDisposable
         if (span.SpanId.IsEmpty) return false;
         ulong key = Math.Max(LateCalls.KeyOf(span.TraceId, span.SpanId.RawValue), 1);   // 0 is a free place
         if (_count > 0 && Find(key, out _)) return true;
-        if (4L * (_count + 1) > 3L * _keys.Count && !MakeRoom()) return IsFull = true;
+        if (_count >= RoomIn(_keys.Count) && !MakeRoom()) return IsFull = true;
         Put(key, (int)(span.StartTimeUnixNano >> StartShift));
         _count++;
         return false;
     }
+
+    /// <summary>
+    /// How many spans so many places are for: three to four, for then each is found within a few looks. When there are to be no
+    /// more places they are filled up. The last of two million take some hundred looks each, a tenth of a second for all.
+    /// </summary>
+    private int RoomIn(int places) => (int)(places < _most ? 3L * places / 4 : 31L * places / 32);
 
     private bool Find(ulong key, out int at)
     {

@@ -235,7 +235,7 @@ public sealed class GroupExecutor(
             row.ReadKey(Groups.Key);
             int before = Groups.Count;
             if (Groups.Of(row.OfSpan, row.Service) is not { } group) return;
-            if (Groups.Count > before) Bytes += 200 + 2L * 2 * Groups.Key.Composite.Length + 120L * _values.Count;
+            if (Groups.Count > before) Bytes += 200 + 2L * 2 * Groups.Key.Composite.Length + 96L * _values.Count;
 
             group.Add(row, _values, this);
             if (Bytes > _stateBudget) HitMemory = true;
@@ -248,7 +248,7 @@ public sealed class GroupExecutor(
         public Value[]   Values { get; } = new Value[values];
 
         /// <summary>Where the newest of its rows stands.</summary>
-        public RowPlace Newest { get; private set; } = new() { Ticks = long.MinValue };
+        public RowPlace Newest { get; private set; } = RowPlace.None;
 
         /// <summary>The cell of a key. With the row the group was made for, which stands for all of it (<see cref="GroupQuery.Apart"/>).</summary>
         public object? KeyCell(int index, GroupQuery query) =>
@@ -519,11 +519,12 @@ public sealed class GroupExecutor(
     {
         private long    _count;
         private RunningSum _sum;
-        private object? _value;
+        private object? _value;     // or the values of a list, or the numbers a percentile is of
         private SortKey _key;
         private RowPlace _at;
-        private List<(RowPlace At, object Value)>? _list;
-        private Percentiles? _percentiles;
+
+        private readonly List<(RowPlace At, object Value)>? Listed => (List<(RowPlace, object)>?)_value;
+        private readonly Percentiles? Ranked => (Percentiles?)_value;
 
         /// <param name="i">The place of <paramref name="column"/> among the query's.</param>
         public void Add(GroupRow row, int i, GroupValue column, State state)
@@ -551,7 +552,7 @@ public sealed class GroupExecutor(
                 }
 
                 case GroupValueKind.List:
-                    if (_list is { Count: MaxListed } && row.At.CompareTo(_list[^1].At) > 0)
+                    if (Listed is { Count: MaxListed } full && row.At.CompareTo(full[^1].At) > 0)
                     {
                         // Past the last of them: that there is one more is all it says, and its value is not read.
                         if (!state.ListIsCut && row.Has(i)) state.ListIsCut = true;
@@ -573,8 +574,8 @@ public sealed class GroupExecutor(
 
                 case >= GroupValueKind.P50 and <= GroupValueKind.P99:
                     if (!key.TryGetNumber(out double ranked) || !double.IsFinite(ranked)) return;
-                    if (_percentiles is null) { _percentiles = new Percentiles(); state.Bytes += 200; }
-                    state.Bytes += _percentiles.Add(ranked);
+                    if (_value is null) { _value = new Percentiles(); state.Bytes += 200; }
+                    state.Bytes += Ranked!.Add(ranked);
                     _count++;
                     return;
 
@@ -610,37 +611,38 @@ public sealed class GroupExecutor(
             _value = value;
         }
 
+        /// <summary>What a place in a list takes besides its value: taken off again with the value that leaves it.</summary>
+        private const int ListedBytes = 40;
+
         private void Insert(RowPlace at, object value, State state)
         {
-            _list ??= [];
+            var list = Listed ?? [];
+            _value = list;
             // From the front, where the newest-first scan puts nearly every one.
             int i = 0;
-            while (i < _list.Count && _list[i].At.CompareTo(at) < 0) i++;
-            if (_list.Count == MaxListed)
+            while (i < list.Count && list[i].At.CompareTo(at) < 0) i++;
+            if (list.Count == MaxListed)
             {
                 state.ListIsCut = true;
-                state.Bytes -= BytesOfListed + CellSize.Of(_list[^1].Value);
-                _list.RemoveAt(MaxListed - 1);
+                state.Bytes -= ListedBytes + CellSize.Of(list[^1].Value);
+                list.RemoveAt(MaxListed - 1);
             }
-            _list.Insert(i, (at, value));
-            state.Bytes += BytesOfListed + CellSize.Of(value);
+            list.Insert(i, (at, value));
+            state.Bytes += ListedBytes + CellSize.Of(value);
         }
-
-        /// <summary>What a value takes in a list beside itself: its place.</summary>
-        private const int BytesOfListed = 64;
 
         /// <summary>The column's cell. A group with nothing to compute from has no sum and no least value, not a zero.</summary>
         public readonly object? Result(GroupValueKind kind) => kind switch
         {
             GroupValueKind.Count => _count,
-            GroupValueKind.List  => _list?.ConvertAll(static v => (object?)v.Value).ToArray(),
+            GroupValueKind.List  => Listed?.ConvertAll(static v => (object?)v.Value).ToArray(),
             _ when _count == 0   => null,
             GroupValueKind.Sum   => Finite(_sum.Value),
             GroupValueKind.Avg   => Finite(_sum.Value / _count),
-            GroupValueKind.P50   => _percentiles!.At(0.50),
-            GroupValueKind.P90   => _percentiles!.At(0.90),
-            GroupValueKind.P95   => _percentiles!.At(0.95),
-            GroupValueKind.P99   => _percentiles!.At(0.99),
+            GroupValueKind.P50   => Ranked!.At(0.50),
+            GroupValueKind.P90   => Ranked!.At(0.90),
+            GroupValueKind.P95   => Ranked!.At(0.95),
+            GroupValueKind.P99   => Ranked!.At(0.99),
             // A number is a number here however it was logged, as sum and avg make of it; the first and
             // the last value are shown as they stand in the event.
             GroupValueKind.Min or GroupValueKind.Max => SortKey.Of(_value).ToNumber() ?? _value,

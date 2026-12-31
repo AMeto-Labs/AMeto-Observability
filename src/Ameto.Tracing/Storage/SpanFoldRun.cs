@@ -52,6 +52,15 @@ internal sealed class SpanFoldRun(SpanFold fold, SpanServiceScope services, Span
 
     public void ThrowIfFailed() => _failure?.Throw();
 
+    /// <summary>Whether the reader wants more, and there is time for it. Asked between one block or page and the next.</summary>
+    public bool GoesOn(TraceReadReport report)
+    {
+        if (Done) return false;
+        Ct.ThrowIfCancellationRequested();
+        if (Stop.IsCancellationRequested) report.WasStopped();
+        return !report.Stopped;
+    }
+
     // The unflushed spans come through these (TraceStorageEngine.OfferHot): what the filter was asked is what the reader is shown.
 
     public override bool AsksWithAttributes => ReadsAttributes || base.AsksWithAttributes;
