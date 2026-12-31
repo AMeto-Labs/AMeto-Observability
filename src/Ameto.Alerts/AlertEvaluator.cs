@@ -1873,7 +1873,13 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
             return (count, expired);
         }
 
-        if (count < MaxScannedForCount) return (count, null);
+        if (count < MaxScannedForCount)
+        {
+            // Read to its end, and events may be missing all the same: the filter's pattern ran out of time on them.
+            string? ranOut = own?.PartialReason;
+            if (ranOut is not null && !preview) WarnPartialCount(rule, count, ranOut);
+            return (count, ranOut);
+        }
         const string capped = "the scan cap was reached";
         if (!preview) WarnPartialCount(rule, count, capped);
         return (count, capped);
@@ -2013,15 +2019,18 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// <c>@t</c> to a literal: that literal was read for the day it was compiled on
     /// (<see cref="CompiledFilter.ComparesTheTimeToALiteral"/>), so such a rule compiles its filter at every check, as
     /// every rule did. Null where the text does not compile: the read then compiles it and says why, as it did.
+    ///
+    /// <para>What is kept, by a caller or here, is read by <see cref="CompiledFilter.ForOneRead"/> of it, so that a value
+    /// a pattern ran out of time on leaves that one read partial and no other.</para>
     /// </summary>
     /// <param name="preview">A preview or a history check: reads a draft, which may carry a saved rule's id with
     /// another filter, so keeps nothing.</param>
     private CompiledFilter? FilterOf(AlertRule rule, bool preview, CompiledFilter? own = null)
     {
         string? text = LogFilterText(rule);
-        if (own is not null && string.Equals(own.Expression, text, StringComparison.Ordinal)) return own;
+        if (own is not null && string.Equals(own.Expression, text, StringComparison.Ordinal)) return own.ForOneRead();
         if (!preview && _ruleFilters.TryGetValue(rule.Id, out var kept) && string.Equals(kept.Expression, text, StringComparison.Ordinal))
-            return kept;
+            return kept.ForOneRead();
 
         CompiledFilter? compiled;
         try { compiled = CompiledFilter.Compile(text); }

@@ -41,6 +41,9 @@ public static class LogDeletionEndpointMapper
     /// <summary>How long a preview may count for. Every match is read, so one of a hundred million events takes minutes.</summary>
     internal static TimeSpan PreviewTimeout = TimeSpan.FromMinutes(10);
 
+    private const string MayDependOnTheLoad =
+        "A filter with a lookaround or a backreference cannot be used to delete events: whether it matches may depend on the load.";
+
     public static void MapLogDeletionEndpoints(this WebApplication app)
     {
         app.MapPost("/api/events/deletions/preview", async (
@@ -54,6 +57,10 @@ public static class LogDeletionEndpointMapper
             FilterVeil veil;
             try { veil = FilterVeil.Of(body.Filter, fromTicks, toTicks); }
             catch (FormatException ex) { return Results.BadRequest(new { error = ex.Message, field = "filter" }); }
+            // Refused here and not by the veil: a deletion begun before this was refused is asked for its veil again
+            // after a restart, and ends as it began.
+            if (veil.Filter.MayRunOutOfTime)
+                return Results.BadRequest(new { error = MayDependOnTheLoad, field = "filter" });
 
             if (LogStoreGate.IsClosed(storage)) return LogStoreGate.Closed;
             // A count of the files read so far would be confirmed as the count of all of them.

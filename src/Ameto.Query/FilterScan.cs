@@ -47,9 +47,12 @@ public sealed class FilterScan : IColumnScan
 
     /// <summary>
     /// Why the answer is only a part of it, or null: a subquery's values are not all here, or — known once the scan has run —
-    /// some of the spans could not be read.
+    /// some of the spans could not be read, or the filter's pattern ran out of time on some values.
     /// </summary>
-    public string? PartialReason => _missing ?? _report.PartialReason;
+    public string? PartialReason => Unread ?? Filter.PartialReason;
+
+    /// <summary><see cref="PartialReason"/> without the filter's own part, for a caller that has a reason to put before it.</summary>
+    internal string? Unread => _missing ?? _report.PartialReason;
 
     /// <summary>A subquery found nothing, and without it no event matches: there is nothing to scan for.</summary>
     public bool MatchesNothing { get; }

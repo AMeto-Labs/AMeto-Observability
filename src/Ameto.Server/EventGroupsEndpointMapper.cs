@@ -182,7 +182,7 @@ public static class EventGroupsEndpointMapper
     /// <summary>
     /// What a finished run comes to, and for an answer that is not the whole of what was asked the
     /// reason, in the words the page shows. An answer that stopped before the range's start lacks
-    /// events; one that reached it may still lack groups, never events.
+    /// events; one that reached it may still lack groups, and events only where the filter's pattern ran out of time.
     /// </summary>
     internal static GroupsEnding EndingOf(LogGroupScan scan, bool timedOut, TimeSpan budget, out string? partial)
     {
@@ -190,6 +190,7 @@ public static class EventGroupsEndpointMapper
         if (scan.CountedFromBar == 0)
         {
             partial =
+                scan.FilterReason is not null ? EndpointMapper.PatternRanOut :
                 scan.HitGroupLimit ? string.Create(Invariant, $"More than {LogGroupScan.MaxGroups:N0} distinct messages — the rest are counted together.") :
                 scan.HitStateLimit ? string.Create(Invariant, $"The messages take more than {LogGroupScan.MaxStateBytes / (1024 * 1024)} MB — the rest are counted together.") :
                 null;

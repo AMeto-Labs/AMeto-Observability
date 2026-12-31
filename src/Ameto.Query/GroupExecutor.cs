@@ -95,8 +95,9 @@ public sealed class GroupExecutor(
             state.HitScanCap ? string.Create(CultureInfo.InvariantCulture, $"more than {scanBudget:N0} {QuerySources.NameOf(query.Source)} matched — narrow the window or the filter") :
             state.HitMemory ? string.Create(CultureInfo.InvariantCulture, $"the groups take more than {stateBudget / (1024 * 1024d):0.#} MB — select smaller values, or narrow the window or the filter") :
             state.Groups.HitCap ? string.Create(CultureInfo.InvariantCulture, $"more than {AggregationParser.MaxGroups:N0} distinct groups — group by something coarser") :
-            state.ListIsCut ? $"list() shows the first {MaxListed} values of a group, and a group here has more" :
-            null;
+            // A column's own condition may have left some of its values undecided; the query's filter is the caller's to ask.
+            query.Values.Select(static v => v.Where?.PartialReason).FirstOrDefault(static r => r is not null)
+            ?? (state.ListIsCut ? $"list() shows the first {MaxListed} values of a group, and a group here has more" : null);
 
         return new GroupResult
         {
