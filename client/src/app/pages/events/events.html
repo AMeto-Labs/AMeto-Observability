@@ -48,10 +48,11 @@
            columns to head. -->
       @if (!store.aggregation() && !viewport.phone() && store.view() !== 'groups') {
         <div class="events-header">
-          <div class="ev-h-viewport" #columnHeader>
+          <div class="ev-h-viewport" #columnHeader (scroll)="onHeaderScroll($event)">
             <div class="ev-h-track" [style.min-width]="sizing().min">
               <span class="ev-h-stripe"></span>
               <span class="ev-h-tick"></span>
+              @if (markAlone()) { <span class="ev-h-mark"></span> }
               <!-- Keep the picker mounted when a different field becomes the last column. -->
               @for (column of columns().ordered; track column.headerKey) {
                 <div #cell class="ev-h-col" [style.flex]="column.flex" [class.ev-h-msg]="column.id === 'message'">

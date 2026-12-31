@@ -15,6 +15,9 @@
              (click)="onTick($event)"
              (pointerdown)="$event.stopPropagation()" />
     }
+    @if (mark() !== null && !columns().level) {
+      <span class="ev-dot alone" [class.on]="mark()" [attr.title]="mark() ? 'Matches your filter' : null"></span>
+    }
     <div class="ev-meta">
       @for (column of columns().ordered; track column.id) {
         @switch (column.id) {

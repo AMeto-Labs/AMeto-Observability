@@ -83,7 +83,7 @@ export class EventListRowComponent {
   /** A touch screen: a long press opens the message actions; the right-click menu is not offered. */
   readonly touch = input<boolean>(false);
   /**
-   * A look-around's dot after the level badge: true where the row matches the filter that is set
+   * A look-around's dot after the level badge, or before the first column where the level is hidden: true where the row matches the filter that is set
    * aside, false where it does not — the place is kept, so the columns stay in line — and null
    * outside a look-around, where there is no such column.
    */

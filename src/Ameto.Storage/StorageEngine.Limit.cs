@@ -75,6 +75,9 @@ public sealed partial class StorageEngine
     /// <summary>When (<see cref="Environment.TickCount64"/>, never 0) a limit that cannot be kept was last said, or 0.</summary>
     private long _storageLimitUnkeptSaidAt;
 
+    /// <summary>When it was last said that the log files cannot be listed (TickCount64; 0 = not since they last could).</summary>
+    private long _storageLimitUnlistedSaidAt;
+
     /// <summary>Runs in a pass that has taken the merge gate, before it lists what to remove (tests).</summary>
     internal Action? _afterStorageLimitGate;
 
@@ -394,9 +397,11 @@ public sealed partial class StorageEngine
         // Which copies are kept is not known then, and a log file is not to go before one.
         if (copies is null)
         {
-            _logger.LogDebug("Storage limit: the log files could not be listed; the pass is left to the next look");
+            if (DueOnceAnHour(ref _storageLimitUnlistedSaidAt))
+                _logger.LogWarning("Storage limit: the log files in {Dir} could not be listed, so nothing is removed for the limit until they can be", _segDir);
             return null;
         }
+        Volatile.Write(ref _storageLimitUnlistedSaidAt, 0);
 
         // The copies kept of older-format files whose events are served again go before any log file:
         // no event goes with them. They count towards the same need, by the figures measured once
@@ -467,13 +472,19 @@ public sealed partial class StorageEngine
         return new StorageLimitRun(now, true, usage.Total - fromCopies, disk, files, removed, cut, unkept);
     }
 
+    private static bool DueOnceAnHour(ref long saidAt)
+    {
+        long nowMs = Environment.TickCount64;
+        long said  = Volatile.Read(ref saidAt);
+        if (said != 0 && nowMs - said < 3_600_000) return false;
+        Volatile.Write(ref saidAt, nowMs == 0 ? 1 : nowMs);
+        return true;
+    }
+
     /// <summary>Once an hour while it lasts: a pass runs every minute then, and the log is not where to count them.</summary>
     private void SayStorageLimitUnkept(StorageLimitSettings limit, StorageLimitUnkept unkept)
     {
-        long nowMs = Environment.TickCount64;
-        long said  = Volatile.Read(ref _storageLimitUnkeptSaidAt);
-        if (said != 0 && nowMs - said < 3_600_000) return;
-        Volatile.Write(ref _storageLimitUnkeptSaidAt, nowMs == 0 ? 1 : nowMs);
+        if (!DueOnceAnHour(ref _storageLimitUnkeptSaidAt)) return;
 
         if (unkept is { Size: false, UnfreedBytes: > 0 })
             _logger.LogWarning(

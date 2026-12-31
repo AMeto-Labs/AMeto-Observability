@@ -185,6 +185,9 @@ public sealed class TestDataDirectoryTests
     [StreamingMergeCrashSafetyTests.WindowsFact]
     public async Task An_exception_on_its_way_is_seen_from_the_finally_it_runs_through_and_nowhere_else()
     {
+        // A test may be started from inside another thread's catch: xunit goes on where the async teardown
+        // before it completed. After a yield it runs on a stack of its own.
+        await Task.Yield();
         Assert.False(TestDataDirectory.FailureInFlight);                       // plain code
 
         bool inNormalFinally = true;

@@ -106,8 +106,10 @@ internal static class TestDataDirectory
     }
 
     /// <summary>
-    /// True while an exception is unwinding through the caller, or being handled in a
-    /// <c>catch</c> above it: from the throw until its catch block ends. Measured on .NET 10.0.15,
+    /// True while an exception is unwinding on this thread, or being handled in a <c>catch</c>
+    /// further up its stack: from the throw until its catch block ends. The exception need not be
+    /// the caller's: a continuation of a task that failed can run inside the catch that failed it, and
+    /// xunit starts the next test there. After <c>await Task.Yield()</c> the stack is clean. Measured on .NET 10.0.15,
     /// Debug and Release, with the runtime's exception handling in both of its modes: set in a
     /// <c>finally</c> and in a <c>using</c>'s <c>Dispose</c> that an exception runs through, in
     /// sync and async methods alike, and in code they call; zero in plain code, in a

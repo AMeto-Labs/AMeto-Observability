@@ -6,7 +6,7 @@ import { NEVER, of } from 'rxjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiService } from '../../core/services/api.service';
 import { EventsStore } from './store/events.store';
-import { COLUMN_KEY, WIDTH_KEY, loadWidths, DEFAULT_COLUMNS, columnLayout, columnText, loadColumns } from './store/event-columns';
+import { COLUMN_KEY, WIDTH_KEY, loadWidths, DEFAULT_COLUMNS, columnLayout, columnText, loadColumns, CELL_TEXT_MAX } from './store/event-columns';
 import { EventColumnsComponent } from './components/event-columns/event-columns';
 import { EventListRowComponent } from './components/event-list-row/event-list-row';
 
@@ -152,6 +152,62 @@ describe('Event columns', () => {
     const { store } = await open('/?widths=' + encodeURIComponent('{"service":190,"trace":"10px","message":-5}'));
     expect(store.columnWidths()).toEqual({ service: 190 });
     expect(loadWidths('invalid')).toEqual({});
+  });
+
+  it('saves of a shared link only the width that was changed', async () => {
+    localStorage.setItem(COLUMN_KEY, '["time","message"]');
+    localStorage.setItem(WIDTH_KEY, '{"trace":220,"time":130}');
+    const { store } = await open('/?cols=' + encodeURIComponent('["time","service","trace","message"]') + '&widths=' + encodeURIComponent('{"service":190,"trace":300}'));
+    store.setColumnWidth('time', 140);
+    expect(store.columnWidths()).toEqual({ service: 190, trace: 300, time: 140 });
+    expect([loadColumns(null), loadWidths(null)]).toEqual([['time', 'message'], { trace: 220, time: 140 }]);
+    store.setColumnWidth('trace', null);
+    expect([loadColumns(null), loadWidths(null)]).toEqual([['time', 'message'], { time: 140 }]);
+  });
+
+  it('scrolls the rows with a header that a focused grip scrolled, and only then', async () => {
+    TestBed.overrideComponent(EventsComponent, { set: { template: '<div #columnHeader></div><div #eventsScroll></div>', imports: [] } });
+    await open();
+    const fixture = TestBed.createComponent(EventsComponent);
+    await fixture.whenStable();
+    const [header, list] = fixture.nativeElement.querySelectorAll('div') as NodeListOf<HTMLElement>;
+    const page = fixture.componentInstance;
+    header.scrollLeft = 80;
+    page.onHeaderScroll({ target: header } as unknown as Event);
+    expect(list.scrollLeft).toBe(80);
+    page.onEventsScroll({ target: list } as unknown as Event);
+    expect(header.scrollLeft).toBe(80);
+
+    // The list's own scroll moves the header, whose event comes when the list is further already.
+    list.scrollLeft = 200;
+    page.onEventsScroll({ target: list } as unknown as Event);
+    list.scrollLeft = 260;
+    page.onHeaderScroll({ target: header } as unknown as Event);
+    expect([header.scrollLeft, list.scrollLeft]).toEqual([200, 260]);
+
+    // Another header, as after a look at the groups, is where the list never put it.
+    const another = document.createElement('div');
+    another.scrollLeft = 200;
+    page.onHeaderScroll({ target: another } as unknown as Event);
+    expect(list.scrollLeft).toBe(200);
+  });
+
+  it('shows as much of a long value as a cell can use', () => {
+    const [column] = columnLayout(['prop:Body']).extra;
+    const text = (length: number) => columnText({ ...event, props: { Body: 'x'.repeat(length) } }, column);
+    expect(text(CELL_TEXT_MAX)).toBe('x'.repeat(CELL_TEXT_MAX));
+    expect(text(CELL_TEXT_MAX + 1)).toBe('x'.repeat(CELL_TEXT_MAX) + '…');
+  });
+
+  it('reads the levels of an old link only where its filter has none, however it says them', async () => {
+    for (const [filter, says] of [
+      ['@l <> \'Debug\'', null], ['@l != \'Debug\'', null], ['@l not in [\'Debug\']', null], ['@l in [\'Error\']', null], ['@l=\'Error\'', null],
+      ['@service = \'a\'', '@l = \'Error\' and @service = \'a\''],
+    ] as const) {
+      const { store } = await open('/?levels=Error&filter=' + encodeURIComponent(filter));
+      expect(store.filter()).toBe(says ?? filter);
+      TestBed.resetTestingModule();
+    }
   });
 
   it('ignores invalid or duplicate entries and never hides every column', () => {

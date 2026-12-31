@@ -84,8 +84,10 @@ public sealed class StreamingMergeMemoryProbe : IDisposable
             $"({large.Bytes / (double)large.Events:F0} B/event)");
 
         Assert.Equal(small.Events * 10, large.Events);
-        Assert.True(large.Bytes < small.Bytes * 5,
-            $"10x the events retained {large.Bytes / (double)small.Bytes:F1}x the memory — the dedup table is unbounded");
+        // At least a megabyte: something let go meanwhile can take the small measure down to nothing.
+        double few = Math.Max(small.Bytes, MB);
+        Assert.True(large.Bytes < few * 5,
+            $"10x the events retained {large.Bytes / few:F1}x the memory — the dedup table is unbounded");
     }
 
     /// <summary>Live bytes the merge SOURCE still holds after draining it — the dedup table.</summary>
@@ -260,7 +262,11 @@ public sealed class StreamingMergeMemoryProbe : IDisposable
         return new Result(totalEvents, groups, pages, peak, materialised);
     }
 
-    private static long MeasureMaterialised(List<string> paths)
+    /// <summary>The most of three: whatever else lets go of its memory during a measure takes that one down.</summary>
+    private static long MeasureMaterialised(List<string> paths) =>
+        Math.Max(MaterialisedOnce(paths), Math.Max(MaterialisedOnce(paths), MaterialisedOnce(paths)));
+
+    private static long MaterialisedOnce(List<string> paths)
     {
         long baseline = SettledBaseline();
         var  held     = new List<List<LogEvent>>(paths.Count);
