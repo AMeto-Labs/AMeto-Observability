@@ -9,7 +9,7 @@ import { ApiService } from '../../core/services/api.service';
 import { EventDto, EventQueryParams } from '../../core/models/event.model';
 
 /**
- * Older rows are read on a scroll. Fifty rows of 17px are 850px, so on a tall window the first
+ * Older rows are read on a scroll. Fifty rows of 19px are 950px, so on a tall window the first
  * page leaves nothing to scroll, and the page has to ask for the next one itself.
  */
 describe('Events page — a page of rows that does not fill the list', () => {
@@ -50,8 +50,8 @@ describe('Events page — a page of rows that does not fill the list', () => {
   });
 
   it('asks for the next page until the list can be scrolled', async () => {
-    const page = await open(1900, (n, size) => rows(n * size, size));
-    expect(page.store.events().length).toBe(150);            // 50 → 850px, 100 → 1700px, 150 → 2550px
+    const page = await open(2000, (n, size) => rows(n * size, size));
+    expect(page.store.events().length).toBe(150);            // 50 → 950px, 100 → 1900px, 150 → 2850px
     expect(searches.map(q => q.afterId)).toEqual([undefined, 'e49', 'e99']);
   });
 
@@ -62,13 +62,13 @@ describe('Events page — a page of rows that does not fill the list', () => {
   });
 
   it('stops at the end of the log', async () => {
-    const page = await open(1900, (n, size) => rows(n * size, n === 0 ? size : 3));
+    const page = await open(2000, (n, size) => rows(n * size, n === 0 ? size : 3));
     expect(page.store.events().length).toBe(53);
     expect(searches.length).toBe(2);
   });
 
   it('does not ask again after a page that brought nothing new', async () => {
-    const page = await open(1900, (_, size) => rows(0, size));
+    const page = await open(2000, (_, size) => rows(0, size));
     expect(page.store.events().length).toBe(50);
     expect(searches.length).toBe(2);
   });

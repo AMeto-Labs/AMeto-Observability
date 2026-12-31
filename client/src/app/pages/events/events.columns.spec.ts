@@ -6,7 +6,7 @@ import { NEVER, of } from 'rxjs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiService } from '../../core/services/api.service';
 import { EventsStore } from './store/events.store';
-import { COLUMN_KEY, WIDTH_KEY, loadWidths, DEFAULT_COLUMNS, columnLayout, columnText, loadColumns, CELL_TEXT_MAX } from './store/event-columns';
+import { COLUMN_KEY, WIDTH_KEY, loadWidths, DEFAULT_COLUMNS, columnLayout, columnValue, loadColumns, CELL_TEXT_MAX } from './store/event-columns';
 import { EventColumnsComponent } from './components/event-columns/event-columns';
 import { EventListRowComponent } from './components/event-list-row/event-list-row';
 
@@ -121,13 +121,15 @@ describe('Event columns', () => {
   it('renders selected values without losing zero, false, null or missing cells', async () => {
     await open();
     const layout = columnLayout(['trace', 'prop:Message.PaymentId', 'prop:Items[0].done', "prop:@Properties['a,b']", 'prop:missing']);
-    expect(layout.extra.map(col => columnText(event, col))).toEqual(['trace-1', '0', 'false', 'null', '']);
+    expect(layout.extra.map(col => columnValue(event, col))).toEqual(['trace-1', 0, false, 'null', '']);
     const fixture = TestBed.createComponent(EventListRowComponent);
     fixture.componentRef.setInput('event', event);
     fixture.componentRef.setInput('columns', layout);
     await fixture.whenStable();
     expect(fixture.nativeElement.querySelector('.ev-msg, .ev-ts, .ev-level, .ev-svc')).toBeNull();
     expect(fixture.nativeElement.querySelectorAll('.ev-field')).toHaveLength(5);
+    expect(fixture.nativeElement.querySelector('.ev-number').textContent).toBe('0');
+    expect(fixture.nativeElement.querySelector('.ev-bool').textContent).toBe('false');
     fixture.componentRef.setInput('columns', columnLayout(['message', 'trace', 'level', 'time']));
     await fixture.whenStable();
     const cells: HTMLCollection = fixture.nativeElement.querySelector('.ev-meta').children;
@@ -194,7 +196,7 @@ describe('Event columns', () => {
 
   it('shows as much of a long value as a cell can use', () => {
     const [column] = columnLayout(['prop:Body']).extra;
-    const text = (length: number) => columnText({ ...event, props: { Body: 'x'.repeat(length) } }, column);
+    const text = (length: number) => columnValue({ ...event, props: { Body: 'x'.repeat(length) } }, column);
     expect(text(CELL_TEXT_MAX)).toBe('x'.repeat(CELL_TEXT_MAX));
     expect(text(CELL_TEXT_MAX + 1)).toBe('x'.repeat(CELL_TEXT_MAX) + '…');
   });

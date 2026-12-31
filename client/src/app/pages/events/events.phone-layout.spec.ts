@@ -141,7 +141,7 @@ describe('Events page on a phone — the virtual list', () => {
     expect(page.measured()).toBe(true);
   });
 
-  it('on a desktop a list of one day is the store\'s own rows, 17px each and unmeasured', async () => {
+  it('on a desktop a list of one day is the store\'s own rows, 19px each and unmeasured', async () => {
     const page = await render(viewport(false), [
       ev('a', new Date(2026, 10, 4, 9, 0)),
       ev('c', new Date(2026, 10, 4, 8, 59)),
@@ -149,7 +149,7 @@ describe('Events page on a phone — the virtual list', () => {
     expect(page.listItems()).toBe(page.store.displayedEvents());
     const opts = page.virtualizer.options();
     expect(opts.count).toBe(2);
-    expect(ROW_H).toBe(17);
+    expect(ROW_H).toBe(19);
     expect(opts.estimateSize(0)).toBe(ROW_H);
     // The library fills a default measurer into its options; what the page decides is here.
     expect(page.measured()).toBe(false);

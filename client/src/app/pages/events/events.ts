@@ -64,11 +64,11 @@ export interface DaySeparator {
 export type ListItem = EventDto | DaySeparator;
 
 /** A collapsed row of the table: --log-row-h (_theme.scss, event-list-row.scss); the two move together. */
-export const ROW_H = 17;
+export const ROW_H = 19;
 /** The same on a touch screen: --log-row-h-touch. */
 export const ROW_H_TOUCH = 24;
-/** A wrapped row of one line, which most are: 17 + 2 + 3 of padding and the 1px rule. Measured after. */
-const WRAPPED_ROW_ESTIMATE = 23;
+/** A wrapped row of one line, which most are: ROW_H + 2 + 3 of padding and the 1px rule. Measured after. */
+const WRAPPED_ROW_ESTIMATE = ROW_H + 6;
 /** The phone's two-line rows are estimated at this height and measured (design: 49 / 67px). */
 export const PHONE_ROW_ESTIMATE = 60;
 /** The phone's day separator: fixed by its stylesheet, so this is exact rather than a guess. The
@@ -282,13 +282,13 @@ export class EventsComponent implements OnInit {
     if (this.measureCtx === undefined) {
       this.measureCtx = document.createElement('canvas').getContext('2d');
       const root = getComputedStyle(document.documentElement);
-      const family = root.getPropertyValue('--font-log').trim();
+      const family = root.getPropertyValue('--font-code').trim();
       // Read from the same token the row's name is set in, so a change to the scale cannot leave
       // the measured column and the rendered name at different sizes. No stylesheet (a test
       // host): the token's value.
       const size = root.getPropertyValue('--fs-xs').trim() || '11px';
-      const weight = root.getPropertyValue('--fw-log').trim() || '400';
-      if (this.measureCtx) this.measureCtx.font = `${weight} ${size} ${family || 'sans-serif'}`;
+      const weight = root.getPropertyValue('--fw-regular').trim() || '300';
+      if (this.measureCtx) this.measureCtx.font = `${weight} ${size} ${family || 'monospace'}`;
     }
     // No canvas (a test host): a generous per-character guess rather than nothing.
     w = this.measureCtx ? this.measureCtx.measureText(name).width : name.length * 7;
@@ -540,7 +540,7 @@ export class EventsComponent implements OnInit {
       for (const el of this.rowEls()) this.virtualizer.measureElement(el.nativeElement);
     });
     // A page of rows that does not fill the list leaves nothing to scroll, and older rows are read
-    // on a scroll (onEventsScroll): on a tall window fifty rows of 17px would be the end of the
+    // on a scroll (onEventsScroll): on a tall window fifty rows of 19px would be the end of the
     // log. So the next page is asked for here, until the list is full or there is no more. Not
     // under a tail's few rows — those are fewer than a page, and Stop leaves the list as it is.
     afterRenderEffect(() => {

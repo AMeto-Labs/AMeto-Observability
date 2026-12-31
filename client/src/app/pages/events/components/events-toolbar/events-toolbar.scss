@@ -16,6 +16,8 @@
 }
 
 .filter-wrap {
+  --fw-log: var(--fw-regular);
+  --log-font-size: var(--fs-sm);
   flex: 1;
   display: flex;
   align-items: flex-start;
