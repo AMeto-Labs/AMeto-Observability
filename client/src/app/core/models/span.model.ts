@@ -62,11 +62,12 @@ export interface SpanDto {
   // What it says besides, in short. Each is there only when it says something, and a server older than these sends none.
   /** Why it failed, in the words of its sender. */
   statusMessage?:    string;
-  /** How many events it has: `events` are the first of them. */
+  /** How many events it has: `events` are the first of them. 0 — it had some, and none of them is here. */
   eventCount?:       number;
   events?:           SpanEventMark[];
   /** The first exception among its events. A part that did not come is empty. */
   exception?:        { type: string; message: string };
+  /** As with events, 0 says that there were some. */
   linkCount?:        number;
 }
 

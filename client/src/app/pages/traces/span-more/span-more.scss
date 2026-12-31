@@ -31,7 +31,8 @@
   color: var(--text-muted);
   cursor: pointer;
 
-  &:hover { color: var(--text-primary); }
+  &:hover:not(:disabled) { color: var(--text-primary); }
+  &:disabled { opacity: 0.4; cursor: default; }
 }
 
 .exc-stack {

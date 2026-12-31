@@ -96,6 +96,10 @@
     overflow: visible;
   }
 
+  // The panel's height is fixed here and its fields do not scroll: a long text does so by itself, or it would push the tabs out of the
+  // panel. The half of a line under the third says that there is more.
+  .sd-status-text { max-height: 3.5lh; overflow-y: auto; }
+
   .span-detail-right {
     flex: 1;
     min-height: 0;

@@ -762,11 +762,11 @@
                         <lucide-icon name="circle-alert" [size]="12" />Exception
                       </button>
                     }
-                    @if (span.eventCount) {
+                    @if (span.eventCount !== undefined) {
                       <button class="stab" [class.active]="activeSpanTab === 'events'"
                               (click)="activeSpanTab = 'events'">Events ({{ span.eventCount }})</button>
                     }
-                    @if (span.linkCount) {
+                    @if (span.linkCount !== undefined) {
                       <button class="stab" [class.active]="activeSpanTab === 'links'"
                               (click)="activeSpanTab = 'links'">Links ({{ span.linkCount }})</button>
                     }

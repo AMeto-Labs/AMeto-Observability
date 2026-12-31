@@ -45,5 +45,6 @@ export class WholeSpanStore {
 const GOES_ON = '…';
 
 function saysMore(span: SpanDto): boolean {
-  return !!span.eventCount || !!span.linkCount || !!span.statusMessage?.endsWith(GOES_ON);
+  // A count of 0 says something too: how many of them were left out, and by whom.
+  return span.eventCount !== undefined || span.linkCount !== undefined || !!span.statusMessage?.endsWith(GOES_ON);
 }

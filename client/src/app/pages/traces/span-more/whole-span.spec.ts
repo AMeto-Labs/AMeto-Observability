@@ -26,8 +26,8 @@ describe('the open span, whole', () => {
   });
   afterEach(() => http.verify());
 
-  it('is read when it has events, links, or a status text that goes on', () => {
-    for (const [id, more] of [['e', { eventCount: 1 }], ['l', { linkCount: 1 }], ['s', { statusMessage: 'It took too lo…' }]] as const) {
+  it('is read when it has or had events or links, or a status text that goes on', () => {
+    for (const [id, more] of [['e', { eventCount: 1 }], ['l', { linkCount: 1 }], ['s', { statusMessage: 'It took too lo…' }], ['e0', { eventCount: 0 }], ['l0', { linkCount: 0 }]] as const) {
       store.open(span(id, more));
       expect({ id, of: store.of(span(id)) }).toEqual({ id, of: 'reading' });
       http.expectOne(urlOf(id)).flush(ALL);

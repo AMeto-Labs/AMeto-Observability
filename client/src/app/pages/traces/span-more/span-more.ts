@@ -71,11 +71,13 @@ export class SpanMoreComponent {
 
   /** The one that has just been copied. */
   readonly copied = signal<Thrown | null>(null);
+  private copiedTimer?: ReturnType<typeof setTimeout>;
 
   async copy(thrown: Thrown): Promise<void> {
     await copyToClipboard([headOf(thrown), thrown.stack].filter(text => text).join('\n'));
     this.copied.set(thrown);
-    setTimeout(() => this.copied.set(null), 1500);
+    clearTimeout(this.copiedTimer);
+    this.copiedTimer = setTimeout(() => this.copied.set(null), 1500);
   }
 
   // ── Events and links ──────────────────────────────────────────────────────
@@ -104,10 +106,10 @@ export class SpanMoreComponent {
   readonly leftOut = computed(() => {
     const read = this.read(), tab = this.tab();
     if (!read || tab === 'exception') return [];
-    return (tab === 'events'
-      ? [leftOutNote(read.droppedEvents, 'event', ' by the sender'), leftOutNote(read.leftOutEvents, 'event')]
-      : [leftOutNote(read.droppedLinks,  'link',  ' by the sender'), leftOutNote(read.leftOutLinks,  'link')]
-    ).filter(note => note);
+    const [what, listed, dropped, left] = tab === 'events'
+      ? ['event', read.events.length, read.droppedEvents, read.leftOutEvents] as const
+      : ['link',  read.links.length,  read.droppedLinks,  read.leftOutLinks]  as const;
+    return [leftOutNote(dropped, what, listed, ' by the sender'), leftOutNote(left, what, listed)].filter(note => note);
   });
 
   protected readonly offsetLabel = offsetLabel;
@@ -122,6 +124,7 @@ function pairsOf(attributes: Record<string, string>, except: string[] = []): Pai
   return Object.entries(attributes).filter(([key]) => !except.includes(key)).map(([key, value]) => ({ key, value }));
 }
 
-function leftOutNote(n: number, what: string, by = ''): string {
-  return n > 0 ? `${n} more ${what}${n === 1 ? ' was' : 's were'} left out${by}` : '';
+/** `12 more events were left out`; without the "more" where none is listed. */
+function leftOutNote(n: number, what: string, listed: number, by = ''): string {
+  return n > 0 ? `${n} ${listed ? 'more ' : ''}${what}${n === 1 ? ' was' : 's were'} left out${by}` : '';
 }

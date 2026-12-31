@@ -143,6 +143,17 @@ describe('what a span says besides its attributes, on the page', () => {
     expect(page.wholes.map(w => w[0])).toEqual([HERE + '/batch', HERE + '/handled']);   // of the root its trace brought all
   });
 
+  it('has a tab for what a span had, too, when none of it is here', async () => {
+    const page = await boot([ROOT, span('cut', 1, 2, { eventCount: 0, events: [], linkCount: 0 })]);
+    await page.open('cut');
+    expect([page.tabs(), page.at()]).toEqual([['Events (0)', 'Links (0)', 'Tags (0)', 'Logs'], 'Tags (0)']);
+    await page.read(whole({ droppedEvents: 12, leftOutLinks: 1 }));
+    await page.tab('Events');
+    expect(page.text(page.root.querySelector('app-span-more'))).toBe('12 events were left out by the sender');
+    await page.tab('Links');
+    expect(page.text(page.root.querySelector('app-span-more'))).toBe('1 link was left out');
+  });
+
   it('says why a span failed, and all of it once it is read', async () => {
     const page = await boot();
     await page.open('root');
@@ -179,6 +190,18 @@ describe('what a span says besides its attributes, on the page', () => {
     expect(page.selected()).toBe('op batch');
     await page.click('tr:nth-child(2) button.link-id');
     expect([page.traces.map(t => t[0]), page.selected()]).toEqual([[HERE, THERE], null]);
+  });
+
+  it('reads the trace again for a span of it that is not here', async () => {
+    const page = await boot();
+    await page.open('batch');
+    await page.tab('Links');
+    await page.read(whole({ links: [{ traceId: HERE, spanId: 'late', attributes: {} }] }));
+    await page.click('button.link-id');
+    expect([page.traces.map(t => t[0]), page.selected()]).toEqual([[HERE, HERE], 'op batch']);
+    await page.answer([ROOT, BATCH, span('late', 50, 5)]);
+    await page.click('button.link-id');
+    expect([page.traces.length, page.selected()]).toEqual([2, 'op late']);
   });
 
   it('keeps the tab and what was read when the trace is read again', async () => {

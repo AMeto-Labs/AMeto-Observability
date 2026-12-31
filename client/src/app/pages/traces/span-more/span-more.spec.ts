@@ -86,6 +86,15 @@ describe('what a span says besides its attributes', () => {
       expect(page.exceptions()).toEqual([['only words', null, null], ['OnlyType', '+0 ns', null], ['exception', '+0 ns', null]]);
     });
 
+    it('are copied when their stacks are here, or are not going to come', () => {
+      const copyable = (read: WholeSpan) => {
+        const button = show('exception', read).root.querySelector<HTMLButtonElement>('.exc-copy')!;
+        TestBed.resetTestingModule();
+        return !button.disabled;
+      };
+      expect([copyable('reading'), copyable('unread'), copyable(whole({ events: [TIMEOUT] }))]).toEqual([false, true, true]);
+    });
+
     it('are copied one at a time, the stack with the words', async () => {
       const copied: string[] = [];
       const before = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
@@ -102,6 +111,13 @@ describe('what a span says besides its attributes', () => {
       expect(await checks(1_400)).toEqual([false, true]);
       expect(await checks(200)).toEqual([false, false]);
       expect(copied).toEqual(['TimeoutException: The bank did not answer\n   at Bank.Charge()\n   at Api.Post()']);
+
+      // The mark of the second is there as long as one's own.
+      page.click('.exc-copy', 0);
+      expect(await checks(1_000)).toEqual([true, false]);
+      page.click('.exc-copy', 1);
+      expect(await checks(1_000)).toEqual([false, true]);
+      expect(await checks(600)).toEqual([false, false]);
     });
   });
 
@@ -132,6 +148,15 @@ describe('what a span says besides its attributes', () => {
       expect(show('events', whole({ events: [RETRY], droppedEvents: 12, leftOutEvents: 1, droppedLinks: 5 })).notes())
         .toEqual(['12 more events were left out by the sender', '1 more event was left out']);
     });
+
+    it('say how many there were when none of them is here', () => {
+      const none = { ...SPAN, eventCount: 0, events: [], exception: undefined };
+      expect(show('events', 'reading', none).state()).toBe('reading');
+      TestBed.resetTestingModule();
+      const page = show('events', whole({ droppedEvents: 1, leftOutEvents: 3 }), none);
+      expect(page.notes()).toEqual(['1 event was left out by the sender', '3 events were left out']);
+      expect(page.root.querySelector('table')).toBeNull();
+    });
   });
 
   describe('its links', () => {
@@ -142,6 +167,20 @@ describe('what a span says besides its attributes', () => {
       expect(page.notes()).toEqual(['1 more link was left out by the sender', '2 more links were left out']);
       page.click('button.link-id', 1);
       expect(page.asked).toEqual([LINKS[1]]);
+    });
+
+    it('say how many there were when none of them is here', () => {
+      const page = show('links', whole({ droppedLinks: 7, leftOutLinks: 1, events: [RETRY] }), { ...SPAN, linkCount: 0 });
+      expect(page.notes()).toEqual(['7 links were left out by the sender', '1 link was left out']);
+      expect(page.root.querySelector('table')).toBeNull();
+    });
+
+    // A narrow panel lays the table out as blocks, and a table of blocks is none to a screen reader but for its roles.
+    it('are a table to whoever hears it', () => {
+      const page = show('links', whole({ links: LINKS }));
+      const roles = (what: string) => [...page.root.querySelectorAll(what)].map(el => el.getAttribute('role'));
+      expect([roles('table'), roles('thead, tbody'), roles('tr'), roles('th'), roles('td')]).toEqual(
+        [['table'], Array(2).fill('rowgroup'), Array(3).fill('row'), Array(3).fill('columnheader'), Array(6).fill('cell')]);
     });
 
     it('are not in the brief: nothing but the wait for them', () => {

@@ -2052,11 +2052,15 @@ export class TracesComponent implements OnInit, OnDestroy {
     return this.activeSpanTab === 'tags' || this.activeSpanTab === 'logs' ? null : this.activeSpanTab;
   }
 
-  /** A link of the open span: opens the trace it leads to, and in the trace that is open already the span. */
+  /**
+   * A link of the open span: opens the trace it leads to, and in the trace that is open already the span. When that one is not
+   * among those read, the trace is read again: it may have come since.
+   */
   openLink(link: SpanLinkDto): void {
     if (link.traceId !== this.selectedTraceId()?.toLowerCase()) return this.openTrace(link.traceId);
     const span = this.traceSpans().find(s => s.spanId === link.spanId);
-    if (span && span !== this.selectedSpan()) this.selectSpan(span);
+    if (!span) this.readTraceAgain();
+    else if (span !== this.selectedSpan()) this.selectSpan(span);
   }
 
   /** Closes the span detail panel. */
