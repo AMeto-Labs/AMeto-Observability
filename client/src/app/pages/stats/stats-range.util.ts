@@ -1,6 +1,7 @@
 import { Params } from '@angular/router';
 import { addDays, format, startOfDay } from 'date-fns';
 
+import { ViewPermission } from '../../core/models/auth.model';
 import {
   DEFAULT_PRESET, QUICK_RANGE_LABELS, TimePreset, endOfMinuteIso, fmtDateInput, fmtPoint, isQuickRange,
   parseCustomDate, quickRangeStart, utcOffsetLabel,
@@ -17,6 +18,11 @@ export function isStatsSignal(raw: string | null | undefined): raw is StatsSigna
 /** Where each band's "Open …" and bar clicks land. */
 export const SIGNAL_ROUTE: Readonly<Record<StatsSignal, string>> = {
   logs: '/events', metrics: '/metrics', traces: '/traces',
+};
+
+/** The scope each of those pages asks for. */
+export const SIGNAL_SCOPE: Readonly<Record<StatsSignal, ViewPermission>> = {
+  logs: ViewPermission.Logs, metrics: ViewPermission.Metrics, traces: ViewPermission.Traces,
 };
 
 /**

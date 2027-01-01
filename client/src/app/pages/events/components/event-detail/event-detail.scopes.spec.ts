@@ -9,14 +9,14 @@ import { ApiService } from '../../../../core/services/api.service';
 import { AuthService } from '../../../../core/services/auth.service';
 import { EventDetailComponent } from './event-detail';
 
-/** The ways from a log to its trace and to others: for those who may read traces. Whoever may not has the rest of the details. */
-describe('Event detail — the ways to traces', () => {
+/** The ways from a log to its trace, to others and to the metrics around it: for those who may read them. Whoever may not has the rest of the details. */
+describe('Event detail — the ways to traces and metrics', () => {
   let fixture: ComponentFixture<EventDetailComponent>;
 
   const EVENT = { '@t': '2026-10-01T09:00:00.0000000Z', '@mt': 'x', '@l': 'Information', '@tr': 'ab'.repeat(16), '@sp': 'cd'.repeat(8), id: '1',
                   props: { Region: 'north', Order: { Id: 5 }, Body: '<Reply><Code>13</Code></Reply>' } } as unknown as EventDto;
 
-  const ALL = ViewPermission.Logs | ViewPermission.Traces;
+  const ALL = ViewPermission.Logs | ViewPermission.Traces | ViewPermission.Metrics;
   const boot = async (scopes: number, touch: boolean, phone = false) => {
     TestBed.configureTestingModule({
       providers: [
@@ -96,7 +96,7 @@ describe('Event detail — the ways to traces', () => {
     });
 
     it(`are not there for whoever may not read traces ${where}: the ids are still found by and copied`, async () => {
-      await boot(ViewPermission.Logs, touch);
+      await boot(ViewPermission.Logs | ViewPermission.Metrics, touch);
       expect(await ways()).toEqual([
         ['Overview', 'JSON', 'Metrics'],
         ['Find this TraceId', 'Copy TraceId'],
@@ -104,6 +104,11 @@ describe('Event detail — the ways to traces', () => {
       ]);
     });
   }
+
+  it('have no tab of the metrics for whoever may not read metrics', async () => {
+    await boot(ViewPermission.Logs | ViewPermission.Traces, false);
+    expect((await ways())[0]).toEqual(['Overview', 'JSON', 'Trace']);
+  });
 
   it('are the TraceId itself on a phone, which is a text for whoever may not read traces', async () => {
     const id = () => all('.d-id').map(e => [e.tagName, e.textContent!.trim()])[0];

@@ -9,7 +9,9 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 
 import { StatsComponent } from './stats';
 import { ApiService } from '../../core/services/api.service';
+import { AuthService } from '../../core/services/auth.service';
 import { ViewportService } from '../../core/services/viewport.service';
+import { ViewPermission } from '../../core/models/auth.model';
 import { EventCountsDto, StatsDto } from '../../core/models/event.model';
 import { LatencyServiceDto, TraceStatsDto } from '../../core/models/span.model';
 import { MetricStatsDto } from '../../core/models/metric.model';
@@ -92,7 +94,11 @@ function stubApi(over: Partial<ApiStub> = {}): ApiStub {
 /** The ViewportService as a phone or a desktop with a mouse. */
 const viewport = (phone: boolean) => ({ phone: signal(phone), tablet: signal(false), coarse: signal(phone) });
 
-async function mount(api: ApiStub, phone = false): Promise<{ fixture: ComponentFixture<StatsComponent>; el: HTMLElement; router: Router }> {
+/** The AuthService of a user with these scopes. */
+const user = (scopes: number) => ({ can: (p: number) => (scopes & p) === p });
+const EVERY_SCOPE = ViewPermission.Logs | ViewPermission.Metrics | ViewPermission.Traces | ViewPermission.Stats;
+
+async function mount(api: ApiStub, phone = false, scopes = EVERY_SCOPE): Promise<{ fixture: ComponentFixture<StatsComponent>; el: HTMLElement; router: Router }> {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(NOW);
   TestBed.configureTestingModule({
@@ -101,6 +107,7 @@ async function mount(api: ApiStub, phone = false): Promise<{ fixture: ComponentF
       provideZonelessChangeDetection(),
       provideRouter([]),
       { provide: ApiService, useValue: api },
+      { provide: AuthService, useValue: user(scopes) },
       { provide: ViewportService, useValue: viewport(phone) },
       { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider(icons) },
     ],
@@ -122,6 +129,7 @@ async function mountAt(api: ApiStub, url: string, phone = false): Promise<{ el: 
       provideZonelessChangeDetection(),
       provideRouter([{ path: 'stats', component: StatsComponent }]),
       { provide: ApiService, useValue: api },
+      { provide: AuthService, useValue: user(EVERY_SCOPE) },
       { provide: ViewportService, useValue: viewport(phone) },
       { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider(icons) },
     ],
@@ -299,6 +307,20 @@ describe('Statistics — the three bands', () => {
     expect(router.navigate).toHaveBeenCalledWith(['/events'], {
       queryParams: { preset: 'custom', from: expect.stringMatching(/^2026-11-19 /), to: expect.stringMatching(/^2026-11-19 /) },
     });
+  });
+});
+
+describe('Statistics — the links to the pages of the signals', () => {
+  for (const [name, scope] of [['Logs', ViewPermission.Logs], ['Metrics', ViewPermission.Metrics], ['Traces', ViewPermission.Traces]] as const) {
+    it(`are that of ${name} alone for whoever may read only ${name}`, async () => {
+      const { el } = await mount(stubApi(), false, ViewPermission.Stats | scope);
+      expect([...el.querySelectorAll('a.sh-open')].map(a => a.getAttribute('aria-label'))).toEqual([`Open ${name}`]);
+    });
+  }
+
+  it('are three for whoever may read every signal', async () => {
+    const { el } = await mount(stubApi());
+    expect([...el.querySelectorAll('a.sh-open')].map(a => a.getAttribute('aria-label'))).toEqual(['Open Logs', 'Open Metrics', 'Open Traces']);
   });
 });
 

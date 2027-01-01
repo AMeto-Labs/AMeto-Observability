@@ -233,6 +233,8 @@ export class EventDetailComponent {
 
   /** Traces are for those who may open the Traces page: for anyone else there is no tab of the trace here, no request, and no way to that page. */
   readonly canReadTraces = computed(() => this.auth.can(ViewPermission.Traces));
+  /** Metrics likewise: the tab of them asks the metric store. */
+  readonly canReadMetrics = computed(() => this.auth.can(ViewPermission.Metrics));
 
   // ── Local state ───────────────────────────────────────────────────────
   detailTab  = signal<'overview' | 'message' | 'json' | 'exception' | 'trace' | 'metrics'>('overview');

@@ -1,10 +1,11 @@
-import { ChangeDetectionStrategy, Component, computed, input, model, output } from '@angular/core';
+import { ChangeDetectionStrategy, Component, computed, inject, input, model, output } from '@angular/core';
 import { HttpErrorResponse } from '@angular/common/http';
 import { Params, RouterLink } from '@angular/router';
 import { LucideAngularModule } from 'lucide-angular';
 
+import { AuthService } from '../../../../core/services/auth.service';
 import { serverSentence, unavailableMessage } from '../../../../shared/utils/unavailable';
-import { SIGNAL_ROUTE, StatsSignal } from '../../stats-range.util';
+import { SIGNAL_ROUTE, SIGNAL_SCOPE, StatsSignal } from '../../stats-range.util';
 
 /** One of the eight tiles: the window's four in the left column, the store's four in the right. */
 export interface StatTile {
@@ -102,6 +103,8 @@ const META: Readonly<Record<StatsSignal, SignalMeta>> = {
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
 export class StatsSectionComponent {
+  private readonly auth = inject(AuthService);
+
   readonly signal = input.required<StatsSignal>();
   /** The window column's caption: `Last 7 days`, `12 – 16 Oct`. */
   readonly caption = input.required<string>();
@@ -129,6 +132,8 @@ export class StatsSectionComponent {
 
   readonly meta = computed(() => META[this.signal()]);
   readonly route = computed(() => SIGNAL_ROUTE[this.signal()]);
+  /** Whether the user may open the signal's own page. */
+  readonly canOpen = computed(() => this.auth.can(SIGNAL_SCOPE[this.signal()]));
   readonly headingId = computed(() => `stats-${this.signal()}`);
   /**
    * The hint under the sentence of an unavailable band. A refused store's gate already ends its

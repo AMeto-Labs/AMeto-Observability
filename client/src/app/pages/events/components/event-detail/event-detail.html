@@ -66,7 +66,9 @@
     @if (canReadTraces()) {
       <button [class.active]="detailTab() === 'trace'" (click)="detailTab.set('trace')">Trace</button>
     }
-    <button [class.active]="detailTab() === 'metrics'" (click)="detailTab.set('metrics')">Metrics</button>
+    @if (canReadMetrics()) {
+      <button [class.active]="detailTab() === 'metrics'" (click)="detailTab.set('metrics')">Metrics</button>
+    }
   </nav>
 
   <!-- ── Body ───────────────────────────────────────────────────────── -->

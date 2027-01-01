@@ -7,10 +7,12 @@
     } @else {
       <span class="sh-sub">{{ state() === 'loading' ? 'loading…' : meta().description }}</span>
     }
-    <a class="sh-open" [routerLink]="route()" [queryParams]="openParams()" [attr.aria-label]="'Open ' + meta().title">
-      <span class="sh-open-txt">Open {{ meta().title }}</span>
-      <lucide-icon name="external-link" [size]="11" />
-    </a>
+    @if (canOpen()) {
+      <a class="sh-open" [routerLink]="route()" [queryParams]="openParams()" [attr.aria-label]="'Open ' + meta().title">
+        <span class="sh-open-txt">Open {{ meta().title }}</span>
+        <lucide-icon name="external-link" [size]="11" />
+      </a>
+    }
   </div>
 
   <div class="band">
