@@ -12,8 +12,8 @@ internal sealed class JwtIssuer
     /// <summary>
     /// Lifetime of an access token. Short because the sign-in is not: the page trades its session
     /// cookie for a fresh token (see <see cref="AuthSessions"/>), so this bounds only how long a
-    /// token lifted out of the page stays usable. A revoked session's tokens are refused at once
-    /// regardless (see <see cref="AuthRevocations"/>).
+    /// token lifted out of the page stays usable. A revoked session's tokens, and those that carry
+    /// more than their user has now, are refused at once regardless (see <see cref="AuthRevocations"/>).
     /// </summary>
     public const int ExpiresInSeconds = 15 * 60;
 
@@ -32,14 +32,11 @@ internal sealed class JwtIssuer
     /// <summary>Issues an access token for <paramref name="user"/> under session <paramref name="sessionId"/>.</summary>
     public string Issue(UserRecord user, string sessionId)
     {
-        // Admins always carry the full scope regardless of the stored bitmask.
-        var effective = user.Role == "admin" ? ViewPermissions.All : user.Permissions;
-
         var claims = new List<Claim>
         {
             new(ClaimTypes.Name, user.Username),
             new(ClaimTypes.Role, user.Role),
-            new(ClaimsPrincipalExtensions.PermClaim, ((int)effective).ToString()),
+            new(ClaimsPrincipalExtensions.PermClaim, ((int)ScopesOf(user)).ToString()),
             new(SessionClaim, sessionId),
         };
         if (!string.IsNullOrEmpty(user.Email))
@@ -53,6 +50,9 @@ internal sealed class JwtIssuer
             signingCredentials: new SigningCredentials(_key, SecurityAlgorithms.HmacSha256));
         return new JwtSecurityTokenHandler().WriteToken(token);
     }
+
+    /// <summary>The view scopes a user has: an admin every one, whatever the stored bitmask says.</summary>
+    public static ViewPermissions ScopesOf(UserRecord user) => user.Role == "admin" ? ViewPermissions.All : user.Permissions;
 
     public TokenValidationParameters ValidationParameters => new()
     {

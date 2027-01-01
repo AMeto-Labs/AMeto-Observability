@@ -5,6 +5,7 @@ import {
   HostListener,
   OnInit,
   computed,
+  effect,
   inject,
   signal,
 } from '@angular/core';
@@ -13,6 +14,7 @@ import { takeUntilDestroyed } from '@angular/core/rxjs-interop';
 import { LucideAngularModule } from 'lucide-angular';
 import { PageHeaderComponent } from '../../shared/components/ui';
 import { AuthService } from '../../core/services/auth.service';
+import { firstPageOf } from '../../core/guards/perm.guard';
 import { SettingsDirtyService } from './settings-dirty.service';
 import { SETTINGS_TABS, SettingsTabId } from './settings-tab';
 import { DashboardsSectionComponent } from './sections/dashboards-section/dashboards-section';
@@ -63,6 +65,16 @@ export class SettingsComponent implements OnInit {
   /** Aggregated dirty flag, exposed for the canDeactivate route guard. */
   readonly isDirty = this.dirtyService.dirty;
   readonly dirtyTabsList = this.dirtyService.dirtyTabsList;
+
+  constructor() {
+    // A role can fall while the page is open, and no guard runs then; nor does the guard of Settings
+    // on the way back from a user's page, which is under the same route. Signed out is not this case:
+    // the sign-out leads to the login page by itself.
+    effect(() => {
+      if (this.auth.hasSession() && this.availableTabs().length === 0)
+        void this.router.navigateByUrl(firstPageOf(this.auth), { replaceUrl: true });
+    });
+  }
 
   ngOnInit(): void {
     // Restore the active tab from the URL (?tab=...) so an F5 / refresh keeps

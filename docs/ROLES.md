@@ -8,7 +8,8 @@ holds every scope.
 | What | viewer | manager | admin |
 |------|--------|---------|-------|
 | Logs, Query, Traces, Metrics, Stats | by view scope | by view scope | yes |
-| One's own saved queries and search history | yes | yes | yes |
+| One's own saved queries | with the Logs or the Traces scope | with the Logs or the Traces scope | yes |
+| One's own search history | yes | yes | yes |
 | Alerts: see the rules, what fires, the history, silences and maintenance | yes | yes | yes |
 | Alerts: acknowledge, silence, maintenance windows | no | yes | yes |
 | Alerts: rules and their channels | no | no | yes |
@@ -21,8 +22,6 @@ holds every scope.
 The server holds to the table, not the page: what a role may not do is answered `403`, whoever asks for it. The page then
 leaves out what the role does not have — the entry in the menu, the tab, the button — and the address of such a page leads
 to one the user has. In Settings a manager has Dashboards, Events and API Keys; an administrator has every tab.
-
-Saved queries are for those the Query page opens to: they take the Logs or the Traces scope.
 
 ## API keys of a manager
 
@@ -39,15 +38,18 @@ A key goes on working whoever made it, so a manager can give one no more than th
   writing of all three signals, and are measured like any others.
 - **A key that covers more than the manager sees** is in their list, which holds no secret, and that is all: only an
   administrator renames it, changes its rights or deletes it. Any of these may reach a signal the manager has no say over.
-- What counts is the manager's role and scopes as they are set at that moment, not as they were at sign-in.
+- What counts is the role and the scopes the manager has at that moment, whatever they were when the manager signed in.
 - **Taking a scope or the role from a manager does not change the keys that are there**, those the manager made included.
   Look through **Settings → API Keys** when you do it: the list says who made each key and what it covers.
 
 ## When a change of role takes effect
 
-A signed-in user carries the role in an access token that lives 15 minutes. A change reaches them when it is next renewed;
-dealing in API keys goes by the change at once. To have it at once everywhere, end the user's sessions on their page in
-Settings → Users, and they sign in again. Blocking a user ends their sessions too.
+**What is taken away is gone at once.** A signed-in user carries the role and the scopes in an access token, and a token
+that carries more than its user has now is refused with `401` on every endpoint; a live tail it opened is cut. The user
+stays signed in: the page renews the token and goes on with the rights they have. A script that signs in as a user does the
+same with `POST /api/auth/refresh`, or signs in again.
+
+**What is added comes with the next token**, within 15 minutes. A change of the name alone changes nothing else.
 
 ## What is not a user
 

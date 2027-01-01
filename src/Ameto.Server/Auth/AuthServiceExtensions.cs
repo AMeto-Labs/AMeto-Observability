@@ -191,12 +191,13 @@ internal static class AuthServiceExtensions
                         return Task.CompletedTask;
                     },
                     // A valid signature and expiry are not enough: the token's session may have
-                    // been ended, or its user blocked, since it was issued. See AuthRevocations.
+                    // been ended, its user blocked, or a right it carries taken from them, since it
+                    // was issued. See AuthRevocations.
                     OnTokenValidated = static ctx =>
                     {
                         if (ctx.Principal is { } principal
                             && ctx.HttpContext.RequestServices.GetRequiredService<AuthRevocations>().IsRefused(principal))
-                            ctx.Fail("The session has ended.");
+                            ctx.Fail("The session has ended, or the token carries more than its user has now.");
                         return Task.CompletedTask;
                     },
                 };

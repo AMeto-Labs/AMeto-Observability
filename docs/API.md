@@ -51,6 +51,8 @@ A sign-in has two parts. The **access token** (a JWT, 15 minutes) goes in the `A
 
 A session ends on sign-out, when an admin ends the user's sessions or blocks the account, when the account is deleted, and after 30 days unused. For Google and Microsoft sign-ins, it also ends when the provider stops accepting the account (disabled, deleted, sessions revoked); the provider is asked at most once an hour. A token issued under an ended session is refused on its next request, and an open live tail is cut.
 
+A token that carries more than its user has now, a higher role or a view scope taken from them, is refused the same way, but the session goes on: `POST /api/auth/refresh` gives a token with the rights the user has. What an admin adds comes with the next token.
+
 ### `POST /api/auth/login`
 
 Sign in with a local account. Sets the session cookie.

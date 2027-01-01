@@ -43,9 +43,8 @@ internal static class ApiKeyScopes
     /// <summary>
     /// The scopes within which the caller may deal in keys, or null for one who may not at all.
     ///
-    /// <para>Read from the database and not from the access token. A token is up to fifteen minutes
-    /// behind what an administrator has set, and that is all the harm a stale one does elsewhere;
-    /// a key made with it would go on working after the token is gone.</para>
+    /// <para>Read from the database and not from the access token: a key outlives the token it is
+    /// made with, so it is measured by what its maker has at that moment.</para>
     /// </summary>
     public static ViewPermissions? Of(ClaimsPrincipal caller, AuthStore store)
     {

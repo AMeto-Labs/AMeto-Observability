@@ -2,7 +2,6 @@ import {
   ChangeDetectionStrategy,
   Component,
   computed,
-  effect,
   inject,
   signal,
   OnInit,
@@ -80,7 +79,7 @@ export class ApiKeysSectionComponent implements OnInit {
     this.newName().trim().length > 0 || this.newDescription().trim().length > 0 || this.newKeyManual().trim().length > 0));
 
   constructor() {
-    effect(() => this.dirtyService.mark('api-keys', this.dirty()));
+    this.dirtyService.track('api-keys', this.dirty);
   }
 
   ngOnInit(): void {

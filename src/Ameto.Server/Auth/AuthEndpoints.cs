@@ -99,8 +99,9 @@ internal static class AuthEndpoints
         // The session cookie is the credential, not the bearer token: this is what runs when
         // the access token has already expired, so it cannot require one. AuthSessions decides
         // whether the session may continue (revoked, blocked, deleted, provider refusal) and
-        // rotates the cookie. Role and permissions come from the database each time, so an
-        // admin's change reaches the user within one access-token lifetime.
+        // rotates the cookie. Role and permissions come from the database each time: what an admin
+        // added reaches the user with the next token, and what they took away ends the current one
+        // at once (AuthRevocations), which brings the page here for the next.
         app.MapPost("/api/auth/refresh", async (HttpContext ctx, AuthSessions sessions, JwtIssuer issuer) =>
         {
             var session = await sessions.RefreshAsync(ctx, ctx.RequestAborted);
@@ -194,15 +195,20 @@ internal static class AuthEndpoints
         }).RequireAuthorization();
 
         // ── Users: update role ────────────────────────────────────────────────
-        app.MapPatch("/api/users/{id}/role", (HttpContext ctx, string id, UpdateRoleRequest req, AuthStore store) =>
+        // Here and below: the database first, then the tokens that carry more than it says.
+        app.MapPatch("/api/users/{id}/role", (
+            HttpContext ctx, string id, UpdateRoleRequest req, AuthStore store, AuthRevocations revocations) =>
         {
             if (!IsAdmin(ctx)) return Results.Forbid();
             var role = AuthStore.NormaliseRole(req.Role);
-            return store.UpdateUserRole(id, role) ? Results.NoContent() : Results.NotFound();
+            if (!store.UpdateUserRole(id, role)) return Results.NotFound();
+            revocations.RightsChanged(id);
+            return Results.NoContent();
         }).RequireAuthorization();
 
         // ── Users: update display name + role (detail page) ───────────────────
-        app.MapPatch("/api/users/{id}", (HttpContext ctx, string id, UpdateUserRequest req, AuthStore store) =>
+        app.MapPatch("/api/users/{id}", (
+            HttpContext ctx, string id, UpdateUserRequest req, AuthStore store, AuthRevocations revocations) =>
         {
             if (!IsAdmin(ctx)) return Results.Forbid();
             var name = req.DisplayName?.Trim();
@@ -213,7 +219,9 @@ internal static class AuthEndpoints
             var perms = req.Permissions is int p
                 ? (ViewPermissions)p & ViewPermissions.All
                 : (store.GetUser(id)?.Permissions ?? ViewPermissions.All);
-            return store.UpdateUser(id, name, role, perms) ? Results.NoContent() : Results.NotFound();
+            if (!store.UpdateUser(id, name, role, perms)) return Results.NotFound();
+            revocations.RightsChanged(id);
+            return Results.NoContent();
         }).RequireAuthorization();
 
         // ── Users: reset password (admin, local users only) ───────────────────
@@ -300,10 +308,10 @@ internal static class AuthEndpoints
 
             if (!store.DeleteUser(id)) return Results.NotFound();
             // Its open tabs stop now, not when their access tokens run out. And the username is
-            // free again — an OAuth domain rule may provision the same person afresh — so it must
-            // not stay on the blocked list.
+            // free again — an OAuth domain rule may provision the same person afresh — so nothing
+            // remembered of the old account may hold for the new one.
             sessions.RevokeAllForUser(id, "deleted");
-            if (target is not null) revocations.UserUnblocked(target.Username);
+            if (target is not null) revocations.UserDeleted(target.Username);
             return Results.NoContent();
         }).RequireAuthorization();
 
@@ -398,7 +406,7 @@ internal static class AuthEndpoints
         token       = issuer.Issue(user, sessionId),
         expiresIn   = JwtIssuer.ExpiresInSeconds,
         role        = user.Role,
-        permissions = (int)(user.Role == "admin" ? ViewPermissions.All : user.Permissions),
+        permissions = (int)JwtIssuer.ScopesOf(user),
     };
 }
 
