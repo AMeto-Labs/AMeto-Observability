@@ -235,13 +235,16 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
     // moved back by as much as that clock is ahead. What it said is in an attribute of its own; its duration stays, and so do the
     // times of its events, which are kept from the start on.
     //
-    // BY HOW MUCH THAT IS SAYS THE END OF THE FIRST ONE: a span is sent once it has ended, so that one is taken to have ended when
-    // it came. How long it was on its way nobody says; that is seconds as a rule. Those that follow are moved by just as much,
-    // whichever service they are of and whichever request they come with: they lie to each other as they were sent, and a trace
-    // keeps its shape. With each of them at the time it came, all spans of a trace would begin at once.
+    // BY HOW MUCH THAT IS SAYS ITS END: a span is sent once it has ended, so its clock is ahead by what lies between the time it
+    // came and its end, and by as long as it was on its way. How long that was nobody says: seconds as a rule, and minutes where
+    // the server could not be reached. And this server's own clock may be a little off as well.
     //
-    // A LOCAL TIME SENT FOR UTC is ahead by whole quarters of an hour, as time zones are. So a clock that is ahead by such a number
-    // give or take a minute is taken to be ahead by that number, and its spans come out under the time they truly were at.
+    // A LOCAL TIME SENT FOR UTC is ahead by whole quarters of an hour, as time zones are. So where a clock may be ahead by such a
+    // number it is taken to be, whatever came before, and its spans are stored under the time they truly were at.
+    //
+    // ANY OTHER CLOCK is measured by the first span that comes from it, as one that ended when it came, and those that follow are
+    // moved by just as much. So either way the spans of a trace lie to each other as they were sent. With each of them at the time
+    // it came, they would all begin at once.
 
     /// <summary>How long after it came a span may say it starts, and is believed: clocks are a little off.</summary>
     internal const long MostAheadNanos = 3600L * 1_000_000_000;
@@ -275,9 +278,8 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
 
     /// <summary>
     /// By how much the clock is ahead that was the last to be seen so; 0, as the right one is, while there has been none. One is
-    /// enough to remember: such clocks are rare, and where there are two, each is measured anew when its turn comes, as
-    /// the only one is after a restart. A local time comes out at the same number every time, any other clock some seconds more or
-    /// less ahead.
+    /// enough to remember: a local time comes out at the same number every time, and any other such clock is rare. Where there are
+    /// two, each is measured anew when its turn comes, as the only one is after a restart, and comes out some seconds more or less ahead.
     /// </summary>
     private long _lastAhead;
 
@@ -292,21 +294,26 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
 
     /// <summary>
     /// By how much the clock is ahead that a span has its times from, and so by how much it is to be moved back; 0 when it is believed.
-    /// It is the clock seen last if the span, moved back for that one, ends where one that has just been sent may have: in the
-    /// last ten minutes, or, as clocks are a little off, in the next one. That holds whenever it began: the span of a long job need not
-    /// start ahead at all. Any other clock shows by a start that is too far ahead, and the end says by how much.
+    /// A clock shows that it is ahead by a start that is too far ahead. Once that is known, it shows by the end of a span as well: moved
+    /// back for the clock seen last, one that has just been sent ends in the last ten minutes, or, as clocks are a little off,
+    /// in the next one. So the span of a long job need not start ahead itself.
+    ///
+    /// <para>A clock that is an hour ahead is believed, and that holds where it is a little off as well: otherwise some spans of such a
+    /// sender would be moved and some not.</para>
     /// </summary>
     private long HowFarAhead(in RawBatch batch, long startTimeUnixNano, long durationNanos)
     {
         // A start before 1970 is none, and would come out far ahead for being out of the range of a long.
-        long end  = Math.Max(startTimeUnixNano, 0) - batch.CameAt + (durationNanos is > 0 and <= LongestNanos ? durationNanos : 0);
-        long last = Volatile.Read(ref _lastAhead);
-        if (end - last is >= -10 * MinuteNanos and <= MinuteNanos) return last;
-        if (startTimeUnixNano <= batch.LatestStart) return 0;
+        long end   = Math.Max(startTimeUnixNano, 0) - batch.CameAt + (durationNanos is > 0 and <= LongestNanos ? durationNanos : 0);
+        long last  = Volatile.Read(ref _lastAhead);
+        bool known = end - last is >= -10 * MinuteNanos and <= MinuteNanos;
+        if (!known && startTimeUnixNano <= batch.LatestStart) return 0;
 
-        long zone  = (end + ZoneNanos / 2) / ZoneNanos * ZoneNanos;
-        long ahead = Math.Abs(end - zone) <= MinuteNanos ? zone : end;
-        Volatile.Write(ref _lastAhead, ahead);
+        // A zone's, if the span may have been on its way for what is missing: exporters go on trying for five minutes, when nobody has told them otherwise.
+        long ahead = (end - MinuteNanos + ZoneNanos - 1) / ZoneNanos * ZoneNanos;
+        if (end - ahead < -5 * MinuteNanos) ahead = known ? last : end;
+        if (ahead <= MostAheadNanos) return 0;
+        if (ahead != last) Volatile.Write(ref _lastAhead, ahead);
         return ahead;
     }
 
