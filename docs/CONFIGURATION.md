@@ -515,6 +515,20 @@ The certificate is hot-reloaded on every new TLS handshake — replace the `.pfx
 
 ---
 
+## Master key (`Ameto:MasterKey`)
+
+The secrets in `Ameto.db` are encrypted with this key: those of alert channels, the one the masking tokens of the AI endpoint are made with, and the refresh tokens of Google and Microsoft accounts. Where it is not set, the server generates a key at its first start and keeps it as `secret.key` in the data directory. The key is 32 bytes, as base64 or as 64 hex characters.
+
+For production keep it off the data volume, so that a copy of the volume does not hold both the secrets and their key. On a server that has run already:
+
+1. Set `Ameto__MasterKey` in the environment to the contents of `secret.key`, as they are.
+2. Restart the server. It takes the key from there and does not look at the file.
+3. Keep a copy of the key in a safe place, and delete `secret.key` from the data directory.
+
+Do not set a new key there: the stored secrets cannot be read with it. Nothing is sent to the channels that have one, `/mcp` answers `503`, and people who sign in through Google or Microsoft have to sign in again within a day. On a new server, before its first start, any key will do: `openssl rand -base64 32` makes one.
+
+---
+
 ## Upgrading and rolling back: on-disk formats
 
 ### Log segments (`*.seg`), v7 → v8: logs written by earlier releases are written again in the background

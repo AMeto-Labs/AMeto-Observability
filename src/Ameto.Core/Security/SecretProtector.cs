@@ -98,7 +98,7 @@ public sealed class AesGcmSecretProtector : ISecretProtector
 ///   1. <paramref name="configuredKey"/> (from <c>Ameto:MasterKey</c> / env <c>AMETO__MasterKey</c>) —
 ///      base64 (32 bytes) or 64-char hex.
 ///   2. A generated <c>{dataDirectory}/secret.key</c> (created once, owner-only).
-/// For production, set the env key and keep it OFF the data volume.
+/// For production, set the env key to what that file holds and keep it OFF the data volume.
 /// </summary>
 public static class SecretProtectorFactory
 {

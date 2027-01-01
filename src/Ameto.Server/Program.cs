@@ -125,7 +125,8 @@ builder.Services.AddSingleton<Ameto.Core.ISecretProtector>(sp =>
         serverOptions.DataDirectory,
         builder.Configuration["Ameto:MasterKey"],
         path => sp.GetRequiredService<ILogger<Ameto.Core.AesGcmSecretProtector>>().LogWarning(
-            "Secret protector: generated a new master key at {Path}. For production set AMETO__MasterKey and keep it off the data volume.",
+            "Secret protector: generated a new master key at {Path}. For production keep it off the data volume: set AMETO__MasterKey to what "
+          + "that file holds (with a new value the stored secrets cannot be read), and once the server has started with it, take the file away.",
             path)));
 
 // ── Auth services (SQLite) ──────────────────────────────────────────────────────
