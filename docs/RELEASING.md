@@ -66,10 +66,11 @@ Actions → **Demo build** → Run workflow → the release branch, or:
 gh workflow run demo.yml --ref release/v1.1.0
 ```
 
-Each run publishes the next `v1.1.0-rc.N`:
+Each run publishes a `v1.1.0-rc.N`. N goes up by one with every demo build and does not start again for the next release:
 
 - `ghcr.io/ameto-labs/ameto:v1.1.0-rc.N`, and the moving tag `:rc`, which is the newest demo build of any release;
-- a GitHub pre-release with the Linux archive and its checksum.
+- a GitHub pre-release with the Linux archive and its checksum. If the release branch changes `.github/workflows`, GitHub
+  allows no pre-release of it, and the archive is an artifact of the run.
 
 `:latest` stays on the last release, and servers are not offered a demo build as an update. A server that runs one is
 offered no update either, not even the release it became: move it by hand.

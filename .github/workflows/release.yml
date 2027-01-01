@@ -61,10 +61,11 @@ jobs:
     permissions:
       contents: write
       packages: write
-    # One at a time: `latest` is whatever was pushed last.
+    # One at a time: `latest` is whatever was pushed last. `max`: by default a third release would
+    # cancel the second while it waits, and the second would never come out.
     concurrency:
       group: release
-      cancel-in-progress: false
+      queue: max
     uses: ./.github/workflows/publish.yml
     with:
       version: ${{ needs.version.outputs.version }}

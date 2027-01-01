@@ -111,10 +111,42 @@ jobs:
           shopt -s nullglob   # a demo build has no zip
           sha256sum ameto-*.tar.gz ameto-*.zip > SHA256SUMS.txt
 
+      # GitHub refuses a workflow's token a release of a commit whose .github/workflows are not those
+      # of the default branch. A release is main itself. A release branch may carry a change of CI,
+      # and then its demo build leaves the archive with the run instead.
+      - name: Can this commit have a GitHub Release?
+        id: page
+        env:
+          PRERELEASE: ${{ inputs.prerelease }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          allowed=true
+          if [ "$PRERELEASE" = "true" ]; then
+            git fetch -q --depth=1 origin "$DEFAULT_BRANCH"
+            if ! git diff --quiet FETCH_HEAD HEAD -- .github/workflows; then
+              allowed=false
+              echo "::notice::.github/workflows differ from $DEFAULT_BRANCH, so GitHub allows no pre-release of this commit: the archive is an artifact of this run."
+            fi
+          fi
+          echo "allowed=$allowed" >> "$GITHUB_OUTPUT"
+
+      - name: Keep the archive with the run
+        if: ${{ steps.page.outputs.allowed == 'false' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ameto-${{ env.RELEASE_VERSION }}-linux-x64
+          path: |
+            ameto-*.tar.gz
+            SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30
+
       # The install guide with the version filled in, then GitHub's list of the merged pull requests:
       # those merged into the release branch are in it. The release it starts from is named, or GitHub
       # may pick the demo build before this release and leave its features out.
       - name: Compose release notes
+        if: ${{ steps.page.outputs.allowed == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
           GUIDE: ${{ inputs.prerelease && '.github/demo-body.md' || '.github/release-body.md' }}
@@ -128,7 +160,13 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f "tag_name=$RELEASE_VERSION" \
             -f "target_commitish=$COMMIT" "${since[@]}" --jq .body >> RELEASE_BODY.md
 
+      - name: Is it the latest release?
+        id: newest
+        shell: bash   # with pipefail
+        run: bash .github/scripts/is-latest.sh "$RELEASE_VERSION" | tee -a "$GITHUB_OUTPUT"
+
       - name: Publish GitHub Release
+        if: ${{ steps.page.outputs.allowed == 'true' }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ env.RELEASE_VERSION }}
@@ -136,7 +174,7 @@ jobs:
           target_commitish: ${{ inputs.ref }}
           body_path: RELEASE_BODY.md
           prerelease: ${{ inputs.prerelease }}
-          make_latest: ${{ inputs.prerelease && 'false' || 'true' }}
+          make_latest: ${{ steps.newest.outputs.latest }}
           files: |
             ameto-*.tar.gz
             ameto-*.zip
@@ -169,6 +207,11 @@ jobs:
         id: source
         run: echo "short=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
 
+      - name: Is it the latest release?
+        id: newest
+        shell: bash   # with pipefail
+        run: bash .github/scripts/is-latest.sh "$RELEASE_VERSION" | tee -a "$GITHUB_OUTPUT"
+
       # Computes lowercase image refs + standard OCI labels.
       # docker/metadata-action lowercases the owner automatically (GHCR requires it).
       # A release moves `latest`, a demo build moves `rc`.
@@ -179,7 +222,7 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
             type=raw,value=${{ env.RELEASE_VERSION }}
-            type=raw,value=latest,enable=${{ !inputs.prerelease }}
+            type=raw,value=latest,enable=${{ steps.newest.outputs.latest }}
             type=raw,value=rc,enable=${{ inputs.prerelease }}
             type=raw,value=sha-${{ steps.source.outputs.short }}
           labels: |
