@@ -37,28 +37,32 @@
         </button>
       </div>
     </header>
-    <!-- One band at a time: the three tabs in place of the stacked bands. -->
-    <div class="ph-tabs" role="tablist" aria-label="Signal">
-      @for (s of signals; track s.id) {
-        <button type="button" role="tab" class="ph-tab" [attr.aria-selected]="store.tab() === s.id" (click)="store.setTab(s.id)">
-          <lucide-icon [name]="s.icon" [size]="13" />{{ s.label }}
-        </button>
-      }
-    </div>
+    <!-- One band at a time: the tabs in place of the stacked bands. -->
+    @if (signals().length > 1) {
+      <div class="ph-tabs" role="tablist" aria-label="Signal">
+        @for (s of signals(); track s.id) {
+          <button type="button" role="tab" class="ph-tab" [attr.aria-selected]="tab() === s.id" (click)="store.setTab(s.id)">
+            <lucide-icon [name]="s.icon" [size]="13" />{{ s.label }}
+          </button>
+        }
+      </div>
+    }
   }
 
   <div class="bands">
     @if (viewport.phone()) {
       <div class="ph-win tn">{{ store.subtitle() }}</div>
     }
-    @if (store.window(); as w) {
-      @if (!viewport.phone() || store.tab() === 'logs') {
+    @if (!signals().length) {
+      <app-empty-state icon="lock" text="No statistics to show: you have no access to logs, metrics or traces" />
+    } @else if (store.window(); as w) {
+      @if (bands().includes('logs')) {
         <app-stats-logs [window]="w" [caption]="store.caption()" />
       }
-      @if (!viewport.phone() || store.tab() === 'metrics') {
+      @if (bands().includes('metrics')) {
         <app-stats-metrics [window]="w" [caption]="store.caption()" />
       }
-      @if (!viewport.phone() || store.tab() === 'traces') {
+      @if (bands().includes('traces')) {
         <app-stats-traces [window]="w" [caption]="store.caption()" />
       }
     } @else {

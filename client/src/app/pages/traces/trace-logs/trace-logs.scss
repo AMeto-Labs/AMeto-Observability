@@ -1,0 +1,152 @@
+@use 'breakpoints' as bp;
+
+// --svc-col is the shared row's SERVICE column (event-list-row.scss reads it, 140px when unset — the
+// Events page's width). A trace's logs come from a handful of services, and in a span's tab the rows
+// sit in half of a 200px panel, where 140px of service name left the message a stub.
+:host {
+  --svc-col: 112px;
+  --span-col: 190px;
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  outline: none;   // focused by a button that went away (read-again.ts), not by the reader
+  container: trace-logs / inline-size;
+  background: var(--bg-main);  /* the ground the colours of a log row are chosen on */
+}
+
+// ── In place of the rows, and over them ──────────────────────────────────────
+.logs-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 12px;
+  color: var(--text-muted);
+  font-size: var(--fs-sm);
+}
+
+.logs-wait { display: inline-flex; align-items: center; gap: 6px; }
+.spin { animation: trace-logs-spin 1s linear infinite; }
+@keyframes trace-logs-spin { to { transform: rotate(360deg); } }
+
+.logs-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  padding: 5px 12px;
+  border-bottom: 1px solid var(--border);
+  color: var(--text-secondary);
+  font-size: var(--fs-xs);
+  line-height: var(--lh-ui);
+
+  lucide-icon { flex-shrink: 0; color: var(--text-muted); }
+  app-read-again { margin-left: auto; }
+  a { color: var(--accent); }
+}
+
+// ── Rows: the Events page's own (app-event-list-row), at the height that component pins for itself
+//    (--log-row-h, --log-row-h-touch), so a log reads the same here as in the Events list. Only the
+//    separator, the match tint and the span at the end are of this list ──
+.logs-wrap { flex: 1; min-height: 0; overflow-y: auto; }
+
+// The columns of event-list-row.scss. In the scrolled box, so that its scrollbar is beside both.
+.logs-head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  height: 24px;
+  padding-left: 12px;   // the mark's 2px, the row's stripe and its margin
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: var(--fs-2xs);
+  font-weight: var(--fw-semibold);
+  letter-spacing: var(--ls-caps);
+  text-transform: uppercase;
+}
+.lh-time    { flex: 0 0 162px; }
+.lh-level   { flex: 0 0 38px; }
+.lh-service { flex: 0 0 var(--svc-col); padding-right: 10px; overflow: hidden; }
+.lh-message { flex: 1; min-width: 0; }
+.lh-span    { flex: 0 0 var(--span-col); padding-left: 9px; overflow: hidden; }
+
+.tl-log {
+  display: flex;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 40%, transparent);
+  border-left: 2px solid transparent;
+  transition: background 120ms ease;
+
+  &:last-child { border-bottom: none; }
+
+  // Logs of the span that is open, among those of the whole trace.
+  &--match {
+    background: color-mix(in srgb, var(--accent) 7%, transparent);
+    border-left-color: var(--accent);
+  }
+}
+
+.tl-log-row { flex: 1; min-width: 0; }
+
+.log-span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 var(--span-col);
+  min-width: 0;
+  padding: 0 8px;
+  background: none;
+  border: none;
+  border-left: 1px solid var(--border-soft);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--fs-2xs);
+  text-align: left;
+
+  &.none { color: var(--text-muted); cursor: default; }
+}
+button.log-span {
+  cursor: pointer;
+
+  &:hover, &:focus-visible { background: var(--bg-elevated); color: var(--text-primary); }
+  &:focus-visible { outline-offset: -2px; }
+}
+
+.span-dot { flex-shrink: 0; width: 6px; height: 6px; border-radius: 50%; }
+.span-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+// Beside the trace list on a narrow desktop: the span names the service as well, by its colour and its title.
+@container trace-logs (max-width: 700px) {
+  .logs-wrap:has(.logs-head) { --svc-col: 0px; --span-col: 120px; }
+  .lh-service { visibility: hidden; }   // its padding stays, as the row's does
+}
+
+// ── Phone: the rows in two lines, a span's name over its logs ─────────────────
+@include bp.below(bp.$bp-sm) {
+  .tl-log { border-bottom: none; }
+
+  .span-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    height: 28px;
+    padding: 0 10px;
+    background: var(--surface);
+    border: none;
+    border-bottom: 1px solid var(--border-soft);
+    color: var(--text-secondary);
+    font: inherit;
+    font-size: var(--fs-xs);
+    text-align: left;
+    cursor: pointer;
+
+    &.none { color: var(--text-muted); cursor: default; }
+    lucide-icon { margin-left: auto; color: var(--text-muted); }
+  }
+}
