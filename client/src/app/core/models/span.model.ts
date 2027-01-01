@@ -77,6 +77,17 @@ export interface SpanEventMark {
   at:   number | null;
 }
 
+/** The attribute that has the start a span was sent with, when the server stored it under an earlier one: its sender's clock was ahead. */
+const SENT_START = 'ameto.start_clamped';
+
+/** When the span started by the clock of its sender, in nanoseconds since 1970; to the millisecond when the server moved it. */
+export function sentStartNano(span: SpanDto): number {
+  const said = span.attributes[SENT_START];
+  // Written to the nanosecond, which not every browser reads. And a sender may have an attribute of this name, with anything in it.
+  const ms = Date.parse(String(said).slice(0, 23) + 'Z');
+  return Number.isNaN(ms) ? span.startTimeUnixNano : ms * 1_000_000;
+}
+
 /** All a span says besides its attributes (GET /api/traces/{traceId}/spans/{spanId}/events). */
 export interface SpanMoreDto {
   statusMessage: string | null;

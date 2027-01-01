@@ -1,3 +1,5 @@
+using System.Globalization;
+using Ameto.Columnar;
 using Microsoft.Extensions.Logging;
 
 namespace Ameto.Tracing.Ingestion;
@@ -46,12 +48,16 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
     /// The calling thread's raw batch into this endpoint: how many of its spans were refused, and
     /// whether the first of them was refused for room — the ring full, which a retry finds freer —
     /// rather than for being heavier than the whole ring, which no retry fits (#138). The prefix
-    /// refused after it inherits the reason.
+    /// refused after it inherits the reason. And when the first of them came, with the latest start that is believed of any
+    /// (<see cref="MostAheadNanos"/>); how many of them were moved back, as the clock of their sender is ahead
+    /// (<see cref="HowFarAhead"/>), and the first of those for the log.
     /// </summary>
     private struct RawBatch
     {
         public SpanIngestionEndpoint? Owner;
-        public int                    Refused;
+        public long                   CameAt, LatestStart, FirstMovedBy;
+        public string?                FirstMovedOf;
+        public int                    Moved, Refused;
         public bool                   ForRoom;
     }
 
@@ -156,10 +162,22 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
         ReadOnlySpan<byte> msgpackAttributes, int resourceBytes, ReadOnlySpan<byte> more)
     {
         ref var batch = ref t_batch;
-        if (batch.Owner != this) batch = new RawBatch { Owner = this };
+        if (batch.Owner != this) batch = NewBatch();
 
         // A PREFIX: once one span of the batch was refused, the rest are too.
         if (batch.Refused > 0) { batch.Refused++; return false; }
+
+        long ahead = startTimeUnixNano > batch.LatestStart || Volatile.Read(ref _lastAhead) != 0 ? HowFarAhead(in batch, startTimeUnixNano, durationNanos) : 0;
+        if (ahead != 0)
+        {
+            if (batch.FirstMovedOf is null)
+            {
+                batch.FirstMovedOf = System.Text.Encoding.UTF8.GetString(serviceUtf8[..Math.Min(serviceUtf8.Length, 200)]);
+                batch.FirstMovedBy = ahead;
+            }
+            msgpackAttributes  = WithSentStart(msgpackAttributes, startTimeUnixNano);
+            startTimeUnixNano -= ahead;
+        }
 
         var fields = new SpanHeader
         {
@@ -173,7 +191,11 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
             HttpStatusCode     = httpStatusCode,
             ResourceByteLength = SpanHeader.ResourceLength(resourceBytes),
         };
-        if (_ring.TryEnqueueRaw(in fields, nameUtf8, serviceIdx, serviceUtf8, msgpackAttributes, more)) return true;
+        if (_ring.TryEnqueueRaw(in fields, nameUtf8, serviceIdx, serviceUtf8, msgpackAttributes, more))
+        {
+            if (ahead != 0) batch.Moved++;
+            return true;
+        }
 
         batch.Refused = 1;
         batch.ForRoom = _ring.LastRefusalWasForRoom;
@@ -197,10 +219,149 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
 
         ref var batch = ref t_batch;
         if (batch.Owner != this) return;
-        int refused = batch.Refused;
+        var ended = batch;
         batch = default;
-        if (refused > 0) NoteRefusal(refused);
+        if (ended.Refused > 0) NoteRefusal(ended.Refused);
+        if (ended.FirstMovedOf is null) return;
+        t_withSentStart?.Clear(most: 64 * 1024);          // one span may have had megabytes of attributes
+        if (ended.Moved > 0) NoteAhead(ended.Moved, ended.FirstMovedOf, ended.FirstMovedBy);
     }
+
+    // ── A SPAN FROM THE FUTURE IS STORED UNDER THE TIME IT WAS ──────────────────
+    //
+    // A sender whose clock is ahead, or that gives its local time for UTC, sends spans that start tomorrow, or in years. No
+    // window that ends now has them, so to whoever looks they are not there; and the file such a span lies in reaches from its
+    // neighbours to it, and is looked into for every window in between. So one that starts more than an hour after it came is
+    // moved back by as much as that clock is ahead. What it said is in an attribute of its own; its duration stays, and so do the
+    // times of its events, which are kept from the start on.
+    //
+    // BY HOW MUCH THAT IS SAYS ITS END: a span is sent once it has ended, so its clock is ahead by what lies between the time it
+    // came and its end, and by as long as it was on its way. How long that was nobody says: seconds as a rule, and minutes where
+    // the server could not be reached. And this server's own clock may be a little off as well.
+    //
+    // A LOCAL TIME SENT FOR UTC is ahead by whole quarters of an hour, as time zones are. So where a clock may be ahead by such a
+    // number it is taken to be, whatever came before, and its spans are stored under the time they truly were at.
+    //
+    // ANY OTHER CLOCK is measured by the first span that comes from it, as one that ended when it came, and those that follow are
+    // moved by just as much. So either way the spans of a trace lie to each other as they were sent. With each of them at the time
+    // it came, they would all begin at once.
+    //
+    // ONLY WHERE TWO SPANS OF A CLOCK FALL ON EITHER SIDE OF A LIMIT BELOW is one moved by another number than the other, or not at
+    // all. That takes a clock that is off by about as much as a limit says, a request that was minutes on its way, or a span of more
+    // than a day.
+
+    /// <summary>How long after it came a span may say it starts, and is believed: clocks are a little off.</summary>
+    internal const long MostAheadNanos = 3600L * 1_000_000_000;
+
+    private const long MinuteNanos = MostAheadNanos / 60;
+
+    /// <summary>Time zones are whole numbers of these apart.</summary>
+    private const long ZoneNanos = 15 * MinuteNanos;
+
+    /// <summary>One that says it took longer than a day is measured by its start: who is wrong about the one may be so about the other.</summary>
+    internal const long LongestNanos = 24 * MostAheadNanos;
+
+    /// <summary>
+    /// The month this was written in, in seconds since 1970: 2026-12-01. A clock that says it is earlier has not been set yet, as
+    /// on a machine that has just started and has none that runs without power. Nothing is measured by it: every span
+    /// would be from the future, and stored so long ago that its term is over.
+    /// </summary>
+    internal const long WrittenAt = 1_796_083_200;
+
+    /// <summary>The attribute that has the start a span was sent with, in UTC, when it is stored under another.</summary>
+    internal static ReadOnlySpan<byte> SentStart => "ameto.start_clamped"u8;
+
+    /// <summary>The attributes of the calling thread's last such span; what it takes is given back with the request's end when one was large.</summary>
+    [ThreadStatic] private static PooledBytes? t_withSentStart;
+
+    /// <summary>Test hook: how many bytes the calling thread keeps for them.</summary>
+    internal static int KeptForSentStartsForTest => t_withSentStart?.Capacity ?? 0;
+
+    /// <summary>The shortest gap between two warnings about them.</summary>
+    internal static readonly TimeSpan AheadWarningInterval = TimeSpan.FromMinutes(1);
+
+    /// <summary>
+    /// By how much the clock is ahead that was the last to be seen so; 0, as the right one is, while there has been none. One is
+    /// enough to remember: a local time comes out at the same number every time, and any other such clock is rare. That one is
+    /// measured anew behind another that is ahead, as it is after a restart, and comes out some seconds more or less ahead.
+    /// </summary>
+    private long _lastAhead;
+
+    private long _nextAheadWarningAt = long.MinValue;
+    private long _aheadSinceWarning;
+
+    private RawBatch NewBatch()
+    {
+        long now = (_time.GetUtcNow() - DateTimeOffset.UnixEpoch).Ticks * TimeSpan.NanosecondsPerTick;
+        return new RawBatch { Owner = this, CameAt = now, LatestStart = now < WrittenAt * 1_000_000_000 ? long.MaxValue : now + MostAheadNanos };
+    }
+
+    /// <summary>
+    /// By how much the clock is ahead that a span has its times from, and so by how much it is to be moved back; 0 when it is believed.
+    /// A clock shows that it is ahead by a start that is too far ahead. Once that is known, it shows by the end of a span as well: moved
+    /// back for the clock seen last, one that has just been sent ends in the last ten minutes, or, as clocks are a little off,
+    /// in the next one. So the span of a long job need not start ahead itself.
+    ///
+    /// <para>A clock that is an hour ahead is believed, and that holds where it is off by a minute as well: otherwise some spans of such
+    /// a sender would be moved and some not.</para>
+    /// </summary>
+    private long HowFarAhead(in RawBatch batch, long startTimeUnixNano, long durationNanos)
+    {
+        // A start before 1970 is none, and would come out far ahead for being out of the range of a long.
+        long end   = Math.Max(startTimeUnixNano, 0) - batch.CameAt + (durationNanos is > 0 and <= LongestNanos ? durationNanos : 0);
+        long last  = Volatile.Read(ref _lastAhead);
+        bool known = end - last is >= -10 * MinuteNanos and <= MinuteNanos;
+        if (!known && startTimeUnixNano <= batch.LatestStart) return 0;
+
+        // A zone's, if the span may have been on its way for what is missing: exporters go on trying for five minutes, when nobody has told them otherwise.
+        long ahead = (end - MinuteNanos + ZoneNanos - 1) / ZoneNanos * ZoneNanos;
+        if (end - ahead < -5 * MinuteNanos) ahead = known ? last : end;
+        if (ahead <= MostAheadNanos) return 0;
+        if (ahead != last) Volatile.Write(ref _lastAhead, ahead);
+        return ahead;
+    }
+
+    /// <summary>A span's attributes and one more behind them: the start it was sent with. Good until the thread's next span of this kind.</summary>
+    private static ReadOnlySpan<byte> WithSentStart(ReadOnlySpan<byte> attributes, long startTimeUnixNano)
+    {
+        int at = 0, count = 0;
+        // Not a map: no parser of ours writes such a thing, and what is stored of it is what came.
+        if (!attributes.IsEmpty && !MsgPackCanon.TryReadMapHeader(attributes, ref at, out count)) return attributes;
+
+        var with = t_withSentStart ??= new PooledBytes();
+        with.Clear();
+        MsgPackCanon.WriteMapHeader(with, count + 1);
+        with.Write(attributes[at..]);
+        MsgPackCanon.WriteString(with, SentStart);
+
+        Span<byte> text = stackalloc byte[30];                             // 2027-01-31T23:59:59.123456789Z
+        var start = DateTime.UnixEpoch.AddTicks(startTimeUnixNano / TimeSpan.NanosecondsPerTick);
+        start.TryFormat(text, out int length, "yyyy-MM-dd'T'HH:mm:ss.fffffff", CultureInfo.InvariantCulture);
+        long rest = startTimeUnixNano % TimeSpan.NanosecondsPerTick;
+        text[length++] = (byte)('0' + rest / 10);
+        text[length++] = (byte)('0' + rest % 10);
+        text[length++] = (byte)'Z';
+        MsgPackCanon.WriteString(with, text[..length]);
+        return with.Written;
+    }
+
+    private void NoteAhead(int spans, string service, long ahead)
+    {
+        Interlocked.Add(ref _aheadSinceWarning, spans);
+        long now  = _time.GetTimestamp();
+        long next = Volatile.Read(ref _nextAheadWarningAt);
+        if (now < next) return;
+        long step = (long)(AheadWarningInterval.TotalSeconds * _time.TimestampFrequency);
+        if (Interlocked.CompareExchange(ref _nextAheadWarningAt, now + step, next) != next) return;
+
+        LogAhead(_logger, Interlocked.Exchange(ref _aheadSinceWarning, 0), service, TimeSpan.FromSeconds(ahead / 1_000_000_000));
+    }
+
+    [LoggerMessage(Level = LogLevel.Warning,
+        Message = "{Spans} span(s) since the last such warning came with a time more than an hour ahead, those of {Service} by {Ahead}: the "
+                + "clock of their sender is ahead, or it sends its local time for UTC, or the clock of this server is behind. They are stored "
+                + "as much earlier, and the start they say is in their attribute ameto.start_clamped")]
+    private static partial void LogAhead(ILogger logger, long spans, string service, TimeSpan ahead);
 
     private void NoteRefusal(int refused)
     {

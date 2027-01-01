@@ -305,6 +305,25 @@ describe('the open trace', () => {
       expect(page.logs()).toEqual({ count: '2', total: '2 / 3 logs', rows: 2, waits: false });
     });
 
+    it('over the time a span was sent with too, when its sender was ahead and the server moved it', async () => {
+      const page = await boot();
+      await page.open('t');
+      const moved = { ...A, attributes: { 'ameto.start_clamped': new Date(T0 / MS + 5 * 3_600_000 + 20).toISOString().replace('Z', '000007Z') } };
+      await page.answer(page.asked.spans[0], [{ ...ROOT }, moved]);
+      await page.select(1);
+      await page.openLogs();
+      expect(page.asked.windows.map(w => w.map(t => (Date.parse(t) * MS - T0) / MS))).toEqual([[-60_000, 5 * 3_600_000 + 420 + 60_000]]);
+    });
+
+    it('over the time of its spans when a sender has an attribute of that name with no time in it', async () => {
+      const page = await boot();
+      await page.open('t');
+      await page.answer(page.asked.spans[0], [{ ...ROOT, attributes: { 'ameto.start_clamped': 5 as any } }, { ...A, attributes: { 'ameto.start_clamped': 'yes' } }]);
+      await page.select(1);
+      await page.openLogs();
+      expect(page.asked.windows.map(w => w.map(t => (Date.parse(t) * MS - T0) / MS))).toEqual([[-60_000, 500 + 60_000]]);
+    });
+
     it('when they were still on their way, which is dropped', async () => {
       const page = await opened();
       await page.openLogs();
