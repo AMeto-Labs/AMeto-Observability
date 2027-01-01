@@ -37,6 +37,12 @@ const TRACE_TOOLS: McpBuiltInTool[] = [
   { name: 'traces_search', title: 'Search traces', description: 'Traces by TraceQL.', takesFreeFilter: true, signal: 'traces', defaultOn: false, available: true, enabled: true },
 ];
 const WITH_TRACES: McpOverview = { ...OVERVIEW, tools: [...OVERVIEW.tools, ...TRACE_TOOLS] };
+/** What the AI keeps for people: one tool that reads and one that writes. */
+const QUERY_TOOLS: McpBuiltInTool[] = [
+  { name: 'queries_list', title: 'Saved queries', description: 'The queries this profile has saved.', takesFreeFilter: false, signal: 'logs', group: 'queries', writes: false, defaultOn: false, available: true, enabled: true },
+  { name: 'queries_save', title: 'Save a query', description: 'Keeps a query by name.', takesFreeFilter: true, signal: 'logs', group: 'queries', writes: true, defaultOn: false, available: true, enabled: true },
+];
+const WITH_QUERIES: McpOverview = { ...OVERVIEW, tools: [...OVERVIEW.tools, ...QUERY_TOOLS] };
 /** A server with tracing switched off: it keeps no spans, so its trace tools are not available. */
 const NO_TRACES: McpOverview = {
   ...OVERVIEW, signals: ['logs'], tools: [...OVERVIEW.tools, ...TRACE_TOOLS.map(t => ({ ...t, available: false }))],
@@ -554,6 +560,45 @@ describe('Settings → AI / MCP', () => {
     el<HTMLButtonElement>(f, 'app-mcp-profiles-tab button.m-sw[aria-label="Traces tools"]').click();
     await settle(f);
     expect(count('Traces')).toBe('0 of 3');
+    button(f, 'Cancel').click();
+    await settle(f);
+    await lists(f, [saved], TOOLS);
+  });
+
+  it('a tool that writes is switched on by itself: the switch of its group leaves it off', async () => {
+    const f = await open('profiles', { overview: WITH_QUERIES });
+    const group = el(f, 'app-mcp-profiles-tab [role=group][aria-label="Queries tools"]');
+    const tool = (name: string): HTMLButtonElement => el(f, `app-mcp-profiles-tab .tool-grid button.m-sw[aria-label="${name}"]`);
+    const on = () => ['queries_list', 'queries_save'].map(n => tool(n).getAttribute('aria-checked'));
+    const all2 = el<HTMLButtonElement>(f, 'app-mcp-profiles-tab button.m-sw[aria-label="Queries tools"]');
+    expect(group.textContent).toContain('kept for people on the Query page');
+    expect(tool('queries_save').parentElement!.textContent).toContain('writes');
+    expect(tool('queries_list').parentElement!.textContent).not.toContain('writes');
+    expect(text(f)).toContain('writes — saves something for people. Off in every profile until switched on here, one by one. At most 50 queries per profile.');
+    // The log tools are counted apart from it.
+    expect(el(f, '[role=row].pick').textContent).toContain('Logs 2');
+    expect(el(f, '[role=row].pick').textContent).not.toContain('Queries');
+
+    all2.click();
+    await settle(f);
+    expect(on()).toEqual(['true', 'false']);
+    tool('queries_save').click();
+    await settle(f);
+    expect(on()).toEqual(['true', 'true']);
+
+    button(f, 'Save').click();
+    await settle(f);
+    const put = http.expectOne({ method: 'PUT', url: '/api/mcp/profiles/p1' });
+    expect(put.request.body).toEqual({ tools: ['logs_overview', 'logs_search', 'queries_list', 'queries_save'] });
+    const saved = { ...PROFILES[0], tools: ['logs_overview', 'logs_search', 'queries_list', 'queries_save'] };
+    put.flush(saved);
+    await settle(f);
+    expect(el(f, '[role=row].pick').textContent).toContain('Logs 2 · Queries 2');
+
+    // Off goes for all of them, the one that writes too.
+    all2.click();
+    await settle(f);
+    expect(on()).toEqual(['false', 'false']);
     button(f, 'Cancel').click();
     await settle(f);
     await lists(f, [saved], TOOLS);
@@ -2635,6 +2680,16 @@ describe('Settings → AI / MCP', () => {
     // A tool that takes a filter the AI writes says so: a profile's Free-form filters switch withdraws it.
     expect(el(f, 'button.m-sw[aria-label="traces_search for every profile"]').closest('[role=row]')!.querySelector('.m-sig')!.textContent)
       .toBe('filter');
+  });
+
+  it('marks the tools that write, in the list of all of them', async () => {
+    const f = await open('tools', { overview: WITH_QUERIES });
+    await offered(f);
+    const row = (name: string) => el(f, `button.m-sw[aria-label="${name} for every profile"]`).closest('[role=row]')!;
+    expect(el(f, '[aria-label="Queries tools"]').textContent).toContain('2 tools · kept for people on the Query page');
+    expect(Array.from(row('queries_save').querySelectorAll('.m-sig')).map(m => m.textContent)).toEqual(['filter', 'writes']);
+    expect(row('queries_list').querySelector('.m-sig')).toBeNull();
+    expect(text(f)).toContain('the server does not offer it yet. writes — saves something for people.');
   });
 
   it('a tool of a signal the server keeps nothing of is greyed, whatever its switch says', async () => {

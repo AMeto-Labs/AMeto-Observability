@@ -57,3 +57,13 @@ export interface SavedQueryDto {
   readonly query: string;
   readonly updatedAt: string;
 }
+
+/** A query an AI profile saved for people over MCP: one list for everybody who may see what it reads. */
+export interface AiQueryDto {
+  readonly id: string;
+  readonly name: string;
+  readonly query: string;
+  /** The name of the profile that saved it. */
+  readonly profile: string;
+  readonly savedAt: string;
+}

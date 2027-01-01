@@ -9,6 +9,7 @@ holds every scope.
 |------|--------|---------|-------|
 | Logs, Query, Traces, Metrics, Stats | by view scope | by view scope | yes |
 | One's own saved queries | with the Logs or the Traces scope | with the Logs or the Traces scope | yes |
+| The queries the AI saved | see and copy those over what their scopes cover | see and copy those over what their scopes cover | yes, and delete |
 | One's own search history | yes | yes | yes |
 | Alerts: see the rules, what fires, the history, silences and maintenance | yes | yes | yes |
 | Alerts: acknowledge, silence, maintenance windows | no | yes | yes |

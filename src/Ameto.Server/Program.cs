@@ -448,6 +448,7 @@ app.MapQueryEndpoints();
 app.MapEventGroupsEndpoints();
 app.MapEventExportEndpoints();
 app.MapSavedQueryEndpoints();
+app.MapAiQueryEndpoints();
 if (enableAlerts)
     app.MapAlertEndpoints();
 app.MapRetentionEndpoints();

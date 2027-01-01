@@ -124,13 +124,14 @@
               </div>
               <div class="tool-grid" [class.wide]="g.wide">
                 @for (t of g.switches; track t.key) {
-                  <span class="m-row tight" [class.blocked]="t.blocked" [class.later]="t.later && !g.later" [attr.title]="t.blocked">
+                  <span class="m-row tight" [class.blocked]="t.blocked" [class.marked]="t.writes || t.later && !g.later" [attr.title]="t.blocked">
                     <button type="button" class="m-sw" role="switch"
                             [attr.aria-checked]="t.on" [attr.aria-label]="t.label"
                             [attr.aria-describedby]="t.blocked ? t.whyId : null"
                             [disabled]="!!t.blocked" (click)="toggleTool(t)"></button>
                     <span class="m-cd m-el">{{ t.name }}</span>
                     @if (t.blocked) { <span class="why" [id]="t.whyId">{{ t.blocked }}</span> }
+                    @if (t.writes) { <span class="m-sig on">writes</span> }
                     @if (t.later && !g.later) { <span class="m-sig">later</span> }
                     @if (t.draft) { <span class="m-hint m-fixed">draft</span> }
                     @if (t.sharesName) {
@@ -144,6 +145,7 @@
               </div>
             </div>
           }
+          @if (writesNote(); as note) { <span class="m-hint">{{ note }}</span> }
         </div>
 
         <div class="m-fld">

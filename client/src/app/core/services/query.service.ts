@@ -2,10 +2,10 @@ import { HttpClient, HttpErrorResponse } from '@angular/common/http';
 import { Injectable, inject } from '@angular/core';
 import { Observable, catchError, map, throwError } from 'rxjs';
 
-import { QueryField, QueryFieldsDto, QuerySourceName, QueryTableDto, SavedQueryDto } from '../models/query.model';
+import { AiQueryDto, QueryField, QueryFieldsDto, QuerySourceName, QueryTableDto, SavedQueryDto } from '../models/query.model';
 import { parseExactJson } from '../../shared/utils/exact-json';
 
-/** The Query page's side of the API: running a query, the fields there are, the queries kept by name. */
+/** The Query page's side of the API: running a query, the fields there are, the queries kept by name, those an AI saved. */
 @Injectable({ providedIn: 'root' })
 export class QueryService {
   private readonly http = inject(HttpClient);
@@ -40,6 +40,14 @@ export class QueryService {
   }
   delete(id: string): Observable<void> {
     return this.http.delete<void>(`/api/query/saved/${encodeURIComponent(id)}`).pipe(catchError(e => throwError(() => new Error(reasonOf(e)))));
+  }
+
+  fromAi(): Observable<AiQueryDto[]> {
+    return this.http.get<AiQueryDto[]>('/api/query/ai');
+  }
+  /** Takes it out of everybody's list; for an admin. */
+  deleteFromAi(id: string): Observable<void> {
+    return this.http.delete<void>(`/api/query/ai/${encodeURIComponent(id)}`).pipe(catchError(e => throwError(() => new Error(reasonOf(e)))));
   }
 }
 

@@ -1,0 +1,93 @@
+using Ameto.Query.Filtering;
+
+namespace Ameto.Mcp.Tools;
+
+/// <summary>
+/// The services a filter names, held against those a profile reads. A filter that runs for the AI needs none of this: the
+/// profile's scope is joined to it (<see cref="FilterGuard.Compose"/>) and what it asks of another service finds nothing. One
+/// that is KEPT — a query for people, a rule — goes on working where no profile is asked, so it says what it is of, and one
+/// that could only be of a service the profile does not see is refused with a word about why.
+/// </summary>
+internal static class ServiceScope
+{
+    /// <summary>
+    /// True when the condition by itself lets through only what the profile sees: one of the conditions that must all hold
+    /// names services, and each of them is the profile's.
+    /// </summary>
+    public static bool IsConfined(FilterNode condition, McpProfile profile) => condition switch
+    {
+        AndNode                                              => FilterGuard.Members(condition).Exists(member => IsConfined(member, profile)),
+        OrNode                                               => FilterGuard.Members(condition).TrueForAll(member => IsConfined(member, profile)),
+        CompareNode { Op: CompareOp.Eq, RightProperty: null } one => IsService(one.Property) && Sees(profile, one.Value),
+        InNode list                                          => IsService(list.Property) && list.Values.Length > 0 && Array.TrueForAll(list.Values, value => Sees(profile, value)),
+        _                                                    => false,
+    };
+
+    /// <summary>The same of a condition and of every subquery in it: that nothing it reads is of a service the profile does not see.</summary>
+    public static bool IsConfinedThroughout(FilterNode? condition, McpProfile profile) =>
+        profile.Services.Count == 0 || condition is not null && IsConfined(condition, profile) && HasConfinedSubqueries(condition, profile);
+
+    private static bool HasConfinedSubqueries(FilterNode condition, McpProfile profile) => condition switch
+    {
+        AndNode or OrNode       => FilterGuard.Members(condition).TrueForAll(member => HasConfinedSubqueries(member, profile)),
+        NotNode not             => HasConfinedSubqueries(not.Operand, profile),
+        InSubqueryNode subquery => IsConfinedThroughout(subquery.Where, profile),
+        _                       => true,
+    };
+
+    /// <summary>A condition, or none, that lets through only what the profile sees. One that does as it is comes back as it is.</summary>
+    public static FilterNode? Confine(FilterNode? condition, McpProfile profile)
+    {
+        if (profile.Services.Count == 0 || condition is not null && IsConfined(condition, profile)) return condition;
+        return condition is null ? Clause(profile) : new AndNode(condition, Clause(profile));
+    }
+
+    /// <summary>The services of a limited profile, as a condition.</summary>
+    public static FilterNode Clause(McpProfile profile) => profile.Services.Count == 1
+        ? FilterGuard.Equal("@service", profile.Services[0])
+        : new InNode("@service", [.. profile.Services]);
+
+    /// <summary>The first service the condition asks for that the profile does not see, in a subquery too; null where there is none.</summary>
+    public static string? FirstUnseen(FilterNode? condition, McpProfile profile)
+    {
+        if (condition is null || profile.Services.Count == 0) return null;
+        switch (condition)
+        {
+            case AndNode or OrNode:
+                var members = FilterGuard.Members(condition);
+                for (int i = members.Count - 1; i >= 0; i--)
+                    if (FirstUnseen(members[i], profile) is { } unseen) return unseen;
+                return null;
+            case CompareNode { Op: CompareOp.Eq, RightProperty: null, Value: string service } one when IsService(one.Property):
+                return Sees(profile, service) ? null : service;
+            case InNode list when IsService(list.Property):
+                return list.Values.OfType<string>().FirstOrDefault(service => !Sees(profile, service));
+            case InSubqueryNode subquery:
+                return FirstUnseen(subquery.Where, profile);
+            default:
+                return null;   // a 'not' asks for the others, and a pattern names none
+        }
+    }
+
+    /// <summary>What a profile is told whose <paramref name="what"/> asks for a service it does not see.</summary>
+    public static string Refusal(McpProfile profile, string service, string what) =>
+        $"This profile reads {Names(profile)}, and the {what} asks for @service = {FilterGuard.Quote(service)}. " +
+        (profile.Services.Count == 1 ? "Ask for that one, or leave @service out." : "Ask for one of those, or leave @service out.");
+
+    /// <summary>The services of a limited profile in a sentence.</summary>
+    public static string Names(McpProfile profile)
+    {
+        const int Most = 8;
+        var services = profile.Services;
+        return services.Count switch
+        {
+            1       => services[0],
+            <= Most => $"{string.Join(", ", services.Take(services.Count - 1))} and {services[^1]}",
+            _       => $"{string.Join(", ", services.Take(Most))} and {services.Count - Most} more services",
+        };
+    }
+
+    private static bool IsService(string path) => BuiltinFields.TryResolve(path, out var field) && field == BuiltinField.ServiceName;
+
+    private static bool Sees(McpProfile profile, object? service) => service is string name && profile.SeesService(name);
+}

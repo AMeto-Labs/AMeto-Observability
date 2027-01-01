@@ -23,7 +23,7 @@ namespace Ameto.Mcp;
 /// The list says how long it may be cached and that it is this caller's own.</para>
 /// </summary>
 internal sealed class McpToolHost(
-    McpStore store, LogTools tools, TraceTools traces, McpAudit audit, McpCallLimiter limiter, ISearchGate gate,
+    McpStore store, LogTools tools, TraceTools traces, SavedQueryTools queries, McpAudit audit, McpCallLimiter limiter, ISearchGate gate,
     StorageEngine storage, [FromKeyedServices(McpToolHost.ClockKey)] TimeProvider clock, ILogger<McpToolHost> logger)
 {
     /// <summary>
@@ -49,14 +49,16 @@ internal sealed class McpToolHost(
     /// </summary>
     public string InstructionsFor(McpProfile profile, McpSnapshot snapshot)
     {
-        var  offered     = McpSignals.None;
-        bool spanQueries = false;
+        var  offered      = McpSignals.None;
+        bool spanQueries  = false;
+        bool savesQueries = false;
         foreach (var tool in Offered(profile, snapshot, Kept))
         {
-            offered     |= tool.Signal;
-            spanQueries |= ReferenceEquals(tool, BuiltInTools.QueryOfSpans);
+            if (ReadsASignal(tool)) offered |= tool.Signal;
+            spanQueries  |= ReferenceEquals(tool, BuiltInTools.QueryOfSpans);
+            savesQueries |= ReferenceEquals(tool, SavesQueries);
         }
-        return BuiltInTools.InstructionsFor(offered == McpSignals.None ? McpSignals.Logs : offered, spanQueries);
+        return BuiltInTools.InstructionsFor(offered == McpSignals.None ? McpSignals.Logs : offered, spanQueries, savesQueries);
     }
 
     /// <summary>How long a client may keep a tool list before asking again.</summary>
@@ -122,6 +124,19 @@ internal sealed class McpToolHost(
         OffersBuiltIn(profile, BuiltInTools.Find(BuiltInTools.TracesSearch)!, snapshot.Settings, kept)
         && PublishedUnder(BuiltInTools.TracesSearch, profile, snapshot) is null;
 
+    private static readonly ToolDefinition SavesQueries = BuiltInTools.Find(BuiltInTools.QueriesSave)!;
+
+    /// <summary>Whether a tool reads what services sent, and not what is kept here for people.</summary>
+    private static bool ReadsASignal(ToolDefinition tool) => tool.Group == McpSignalNames.Of(tool.Signal);
+
+    /// <summary>
+    /// True when the profile is offered a built-in tool that reads the logs. A query over events is saved by such a profile
+    /// alone, as one over spans is by one with <see cref="MayQuerySpans"/>: a tool that saves opens no signal.
+    /// </summary>
+    internal static bool ReadsLogs(McpProfile profile, McpSnapshot snapshot, McpSignals kept) =>
+        BuiltInTools.All.Any(tool => tool.Signal == McpSignals.Logs && ReadsASignal(tool)
+            && OffersBuiltIn(profile, tool, snapshot.Settings, kept) && PublishedUnder(tool.Name, profile, snapshot) is null);
+
     /// <summary>
     /// The published tool <paramref name="profile"/> was granted under <paramref name="name"/>, if
     /// any. It wins over a built-in tool of the same name: a tool saved before a later build gave
@@ -163,7 +178,7 @@ internal sealed class McpToolHost(
                 Title       = definition.Title,
                 Description = definition.Description,
                 InputSchema = definition.InputSchema,
-                Annotations = new ToolAnnotations { Title = definition.Title, ReadOnlyHint = true, OpenWorldHint = false },
+                Annotations = new ToolAnnotations { Title = definition.Title, ReadOnlyHint = !definition.Writes, OpenWorldHint = false },
             });
 
         return ValueTask.FromResult(new ListToolsResult
@@ -274,8 +289,10 @@ internal sealed class McpToolHost(
         string name, McpPublishedTool? published, McpProfile profile, McpSnapshot snapshot,
         Dictionary<string, JsonElement> arguments, DateTimeOffset now, CancellationToken ct)
     {
-        // A published tool is a saved log filter; a built-in one says which signal it reads.
-        bool readsTraces = published is null && BuiltInTools.Find(name)?.Signal == McpSignals.Traces;
+        // A published tool is a saved log filter; a built-in one says which signal it reads, or that it is about what is kept.
+        var  builtIn     = published is null ? BuiltInTools.Find(name) : null;
+        bool readsTraces = builtIn?.Signal == McpSignals.Traces;
+        bool readsStore  = builtIn is null || ReadsASignal(builtIn);
 
         if (!await limiter.TryEnterAsync(snapshot.Settings.MaxConcurrent, PlaceWait, ct).ConfigureAwait(false))
             return ToolResult.Refused(RefusalKind.Limit, "The server is running as many AI searches as it allows. Try again in a moment.");
@@ -283,9 +300,11 @@ internal sealed class McpToolHost(
         {
             // The log store's searches share its slots with the Logs page. The trace engine has
             // none — the Traces page takes none either — so a trace call holds its AI place
-            // only, and runs under the same time budget as every AI call.
-            using var slot = readsTraces ? null : await gate.TryEnterAsync(ct).ConfigureAwait(false);
-            if (!readsTraces && slot is null)
+            // only, and runs under the same time budget as every AI call. Nor does a tool take one
+            // that reads no store.
+            bool takesSlot = readsStore && !readsTraces;
+            using var slot = takesSlot ? await gate.TryEnterAsync(ct).ConfigureAwait(false) : null;
+            if (takesSlot && slot is null)
                 return ToolResult.Refused(RefusalKind.Limit, "Too many searches are running on the server. Try again in a moment.");
 
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -302,8 +321,10 @@ internal sealed class McpToolHost(
                     Now      = now,
                     TimedOut = TimedOut,
                     MayQuerySpans = MayQuerySpans(profile, snapshot, Kept),
+                    ReadsLogs     = ReadsLogs(profile, snapshot, Kept),
                 };
                 if (published is not null) return await tools.RunPublishedAsync(published, call, deadline.Token).ConfigureAwait(false);
+                if (!readsStore) return queries.Run(name, call);
                 if (!readsTraces) return await tools.RunAsync(name, call, deadline.Token).ConfigureAwait(false);
 
                 var answer = await traces.RunAsync(name, call, deadline.Token).ConfigureAwait(false);

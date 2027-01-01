@@ -1,4 +1,4 @@
-import { McpBuiltInTool, McpInputSchema, McpMaskedBy, McpSignal } from '../../../../core/models/mcp.model';
+import { McpBuiltInTool, McpInputSchema, McpMaskedBy, McpSignal, McpToolGroup } from '../../../../core/models/mcp.model';
 import { JsonDigits, parseExactJson, writeExactJson } from '../../../../shared/utils/exact-json';
 
 /**
@@ -126,6 +126,17 @@ export const SIGNALS: readonly { id: McpSignal; label: string }[] = [
   { id: 'metrics', label: 'Metrics' },
 ];
 
+/** What the built-in tools are listed under: the signals, and what is kept here for people. */
+export const TOOL_GROUPS: readonly { id: McpToolGroup; label: string; hint: string }[] = [
+  { id: 'logs',    label: 'Logs',    hint: 'events of the services below' },
+  { id: 'traces',  label: 'Traces',  hint: 'spans of the services below' },
+  { id: 'metrics', label: 'Metrics', hint: 'series whose service.name is below' },
+  { id: 'queries', label: 'Queries', hint: 'kept for people on the Query page' },
+];
+
+/** What the `writes` beside a tool says. */
+export const WRITES_NOTE = 'writes — saves something for people.';
+
 /** What a store of each signal is called in a sentence: "the trace store". */
 const STORE_OF: Readonly<Record<McpSignal, string>> = { logs: 'the log store', traces: 'the trace store', metrics: 'the metric store' };
 
@@ -140,6 +151,7 @@ export function signalOf(signal: string | null | undefined): McpSignal {
  */
 export function rowsNoun(signal: McpSignal, tool: string | null | undefined, n: number | null | undefined): string {
   const one = n === 1;
+  if (tool?.startsWith('queries_')) return one ? 'query' : 'queries';
   if (signal === 'traces') {
     if (tool === 'traces_search') return one ? 'trace' : 'traces';
     if (tool === 'traces_get' || tool === 'traces_fields') return one ? 'span' : 'spans';
@@ -162,13 +174,16 @@ export interface ToolEntry {
   title: string;
   description: string;
   signal: McpSignal;
+  group: McpToolGroup;
   takesFreeFilter: boolean;
+  /** It saves something for people: a switch of a whole group leaves it as it is. */
+  writes: boolean;
   /** The server's tool; null for one that comes later. */
   tool: McpBuiltInTool | null;
 }
 
 /** The tools of a later update, each after the tool it is listed behind (null: at the end of its signal). */
-const LATER_TOOLS: readonly (Omit<ToolEntry, 'tool'> & { after: string | null })[] = [
+const LATER_TOOLS: readonly (Omit<ToolEntry, 'tool' | 'group' | 'writes'> & { after: string | null })[] = [
   {
     name: 'traces_aggregate', title: 'Count and p95 over spans', signal: 'traces', takesFreeFilter: true, after: 'traces_get',
     description: 'A table over spans: count and p95 by service and operation',
@@ -183,21 +198,22 @@ const LATER_TOOLS: readonly (Omit<ToolEntry, 'tool'> & { after: string | null })
   },
 ];
 
-/** The built-in tools by signal, in the server's order, with those of a later update in their places. */
+/** The built-in tools by group, in the server's order, with those of a later update in their places. */
 export function toolEntries(tools: readonly McpBuiltInTool[]): ToolEntry[] {
   const out: ToolEntry[] = tools.map(t => ({
     name: t.name, title: t.title, description: t.description, signal: t.signal ?? 'logs', takesFreeFilter: t.takesFreeFilter, tool: t,
+    group: t.group ?? t.signal ?? 'logs', writes: !!t.writes,
   }));
   for (const later of LATER_TOOLS) {
     if (out.some(e => e.name === later.name)) continue;
     const { after, ...entry } = later;
     const at = after === null ? -1 : out.findIndex(e => e.name === after);
-    const lastOfSignal = out.map(e => e.signal).lastIndexOf(entry.signal);
+    const lastOfSignal = out.map(e => e.group).lastIndexOf(entry.signal);
     const index = at >= 0 ? at + 1 : lastOfSignal >= 0 ? lastOfSignal + 1 : out.length;
-    out.splice(index, 0, { ...entry, tool: null });
+    out.splice(index, 0, { ...entry, group: entry.signal, writes: false, tool: null });
   }
-  // Grouped by signal, each group in the order above.
-  return SIGNALS.flatMap(s => out.filter(e => e.signal === s.id));
+  // Each group in the order above.
+  return TOOL_GROUPS.flatMap(g => out.filter(e => e.group === g.id));
 }
 
 /** `logs_search, logs_aggregate, logs_query, traces_search`: the tools a profile's Free-form filters switch withdraws. */

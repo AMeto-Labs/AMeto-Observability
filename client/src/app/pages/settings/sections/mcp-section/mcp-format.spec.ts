@@ -283,6 +283,8 @@ describe('AI / MCP — signals', () => {
     expect(rowsNoun('traces', 'traces_fields', 1)).toBe('span');
     expect(rowsNoun('traces', 'traces_overview', 4)).toBe('rows');
     expect(rowsNoun('metrics', 'metrics_query', 1)).toBe('series');
+    expect(rowsNoun('logs', 'queries_save', 1)).toBe('query');
+    expect(rowsNoun('logs', 'queries_list', 7)).toBe('queries');
   });
 
   it('says which store a call could not read, and what else refused it', () => {
@@ -309,6 +311,18 @@ describe('AI / MCP — signals', () => {
     expect(later.filter(e => e.name === 'traces_aggregate')).toEqual([expect.objectContaining({ title: 'The server\'s own', tool: own })]);
     // Grouped by signal whatever order the server lists them in.
     expect(toolEntries([SERVER[6], SERVER[0]]).map(e => e.name).slice(0, 2)).toEqual(['logs_overview', 'traces_overview']);
+  });
+
+  it('lists what is kept for people in a group of its own, whatever signal it is of', () => {
+    const own = [
+      { ...tool('queries_list', 'logs'), group: 'queries' as const },
+      { ...tool('queries_save', 'logs', true), group: 'queries' as const, writes: true },
+    ];
+    const entries = toolEntries([...own, ...SERVER]);
+    expect(entries.slice(-2).map(e => [e.name, e.group, e.writes])).toEqual([['queries_list', 'queries', false], ['queries_save', 'queries', true]]);
+    // The tools of a later update stay with their signals.
+    expect(entries.filter(e => e.group === 'logs')).toHaveLength(6);
+    expect(entries.filter(e => e.group === 'metrics').map(e => e.name)).toEqual(['metrics_catalog', 'metrics_query']);
   });
 
   it('names the tools a profile\'s Free-form filters switch withdraws, a later update\'s included', () => {
