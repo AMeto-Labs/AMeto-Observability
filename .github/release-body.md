@@ -13,6 +13,12 @@ A script that reads `GET /api/diagnostics` or `GET /api/replication/nodes` needs
 or delete. Keys that exist go on working with the rights they have, so look through **Settings → API Keys** after the
 upgrade: the list says who made each key and what it covers.
 
+**The server takes less memory, and its program file is twice as large:** about 130 MB less on Linux and 65 MB less on
+Windows, for a file of 114 and 119 MB instead of 56. The downloads are no larger, and the Docker image is as it was. On
+Linux **Settings → Updates** needs about 300 MB free for it, in `/tmp` and the install folder together. With less the
+update fails with `No space left on device` and the server goes on running the version it has: make room and press the
+button again.
+
 ## Upgrading from 1.0.7.179 or earlier
 
 **Traces recorded by those releases are set aside, not read or converted**: trace files have a new format. The first

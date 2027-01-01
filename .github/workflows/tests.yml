@@ -782,7 +782,7 @@ jobs:
 
       # THE CONFIGURED LIMITS, ON LINUX. Ameto:Limits binds every thread of the process with
       # sched_setaffinity here and the whole process with one affinity mask on Windows, and the memory
-      # the pressure loop measures is read from /proc/self/statm: none of it runs in the backend job
+      # the pressure loop measures is read from /proc/self/status: none of it runs in the backend job
       # above. Same guard as above: each named fact must appear as Passed.
       - name: Test the configured processor and memory limits (Debug)
         if: ${{ steps.seen.outputs.passed != 'true' }}

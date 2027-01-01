@@ -99,8 +99,10 @@ foreach ($a in $targets) {
     # Stamp the assembly version (drives the in-app update checker); the
     # installer version keeps whatever prefix was passed (e.g. v1.0.4).
     $numVersion = $Version.TrimStart('v')
+    # Not compressed inside the one file: at every start the server would unpack it into memory of
+    # its own, 65 MB of it. Setup is smaller this way, 42 MB and not 55: it compresses by itself.
     dotnet publish $Project -c Release -r $rid --self-contained true `
-        -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true `
+        -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=false `
         -p:DebugType=None -p:DebugSymbols=false `
         -p:Version=$numVersion `
         -o $outDir
