@@ -215,6 +215,8 @@ public sealed partial class InstallScriptTests : IDisposable
     /// <summary>A release as it is unpacked: the script beside the binary and the config.yml it ships with.</summary>
     private void MakeBundle(string script)
     {
+        // More than one file, and one that earlier versions do not have.
+        foreach (string file in new[] { "libe_sqlite3.so", "wwwroot/index.html", "wwwroot/added/only.js" }) Write(Path.Combine(Bundle, file), "new");
         if (script == PowerShell) _name = "AmetoInstallScriptTests";   // not one that may be on this machine
         Directory.CreateDirectory(Bundle);
         Directory.CreateDirectory(Path.GetDirectoryName(Service)!);
@@ -250,18 +252,63 @@ public sealed partial class InstallScriptTests : IDisposable
     /// <summary>An install by a script of 1.1.0 or earlier. Returns where its data is.</summary>
     private string MakeEarlierInstall(string script)
     {
-        Directory.CreateDirectory(Program);
         string binary = Path.Combine(Program, Binary(script));
-        File.WriteAllText(binary, "old");
+        foreach (string file in new[] { binary, Path.Combine(Program, "libe_sqlite3.so"), Path.Combine(Program, "wwwroot", "index.html") }) Write(file, "old");
         File.WriteAllText(Config, File.ReadAllText(Path.Combine(Bundle, "config.yml")) + "# a line of the owner's\n");
         File.WriteAllText(Service, script == Shell
-            ? $"[Service]\nUser=ameto\nWorkingDirectory={ForScript(script, Program)}\nExecStart={ForScript(script, binary)}\n"
+            ? EarlierUnit.Replace("\r", "").Replace("$INSTALL_DIR", ForScript(script, Program)).Replace("$DATA_DIR", ForScript(script, Path.Combine(_root, "system", "ameto", "data")))
             : $"\"{binary}\"");
 
         string data = ServerDataDirectory(script);
         Assert.Equal(Path.Combine(WorkingDirectory(script), "data"), data);   // else these tests are of another case
         MakeData(data);
         return data;
+    }
+
+    /// <summary>The unit file that the script of 1.1.0 wrote, for its usual data directory. The server did not use that one.</summary>
+    private const string EarlierUnit = """
+        [Unit]
+        Description=Ameto — high-performance structured log server
+        Documentation=https://github.com/AMeto-Observability/AMeto-Observability
+        After=network-online.target
+        Wants=network-online.target
+
+        [Service]
+        Type=exec
+        User=ameto
+        Group=ameto
+        WorkingDirectory=$INSTALL_DIR
+        ExecStart=$INSTALL_DIR/Ameto.Server
+        Restart=on-failure
+        RestartSec=5s
+
+        # Cap glibc malloc arenas. .NET on Linux otherwise spawns up to 8×ncpu
+        # per-thread arenas that retain freed native memory, inflating RSS by tens
+        # of MB. Two arenas is plenty for this workload and cut anon RSS ~60 MB.
+        Environment=MALLOC_ARENA_MAX=2
+
+        # Trim RAM after ingest bursts: the GC compacts and returns the ballooned
+        # heap to the OS instead of keeping it committed until the next gen2.
+        Environment=DOTNET_GCConserveMemory=5
+
+        # Hardening
+        NoNewPrivileges=true
+        ProtectSystem=strict
+        ReadWritePaths=$DATA_DIR $INSTALL_DIR
+        PrivateTmp=true
+
+        # Ensure the server can bind low ports if needed (not required for 5341)
+        # AmbientCapabilities=CAP_NET_BIND_SERVICE
+
+        [Install]
+        WantedBy=multi-user.target
+
+        """;
+
+    private static void Write(string path, string text)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllText(path, text);
     }
 
     private static void MakeData(string dir)
@@ -313,10 +360,14 @@ public sealed partial class InstallScriptTests : IDisposable
     /// <param name="where">The install directory: the usual one where it is null, and none given to the script where it is empty.</param>
     /// <param name="shared">A directory that holds more than Ameto, as /var/lib does.</param>
     /// <param name="locked">No file changes its owner.</param>
-    /// <param name="fails">"copy": the server's own file, as on a full disk; "move": that file into its place; "config": a new config.yml into its.</param>
+    /// <param name="fails">"copy": the server's own file, as on a full disk; "move": that file into its place; "half": one after some are in
+    /// theirs; "config": a new config.yml into its. INT, TERM, HUP and PIPE: that signal comes while the service stops, the last two with
+    /// nobody left to read the output, "last" is a failure as all is in place, and "late" an INT as the service starts. "Ctrl-C": what it does to PowerShell, while the service stops.</param>
+    /// <param name="stopped">The service does not run.</param>
+    /// <param name="running">For install.ps1: the program of a process that runs.</param>
     private async Task<(int Exit, string Output)> Run(
         string script, int? port = null, string? data = null, bool uninstall = false, string? answer = null, string? shared = null,
-        bool locked = false, string? fails = null, string? service = null, string? where = null)
+        bool locked = false, string? fails = null, string? service = null, string? where = null, bool stopped = false, string? running = null)
     {
         bool shell = script == Shell;
         var start = new ProcessStartInfo(shell ? Bash() : "pwsh")
@@ -342,6 +393,8 @@ public sealed partial class InstallScriptTests : IDisposable
         start.Environment["TEST_SHARED"]   = shared is null ? "" : ForScript(script, shared);
         start.Environment["TEST_LOCKED"]   = locked ? "1" : "0";
         start.Environment["TEST_FAILS"]    = fails ?? "";
+        start.Environment["TEST_STOPPED"]  = stopped ? "1" : "";
+        start.Environment["TEST_PROCESS"]  = running ?? "";
         start.Environment["TEST_DEFAULT"]  = ForScript(script, Program);
         start.Environment["TEST_SYSTEM"]   = ForScript(script, Path.Combine(_root, "system"));
         if (!shell) start.Environment["ProgramData"] = shared ?? Path.Combine(_root, "system");
@@ -349,8 +402,14 @@ public sealed partial class InstallScriptTests : IDisposable
         start.Environment["TEST_ANSWER"]   = answer ?? "yes";   // without a terminal nobody may take it
 
         // On Windows a file that is open so is replaced by nobody.
-        using var held = fails is "move" or "config" && !shell
-            ? File.Open(fails == "config" ? Config : Path.Combine(Program, Binary(script)), FileMode.Open, FileAccess.Read, FileShare.Read) : null;
+        string? locks = shell ? null : fails switch
+        {
+            "move" => Path.Combine(Program, Binary(script)),
+            "half" => Path.Combine(Program, "wwwroot", "index.html"),
+            "config" => Config,
+            _ => null,
+        };
+        using var held = locks is null ? null : File.Open(locks, FileMode.Open, FileAccess.Read, FileShare.Read);
         using var process = Process.Start(start)!;
         await process.StandardInput.WriteAsync((answer ?? "yes") + "\n");
         process.StandardInput.Close();
@@ -415,13 +474,25 @@ public sealed partial class InstallScriptTests : IDisposable
             if [[ "$TEST_FAILS" == copy && "$*" == *Ameto.Server* ]]; then echo "cp: No space left on device" >&2; return 1; fi
             command cp "$@"
         }
+        moved=0
         mv() {
-            case "$TEST_FAILS $*" in move*Ameto.Server*|config*config.yml*) echo "mv: cannot move" >&2; return 1 ;; esac
+            [[ "$*" != */program/* ]] || moved=$((moved + 1))
+            case "$TEST_FAILS$moved $*" in move*/program/*Ameto.Server*|half3*/program/*|config*config.yml*) echo "mv: cannot move" >&2; return 1 ;; esac
             command mv "$@"
         }
         journalctl() { echo "Listening on: http://localhost"; }
         systemctl() {
-            if [[ "$1" != show ]]; then echo "$*" >> "$TEST_CALLS"; return 0; fi
+            if [[ "$1" != show ]]; then
+                echo "$*" >> "$TEST_CALLS"
+                case "$1 $TEST_FAILS" in
+                    "stop INT"|"stop TERM") kill -s "$TEST_FAILS" $$ ;;
+                    "stop HUP")             exec >&- 2>&-; kill -s HUP $$ ;;
+                    "stop PIPE")            exec 1> >(:); command sleep 0.3 ;;
+                    "enable last")          kill -s INT $$ ;;
+                    "start late")           TEST_FAILS=""; kill -s INT $$ ;;
+                esac
+                return 0
+            fi
             local unit="$UNIT_DIR/$2.service" value="" path file line whole=""
             if [[ "$4" == Id ]]; then echo "$2.service"; return; fi
             [[ -f "$unit" ]] || return 0
@@ -436,13 +507,13 @@ public sealed partial class InstallScriptTests : IDisposable
             done
             case "$4" in
                 FragmentPath)     echo "$unit" ;;
-                ActiveState)      echo active ;;
+                ActiveState)      if [[ -n "$TEST_STOPPED" ]]; then echo inactive; else echo active; fi ;;
                 Environment)      echo "${value//$'\n'/ }" ;;
                 EnvironmentFiles) while read -r path; do [[ -z "$path" ]] || echo "${path#-} (ignore_errors=no)"; done <<< "$value" ;;
                 ExecStart)
                     value="${value##*$'\n'}"
                     if [[ "$value" == \"* ]]; then value="${value#\"}"; path="${value%%\"*}"; else path="${value%% *}"; fi
-                    value="${value#"$path"}"; value="${value//\"/}"
+                    value="${value#"$path"}"; value="${value//[\"\']/}"
                     echo "{ path=$path ; argv[]=$path$value ; ignore_errors=no ; pid=0 }" ;;
                 *)                echo "${value##*$'\n'}" ;;
             esac
@@ -456,13 +527,28 @@ public sealed partial class InstallScriptTests : IDisposable
     /// variables of its own in the lines after it.
     /// </summary>
     private const string PowerShellStandIns = """
+        if ($env:TEST_FAILS -eq 'Ctrl-C') {
+            # The same in a session of its own, which is stopped as Ctrl-C does it.
+            $env:TEST_FAILS = 'waits'
+            $space = [runspacefactory]::CreateRunspace($Host); $space.Open()
+            $shell = [powershell]::Create($space).AddScript("& '$PSCommandPath' $args")
+            $null = $shell.BeginInvoke()
+            while (-not (Test-Path -LiteralPath $env:TEST_CALLS)) { Start-Sleep -Milliseconds 50 }
+            $shell.Stop()
+            exit 130
+        }
         $global:units = Split-Path $env:TEST_SERVICE
         function global:Get-Service { param($Name)
             if (Test-Path -LiteralPath "$units\$Name.service") {
-                [pscustomobject]@{ Status = 'Running' } | Add-Member -MemberType ScriptMethod -Name WaitForStatus -Value {} -PassThru
+                [pscustomobject]@{ Status = $env:TEST_STOPPED ? 'Stopped' : 'Running' } | Add-Member -MemberType ScriptMethod -Name WaitForStatus -Value {} -PassThru |
+                    Add-Member -MemberType ScriptMethod -Name Refresh -Value {} -PassThru
             }
         }
         function global:Get-CimInstance { param($ClassName, $Filter)
+            if ($ClassName -eq 'Win32_Process') {
+                if ($env:TEST_PROCESS) { [pscustomobject]@{ ProcessId = 4321; ExecutablePath = $env:TEST_PROCESS } }
+                return
+            }
             foreach ($file in Get-ChildItem "$units\*.service") {
                 if (-not $Filter -or $Filter -eq "Name = '$($file.BaseName)'") {
                     [pscustomobject]@{ Name = $file.BaseName; ProcessId = 0; PathName = @(Get-Content $file)[0] }
@@ -470,6 +556,11 @@ public sealed partial class InstallScriptTests : IDisposable
             }
         }
         function global:Get-ItemProperty { param($Path)
+            if ((Split-Path $Path -Leaf) -eq 'Parameters') {
+                $file = "$units\$(Split-Path (Split-Path $Path) -Leaf).parameters"
+                if (Test-Path -LiteralPath $file) { [pscustomobject]@{ Application = @(Get-Content $file)[0]; AppParameters = ''; AppDirectory = ''; AppEnvironmentExtra = @() } }
+                return
+            }
             [pscustomobject]@{ Environment = @(Get-Content "$units\$(Split-Path $Path -Leaf).service" -ErrorAction SilentlyContinue | Select-Object -Skip 1) }
         }
         function global:Invoke-CimMethod { param([Parameter(ValueFromPipeline)] $Service, $MethodName, $Arguments)
@@ -481,14 +572,17 @@ public sealed partial class InstallScriptTests : IDisposable
         function global:sc.exe { Remove-Item -LiteralPath "$units\$($args[1]).service" }
         function global:Set-Service   { Add-Content -LiteralPath $env:TEST_CALLS "set" }
         function global:Start-Service { Add-Content -LiteralPath $env:TEST_CALLS "start" }
-        function global:Stop-Service  { Add-Content -LiteralPath $env:TEST_CALLS "stop" }
+        function global:Stop-Service  {
+            Add-Content -LiteralPath $env:TEST_CALLS "stop"
+            while ($env:TEST_FAILS -eq 'waits') { Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds 50 }
+        }
         function global:Start-Sleep { }
         function global:Copy-Item {
             if ($env:TEST_FAILS -eq 'copy' -and "$args" -like '*Ameto.Server.exe*') { throw 'There is not enough space on the disk.' }
             Microsoft.PowerShell.Management\Copy-Item @args
         }
         function global:Get-Acl { [pscustomobject]@{} | Add-Member -MemberType ScriptMethod -Name SetAccessRule -Value {} -PassThru }
-        function global:Set-Acl { }
+        function global:Set-Acl { if ($env:TEST_FAILS -eq 'last') { throw 'The disk refused it.' } }
         function global:Read-Host { param($Prompt) Write-Host $Prompt; if ($Prompt -like '*Update existing*') { 'y' } else { $env:TEST_ANSWER } }
         $global:LASTEXITCODE = 0
         & $env:TEST_SCRIPT @args

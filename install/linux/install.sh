@@ -25,7 +25,9 @@ SCRIPT="${BASH_SOURCE[0]-}"
 GIVEN_DIR=""              # --install-dir as it was given
 OTHERS=""                 # the other Ameto services of this machine: other_services
 WORK=""                   # a directory of this run in the program's own; finish takes it away
-TOUCHED=0                 # from the stop of a service that is here to its start
+STAGE=""                  # what finish has to do when the script ends here
+HAD_UNIT=0
+UNIT_FILE=""              # the unit file that is in force
 WAS_RUNNING=0
 
 # What a release puts into the program directory, and an uninstall takes from it. All else there is the owner's.
@@ -35,6 +37,8 @@ LEFTOVERS=(.update Ameto.Server.new)
 
 # ── Color helpers ─────────────────────────────────────────────────────────────
 CYAN='\033[0;36m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; NC='\033[0m'
+# Nobody may be there any more to read it, as after a lost connection. That alone ends nothing.
+echo()  { builtin echo "$@" 2>/dev/null || true; }
 step()  { echo -e "${CYAN}  >> $*${NC}"; }
 ok()    { echo -e "${GREEN}     $*${NC}"; }
 warn()  { echo -e "${YELLOW}     $*${NC}"; }
@@ -42,6 +46,13 @@ error() { echo -e "${RED}  ERROR: $*${NC}"; exit 1; }
 
 require_root() { [[ $EUID -eq 0 ]] || error "This script must be run as root (sudo)."; }
 has_terminal() { [[ -t 0 ]]; }
+
+# Two runs at once would take away each other's files. The lock goes with the script.
+only_run() {
+    command -v flock > /dev/null || return 0
+    exec 9< "$UNIT_DIR"
+    flock -n 9 || error "this script runs already. Nothing was changed."
+}
 
 # ── What the server reads ─────────────────────────────────────────────────────
 # config.yml, over it the environment of the service (Ameto__<key>), and over both its arguments
@@ -191,23 +202,30 @@ environment_file() {
     ' "$1" 2>/dev/null || true
 }
 
-# environment_value <key>: Ameto__<key> in the environment of the service, its drop-ins and files included.
-environment_value() {
+# The environment of the service, its drop-ins and files included: a line for each NAME=value, and the last one of a name holds.
+environment() {
     local file
-    {
-        if unit_exists; then unit_show Environment; else drop_ins Environment; fi | words
-        if unit_exists; then unit_show EnvironmentFiles | sed -n 's/ (ignore_errors=.*)$//p'; else drop_ins EnvironmentFile | sed 's/^-//'; fi |
-            while IFS= read -r file; do compgen -G "$file" || true; done |
-            while IFS= read -r file; do environment_file "$file"; done
-    } | sed -nE "s/^Ameto__$1=//Ip" | tail -n 1
+    if unit_exists; then unit_show Environment; else drop_ins Environment; fi | words
+    if unit_exists; then unit_show EnvironmentFiles | sed -n 's/ (ignore_errors=.*)$//p'; else drop_ins EnvironmentFile | sed 's/^-//'; fi |
+        while IFS= read -r file; do compgen -G "$file" || true; done |
+        while IFS= read -r file; do environment_file "$file"; done
 }
+
+# environment_value <key>: Ameto__<key> in it.
+environment_value() { environment | sed -nE "s/^Ameto__$1=//Ip" | tail -n 1; }
 
 # argument_value <key>: --Ameto:<key>= in the arguments of the service. systemctl shows them without their
 # quotes, so one with a blank or a variable in it cannot be told, and fails.
 argument_value() {
-    local value
-    value="$(unit_show ExecStart | sed -nE 's/^\{ path=(.*) ; argv\[\]=(.*) ; ignore_errors=.*/\2/p' | head -n 1 |
-             sed -nE "s/.* (--|\/)?Ameto:$1[= ](.*)/\2/Ip")"
+    local line value
+    line=" $(unit_show ExecStart | sed -nE 's/^\{ path=(.*) ; argv\[\]=(.*) ; ignore_errors=.*/\2/p' | head -n 1) "
+    # A variable that is a word of its own, as in "Ameto.Server $OPTIONS", stands for the words in it.
+    while [[ "$line" =~ [[:space:]]\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?[[:space:]] ]]; do
+        value="$(environment | sed -n "s/^${BASH_REMATCH[1]}=//p" | tail -n 1 | words | paste -sd ' ' -)"
+        [[ "$value" != *\$* ]] || return 1
+        line="${line%%"${BASH_REMATCH[0]}"*} $value ${line#*"${BASH_REMATCH[0]}"}"
+    done
+    value="$(sed -nE "s/.* (--|\/)?Ameto:$1[= ](.*)/\2/Ip" <<< "$line")"
     value="${value%% --*}"
     value="${value%"${value##*[![:space:]]}"}"
     [[ "$value" != *[[:space:]\$]* ]] || return 1
@@ -255,6 +273,26 @@ service_directory() {
     realpath -m -- "$(dirname -- "$exe")"
 }
 
+# wrapped_directory: where the program is that the service starts through another one, as through nice or sh -c.
+# Fails where no directory with an Ameto.Server in it is named there.
+wrapped_directory() {
+    local path
+    while IFS= read -r path; do
+        path="${path%/Ameto.Server}"
+        if [[ -e "$path/Ameto.Server" ]]; then realpath -m -- "$path"; return 0; fi
+    done < <({ unit_show ExecStart; unit_show Environment; unit_show WorkingDirectory; } | grep -oE "/[^][[:space:]\"';&|(){}]+")
+    return 1
+}
+
+# running_program: the number of a process that runs the program of this install, whoever started it.
+running_program() {
+    local exe
+    for exe in /proc/[0-9]*/exe; do
+        if [[ "$exe" -ef "$INSTALL_DIR/Ameto.Server" ]]; then exe="${exe#/proc/}"; echo "${exe%/exe}"; return 0; fi
+    done
+    return 1
+}
+
 # Who the service runs as, its drop-ins included: the files are given to that user and group.
 service_account() {
     RUN_USER="$SERVICE_USER"; RUN_GROUP="$SERVICE_USER"
@@ -291,9 +329,10 @@ shared_directory() {
 # ── Other installs ────────────────────────────────────────────────────────────
 
 # other_services: a line for each other service that runs Ameto.Server: its name, where it runs from, and where
-# its data is, or a question mark where that cannot be read.
+# its data is. A question mark stands where that cannot be read, and before what may be so: a wrapper can give the
+# server settings that are seen nowhere.
 other_services() {
-    local own name
+    local own name sure
     own="$(unit_show Id)"
     { grep -lsF Ameto.Server "$UNIT_DIR"/*.service "$UNIT_DIR"/*.wants/*.service "$UNIT_DIR"/*.service.d/*.conf \
         {/run,/usr/local/lib,/usr/lib}/systemd/system/*.service || true; } |
@@ -302,9 +341,14 @@ other_services() {
             (
                 SERVICE_NAME="$name"
                 unit_exists && [[ "$(unit_show Id)" != "$own" ]] || exit 0
-                INSTALL_DIR="$(service_directory)" || exit 0
+                sure=""
+                if ! INSTALL_DIR="$(service_directory)"; then
+                    [[ "$(unit_show ExecStart)$(unit_show Environment)" == *Ameto.Server* ]] || exit 0
+                    INSTALL_DIR="$(wrapped_directory)" || { printf '%s\t?\t?\n' "$name"; exit 0; }
+                    sure="?"
+                fi
                 CONFIG_PATH="$INSTALL_DIR/config.yml"
-                printf '%s\t%s\t%s\n' "$name" "$INSTALL_DIR" "$(data_directory || echo '?')"
+                printf '%s\t%s\t%s\n' "$name" "$INSTALL_DIR" "$sure$(data_directory || echo '?')"
             )
         done
 }
@@ -315,7 +359,8 @@ used_by() {
     dir="$(realpath -m -- "$1")"
     while IFS=$'\t' read -r name program data; do
         [[ -n "$name" ]] || continue
-        if [[ "$program/" == "$dir"/* || "$(realpath -m -- "$data")/" == "$dir"/* ]]; then
+        data="${data##*\?}"
+        if [[ "$program/" == "$dir"/* || "$(realpath -m -- "${data:-/}")/" == "$dir"/* ]]; then
             printf '%s\n' "$name"
             return 0
         fi
@@ -339,7 +384,7 @@ says_directory() {
 }
 
 uninstall() {
-    local data="" real="" answer="" unread=0 named="" other="" entry dir kept note="" runs_here="" unused=() rest=() again
+    local data="" real="" away="" answer="" unread=0 named="" port="" other="" entry dir kept note="" runs_here="" unused=() rest=() again
 
     if ! unit_exists; then
         # Only the usual install may be taken apart without its service, and no install that another service runs.
@@ -348,6 +393,8 @@ uninstall() {
             error "there is no service '$SERVICE_NAME'${other:+ (Ameto runs here as: $other)}. Nothing was changed: for an install whose service is gone, name its directory with --install-dir."
         ! other="$(used_by "$INSTALL_DIR")" || \
             error "there is no service '$SERVICE_NAME', and $INSTALL_DIR belongs to the service '$other'. Nothing was changed: to remove that one, add --service $other."
+        ! other="$(running_program)" || \
+            error "there is no service '$SERVICE_NAME', and a server runs from $INSTALL_DIR: process $other. Nothing was changed: stop it first."
     fi
 
     # The directory the server uses. --data is for an install that no longer names it.
@@ -363,7 +410,11 @@ uninstall() {
             if [[ -z "$data" && -n "$dir" && -e "$dir/Ameto.db" ]] && ! used_by "$dir" > /dev/null; then data="$(realpath -ms -- "$dir")"; fi
         done
     fi
-    if [[ -n "$data" ]] && has_files "$data"; then real="$(realpath -m -- "$data")"; fi
+    if [[ -n "$data" ]] && has_files "$data"; then
+        real="$(realpath -m -- "$data")"
+    elif [[ -n "$data" && "$data/" != "$INSTALL_DIR"/* ]]; then
+        away="$data"      # as of a disk that is not mounted
+    fi
 
     # Asked before anything is touched. Without a yes the data stays.
     if [[ -n "$real" ]]; then
@@ -376,7 +427,7 @@ uninstall() {
         elif other="$(used_by "$real")"; then
             warn "The service '$other' has its data there too: this script does not delete it."
         elif [[ "$OTHERS" == *$'\t?'* ]]; then
-            warn "Where another Ameto service has its data cannot be read, and it may be there: this script does not delete it."
+            warn "Where the service '$(awk -F '\t' '$3 ~ /^[?]/ { print $1; exit }' <<< "$OTHERS")' has its data cannot be read, and it may be there: this script does not delete it."
         elif ! has_terminal; then
             warn "No terminal to answer in: the data stays."
         else
@@ -387,8 +438,22 @@ uninstall() {
     if other="$(cut -f1,2 <<< "$OTHERS" | awk -F '\t' -v dir="$INSTALL_DIR" '$2 == dir { print $1; exit }')" && [[ -n "$other" ]]; then runs_here="$other"; fi
 
     step "Stopping and disabling service '$SERVICE_NAME' ..."
-    systemctl stop    "$SERVICE_NAME" 2>/dev/null || true
+    if is_running; then WAS_RUNNING=1; fi
+    STAGE=stopping
+    guard
+    systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+    # From here on it goes to its end, whoever still listens.
+    STAGE=removing
+    trap '' INT TERM HUP PIPE
     systemctl disable "$SERVICE_NAME" 2>/dev/null || true
+
+    # What named the directory of the data, or the port, may go with the unit: config.yml says it from now on, for the
+    # next install.
+    if [[ -z "$runs_here" && -n "$real$away" && -f "$CONFIG_PATH" && -z "$(unread_config "$CONFIG_PATH")" ]]; then
+        port="$(service_value HttpPort)" || port=""
+        says_directory "$data" || set_config DataDirectory "$(yaml_word "$data")" || true
+        [[ -z "$port" || "$port" == "$(config_value "$CONFIG_PATH" HttpPort)" ]] || set_config HttpPort "$port" || true
+    fi
 
     step "Removing service unit file ..."
     entry="${UNIT_DIR:?}/${SERVICE_NAME:?}.service"
@@ -429,15 +494,12 @@ uninstall() {
         rm -rf -- "${INSTALL_DIR:?}"/.install.??????
     fi
 
-    if [[ -z "$real$runs_here" && $unread -eq 0 && ${#unused[@]} -eq 0 ]]; then
+    if [[ -z "$real$away$runs_here" && $unread -eq 0 && ${#unused[@]} -eq 0 ]]; then
         rm -f -- "$CONFIG_PATH" "$INSTALL_DIR/install.sh"
         rm -rf -- "${INSTALL_DIR:?}/.aspnet"      # keys that the server made for itself
     elif [[ -z "$runs_here" ]]; then
-        # What named the directory may have gone with the unit: config.yml says it from now on, for the next install.
-        if [[ -n "$real" ]] && ! says_directory "$data"; then
-            if [[ -f "$CONFIG_PATH" && -z "$(unread_config "$CONFIG_PATH")" ]] && set_config DataDirectory "$(yaml_word "$data")"; then
-                ok "config.yml names the directory of the data from now on."
-            elif [[ -f "$CONFIG_PATH" && -n "$(unread_config "$CONFIG_PATH")" ]]; then
+        if [[ -n "$real$away" ]] && ! says_directory "$data"; then
+            if [[ -f "$CONFIG_PATH" && -n "$(unread_config "$CONFIG_PATH")" ]]; then
                 warn "$CONFIG_PATH cannot be read at $(unread_config "$CONFIG_PATH"), and nothing else names the data:"
                 warn "before the next install write it anew, with 'DataDirectory: $(yaml_word "$data")' under 'Ameto:'."
             else
@@ -460,11 +522,11 @@ uninstall() {
     echo ""
     if [[ -n "$runs_here" ]]; then
         ok "Uninstall complete: the service '$SERVICE_NAME' is gone."
-        [[ -z "$real" ]] || echo "    Its data stays in $data."
+        [[ -z "$real$away" ]] || echo "    Its data stays in $data."
         echo ""
         return
     fi
-    if [[ -z "$real" && $unread -eq 0 && ${#unused[@]} -eq 0 && ${#rest[@]} -eq 0 ]]; then
+    if [[ -z "$real$away" && $unread -eq 0 && ${#unused[@]} -eq 0 && ${#rest[@]} -eq 0 ]]; then
         if grep -qsx "User=$SERVICE_USER" "$UNIT_DIR"/*.service "$UNIT_DIR"/*.service.d/*.conf; then
             ok "The user '$SERVICE_USER' stays: another service runs as it."
         else
@@ -479,6 +541,7 @@ uninstall() {
 
     ok "Uninstall complete. Kept:"
     [[ -z "$real" ]] || echo "    Data:    $data"
+    [[ -z "$away" ]] || echo "    Data:    nothing is in $away now. Is it on a disk that is not mounted? Then it is kept there."
     note=""; [[ -z "$data" ]] || note=" (the server did not use it)"
     for dir in "${unused[@]}"; do echo "    Data:    $dir$note"; done
     [[ $unread -eq 0 ]] || echo "    Data:    not touched, in the directory that could not be read"
@@ -486,10 +549,16 @@ uninstall() {
     [[ ${#rest[@]} -eq 0 ]] || echo "    Yours:   $(printf '%s, ' "${rest[@]}" | sed 's/, $//') in $INSTALL_DIR"
     echo "    User:    $RUN_USER, who owns them"
     echo ""
-    if [[ -n "$real" || ${#unused[@]} -gt 0 || $unread -eq 1 ]]; then
-        again="$INSTALL_DIR/install.sh"; [[ -f "$again" ]] || again="./install.sh"
+    again="$INSTALL_DIR/install.sh"; [[ -f "$again" ]] || again="./install.sh"
+    if [[ -n "$real$away" || $unread -eq 1 ]]; then
         echo "  To go on with them, from the directory of a release:   sudo ./install.sh$(install_options)$named"
         [[ -z "$real" ]] || echo "  To delete the data:   sudo $(printf %q "$again") --uninstall$(install_options)$named"
+        echo ""
+    elif [[ ${#unused[@]} -gt 0 ]]; then
+        # config.yml names the directory that is gone.
+        for dir in "${unused[@]}"; do
+            echo "  To go on with them, from the directory of a release:   sudo ./install.sh$(install_options)$(printf ' --data %q' "$dir")"
+        done
         echo ""
     fi
 }
@@ -530,8 +599,14 @@ own_files() {
     config="$(realpath -m -- "$CONFIG_PATH")"
 
     own "$INSTALL_DIR"
-    # By name: where config.yml is a link, the line above changed the link and not the file.
-    { chown ":$RUN_GROUP" "$config" && chmod g+r,o-rwx "$config"; } 2>/dev/null || warn "The rights of $config could not be set."
+    if [[ "$config" != "$INSTALL_DIR"/* ]]; then
+        warn "config.yml is a link to $config: the owner and the rights of that file stay as they are."
+    else
+        { chown ":$RUN_GROUP" "$config" && chmod g+r,o-rwx "$config"; } 2>/dev/null || warn "The rights of $config could not be set."
+    fi
+
+    # The directory above the usual one is of this script too, and the service has to get through it.
+    [[ "$(dirname -- "$data")" != "/var/lib/$SERVICE_NAME" ]] || chmod a+rx "/var/lib/$SERVICE_NAME" || true
 
     if ! shared_directory "$data"; then
         own "$data"
@@ -545,9 +620,13 @@ own_files() {
 # unit_path <path>: the path as it can stand in a unit file.
 unit_path() { printf '%s' "${1//%/%%}"; }
 
+# low_port <port>: one that only root may listen on.
+low_port() { [[ "$1" =~ ^[0-9]{1,5}$ ]] && (( 10#$1 > 0 && 10#$1 < 1024 )); }
+
 unit_text() {
-    local capability=""
-    if [[ "$HTTP_PORT" -lt 1024 ]]; then capability=$'\n# For a port below 1024\nAmbientCapabilities=CAP_NET_BIND_SERVICE\n'; fi
+    local capability="" grpc
+    grpc="$(setting OtlpGrpcPort)" || grpc=""
+    if low_port "$HTTP_PORT" || low_port "$grpc"; then capability=$'\n# For a port below 1024\nAmbientCapabilities=CAP_NET_BIND_SERVICE\n'; fi
     cat <<UNIT
 [Unit]
 Description=Ameto — high-performance structured log server
@@ -585,11 +664,25 @@ WantedBy=multi-user.target
 UNIT
 }
 
+# more_paths <unit file>: a line of the unit with the directories that its ReadWritePaths= names besides the two of this
+# install: in systemd such lines add up. One that is not there, or not any more, does not keep the service from its start.
+more_paths() {
+    local word path dir line=""
+    while IFS= read -r word; do
+        path="${word#-}"; path="${path#+}"
+        dir="$(realpath -m -- "${path//%%/%}")"
+        [[ -n "$path" && "$dir/" != "$INSTALL_DIR"/* && "$dir/" != "$(realpath -m -- "$DATA_DIR")"/* ]] || continue
+        word="${word#-}"; word="${word//\\/\\\\}"
+        line+=" \"-${word//\"/\\\"}\""
+    done < <(sed -e 's/\r$//' -e ':a' -e '/\\$/{N;s/\\\n/ /;ta' -e '}' "$1" | sed -nE 's/^[ \t]*ReadWrite(Paths|Directories)[ \t]*=//p' | words)
+    [[ -z "$line" ]] || printf 'ReadWritePaths=%s\n' "${line# }"
+}
+
 # merge_unit <new> <old> <lost>: prints the new unit with the owner's lines of the old one: every setting that
-# the new one does not name, each Environment=, and what stands after the program in ExecStart. A setting
+# the new one does not name, each that systemd adds up, and what stands after the program in ExecStart. A setting
 # that both name is the new one's, and the old line goes to the file <lost>.
 merge_unit() {
-    LC_ALL=C awk -v lost="$3" '
+    MORE="$(more_paths "$2")" LC_ALL=C awk -v lost="$3" '
         function key(s)   { sub(/=.*/, "", s); gsub(/[ \t]/, "", s); return s }
         function plain(s) { gsub(/"/, "", s); gsub(/[ \t\n\\]+/, " ", s); sub(/ $/, "", s); return s }
         # What stands after the program, in its quotes or up to the first blank.
@@ -608,7 +701,7 @@ merge_unit() {
         }
         {
             sub(/\r$/, "")
-            if ($0 ~ /^[ \t]*([#;]|$)/) next
+            if ($0 ~ /^[ \t]*([#;]|$)/) { own = ($0 == "# For a port below 1024"); next }
             whole = (whole == "") ? $0 : whole "\n" $0
             if (match($0, /\\+$/) && RLENGTH % 2) next
             line = whole; whole = ""
@@ -621,11 +714,15 @@ merge_unit() {
                     line = substr(line, 1, length(line) - length(rest))
                 }
             }
-            if ((section, plain(line)) in same || line == "AmbientCapabilities=CAP_NET_BIND_SERVICE") next
-            if (!((section, name) in named) || name ~ /^(Environment|After|Before|Wants|Requires|WantedBy)$/) kept[section] = kept[section] line "\n"
+            # The new one has this line too where there is such a port.
+            if ((section, plain(line)) in same || (own && name == "AmbientCapabilities")) { own = 0; next }
+            own = 0
+            if (name ~ /^ReadWrite(Paths|Directories)$/) next      # more_paths
+            if (!((section, name) in named) || name ~ /^(Environment|AmbientCapabilities|After|Before|Wants|Requires|WantedBy)$/) kept[section] = kept[section] line "\n"
             else print line > lost
         }
         END {
+            if (ENVIRON["MORE"] != "") kept["[Service]"] = kept["[Service]"] ENVIRON["MORE"] "\n"
             section = ""
             for (i = 1; i <= n; i++) {
                 if (text[i] ~ /^\[/) { put_kept(section); section = text[i] }
@@ -657,26 +754,97 @@ write_unit() {
     systemctl daemon-reload
 }
 
-# Whatever ends an upgrade half way, the server that ran before runs again, by the unit it had.
+is_running() { [[ "$(unit_show ActiveState)" == @(active|activating|reloading) ]]; }
+
+# guard: from here on the script ends in finish, whatever ends it. HUP and PIPE are of a terminal, or of a reader of the
+# output, that is gone.
+guard() {
+    trap finish EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    trap 'exit 141' PIPE
+}
+
+# is_directory <path>: and no link to one.
+is_directory() { [[ -d "$1" && ! -L "$1" ]]; }
+
+# keep_program: the files that the new ones take the place of, at hand for put_back. As second names of the same files where
+# the file system has such.
+keep_program() {
+    local entry here
+    mkdir "$WORK/before"
+    (cd "$WORK/program" && find . -depth -mindepth 1 -print0) > "$WORK/list"
+    while IFS= read -r -d '' entry; do
+        here="$INSTALL_DIR/$entry"
+        if is_directory "$WORK/program/$entry"; then
+            [[ ! -d "$here" ]] || mkdir -p -- "$WORK/before/$entry"
+        elif [[ -e "$here" || -L "$here" ]]; then
+            mkdir -p -- "$(dirname -- "$WORK/before/$entry")"
+            cp -lP -- "$here" "$WORK/before/$entry" 2>/dev/null || cp -aP -- "$here" "$WORK/before/$entry"
+        fi
+    done < "$WORK/list"
+    [[ ! -f "$CONFIG_PATH" ]] || cp -- "$CONFIG_PATH" "$WORK/config.yml"
+    cp -p -- "$(unit_show FragmentPath)" "$WORK/unit.old"
+}
+
+# put_back: what keep_program kept is in its place again, and what is new is gone. A file that is still in the
+# directory of this run has not been put into its place yet.
+put_back() {
+    local entry here unit="$UNIT_DIR/$SERVICE_NAME.service" failed=0
+    while IFS= read -r -d '' entry; do
+        here="$INSTALL_DIR/$entry"
+        if is_directory "$WORK/program/$entry"; then
+            [[ -d "$WORK/before/$entry" ]] || rmdir -- "$here" 2>/dev/null
+        elif [[ ! -e "$WORK/program/$entry" && ! -L "$WORK/program/$entry" ]]; then
+            if [[ -e "$WORK/before/$entry" || -L "$WORK/before/$entry" ]]; then mv -fT -- "$WORK/before/$entry" "$here"; else rm -f -- "$here"; fi || failed=1
+        fi
+    done < "$WORK/list"
+    if [[ ! -f "$WORK/config.yml" ]]; then
+        rm -f -- "$CONFIG_PATH"
+    elif ! cmp -s -- "$WORK/config.yml" "$CONFIG_PATH"; then
+        cat -- "$WORK/config.yml" > "$CONFIG_PATH" || failed=1
+    fi
+    if [[ "$UNIT_FILE" == "$unit" ]]; then cat -- "$WORK/unit.old" > "$unit" || failed=1; else rm -f -- "$unit"; fi
+    systemctl daemon-reload
+    return $failed
+}
+
+# Whatever ends an upgrade half way, the server that ran before runs again, as it was. Nothing in here may end before
+# that, and no second Ctrl-C either.
 finish() {
     local code=$?
-    if [[ $code -ne 0 && $TOUCHED -eq 1 ]]; then
-        echo ""
-        warn "The upgrade did not come to its end: the unit file is put back as it was."
-        cat -- "$WORK/unit.old" > "$UNIT_DIR/$SERVICE_NAME.service" || true
-        systemctl daemon-reload || true
-        if [[ $WAS_RUNNING -eq 1 ]]; then
-            warn "The service '$SERVICE_NAME' is started again."
-            systemctl start "$SERVICE_NAME" || true
-        fi
-    elif [[ $code -ne 0 ]] && unit_exists; then
-        warn "The server was not stopped, and its files are as they were."
+    set +e
+    trap '' INT TERM HUP PIPE
+    case "$STAGE" in
+        changing)
+            echo ""
+            if put_back; then
+                warn "The upgrade did not come to its end: the program, config.yml and the unit file are put back as they were."
+            else
+                warn "The upgrade did not come to its end, and not all could be put back as it was. Run this script again."
+            fi ;;
+        stopping)
+            echo ""
+            warn "Nothing was removed." ;;
+        installed)
+            if [[ $code -ne 0 ]]; then
+                systemctl start "$SERVICE_NAME"
+                echo ""
+                warn "Ameto is installed. The service '$SERVICE_NAME': $(unit_show ActiveState)."
+            fi ;;
+        "")
+            if [[ $code -ne 0 && $HAD_UNIT -eq 1 ]]; then warn "The server was not stopped, and its files are as they were."; fi ;;
+    esac
+    if [[ "$STAGE" == @(changing|stopping) && $WAS_RUNNING -eq 1 ]]; then
+        warn "The service '$SERVICE_NAME' is started again."
+        systemctl start "$SERVICE_NAME" || warn "It did not start. See: journalctl -u $SERVICE_NAME -n 50"
     fi
     [[ -z "$WORK" ]] || rm -rf -- "${WORK:?}"
 }
 
 install() {
-    local script_dir="" source_dir config current entry key value had_unit=0 other scheme=http
+    local script_dir="" source_dir config current entry key value other scheme=http
 
     # ── Locate binary ─────────────────────────────────────────────────────────
     if [[ -f "$SCRIPT" ]]; then script_dir="$(cd "$(dirname -- "$SCRIPT")" && pwd)"; fi
@@ -694,9 +862,15 @@ install() {
 
     # ── Where the data is and which port ──────────────────────────────────────
     # Settled before anything is touched.
-    if unit_exists; then had_unit=1; fi
-    if [[ $had_unit -eq 0 ]] && other="$(used_by "$INSTALL_DIR")"; then
-        error "$INSTALL_DIR belongs to the service '$other'. Nothing was changed: to upgrade that one, add --service $other; for one more install, give a directory of its own with --install-dir."
+    if unit_exists; then
+        HAD_UNIT=1
+    else
+        ! other="$(used_by "$INSTALL_DIR")" || \
+            error "$INSTALL_DIR belongs to the service '$other'. Nothing was changed: to upgrade that one, add --service $other; for one more install, give a directory of its own with --install-dir."
+        ! other="$(running_program)" || \
+            error "a server runs from $INSTALL_DIR that is not of the service '$SERVICE_NAME': process $other. Nothing was changed: stop it first, or give another directory with --install-dir."
+        [[ "$SERVICE_NAME" == ameto || -n "$GIVEN_DIR" || ! -e "$INSTALL_DIR/Ameto.Server" ]] || \
+            error "there is an install in $INSTALL_DIR already. Nothing was changed: for one more, give a directory of its own with --install-dir."
     fi
 
     config="$CONFIG_PATH"
@@ -716,10 +890,10 @@ install() {
     if has_files "$current"; then
         [[ -z "$DATA_DIR" ]] || same_path "$DATA_DIR" "$current" || refuse_to_leave_data "$current" "$DATA_DIR"
         DATA_DIR="$current"
-        [[ $had_unit -eq 1 ]] || ok "Found the data of an earlier install: $current"
+        [[ $HAD_UNIT -eq 1 ]] || ok "Found the data of an earlier install: $current"
     elif [[ -n "$DATA_DIR" ]]; then
         if has_files "$DATA_DIR"; then ok "Found files in $DATA_DIR: the server goes on with them."; fi
-    elif [[ $had_unit -eq 1 ]]; then
+    elif [[ $HAD_UNIT -eq 1 ]]; then
         DATA_DIR="$current"
         warn "There is no data in $current: the server starts anew there. If you moved it, name its directory with --data."
     elif [[ -n "$(service_value DataDirectory)" ]]; then
@@ -730,7 +904,7 @@ install() {
         [[ "$DATA_DIR" == /* ]] || DATA_DIR="/var/lib/$SERVICE_NAME/data"
         if has_files "$DATA_DIR"; then ok "Found the data of an earlier install: $DATA_DIR"; fi
     fi
-    if [[ $had_unit -eq 0 ]] && other="$(used_by "$DATA_DIR")"; then
+    if [[ $HAD_UNIT -eq 0 ]] && other="$(used_by "$DATA_DIR")"; then
         error "$DATA_DIR has the data of the service '$other', and two servers cannot share it. Nothing was changed: give another directory with --data."
     fi
 
@@ -756,7 +930,7 @@ install() {
     # the old ones by their names, which a file in use allows.
     step "Copying the program to $INSTALL_DIR ..."
     mkdir -p "$INSTALL_DIR"
-    trap finish EXIT
+    guard
     rm -rf -- "${INSTALL_DIR:?}"/.install.??????      # of a run that was killed
     WORK="$(mktemp -d "$INSTALL_DIR/.install.XXXXXX")"
     mkdir "$WORK/program"
@@ -771,21 +945,22 @@ install() {
     fi
     # Older ones than this script delete the data on --uninstall: this one is at hand from now on.
     if [[ -f "$SCRIPT" && ! "$SCRIPT" -ef "$INSTALL_DIR/install.sh" ]]; then cp -- "$SCRIPT" "$WORK/program/install.sh"; fi
-    if [[ $had_unit -eq 1 ]]; then cat -- "$(unit_show FragmentPath)" > "$WORK/unit.old"; fi
 
     # ── Stop the running service ──────────────────────────────────────────────
-    if [[ $had_unit -eq 1 ]]; then
-        if [[ "$(unit_show ActiveState)" == @(active|activating|reloading) ]]; then
+    if [[ $HAD_UNIT -eq 1 ]]; then
+        UNIT_FILE="$(unit_show FragmentPath)"
+        keep_program
+        if is_running; then
             step "Stopping running service '$SERVICE_NAME' for upgrade ..."
             WAS_RUNNING=1
         fi
-        TOUCHED=1
+        STAGE=changing
         systemctl stop "$SERVICE_NAME"
     fi
 
     # ── Install files ─────────────────────────────────────────────────────────
     while IFS= read -r -d '' entry; do
-        if [[ -d "$WORK/program/$entry" && ! -L "$WORK/program/$entry" ]]; then
+        if is_directory "$WORK/program/$entry"; then
             mkdir -p -- "$INSTALL_DIR/$entry"
         else
             mv -fT -- "$WORK/program/$entry" "$INSTALL_DIR/$entry"
@@ -803,7 +978,7 @@ install() {
 
     # ── Create data directory ─────────────────────────────────────────────────
     step "Data directory: $DATA_DIR"
-    mkdir -p "$DATA_DIR" || [[ $had_unit -eq 1 ]]
+    mkdir -p "$DATA_DIR" || [[ $HAD_UNIT -eq 1 ]]
 
     # ── Install systemd service ───────────────────────────────────────────────
     step "Writing systemd unit: $UNIT_DIR/${SERVICE_NAME}.service ..."
@@ -834,7 +1009,7 @@ install() {
     # ── Start service ─────────────────────────────────────────────────────────
     step "Starting $SERVICE_NAME ..."
     STARTED_AT="$(date +%s)"
-    TOUCHED=0
+    STAGE=installed      # the server may change its data from here on: no way back to the old version
     systemctl start "$SERVICE_NAME" || true
     sleep 1
     systemctl is-active --quiet "$SERVICE_NAME" && ok "Service is running." || \
@@ -893,7 +1068,7 @@ install() {
     echo "    Logs:      journalctl -u $SERVICE_NAME -f"
     echo "    Stop:      systemctl stop $SERVICE_NAME"
     echo "    Restart:   systemctl restart $SERVICE_NAME"
-    echo "    Uninstall: sudo $INSTALL_DIR/install.sh --uninstall$(install_options)"
+    echo "    Uninstall: sudo $(printf %q "$INSTALL_DIR/install.sh") --uninstall$(install_options)"
     echo ""
 }
 
@@ -924,6 +1099,8 @@ main() {
     echo -e "${CYAN}═══════════════════════════════════════════${NC}"
     echo ""
     require_root
+    only_run
+    umask 022      # what is closed to others here is closed by name
 
     [[ -z "$HTTP_PORT" ]] || [[ "$HTTP_PORT" =~ ^[1-9][0-9]{0,4}$ && "$HTTP_PORT" -le 65535 ]] || error "--port takes a number from 1 to 65535, not '$HTTP_PORT'."
     [[ "$INSTALL_DIR$DATA_DIR" != *[\"\\\$[:cntrl:]]* ]] || error "a directory with a quote, a backslash, a dollar sign or a line break in its name cannot be used."
@@ -934,7 +1111,7 @@ main() {
 
     GIVEN_DIR="$INSTALL_DIR"
     if unit_exists; then
-        running="$(service_directory)" || error "the service '$SERVICE_NAME' does not run Ameto.Server. Nothing was changed: give another name with --service."
+        running="$(service_directory)" || error "ExecStart= of the service '$SERVICE_NAME' does not begin with Ameto.Server. Nothing was changed: if this is your server and something else starts it, let ExecStart= name Ameto.Server itself (systemctl edit --full $SERVICE_NAME); for one more install, give a name and a directory of its own with --service and --install-dir."
         [[ -z "$INSTALL_DIR" ]] || same_path "$INSTALL_DIR" "$running" || \
             error "the service '$SERVICE_NAME' runs from $running, not from $INSTALL_DIR. Nothing was changed: leave --install-dir out, or name another service with --service."
         INSTALL_DIR="$running"

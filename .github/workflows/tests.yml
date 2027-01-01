@@ -822,6 +822,11 @@ jobs:
                    InstallScriptTests.A_yes_deletes_the_directory_the_server_used_and_no_other \
                    InstallScriptTests.A_config_that_the_script_cannot_read_is_refused_before_anything_is_changed \
                    InstallScriptTests.The_directory_that_the_service_itself_names_is_the_one_in_use \
+                   InstallScriptTests.An_upgrade_that_ends_after_the_stop_leaves_the_server_running_as_it_was \
+                   InstallScriptTests.A_service_that_starts_the_server_through_another_program_keeps_it_and_its_data \
+                   InstallScriptTests.A_server_that_no_service_started_is_not_installed_over_and_keeps_its_data \
+                   InstallScriptTests.On_Linux_the_directories_and_the_rights_that_the_owner_gave_the_service_stay \
+                   InstallScriptTests.On_Linux_the_service_gets_to_its_data_whatever_the_umask_of_root_is \
                    InPlaceUpdateTests.A_release_takes_the_place_of_the_program_and_of_nothing_else \
                    InPlaceUpdateTests.A_failure_between_two_files_leaves_the_version_that_runs_whole; do
             if ! grep -q "Passed Ameto.Integration.Tests.$t" install-output.txt; then

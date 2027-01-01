@@ -125,6 +125,8 @@ var
   PortPage:      TInputQueryWizardPage;
   DataDirPage:   TInputDirWizardPage;
   UninstDataDir: String;   // resolved in InitializeUninstall for the uninstall prompt
+  UninstConfig:  String;   // the config.yml the server reads, resolved there too
+  Stopped:       Boolean;  // the service ran, and setup has stopped it
   PrevConfig:     String;  // the config.yml the server goes on with ('' on a fresh install)
   DetectedFor:    String;  // the program folder that was looked up
   PrevPort:       String;  // port parsed from the existing config.yml ('' if unknown)
@@ -244,11 +246,12 @@ begin
 end;
 
 { Replaces the value of `Key:` in-place, preserving indentation and the rest of
-  the file — an upgrade must never clobber a hand-edited config. }
+  the file — an upgrade must never clobber a hand-edited config. A key that is not there comes first under `Ameto:`.
+  The server reads the file as UTF-8. }
 procedure UpdateYamlValue(const Path, Key, Value: String);
 var
   Lines: TArrayOfString;
-  I, P: Integer;
+  I, J, P: Integer;
 begin
   if not LoadStringsFromFile(Path, Lines) then Exit;
   for I := 0 to GetArrayLength(Lines) - 1 do
@@ -256,7 +259,16 @@ begin
     begin
       P := Pos(Key, Lines[I]);
       Lines[I] := Copy(Lines[I], 1, P - 1) + Key + ': ' + Value;
-      SaveStringsToFile(Path, Lines, False);
+      SaveStringsToUTF8FileWithoutBOM(Path, Lines, False);
+      Exit;
+    end;
+  for I := 0 to GetArrayLength(Lines) - 1 do
+    if Pos('Ameto:', Lines[I]) = 1 then
+    begin
+      SetArrayLength(Lines, GetArrayLength(Lines) + 1);
+      for J := GetArrayLength(Lines) - 1 downto I + 2 do Lines[J] := Lines[J - 1];
+      Lines[I + 1] := '  ' + Key + ': ' + Value;
+      SaveStringsToUTF8FileWithoutBOM(Path, Lines, False);
       Exit;
     end;
 end;
@@ -301,6 +313,17 @@ begin
   Result := '';
   if Folder <> '' then Result := AddBackslash(Folder) + 'config.yml';
   if not FileExists(Result) then Result := '';
+end;
+
+{ What the environment of the service names goes with the service. config.yml says it from then on, for a later
+  installation. }
+procedure KeepSettings;
+var
+  Port: String;
+begin
+  if EnvironmentValue('DataDirectory') <> '' then UpdateYamlValue(UninstConfig, 'DataDirectory', YamlPath(UninstDataDir));
+  Port := EnvironmentValue('HttpPort');
+  if IsValidPort(Port) then UpdateYamlValue(UninstConfig, 'HttpPort', Port);
 end;
 
 procedure DetectPreviousInstall;
@@ -443,8 +466,14 @@ procedure StopService;
 begin
   { net stop blocks until the service has actually stopped, so the .exe is
     unlocked before we overwrite it. Ignore failures (already stopped/absent). }
-  RunHidden(ExpandConstant('{sys}\net.exe'), 'stop {#ServiceName}');
+  Stopped := RunHidden(ExpandConstant('{sys}\net.exe'), 'stop {#ServiceName}') = 0;
   Sleep(1500);
+end;
+
+procedure StartService;
+begin
+  RunHidden(ExpandConstant('{sys}\net.exe'), 'start {#ServiceName}');
+  Stopped := False;
 end;
 
 { ── Free the binary before files are copied (upgrade path) ────────────────── }
@@ -453,6 +482,12 @@ begin
   Result := '';
   if ServiceExists then
     StopService;
+end;
+
+{ Setup that ends before its last step, as on a file it cannot replace, leaves no stopped server behind. }
+procedure DeinitializeSetup;
+begin
+  if Stopped then StartService;
 end;
 
 { ── Generate config.yml only when absent (preserve user edits on upgrade) ──── }
@@ -495,7 +530,7 @@ begin
     '  Replication:' + NL +
     '    Enabled: false' + NL +
     '    SeedNodes: []' + NL;
-  SaveStringToFile(Path, Yaml, False);
+  SaveStringToFile(Path, Utf8Encode(Yaml), False);
 end;
 
 { ── What to sign in with ──────────────────────────────────────────────────── }
@@ -642,24 +677,22 @@ begin
 
   { Start (or restart, after an upgrade stop) the service. }
   StartedAt := GetDateTimeString('yyyy-mm-dd hh:nn:ss', '-', ':');
-  RunHidden(ExpandConstant('{sys}\net.exe'), 'start {#ServiceName}');
+  StartService;
 
   if not WizardSilent then LoginNote := ReadLoginNote(AddBackslash(ServerDataDir(ConfigPath, DataDir)) + 'logs\', StartedAt);
 end;
 
 { Resolve the (possibly custom) data dir up-front, before any uninstall step. }
 function InitializeUninstall(): Boolean;
-var
-  Config: String;
 begin
   Result := True;
   if not RegQueryStringValue(HKLM, 'Software\Ameto', 'DataDirectory', UninstDataDir) then
     UninstDataDir := ExpandConstant('{commonappdata}\' + DataSubDir);
   { What the server reads goes before the marker: config.yml may have been edited since, and install.ps1
     may have moved the service to another folder. }
-  Config := ConfigIn(ServiceDir);
-  if Config = '' then Config := ExpandConstant('{app}\config.yml');
-  UninstDataDir := ServerDataDir(Config, UninstDataDir);
+  UninstConfig := ConfigIn(ServiceDir);
+  if UninstConfig = '' then UninstConfig := ExpandConstant('{app}\config.yml');
+  UninstDataDir := ServerDataDir(UninstConfig, UninstDataDir);
 end;
 
 { A folder that holds more than the data, whatever config.yml says: never deleted. }
@@ -681,6 +714,7 @@ begin
   begin
     RunHidden(ExpandConstant('{sys}\net.exe'), 'stop {#ServiceName}');
     Sleep(1000);
+    KeepSettings;
     RunHidden(ExpandConstant('{sys}\sc.exe'), 'delete {#ServiceName}');
   end
   else if CurUninstallStep = usPostUninstall then
@@ -694,7 +728,11 @@ begin
                 'No keeps them there, and a later installation goes on with them.',
                 mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
         DelTree(DataDir, True, True, True);
-    { Remove our registry marker. }
-    RegDeleteKeyIncludingSubkeys(HKLM, 'Software\Ameto');
+    { Our registry marker stays with the data: a later installation into another folder has no config.yml to
+      find it by. }
+    if DirExists(DataDir) then
+      RegWriteStringValue(HKLM, 'Software\Ameto', 'DataDirectory', DataDir)
+    else
+      RegDeleteKeyIncludingSubkeys(HKLM, 'Software\Ameto');
   end;
 end;
