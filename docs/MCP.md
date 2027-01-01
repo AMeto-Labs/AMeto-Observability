@@ -745,7 +745,8 @@ one. A filter that asks for a service the profile does not see (`{ service = "ot
 nothing, and is answered so at once, as for a service that does not exist.
 
 With tracing switched off on the server (`Ameto:Tracing:Enabled: false`) no trace tool is offered
-to any profile, whatever its list says; `GET /api/mcp` marks them `available: false`.
+to any profile, whatever its list says; `GET /api/mcp` marks them `available: false`. Nor is an alert tool:
+the alerts need the traces and the metrics, and are off where either is.
 
 ## Published tools
 
