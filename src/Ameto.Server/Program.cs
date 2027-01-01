@@ -485,6 +485,18 @@ app.MapFallback("{*path:nonfile}", async (HttpContext ctx) =>
     if (!await spaIndex.TryWriteAsync(ctx)) ctx.Response.StatusCode = StatusCodes.Status404NotFound;
 }).WithMetadata(new HttpMethodMetadata(["GET", "HEAD"]));
 
+// ── The first account ─────────────────────────────────────────────────────────
+// Made here, and not by whoever first asks for the store: that is the sign-in page, so an operator
+// who looked for admin's password in the log of a server just installed found nothing there.
+// A failure is not the end of the start: what the server takes in does not need the accounts, and
+// the next request that does makes the store again.
+try { app.Services.GetRequiredService<Ameto.Server.Auth.AuthStore>(); }
+catch (Exception ex)
+{
+    app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Ameto")
+       .LogError(ex, "The accounts could not be read at startup. Signing in tries again.");
+}
+
 // ── Startup banner ────────────────────────────────────────────────────────────
 app.Lifetime.ApplicationStarted.Register(() =>
 {

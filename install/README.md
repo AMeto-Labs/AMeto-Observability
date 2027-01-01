@@ -3,8 +3,8 @@
 Ameto ships as a **single self-contained binary** (no runtime to install) plus the
 Angular UI baked into it. Pick one of: **Windows service**, **Linux systemd service**,
 or **Docker**. The server listens on **`http://localhost:5341`** by default and, on first
-start, creates an admin login **`admin` / `123123`** — change it immediately under
-**Settings → Users**.
+start, creates the account **`admin`** with a random password, which it writes to its log:
+see [The first sign-in](#the-first-sign-in).
 
 | Method | Folder | Best for |
 |--------|--------|----------|
@@ -71,7 +71,7 @@ cd install\windows
 ```
 
 **Manage:** `Get-Service Ameto` · `Restart-Service Ameto` · `Stop-Service Ameto` ·
-logs go to the Windows Event Log / the service's working directory.
+logs go to `logs\` in the data directory, warnings and errors also to the Windows Event Log.
 
 ---
 
@@ -151,9 +151,37 @@ does on Windows and on Linux: [docs/CONFIGURATION.md](../docs/CONFIGURATION.md#l
 
 ---
 
+## The first sign-in
+
+The first start on an empty data directory creates the account `admin` with a random password, and
+writes it once to the log, in a line with `RANDOM password`:
+
+| Install | Where to find it |
+|---------|------------------|
+| Windows, `setup.exe` | The last page of the installer names the file. In PowerShell:<br>`Select-String 'RANDOM password' 'C:\ProgramData\Ameto\data\logs\ameto-*.log'` |
+| Windows, `install.ps1` | The script prints the command as it ends |
+| Linux (systemd) | `sudo journalctl -u ameto \| grep 'RANDOM password' \| tail -n 1` |
+| Docker | `docker logs ameto 2>&1 \| grep 'RANDOM password'` |
+| Run by hand | The console it runs in |
+
+On every one of them the line is also in `logs/ameto-YYYYMMDD.log` under the data directory, for 7
+days. In Docker that is where to look once the container has been replaced:
+`docker exec ameto sh -c "grep -h 'RANDOM password' /data/logs/ameto-*.log"`.
+
+Sign in and change the password under **Settings → Users**. To choose it yourself, set
+`Ameto:Auth:AdminPassword` (in the environment `Ameto__Auth__AdminPassword`) before the first
+start; later it changes nothing.
+
+**Installing over an existing install** creates no account and no password: sign in as before.
+Installs of early versions may still have `admin` / `123123`. The server warns of it in its log at
+every start: change that password now.
+
+---
+
 ## After install — send data
 
-1. Open `http://localhost:5341`, log in as `admin` / `123123`, **change the password**.
+1. Open `http://localhost:5341`, sign in as `admin` ([where the password is](#the-first-sign-in)),
+   **change the password**.
 2. Create an API key under **Settings → API Keys**.
 3. Point your logs/traces/metrics at the server:
    - **Serilog:** `WriteTo.Ameto("http://localhost:5341", apiKey: "…")` (or any Seq sink — the CLEF endpoint is Seq-compatible).
