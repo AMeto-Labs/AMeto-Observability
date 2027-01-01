@@ -52,6 +52,19 @@ export const enum ApiKeyPermission {
   ReadMetrics = 32,
 }
 
+/**
+ * The rights a user with these view scopes may give an API key: signal by signal, those of what
+ * they may see themselves. Reading the logs takes Stats as well, because such a key opens it.
+ * Mirrors the server's ApiKeyScopes, which refuses anything wider.
+ */
+export function keyRightsWithin(scopes: number): number {
+  const sees = (scope: number) => (scopes & scope) === scope;
+  return (sees(ViewPermission.Logs)    ? ApiKeyPermission.Logs : 0)
+       | (sees(ViewPermission.Traces)  ? ApiKeyPermission.Traces  | ApiKeyPermission.ReadTraces  : 0)
+       | (sees(ViewPermission.Metrics) ? ApiKeyPermission.Metrics | ApiKeyPermission.ReadMetrics : 0)
+       | (sees(ViewPermission.Logs | ViewPermission.Stats) ? ApiKeyPermission.ReadLogs : 0);
+}
+
 export interface ApiKeyDto {
   id: string;
   name: string;

@@ -2,7 +2,6 @@ import {
   ChangeDetectionStrategy,
   Component,
   computed,
-  effect,
   inject,
   signal,
   OnInit,
@@ -88,7 +87,7 @@ export class UsersSectionComponent implements OnInit {
   );
 
   constructor() {
-    effect(() => this.dirtyService.mark('users', this.dirty()));
+    this.dirtyService.track('users', this.dirty);
   }
 
   ngOnInit(): void {

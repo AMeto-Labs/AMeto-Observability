@@ -47,6 +47,15 @@ public sealed class AuthRevocationsTests : IDisposable
         new Claim(JwtIssuer.SessionClaim, sessionId),
     ], "Bearer"));
 
+    /// <summary>A token that says what its user may do, as <see cref="JwtIssuer.Issue"/> writes it.</summary>
+    private static ClaimsPrincipal TokenOf(string username, string role, ViewPermissions scopes) => new(new ClaimsIdentity(
+    [
+        new Claim(ClaimTypes.Name, username),
+        new Claim(ClaimTypes.Role, role),
+        new Claim(ClaimsPrincipalExtensions.PermClaim, ((int)scopes).ToString()),
+        new Claim(JwtIssuer.SessionClaim, "any-session"),
+    ], "Bearer"));
+
     [Fact]
     public void ARestartStillRefusesTokensOfARecentlyRevokedSession()
     {
@@ -74,6 +83,42 @@ public sealed class AuthRevocationsTests : IDisposable
         Assert.True(afterRestart.IsRefused(TokenOf("MILA", "any-session")));   // usernames are case-insensitive
         afterRestart.UserUnblocked("mila");
         Assert.False(afterRestart.IsRefused(TokenOf("mila", "any-session")));
+    }
+
+    [Fact]
+    public void ARestartStillRefusesATokenThatCarriesMoreThanItsUserHas()
+    {
+        // Changed just before the restart, so that nobody told this process of it.
+        var user = _store.CreateUser("nina", "nina-password", "admin");
+        _store.UpdateUser(user.Id, "Nina", "manager", ViewPermissions.Logs | ViewPermissions.Stats);
+
+        var afterRestart = new AuthRevocations(_db, _store, TimeProvider.System);
+
+        Assert.True(afterRestart.IsRefused(TokenOf("nina", "admin", ViewPermissions.All)));
+        Assert.True(afterRestart.IsRefused(TokenOf("nina", "manager", ViewPermissions.Logs | ViewPermissions.Traces)));
+        Assert.False(afterRestart.IsRefused(TokenOf("nina", "manager", ViewPermissions.Logs | ViewPermissions.Stats)));
+        Assert.False(afterRestart.IsRefused(TokenOf("nina", "viewer", ViewPermissions.Logs)));
+    }
+
+    [Fact]
+    public async Task OfTwoChangesAtOnceTheOneTheDatabaseKeptIsRemembered()
+    {
+        var user        = _store.CreateUser("oleg", "oleg-password", "viewer");
+        var revocations = new AuthRevocations(_db, _store, TimeProvider.System);
+
+        for (int round = 0; round < 20; round++)
+        {
+            await Task.WhenAll(new[] { "admin", "viewer", "manager" }.Select(role => Task.Run(() =>
+            {
+                _store.UpdateUserRole(user.Id, role);
+                revocations.RightsChanged(user.Id);
+            })));
+
+            // What it is now, in the database: a token that says so is good, whoever wrote last.
+            var kept = _store.GetUser(user.Id)!;
+            Assert.False(revocations.IsRefused(TokenOf("oleg", kept.Role, kept.Permissions)));
+            Assert.Equal(kept.Role != "admin", revocations.IsRefused(TokenOf("oleg", "admin", ViewPermissions.All)));
+        }
     }
 
     [Fact]

@@ -12,9 +12,9 @@ using LogLevel = Ameto.Core.LogLevel;
 namespace Ameto.Integration.Tests;
 
 /// <summary>
-/// <c>/api/retention/services</c>: any signed-in user may read the terms of services and what each
-/// has stored; only an administrator may save the table, since a shorter term removes stored events
-/// for good; a table with a cell no term can have is refused whole, with the cell's path.
+/// <c>/api/retention/services</c>: only an administrator reads the terms of services and what each
+/// has stored, and only they save the table, since a shorter term removes stored events for good; a
+/// table with a cell no term can have is refused whole, with the cell's path.
 /// </summary>
 public sealed class ServiceTermsEndpointTests : IClassFixture<AmetoWebAppFactory>
 {
@@ -34,18 +34,19 @@ public sealed class ServiceTermsEndpointTests : IClassFixture<AmetoWebAppFactory
 
     private static Task<HttpResponseMessage> ClearAsync(HttpClient admin) => admin.PutAsync(Url, Json("""{"services":[]}"""));
 
-    [Fact]
-    public async Task A_viewer_reads_the_table_and_may_not_save_it()
+    [Theory]
+    [InlineData("viewer")]
+    [InlineData("manager")]
+    public async Task Only_an_administrator_reads_the_table_or_saves_it(string role)
     {
-        var viewer = ClientAs("viewer");
-
-        var read = await viewer.GetFromJsonAsync<JsonElement>(Url);
-        Assert.Equal(JsonValueKind.Array, read.GetProperty("services").ValueKind);
-        Assert.False(read.GetProperty("unreadable").GetBoolean());
-
-        var refused = await viewer.PutAsync(Url, Json("""{"services":[{"service":"gateway","debugDays":1}]}"""));
+        var other = ClientAs(role);
+        Assert.Equal(HttpStatusCode.Forbidden, (await other.GetAsync(Url)).StatusCode);
+        var refused = await other.PutAsync(Url, Json("""{"services":[{"service":"gateway","debugDays":1}]}"""));
         Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
-        Assert.Equal(0, (await viewer.GetFromJsonAsync<JsonElement>(Url)).GetProperty("services").GetArrayLength());
+
+        var read = await ClientAs("admin").GetFromJsonAsync<JsonElement>(Url);
+        Assert.False(read.GetProperty("unreadable").GetBoolean());
+        Assert.Equal(0, read.GetProperty("services").GetArrayLength());
     }
 
     [Theory]
@@ -84,7 +85,7 @@ public sealed class ServiceTermsEndpointTests : IClassFixture<AmetoWebAppFactory
 
             Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
             var saved = await resp.Content.ReadFromJsonAsync<JsonElement>();
-            var read  = await ClientAs("viewer").GetFromJsonAsync<JsonElement>(Url);
+            var read  = await admin.GetFromJsonAsync<JsonElement>(Url);
             foreach (var answer in new[] { saved, read })
             {
                 Assert.False(answer.GetProperty("unreadable").GetBoolean());

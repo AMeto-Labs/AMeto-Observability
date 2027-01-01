@@ -56,7 +56,7 @@ On first start a seed admin account is created automatically:
 | Username | `admin` |
 | Password | `123123` |
 
-Change the password immediately via **Settings → Users**.
+Change the password immediately via **Settings → Users**. The others you add there are viewers, managers or administrators: [docs/ROLES.md](docs/ROLES.md) says what each may do.
 
 ### 3. Send data
 
@@ -148,7 +148,7 @@ Ameto:
 
 ## REST API
 
-See [docs/API.md](docs/API.md) for the full reference and [docs/FILTER_EXPRESSIONS.md](docs/FILTER_EXPRESSIONS.md) for the query syntax. Core surface:
+See [docs/API.md](docs/API.md) for the full reference and [docs/FILTER_EXPRESSIONS.md](docs/FILTER_EXPRESSIONS.md) for the query syntax; who may call what is in [docs/ROLES.md](docs/ROLES.md). Core surface:
 
 Paths are relative to `Ameto:BasePath` when one is configured (default: none) — see
 [docs/CONFIGURATION.md](docs/CONFIGURATION.md#serving-under-a-url-prefix).
