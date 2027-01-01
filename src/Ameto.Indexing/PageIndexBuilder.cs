@@ -124,7 +124,9 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
     // another one's sake would be a text the page then denies holding. Direct-mapped and of fixed
     // width, so it costs one comparison and never grows; a longer text is cut every time.
     private const int MemoSlots = 1024, MemoWidth = 96;
-    private readonly byte[]    _memo       = new byte[MemoSlots * MemoWidth];
+    // Rent only when indexing short text. A slot is valid only after its length has
+    // been set by this builder; the length table starts empty and is reset per page.
+    private byte[]? _memo;
     private readonly byte[]    _memoLength = new byte[MemoSlots];
     private readonly string?[] _templates  = new string?[TemplateSlots];   // by reference: templates are pooled
     private const int TemplateSlots = 256;
@@ -841,6 +843,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
         if (folded.Length <= MemoWidth)
         {
             int slot = (int)(hash & (MemoSlots - 1));
+            _memo ??= ArrayPool<byte>.Shared.Rent(MemoSlots * MemoWidth);
             var kept = _memo.AsSpan(slot * MemoWidth, MemoWidth);
             if (_memoLength[slot] == folded.Length && kept[..folded.Length].SequenceEqual(folded)) return;
             folded.CopyTo(kept);
@@ -891,6 +894,11 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
         _grams.Release();
         ArrayPool<byte>.Shared.Return(_filters);
         ArrayPool<byte>.Shared.Return(_rangeBlocks);
+        if (_memo is not null)
+        {
+            ArrayPool<byte>.Shared.Return(_memo, clearArray: true);
+            _memo = null;
+        }
         _filters     = [];
         _rangeBlocks = [];
         _templates.AsSpan().Clear();
