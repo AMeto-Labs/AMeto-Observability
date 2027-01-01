@@ -1,0 +1,52 @@
+app-query-editor .qe-paint, app-expression, .rule-cond code {
+  [data-kind='clause']   { color: #ef9b68; font-weight: 600; }
+  [data-kind='keyword']  { color: #cf8e6d; font-weight: 450; }
+  [data-kind='function'] { color: #e8c17c; font-weight: 500; }
+  [data-kind='name']     { color: #dce1e7; font-weight: 350; }
+  [data-kind='string']   { color: #a5c88b; }
+  [data-kind='literal']  { color: #cf8e6d; }
+  [data-kind='number']   { color: var(--param-integer); }
+  [data-kind='mark']     { color: var(--text-secondary); font-weight: 300; }
+}
+
+/* Keep the native field in charge of focus, selection, completion and scrolling. */
+app-expression.editing {
+  position: relative;
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
+
+  > input, > .expression-paint {
+    font-family: var(--font-code) !important;
+    font-size: var(--fs-sm);
+    letter-spacing: normal;
+    font-variant-ligatures: none;
+    line-height: 1.4;
+  }
+
+  > input {
+    width: 100%;
+    color: transparent !important;
+    caret-color: var(--text-primary);
+    &::placeholder { color: var(--text-muted); }
+    &::selection { background: color-mix(in srgb, var(--info) 30%, transparent); }
+  }
+
+  > .expression-paint {
+    position: absolute;
+    inset-block-start: 50%;
+    transform: translateY(-50%);
+    inset-inline: var(--query-inset, 0);
+    white-space: pre;
+    overflow: hidden;
+    pointer-events: none;
+    user-select: none;
+  }
+
+  @media (forced-colors: active) {
+    > input { color: FieldText !important; }
+    > .expression-paint { display: none; }
+  }
+}
+
+.tql-wrap .tql-icon, .phone-search-field .fi-icon { z-index: 1; }

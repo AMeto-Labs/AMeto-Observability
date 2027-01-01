@@ -128,10 +128,12 @@
 
               <label class="b-field grow">
                 <span>Filters (key=value, …) · Ctrl+Space</span>
-                <input class="b-input" placeholder="service.name=api, http.route=/orders"
-                       [appSuggestInput]="filterKeys()"
-                       [ngModel]="filtersRaw()" (ngModelChange)="filtersRaw.set($event)"
-                       (suggestSubmit)="runAndRecord()" (blur)="runQuery()">
+                <app-expression dialect="metrics" [text]="filtersRaw()" style="--query-inset: 9px">
+                  <input class="b-input" placeholder="service.name=api, http.route=/orders"
+                         [appSuggestInput]="filterKeys()"
+                         [ngModel]="filtersRaw()" (ngModelChange)="filtersRaw.set($event)"
+                         (suggestSubmit)="runAndRecord()" (blur)="runQuery()">
+                </app-expression>
               </label>
 
               <button class="b-run" (click)="runAndRecord()">
@@ -162,7 +164,9 @@
                 <input class="b-input" list="metricList" placeholder="left metric" [(ngModel)]="exprLeft.metric">
                 <div class="expr-sub">
                   <select [(ngModel)]="exprLeft.agg">@for (a of aggs; track a) { <option [ngValue]="a">{{ a }}</option> }</select>
-                  <input class="b-input" placeholder="filters" [(ngModel)]="exprLeft.filters">
+                  <app-expression dialect="metrics" [text]="exprLeft.filters" style="--query-inset: 9px">
+                    <input class="b-input" placeholder="filters" [(ngModel)]="exprLeft.filters">
+                  </app-expression>
                 </div>
               </div>
 
@@ -174,7 +178,9 @@
                 <input class="b-input" list="metricList" placeholder="right metric" [(ngModel)]="exprRight.metric">
                 <div class="expr-sub">
                   <select [(ngModel)]="exprRight.agg">@for (a of aggs; track a) { <option [ngValue]="a">{{ a }}</option> }</select>
-                  <input class="b-input" placeholder="filters" [(ngModel)]="exprRight.filters">
+                  <app-expression dialect="metrics" [text]="exprRight.filters" style="--query-inset: 9px">
+                    <input class="b-input" placeholder="filters" [(ngModel)]="exprRight.filters">
+                  </app-expression>
                 </div>
               </div>
 

@@ -182,6 +182,7 @@ describe('the alert rules list', () => {
 
     expect(cond(0)).toContain('p95(duration) where { status = error }');
     expect(cond(0)).toContain('by .http.route');
+    expect(cards[0].querySelector('.rule-cond [data-kind="literal"]')?.textContent).toBe('error');
     expect(cards[0].querySelector('.cond-op')?.textContent?.trim()).toBe('≥ 500 ms');
     expect(cards[0].querySelector('.split-pill')).not.toBeNull();
 
@@ -192,6 +193,7 @@ describe('the alert rules list', () => {
 
     expect(cond(2)).toContain('max(http_latency) where env=prod|staging');
     expect(cond(2)).toContain('by route');
+    expect(cards[2].querySelector('.rule-cond [data-kind="string"]')?.textContent).toBe('prod');
     expect(cards[2].querySelector('.split-pill')).not.toBeNull();
   });
 

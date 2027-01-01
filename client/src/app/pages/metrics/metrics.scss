@@ -121,6 +121,8 @@
 .b-field { display: flex; flex-direction: column; gap: 3px;
   &.grow { flex: 1; min-width: 180px; }
   span { font-size: var(--fs-2xs); color: var(--text-muted); text-transform: uppercase; letter-spacing: var(--ls-caps); }
+}
+.b-field, .expr-side {
   select, .b-input {
     height: var(--ctl-h); padding: 0 8px; box-sizing: border-box;
     background: var(--bg-elevated); border: 1px solid var(--border); border-radius: var(--radius);

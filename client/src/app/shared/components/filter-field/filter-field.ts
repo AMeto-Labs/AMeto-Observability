@@ -1,9 +1,8 @@
 import {
   ChangeDetectionStrategy, Component, ElementRef, Injector, afterNextRender, computed, effect, inject, input, model, output, signal, viewChild,
 } from '@angular/core';
-import { DomSanitizer, SafeHtml } from '@angular/platform-browser';
 
-import { highlightFilterExpression } from '../../utils/filter-highlight';
+import { ExpressionComponent } from '../expression';
 import type { ScopedSearchHistory } from '../../../core/services/search-history.service';
 import { currentPrefix } from '../../utils/filter-prefix';
 
@@ -23,13 +22,13 @@ const MAX_SHOWN = 40;
  */
 @Component({
   selector: 'app-filter-field',
+  imports: [ExpressionComponent],
   templateUrl: './filter-field.html',
   styleUrl: './filter-field.scss',
   host: { style: 'display: contents' },
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
 export class FilterFieldComponent {
-  private readonly sanitizer = inject(DomSanitizer);
   private readonly injector = inject(Injector);
   private readonly popup = viewChild<ElementRef<HTMLElement>>('popup');
   private readonly area = viewChild.required<ElementRef<HTMLTextAreaElement>>('area');
@@ -99,9 +98,6 @@ export class FilterFieldComponent {
     return (q ? all.filter(s => s.toLowerCase().includes(q)) : [...all]).slice(0, MAX_SHOWN);
   });
 
-  /** Syntax-highlighted HTML mirrored under the textarea. */
-  readonly highlight = computed<SafeHtml>(() =>
-    this.sanitizer.bypassSecurityTrustHtml(highlightFilterExpression(this.value())));
 
   /** Grows with the number of lines, to {@link maxRows} at most. */
   readonly rows = computed(() => {

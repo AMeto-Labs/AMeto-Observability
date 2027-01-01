@@ -1,3 +1,4 @@
+import { ExpressionComponent } from '../../../shared/components/expression';
 import {
   ChangeDetectionStrategy, Component, ElementRef, Injector, afterNextRender, computed, inject, signal, viewChild, viewChildren,
 } from '@angular/core';
@@ -114,7 +115,7 @@ const DURATIONS = [0, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 21600, 4
  */
 @Component({
   selector: 'app-rule-editor',
-  imports: [FormsModule, LucideAngularModule, RouterLink, FilterFieldComponent, SuggestInputDirective, RuleChannelsComponent],
+  imports: [ExpressionComponent, FormsModule, LucideAngularModule, RouterLink, FilterFieldComponent, SuggestInputDirective, RuleChannelsComponent],
   templateUrl: './rule-editor.html',
   styleUrl: './rule-editor.scss',
   changeDetection: ChangeDetectionStrategy.OnPush,
