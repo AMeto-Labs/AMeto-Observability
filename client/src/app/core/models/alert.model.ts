@@ -32,6 +32,20 @@ export interface AlertMeasure {
   property?: string | null;
 }
 
+/**
+ * The search of a trace rule that counts traces: the Traces page's Filter mode, field by field. The rule counts
+ * the traces that the page lists for it, every one of them. A field that is null, blank or not there bounds
+ * nothing.
+ */
+export interface AlertTraceSearch {
+  service?:       string | null;
+  name?:          string | null;
+  status?:        string | null;
+  minDurationMs?: number | null;
+  maxDurationMs?: number | null;
+  httpStatus?:    string | null;
+}
+
 // ── Channels ────────────────────────────────────────────────────────────────
 export interface AlertChannel { type: string; }
 export interface WebhookChannel  extends AlertChannel { type: 'webhook';  url: string; headers?: Record<string, string>; }
@@ -61,6 +75,7 @@ export interface AlertRule {
   labels?:     Record<string, string>;
   service?:    string;
   traceMetric: TraceMetricKind;
+  traceSearch?: AlertTraceSearch | null;
   channels:    AlertChannel[];
   template?:   string;
   measure?:    AlertMeasure | null;
@@ -96,6 +111,11 @@ export interface AlertRuleUpsertRequest {
   labels?:       Record<string, string>;
   service?:      string;
   traceMetric?:  TraceMetricKind;
+  /**
+   * Null for a rule that does not count traces, and always sent: where it is missing, the server keeps the
+   * search it has stored, for a page left open over the upgrade that knows nothing of it.
+   */
+  traceSearch:   AlertTraceSearch | null;
   channels?:     AlertChannel[];
   template?:     string;
   measure?:      AlertMeasure | null;
@@ -236,6 +256,11 @@ export interface AlertPreviewResult {
   query?:         string;
   /** A trace rule's: what this read took — its spans, or the window's per-service statistics. */
   road?:          Exclude<AlertReadRoad, 'statsOrSpans'>;
+  /**
+   * Of a rule that counts traces, when not all of the window could be read: how many were found. There may be
+   * more. It is said also where that decides nothing, and `value` is null.
+   */
+  atLeast?:       number;
   /** A span read that stopped at its limit: the N of "by the newest N spans of the window". */
   spansRead?:     number;
   /** How much of the window those spans cover, in seconds: from the point where the read stopped to the window's end. */
@@ -266,7 +291,7 @@ export interface AlertPreviewResult {
 /** What `POST /api/alerts/validate` and a refused save say about a rule. */
 export interface AlertRuleError {
   error: string;
-  field?: 'filter' | 'measure' | 'groupBy' | 'metric' | 'aggregation' | 'quantile' | 'labels' | 'channels' | 'range' | null;
+  field?: 'filter' | 'measure' | 'groupBy' | 'metric' | 'aggregation' | 'quantile' | 'labels' | 'traceSearch' | 'channels' | 'range' | null;
 }
 
 /**
@@ -274,9 +299,10 @@ export interface AlertRuleError {
  * or `stats` — the window's per-service statistics, every span that started in it with no span limit,
  * which a rule they can answer reads first. `statsOrSpans`, from the save check only: such a rule
  * before a read — the statistics; its spans when they cannot vouch for the window and one read takes
- * it; the statistics, saying what they could not vouch for, when it cannot.
+ * it; the statistics, saying what they could not vouch for, when it cannot. `traces` — the list of the
+ * window's traces, for a rule that counts them.
  */
-export type AlertReadRoad = 'stats' | 'spans' | 'statsOrSpans';
+export type AlertReadRoad = 'stats' | 'spans' | 'statsOrSpans' | 'traces';
 
 /** What `POST /api/alerts/validate` says of a rule it accepts. */
 export interface AlertValidation {

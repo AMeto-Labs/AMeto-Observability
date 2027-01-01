@@ -30,8 +30,11 @@ export function pastThreshold(v: number, comparator: AlertComparator, threshold:
  * when it has none) against the threshold, the points past it shaded. The axis spans what there is
  * to show — the values and the threshold, 0 included — so a measure under 1, or below 0, is drawn
  * at its own scale rather than pressed flat against an axis that starts at 0 and ends at 1.
+ * <code>whatIsRead</code> is what the legend calls the line of a rule without groups.
  */
-export function ruleChart(history: AlertPreviewHistory | null, threshold: number, comparator: AlertComparator): RuleChart | null {
+export function ruleChart(
+  history: AlertPreviewHistory | null, threshold: number, comparator: AlertComparator, whatIsRead = 'value',
+): RuleChart | null {
   const points = history?.points ?? [];
   if (!history || points.length === 0) return null;
 
@@ -66,7 +69,7 @@ export function ruleChart(history: AlertPreviewHistory | null, threshold: number
 
   const series = grouped
     ? history.groups.map((g, k) => ({ label: g.label, color: seriesColor(k), d: path(i => points[i].groups[k] ?? null) }))
-    : [{ label: 'value', color: seriesColor(0), d: path(i => points[i].value) }];
+    : [{ label: whatIsRead, color: seriesColor(0), d: path(i => points[i].value) }];
 
   const half = n > 1 ? pw / (n - 1) / 2 : 4;
   const bands: RuleChart['bands'] = [];

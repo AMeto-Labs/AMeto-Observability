@@ -33,9 +33,10 @@ import { PropertyMenuComponent } from '../../shared/components/property-menu/pro
 import { SearchHistoryComponent } from '../../shared/components/search-history/search-history';
 import { SearchHistoryService } from '../../core/services/search-history.service';
 import { AuthService } from '../../core/services/auth.service';
+import { localFromUrl, msToLocal } from '../../shared/utils/time-range';
 import {
-  TRACEQL_TOKENS, TRACEQL_WORD, TraceFilterFields, asTheListReads, eventAttribute, listRefuses, ruleNameFromFilters, tqlString, traceqlFromFilters,
-  windowForMinimum,
+  TRACEQL_TOKENS, TRACEQL_WORD, TRACE_HTTP_STATUSES, TRACE_STATUSES, TraceFilterFields, eventAttribute, filtersFromParams, filtersToParams, listRefuses,
+  tqlString, traceqlFromFilters,
 } from '../../shared/utils/traceql';
 
 /**
@@ -256,8 +257,7 @@ export class TracesComponent implements OnInit, OnDestroy {
   filterMinDurationMs: number | null = null;
   filterMaxDurationMs: number | null = null;
   filterHttpStatus   = '';
-  /** The HTTP menu's entries: a class or one code. */
-  readonly httpStatuses = ['2xx', '4xx', '5xx', '400', '401', '403', '404', '500', '502', '503'];
+  readonly httpStatuses = TRACE_HTTP_STATUSES;
   private readonly minMs = viewChild<ElementRef<HTMLInputElement>>('minMs');
   private readonly maxMs = viewChild<ElementRef<HTMLInputElement>>('maxMs');
   private readonly phoneSearch = viewChild<ElementRef<HTMLElement>>('phoneSearch');
@@ -868,20 +868,21 @@ export class TracesComponent implements OnInit, OnDestroy {
     const range = q.get('range');
     if (range) this.preset = range;
     if (this.preset === 'custom') {
-      this.customFrom = q.get('cfrom') ?? '';
-      this.customTo   = q.get('cto')   ?? '';
+      this.customFrom = localFromUrl(q.get('cfrom'));
+      this.customTo   = localFromUrl(q.get('cto'));
     }
 
     const dtab = q.get('dtab');
     if (dtab === 'flamegraph' || dtab === 'details' || dtab === 'timeline')
       this.activeTraceTab = dtab;
 
-    this.filterService    = q.get('svc')    ?? '';
-    this.filterName       = q.get('name')   ?? '';
-    this.filterStatus     = statusFromUrl(q.get('status'));
-    this.filterHttpStatus = (q.get('http')  ?? '').trim();
-    this.filterMinDurationMs = boundFromUrl(q.get('min'));
-    this.filterMaxDurationMs = boundFromUrl(q.get('max'));
+    const fields = filtersFromParams(q);
+    this.filterService       = fields.service;
+    this.filterName          = fields.name;
+    this.filterStatus        = fields.status;
+    this.filterHttpStatus    = fields.http;
+    this.filterMinDurationMs = fields.minMs;
+    this.filterMaxDurationMs = fields.maxMs;
 
     const ql = q.get('ql');
     if (ql) { this.traceqlInput = ql; this.traceqlMode.set(true); }
@@ -933,12 +934,7 @@ export class TracesComponent implements OnInit, OnDestroy {
       range:  this.preset === '1h'               ? null : this.preset,
       cfrom:  this.preset === 'custom' && this.customFrom ? this.customFrom : null,
       cto:    this.preset === 'custom' && this.customTo   ? this.customTo   : null,
-      svc:    this.filterService    || null,
-      name:   this.filterName       || null,
-      status: this.filterStatus     || null,
-      http:   this.filterHttpStatus || null,
-      min:    this.filterMinDurationMs != null ? String(this.filterMinDurationMs) : null,
-      max:    this.filterMaxDurationMs != null ? String(this.filterMaxDurationMs) : null,
+      ...filtersToParams(this.filterFields()),
       ql:     this.traceqlMode() && this.traceqlInput.trim() ? this.traceqlInput.trim() : null,
       // Omitted at the default so the common URL stays clean, and so a shared link only
       // imposes a cadence when its sender actually chose one.
@@ -1764,10 +1760,10 @@ export class TracesComponent implements OnInit, OnDestroy {
     // Nor is a search the list refuses (D7): recorded, it would replay as an empty list, not as the
     // refusal. The same check keeps it out of a rule (createAlert).
     const fields = this.filterFields();
-    return listRefuses(fields) ? '' : traceqlFromFilters(fields).query;
+    return listRefuses(fields) ? '' : traceqlFromFilters(fields);
   }
 
-  /** The Filter mode's fields, as traceqlFromFilters reads them. */
+  /** The Filter mode's fields. */
   private filterFields(): TraceFilterFields {
     // NaN for text that is no number: a bound the list refuses (listRefuses), in the page's words.
     const ms = (field: ElementRef<HTMLInputElement> | undefined, value: number | null) => this.unread(field) ? NaN : value;
@@ -1778,9 +1774,9 @@ export class TracesComponent implements OnInit, OnDestroy {
     };
   }
 
-  /** A status the list refuses: none of the three it reads (statusFromUrl spells those its way). */
+  /** A status the list refuses: none of the three it reads (filtersFromParams spells those its way). */
   statusUnknown(): boolean {
-    return !!this.filterStatus && !STATUSES.includes(this.filterStatus);
+    return !!this.filterStatus && !TRACE_STATUSES.includes(this.filterStatus);
   }
 
   /** An HTTP status the list refuses: neither a class, 1xx to 5xx, nor a code from 100 to 599. */
@@ -1789,11 +1785,10 @@ export class TracesComponent implements OnInit, OnDestroy {
   }
 
   /**
-   * A rule from the search on screen (design canvas, «Алерты», entry points and Alerts-from-traces):
-   * in TraceQL mode the query as typed; in Filter mode its fields spelled as TraceQL
-   * (traceqlFromFilters), what a rule on it counts, the service and the status the editor's words
-   * name, a name made of the fields, and a minimum duration the editor widens the window for. The
-   * server's parser reads the query there, as it reads it here.
+   * A rule from the search on screen (design canvas, «Алерты», entry points and Alerts-count-traces):
+   * in TraceQL mode the query as typed, which the server's parser reads there as it reads it here; in
+   * Filter mode the fields under the names this page's own address has them — the rule counts the
+   * traces that the list shows for them.
    *
    * <p>A Filter mode search the list refuses (listRefuses) is no rule — it would count 0 for ever.
    * Alert runs it, as Apply does, and the page says why in its own words.</p>
@@ -1805,13 +1800,7 @@ export class TracesComponent implements OnInit, OnDestroy {
     }
     const fields = this.filterFields();
     if (listRefuses(fields)) { this.applyFilters(); return; }
-    const tql = traceqlFromFilters(fields);
-    const min = fields.minMs;
-    void this.router.navigate(['/signals/rules/new'], { queryParams: {
-      from: 'traces', mode: 'filter', q: tql.query || null, counts: tql.counts,
-      service: asTheListReads(fields.service) || null, status: fields.status || null, name: ruleNameFromFilters(fields) || null,
-      min: min != null && windowForMinimum(min) != null ? String(min) : null,
-    } });
+    void this.router.navigate(['/signals/rules/new'], { queryParams: { from: 'traces', mode: 'filter', ...filtersToParams(fields) } });
   }
 
   toggleTraceQL() { this.setTraceqlMode(!this.traceqlMode()); }
@@ -2417,31 +2406,6 @@ function isZeroId(id: string): boolean {
   return !id || /^0+$/.test(id);
 }
 
-/**
- * A Min or Max ms off the page's address: the number it spells, or null — no bound — for a blank
- * value (`?max=%20`, and `?max=+`, which an address reads as a space) and for text that spells no
- * finite number (`?max=abc`). `+text` made the first 0, "at most 0 ms", and the second NaN, which
- * went to the server and back into the address.
- */
-function boundFromUrl(text: string | null): number | null {
-  const t = text?.trim();
-  if (!t) return null;
-  const ms = +t;
-  return Number.isFinite(ms) ? ms : null;
-}
-
-/** The statuses the list reads, as it names them. */
-const STATUSES = ['Unset', 'Ok', 'Error'];
-
-/**
- * A status off the page's address, as the status menu names it: the list reads its three names in
- * any case, and the menu only as they are. Any other text stands as it is, for the list to refuse.
- */
-function statusFromUrl(text: string | null): string {
-  const t = text?.trim() ?? '';
-  return STATUSES.find(s => s.toLowerCase() === t.toLowerCase()) ?? t;
-}
-
 /** datetime-local ("yyyy-MM-ddTHH:mm") → ISO-8601, or '' when empty/invalid. */
 function localToIso(local: string): string {
   if (!local) return '';
@@ -2472,12 +2436,6 @@ function parseDateMs(v: string): number | null {
   if (!/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(v)) return null;
   const ms = Date.parse(v);
   return isNaN(ms) ? null : ms;
-}
-
-/** epoch ms → "yyyy-MM-ddTHH:mm:ss" in LOCAL time (datetime-local with seconds). */
-function msToLocal(ms: number): string {
-  const d = new Date(ms - new Date(ms).getTimezoneOffset() * 60_000);
-  return d.toISOString().slice(0, 19);
 }
 
 function fmtMs(ms: number): string {

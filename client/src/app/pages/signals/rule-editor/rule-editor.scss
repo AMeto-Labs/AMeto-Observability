@@ -45,6 +45,7 @@
 // ── Columns ─────────────────────────────────────────────────────────────────
 .ed-cols { display: grid; grid-template-columns: minmax(0, 1fr) minmax(380px, 540px); gap: var(--gap); align-items: start; }
 .ed-left, .ed-right { display: flex; flex-direction: column; gap: var(--gap); min-width: 0; }
+.ed-left { container: ed-left / inline-size; }
 .ed-right { position: sticky; top: 0; }
 
 .sec {
@@ -106,10 +107,18 @@ code { font-family: var(--font-code); }
   color: var(--text-primary); font-size: var(--fs-sm);
   &.code { font-family: var(--font-code); }
 }
-.fld select.bad { border-color: var(--error); }
+.fld select.bad, .fld input.bad { border-color: var(--error); }
 .metric-in { display: flex; align-items: center; gap: 6px; min-width: 0;
   input { flex: 1; min-width: 0; }
   .kind { flex-shrink: 0; } }
+// The Traces page's fields, for a rule that counts its traces: in a row, in three columns where the page is
+// narrow, in two on a phone.
+.tf { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1.2fr) minmax(0, 1fr) 84px 84px 96px; gap: 10px;
+  .fld input, .fld select { width: 100%; } }
+@container ed-left (max-width: 640px) { .tf { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@container ed-left (max-width: 460px) {
+  .tf { grid-template-columns: repeat(2, minmax(0, 1fr)); .wide { grid-column: 1 / -1; } }
+}
 .examples { gap: 4px; .chip { height: 22px; } }
 
 // How a trace rule is read: the two roads, the one the server chose marked.
@@ -136,6 +145,10 @@ code { font-family: var(--font-code); }
     &:last-child { border-right: none; }
     &.on { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); font-weight: var(--fw-semibold); }
     &:disabled { opacity: .6; cursor: default; } } }
+
+// Of the two ways to search the traces: with the icons its page has for them.
+.how { align-self: flex-start;
+  button { display: inline-flex; align-items: center; gap: 5px; } }
 
 .chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .chip { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 8px; border-radius: 4px;
