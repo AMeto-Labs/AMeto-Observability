@@ -1,0 +1,100 @@
+# A FEATURE'S PULL REQUEST INTO A RELEASE BRANCH: does it build, and do its own tests pass.
+#
+# Several features go into one release (docs/RELEASING.md). The full suite takes ten minutes on
+# fourteen runners and runs once for all of them, on the release's pull request into main
+# (tests.yml). Here a feature gets what is about it: the whole solution built, the test classes the
+# pull request adds or changes, and the client with its tests when client/ is touched.
+#
+# WHAT A GREEN RUN HERE DOES NOT SAY: that a test the pull request did not touch still passes. Run
+# those that stand on the changed code before the merge; what is missed shows on the release.
+#
+# A pull request moved here from another base starts nothing by itself: push to it, or close and
+# reopen it.
+name: feature
+
+on:
+  pull_request:
+    branches: ['release/**']
+
+# It runs the pull request's own code (tests.yml).
+permissions:
+  contents: read
+
+concurrency:
+  group: feature-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The checked-out commit is the merge with the release branch, and its first parent is that
+  # branch: the difference between the two is what the pull request brings.
+  changes:
+    name: What changed
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      backend: ${{ steps.look.outputs.backend }}
+      client: ${{ steps.look.outputs.client }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - id: look
+        shell: bash
+        run: |
+          set -euo pipefail
+          touched() { if git diff --quiet HEAD^1 HEAD -- "$@"; then echo false; else echo true; fi; }
+          {
+            echo "backend=$(touched src tests tools Ameto.slnx '*.props' '*.targets' global.json)"
+            echo "client=$(touched client)"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  # On Windows, where the full suite runs (tests.yml).
+  feature-backend:
+    name: Build and the changed tests
+    needs: changes
+    if: ${{ needs.changes.outputs.backend == 'true' }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '11.0.x'
+      - name: Build (Debug)
+        run: dotnet build Ameto.slnx -c Debug --nologo -v minimal
+      - name: Test what the pull request changed
+        shell: pwsh
+        run: ./.github/scripts/feature-tests.ps1 -Base 'HEAD^1'
+      - name: Upload hang and crash evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: blame-feature-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            **/TestResults/**/*.dmp
+            **/TestResults/**/Sequence_*.xml
+            **/TestResults/**/*.trx
+          if-no-files-found: ignore
+          retention-days: 7
+
+  feature-client:
+    name: Client
+    needs: changes
+    if: ${{ needs.changes.outputs.client == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+      - run: npm ci
+      - run: npx ng test --watch=false
+      - run: npm run build

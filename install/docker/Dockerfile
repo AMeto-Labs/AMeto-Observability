@@ -65,7 +65,7 @@ RUN dotnet restore src/Ameto.Server/Ameto.Server.csproj \
 COPY src/ ./src/
 COPY --from=client-build /build/wwwroot ./src/Ameto.Server/wwwroot/
 
-# Release builds pass the real version (release.yml build-args). The -dev default
+# Release builds pass the real version (publish.yml build-args). The -dev default
 # marks local builds so the in-app update checker never nags against them.
 ARG APP_VERSION=1.0.0-dev
 

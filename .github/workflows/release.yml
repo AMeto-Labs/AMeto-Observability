@@ -1,282 +1,73 @@
 name: Release
 
-# One workflow releases everything: win/linux binaries + Windows installers as a
-# GitHub Release, and the Docker image pushed to GHCR (ghcr.io/<owner>/ameto).
+# A RELEASE IS THE MERGE OF release/v<version> INTO main, and its branch names the version.
+# docs/RELEASING.md has the whole road: features → release/v1.1.0 → main.
 #
-# Release flow (automatic, straight through main/master):
-#   push (or merge) to main that touches PROJECT CODE (src/client/install/slnx)
-#     → this workflow auto-increments the last tag's final component
-#       (v1.0.7.17 → v1.0.7.18), tags it, publishes the GitHub Release and
-#       pushes the Docker image.
+# The merge of the release's pull request runs the full suite on the merge commit, then publishes
+# it as that version: the tag, the GitHub Release with the binaries and the Windows installers, and
+# the Docker image under the version and `latest` (publish.yml). On files the pull request has
+# already passed, the suite takes seconds (tests.yml, already-passed).
 #
-# Changes that touch ONLY tests, docs, tooling or CI don't match the path filter,
-# so they never cut a release. A specific version can still be forced manually
-# (Actions → "Release" → Run workflow), and a pushed v* tag releases that tag.
+# A publish that failed half way is finished by "Re-run failed jobs". No run started by hand
+# releases anything; the build for demo servers is demo.yml.
 on:
-  workflow_dispatch:
-    inputs:
-      version:
-        description: 'Release version / tag (e.g. v1.0.4). Leave blank to auto-increment.'
-        required: false
-  push:
+  pull_request:
+    types: [closed]
     branches: [main]
-    paths:
-      - 'src/**'
-      - 'client/**'
-      - 'install/**'
-      - 'Ameto.slnx'
 
 permissions:
-  contents: write          # create the GitHub Release + tag
-  packages: write          # push the Docker image to GHCR with GITHUB_TOKEN
-
-env:
-  PROJECT: src/Ameto.Server/Ameto.Server.csproj
-  REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository_owner }}/ameto
+  contents: read
 
 jobs:
-  # ── Resolve the release version from whichever trigger fired ───────────────
   version:
-    name: Resolve version
+    name: Version of the release
+    # Not a pull request closed without a merge, nor one from a fork, which may name its branch anything.
+    if: >-
+      github.event.pull_request.merged
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && startsWith(github.head_ref, 'release/')
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     outputs:
       version: ${{ steps.v.outputs.version }}
+      previous: ${{ steps.v.outputs.previous }}
     steps:
-      # Full history + tags so the auto-increment can find the latest release.
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
-          fetch-tags: true
-
-      - name: Derive version
-        id: v
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+      - id: v
+        shell: bash
         env:
-          EVENT: ${{ github.event_name }}
-          INPUT_VERSION: ${{ inputs.version }}
+          BRANCH: ${{ github.head_ref }}
+          COMMIT: ${{ github.event.pull_request.merge_commit_sha }}
         run: |
-          # A manual run with an explicit version wins; otherwise bump the final
-          # component of the newest v* tag (v1.0.7.17 → v1.0.7.18), skipping any
-          # that already exist. First release with no tags starts at v1.0.0.
-          if [ "$EVENT" = "workflow_dispatch" ] && [ -n "$INPUT_VERSION" ]; then
-            RAW="v${INPUT_VERSION#v}"
-          else
-            LATEST="$(git tag -l 'v*' | sort -V | tail -1)"
-            if [ -z "$LATEST" ]; then
-              RAW="v1.0.0"
-            else
-              base="${LATEST#v}"; prefix="${base%.*}"; last="${base##*.}"
-              RAW="v${prefix}.$((last + 1))"
-              while git rev-parse "$RAW" >/dev/null 2>&1; do
-                base="${RAW#v}"; prefix="${base%.*}"; last="${base##*.}"
-                RAW="v${prefix}.$((last + 1))"
-              done
-            fi
-          fi
-          echo "version=$RAW" >> "$GITHUB_OUTPUT"
-          echo "Releasing **$RAW**" >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          found=$(bash .github/scripts/release-version.sh "$BRANCH" "$COMMIT")
+          echo "$found" | tee -a "$GITHUB_OUTPUT"
 
-  # ── Binaries: self-contained single-file bundles for both RIDs ─────────────
-  release:
-    name: Build & publish binaries
+  tests:
+    name: Full tests
     needs: version
-    runs-on: ubuntu-latest
-    env:
-      # Do NOT name this `VERSION`: MSBuild imports env vars as (case-insensitive)
-      # build properties, so `VERSION` becomes $(Version) and `dotnet publish` then
-      # rejects the tag ("'v1.0.0' is not a valid version string").
-      RELEASE_VERSION: ${{ needs.version.outputs.version }}
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/tests.yml
+    with:
+      ref: ${{ github.event.pull_request.merge_commit_sha }}
 
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          # Build exactly the commit that landed on main and triggered the run.
-          ref: ${{ github.sha }}
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: 'npm'
-          cache-dependency-path: client/package-lock.json
-
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '11.x'
-
-      # ── Build the Angular SPA once, into the server's wwwroot ────────────────
-      - name: Build client
-        working-directory: client
-        run: |
-          npm ci --prefer-offline --no-audit --no-fund
-          npx ng build --configuration production --output-path dist
-          # Angular 17+ emits to browser/ — flatten into wwwroot
-          rm -rf ../src/Ameto.Server/wwwroot
-          mkdir -p ../src/Ameto.Server/wwwroot
-          if [ -d dist/browser ]; then
-            cp -r dist/browser/* ../src/Ameto.Server/wwwroot/
-          else
-            cp -r dist/* ../src/Ameto.Server/wwwroot/
-          fi
-
-      # ── Publish + package both RIDs ──────────────────────────────────────────
-      - name: Package linux-x64
-        run: |
-          dotnet publish "$PROJECT" -c Release -r linux-x64 --self-contained true \
-            -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true \
-            -p:DebugType=None -p:DebugSymbols=false \
-            -p:Version="${RELEASE_VERSION#v}" \
-            -o out/linux-x64
-          cp install/linux/install.sh out/linux-x64/install.sh
-          chmod +x out/linux-x64/install.sh out/linux-x64/Ameto.Server
-          tar -C out/linux-x64 -czf "ameto-${RELEASE_VERSION}-linux-x64.tar.gz" .
-
-      - name: Package win-x64
-        run: |
-          dotnet publish "$PROJECT" -c Release -r win-x64 --self-contained true \
-            -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true \
-            -p:DebugType=None -p:DebugSymbols=false \
-            -p:Version="${RELEASE_VERSION#v}" \
-            -o out/win-x64
-          cp install/windows/install.ps1 out/win-x64/install.ps1
-          (cd out/win-x64 && zip -qr "../../ameto-${RELEASE_VERSION}-win-x64.zip" .)
-
-      - name: Checksums
-        run: sha256sum ameto-*.tar.gz ameto-*.zip > SHA256SUMS.txt
-
-      # Fill the version into the install guide; action-gh-release appends the
-      # auto-generated changelog after this body (generate_release_notes below).
-      - name: Compose release notes (install guide)
-        run: sed "s|__VERSION__|${RELEASE_VERSION}|g" .github/release-body.md > RELEASE_BODY.md
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ env.RELEASE_VERSION }}
-          name: ${{ env.RELEASE_VERSION }}
-          target_commitish: ${{ github.sha }}
-          body_path: RELEASE_BODY.md
-          generate_release_notes: true
-          files: |
-            ameto-${{ env.RELEASE_VERSION }}-linux-x64.tar.gz
-            ameto-${{ env.RELEASE_VERSION }}-win-x64.zip
-            SHA256SUMS.txt
-
-  # ── Docker image → GHCR ────────────────────────────────────────────────────
-  docker:
-    name: Build & push Docker image
-    needs: version
-    runs-on: ubuntu-latest
-    env:
-      RELEASE_VERSION: ${{ needs.version.outputs.version }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      # Computes lowercase image refs + standard OCI labels.
-      # docker/metadata-action lowercases the owner automatically (GHCR requires it).
-      - name: Compute tags & labels
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=raw,value=${{ env.RELEASE_VERSION }}
-            type=raw,value=latest
-            type=sha,format=short
-
-      # Strip the leading v: MSBuild's Version property wants plain 1.0.4.
-      - name: Numeric version
-        id: numver
-        run: echo "value=${RELEASE_VERSION#v}" >> "$GITHUB_OUTPUT"
-
-      - name: Build & push
-        uses: docker/build-push-action@v6
-        with:
-          context: .                              # repo root (Dockerfile COPYs src/ and client/)
-          file: install/docker/Dockerfile
-          push: true
-          build-args: |
-            APP_VERSION=${{ steps.numver.outputs.value }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          # ignore-error: the GHA cache backend intermittently rejects blob
-          # reservations ("failed to reserve cache") AFTER the image is already
-          # pushed — losing the cache is fine, failing the release job is not.
-          cache-to: type=gha,mode=max,ignore-error=true
-
-      - name: Summary
-        run: |
-          echo "### Pushed image" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-          echo "${{ steps.meta.outputs.tags }}" >> "$GITHUB_STEP_SUMMARY"
-          echo '```' >> "$GITHUB_STEP_SUMMARY"
-
-  # ── Native Windows installers (Inno Setup) ─────────────────────────────────
-  # Inno Setup's ISCC compiler is Windows-only, so the setup.exe artifacts are
-  # built on a Windows runner and appended to the release created above.
-  windows-installer:
-    name: Build Windows installers
-    needs: [version, release]
-    runs-on: windows-latest
-    env:
-      RELEASE_VERSION: ${{ needs.version.outputs.version }}
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.sha }}
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-          cache: 'npm'
-          cache-dependency-path: client/package-lock.json
-
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '11.x'
-
-      - name: Install Inno Setup
-        run: choco install innosetup --no-progress -y
-
-      # Publishes win-x64 + win-x86 and compiles both setup.exe files.
-      - name: Build installers
-        shell: pwsh
-        run: install/windows/build-installer.ps1 -Version "${{ env.RELEASE_VERSION }}" -Arch both
-
-      - name: Checksums
-        shell: pwsh
-        run: |
-          Get-FileHash install/windows/Output/*.exe -Algorithm SHA256 |
-            ForEach-Object { "{0}  {1}" -f $_.Hash.ToLower(), (Split-Path $_.Path -Leaf) } |
-            Set-Content install/windows/Output/SHA256SUMS-win-installer.txt
-
-      - name: Append installers to release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ env.RELEASE_VERSION }}
-          files: |
-            install/windows/Output/ameto-${{ env.RELEASE_VERSION }}-setup-x64.exe
-            install/windows/Output/ameto-${{ env.RELEASE_VERSION }}-setup-x86.exe
-            install/windows/Output/SHA256SUMS-win-installer.txt
+  publish:
+    name: Publish
+    needs: [version, tests]
+    permissions:
+      contents: write
+      packages: write
+    # One at a time: `latest` is whatever was pushed last.
+    concurrency:
+      group: release
+      cancel-in-progress: false
+    uses: ./.github/workflows/publish.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+      previous: ${{ needs.version.outputs.previous }}
+      ref: ${{ github.event.pull_request.merge_commit_sha }}
+      prerelease: false
