@@ -227,13 +227,64 @@ public sealed class McpSavedQueryTests(McpEndpointTests.Host host) : IClassFixtu
     [Theory]
     [InlineData("", "'name' is empty")]
     [InlineData("two\nlines", "a line break")]
-    [InlineData("turned \u202Ereveals", "a character that does not show")]
+    [InlineData("turned \u202Ereveals", "a character that does not show (U+202E)")]
+    [InlineData("\u3164", "does not show (U+3164)")]
+    [InlineData("a\u2060b", "does not show (U+2060)")]
+    [InlineData("a\u00ADb", "does not show (U+00AD)")]
+    [InlineData("a\u180Eb", "does not show (U+180E)")]
+    [InlineData("\u2800\u2800", "does not show (U+2800)")]
+    [InlineData("a\U000E0041", "does not show (U+E0041)")]
+    [InlineData("\u00A0\u200D\uFE0F", "'name' is empty")]
+    [InlineData("Payments of (hidden)", "'name' holds (hidden)")]
     public async Task ANameIsOneLineOfPlainText(string name, string why)
     {
         var (client, _, _) = await ProfileAsync(Saving);
         await using var _c = client;
         Assert.Contains(why, await RefusedAsync(client, name, "select count(*)"));
         Assert.Contains("at most 120", await RefusedAsync(client, new string('n', 121), "select count(*)"));
+    }
+
+    [Theory]
+    [InlineData("Платежи по мерчантам")]
+    [InlineData("می\u200Cخواهم")]
+    [InlineData("👨\u200D👩\u200D👧 ⚠\uFE0F")]
+    public async Task ANameIsInAnyLanguage(string name)
+    {
+        var (client, _, profile) = await ProfileAsync(Saving);
+        await using var _c = client;
+        await SavedAsync(client, name, "select count(*)");
+        Assert.Equal(name, Assert.Single(await ListedAsync(host.CreateClient(), profile)).Name);
+    }
+
+    /// <summary>The engine passes over such a character outside a string, and an editor may show what stands around it in another order.</summary>
+    [Fact]
+    public async Task AQueryMayHaveLines_AndNoCharacterThatDoesNotShow()
+    {
+        var (client, _, profile) = await ProfileAsync(Saving);
+        await using var _c = client;
+        foreach (string odd in new[] { "\u202E", "\u2066", "\u200B", "\u3164", "\U000E0041" })
+        {
+            Assert.Contains("which does not show", await RefusedAsync(client, "turned", $"select count(*) where Note = 'a{odd}b'"));
+            Assert.Contains("which does not show", await RefusedAsync(client, "turned", $"select count(*) {odd} where A = 1"));
+        }
+        await SavedAsync(client, "in lines", "select count(*)\r\n\twhere Elapsed > 5");
+        Assert.Equal("in lines", Assert.Single(await ListedAsync(host.CreateClient(), profile)).Name);
+    }
+
+    /// <summary>An assistant reads its query, adds a column and saves it under the same name.</summary>
+    [Fact]
+    public async Task AQueryChangedFromTheList_DoesNotLoseItsHiddenValue()
+    {
+        var (client, _, profile) = await ProfileAsync([.. Saving, "logs_overview"]);
+        await using var _c = client;
+        const string Query = "select @t from events where Who = 'ann@example.com'";
+        await SavedAsync(client, "Of one customer", Query);
+        string shown = (await ListAsync(client)).Split('\n').Single(static line => line.StartsWith("select ", StringComparison.Ordinal));
+        Assert.Equal("select @t from events where Who = '(hidden)'", shown);
+
+        Assert.StartsWith("(hidden) is not a value", await RefusedAsync(client, "Of one customer", shown.Replace("select @t", "select @t, Amount")));
+        Assert.Equal(Query, Assert.Single(await ListedAsync(host.CreateClient(), profile)).Query);
+        Assert.Contains("stands as (hidden), which is not the value", (await client.ListToolsAsync()).Single(static t => t.Name == "queries_list").Description);
     }
 
     [Fact]

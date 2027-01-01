@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Ameto.Mcp.Masking;
 
 namespace Ameto.Mcp.Tools;
 
@@ -202,8 +203,9 @@ public static class BuiltInTools
             { Signal = McpSignals.Traces },
 
         new(QueriesList, "The queries this profile has saved",
-            $"The queries this profile has saved for the people who use Ameto ({QueriesSave}): each with its name, when it was saved and its text, " +
-            "with hidden values as tokens. Look here before saving one, so as not to keep the same query twice.",
+            $"The queries this profile has saved for the people who use Ameto ({QueriesSave}): each with its name, when it was saved and its text. " +
+            $"A token (h:…) it was saved with is that token again; any other value this profile may not read stands as {FilterMask.Hidden}, which is not the value: " +
+            "to save the query anew, write the value or its token there. Look here before saving one, so as not to keep the same query twice.",
             Schema("""{ "type": "object", "properties": {} }"""))
             { Signal = McpSignals.Logs, Group = QueriesGroup },
 
