@@ -89,6 +89,34 @@ public sealed class AlertChannelSecretTests : IDisposable
         }
     }
 
+    /// <summary>How the key goes off the data volume, as the warning of its making says: the file's text is the setting, and the file is not needed.</summary>
+    [Fact]
+    public async Task TheGeneratedKey_GivenAsTheMasterKey_ReadsTheSecretsWithoutItsFile()
+    {
+        string id, file = Path.Combine(_dir, "secret.key"), key;
+        await using (var server = new KeyedServer(_dir, masterKey: null))
+        {
+            using var admin = server.CreateClient();
+            id  = await CreateAsync(admin, EveryKind());
+            key = File.ReadAllText(file);
+
+            string warning = Assert.Single(server.AllWarnings, static w => w.Contains("generated a new master key", StringComparison.Ordinal));
+            Assert.Contains(file, warning, StringComparison.Ordinal);
+            Assert.Contains("set AMETO__MasterKey to what that file holds", warning, StringComparison.Ordinal);
+            Assert.All(server.AllWarnings, w => Assert.DoesNotContain(key, w, StringComparison.Ordinal));
+        }
+        File.Delete(file);
+
+        await using (var server = new KeyedServer(_dir, key))
+        {
+            using var admin = server.CreateClient();
+            Assert.Empty(server.Warnings);
+            Assert.DoesNotContain("unreadableSecrets", await admin.GetStringAsync("/api/alerts"), StringComparison.Ordinal);
+            Assert.Equal(SecretsOfEveryKind, SecretsOf(server.Stored(id)));
+            Assert.False(File.Exists(file));
+        }
+    }
+
     [Fact]
     public async Task ASecretEnteredAgain_IsReadUnderTheNewKey_AndItsChannelIsSentToAtOnce()
     {
@@ -375,11 +403,13 @@ public sealed class AlertChannelSecretTests : IDisposable
     }
 
     /// <summary>A server over a directory the test keeps, with the master key it is started with; what its channels send is kept here.</summary>
-    private sealed class KeyedServer(string dir, string masterKey) : AmetoWebAppFactory, ILoggerProvider, ILogger
+    private sealed class KeyedServer(string dir, string? masterKey) : AmetoWebAppFactory, ILoggerProvider, ILogger
     {
         private readonly ConcurrentQueue<string> _warnings = new();
 
         public Recorder Wire { get; } = new();
+
+        public string[] AllWarnings => [.. _warnings];
 
         /// <summary>What was warned of the channels' secrets since the start.</summary>
         public string[] Warnings => [.. _warnings.Where(static w => w.Contains("have a channel whose secret cannot be read", StringComparison.Ordinal))];

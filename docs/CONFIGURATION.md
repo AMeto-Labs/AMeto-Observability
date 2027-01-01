@@ -434,7 +434,7 @@ After an upgrade that changed the format of log segments, the files of the older
 
 ## Update check (`Ameto:Updates`)
 
-The server polls the GitHub Releases API and surfaces "new version available" in **Settings → Updates** (admin only). On Windows installs and Linux systemd installs the same tab offers a two-step self-update: **Download** (with progress; SHA-256-verified) and then **Install & restart** on explicit approval. Windows runs the installer silently (the service runs as LocalSystem — no UAC); Linux swaps the binaries in place and exits non-zero so systemd's `Restart=on-failure` starts the new build; it needs about 300 MB free for that, 170 MB in `/tmp` for the archive and its unpacked files and 120 MB in the install folder for the new ones beside the old. One conditional (ETag) request per interval; `304 Not Modified` responses don't count against GitHub's rate limit.
+The server polls the GitHub Releases API and surfaces "new version available" in **Settings → Updates** (admin only). On Windows installs and Linux systemd installs the same tab offers a two-step self-update: **Download** (with progress; SHA-256-verified) and then **Install & restart** on explicit approval. Windows runs the installer silently, into the folder the service runs from (the service runs as LocalSystem — no UAC); Linux replaces the files in the install folder and exits non-zero so systemd's `Restart=on-failure` starts the new build; it needs about 50 MB free in `/tmp` for the archive and 120 MB in the install folder for the new files beside the old. Both are looked at before anything is changed, and the message says where and how much is missing. There an update that fails leaves the version that runs as it was, and one that was killed half way is undone at the next start. On Windows the service is started again when the installer does not come to its end; some files may be of the new version then, so update once more. One conditional (ETag) request per interval; `304 Not Modified` responses don't count against GitHub's rate limit.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
@@ -512,6 +512,20 @@ Ameto:
 ```
 
 The certificate is hot-reloaded on every new TLS handshake — replace the `.pfx` on disk and new connections pick it up without restarting.
+
+---
+
+## Master key (`Ameto:MasterKey`)
+
+The secrets in `Ameto.db` are encrypted with this key: those of alert channels, the one the masking tokens of the AI endpoint are made with, and the refresh tokens of Google and Microsoft accounts. Where it is not set, the server generates a key at its first start and keeps it as `secret.key` in the data directory. The key is 32 bytes, as base64 or as 64 hex characters.
+
+For production keep it off the data volume, so that a copy of the volume does not hold both the secrets and their key. On a server that has run already:
+
+1. Set `Ameto__MasterKey` in the environment to the contents of `secret.key`, as they are.
+2. Restart the server. It takes the key from there and does not look at the file.
+3. Keep a copy of the key in a safe place, and delete `secret.key` from the data directory.
+
+Do not set a new key there: the stored secrets cannot be read with it. Nothing is sent to the channels that have one, `/mcp` answers `503`, and people who sign in through Google or Microsoft have to sign in again within a day. On a new server, before its first start, any key will do: `openssl rand -base64 32` makes one.
 
 ---
 

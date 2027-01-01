@@ -187,18 +187,14 @@ public sealed class MetricAggregatorGoldenTests
         Assert.Equal("2", top.Labels.ValueAt(0));                                 // pod 2: latest 5
     }
 
-    /// <summary>
-    /// "last" reads each series' LATEST point, never an older one (#92): a series whose latest point is
-    /// NaN has no current value and contributes nothing — not the finite value it reported minutes
-    /// ago, on which an alert rule (this is its default aggregation) would go pending and fire. A
-    /// group with no finite latest point is NaN, which the evaluator treats as "no value".
-    /// </summary>
     [Fact]
     public async Task Last_resolves_ties_before_grouping_and_preserves_empty_series()
     {
         var a = L("svc", "x", "pod", "1");
         var b = L("svc", "x", "pod", "2");
         var empty = L("svc", "empty");
+        var gapAndEmpty = L("svc", "gap", "pod", "1");
+        var gapAndNaN = L("svc", "gap", "pod", "2");
         var agg = new MetricAggregator(new Fragments(
         [
             F("m", MetricKind.Gauge, a, null, P(T0 + 3 * S, 5), P(T0, 8)),
@@ -207,18 +203,30 @@ public sealed class MetricAggregatorGoldenTests
             F("m", MetricKind.Gauge, b, null, P(T0 + S, 2), P(T0 + S, 3), P(T0, 9)),
             F("m", MetricKind.Gauge, empty, null),
             F("m", MetricKind.Gauge, empty, null),
+            F("m", MetricKind.Gauge, gapAndEmpty, null),
+            F("m", MetricKind.Gauge, gapAndEmpty, null),
+            F("m", MetricKind.Gauge, gapAndNaN, null, P(T0 + S, double.NaN)),
         ]));
         var got = await agg.QueryAsync(new MetricQueryRequest
         {
             Metric = "m", Aggregation = MetricAggregation.Last, GroupBy = ["svc"],
         });
-        Assert.Equal(2, got.Count);
+        Assert.Equal(3, got.Count);
         var x = Assert.Single(got[0].Points);
         Assert.Equal((T0 + 3 * S, 3.0), (x.TimestampUnixNano, x.Value));
         var none = Assert.Single(got[1].Points);
         Assert.Equal((0L, 0.0), (none.TimestampUnixNano, none.Value));
+        // A series without a point adds nothing: a point made up for it would add a 0 here.
+        var gap = Assert.Single(got[2].Points);
+        Assert.Equal((T0 + S, double.NaN), (gap.TimestampUnixNano, gap.Value));
     }
 
+    /// <summary>
+    /// "last" reads each series' LATEST point, never an older one (#92): a series whose latest point is
+    /// NaN has no current value and contributes nothing — not the finite value it reported minutes
+    /// ago, on which an alert rule (this is its default aggregation) would go pending and fire. A
+    /// group with no finite latest point is NaN, which the evaluator treats as "no value".
+    /// </summary>
     [Fact]
     public async Task Last_reads_the_latest_point_and_never_a_stale_one()
     {

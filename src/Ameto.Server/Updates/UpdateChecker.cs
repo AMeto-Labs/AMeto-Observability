@@ -1,11 +1,8 @@
 using System.Diagnostics;
-using System.Formats.Tar;
-using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Reflection;
 using System.Runtime.InteropServices;
-using System.Runtime.Versioning;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Ameto.Core;
@@ -107,6 +104,7 @@ public sealed class UpdateChecker(
         if (watchtower.ConfigurationProblem is { } problem)
             logger.LogWarning("{Problem}: updating the container from Settings → Updates is off", problem);
 
+        ClearCutOffUpdate();
         if (!_opts.Enabled) return;
 
         var interval = TimeSpan.FromMinutes(Math.Max(15, _opts.CheckIntervalMinutes));
@@ -116,6 +114,21 @@ public sealed class UpdateChecker(
         {
             await CheckAsync(ct).ConfigureAwait(false);
             await Task.Delay(interval, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>After a kill in the middle of a self-update the install folder holds files of both versions.</summary>
+    private void ClearCutOffUpdate()
+    {
+        if (!OperatingSystem.IsLinux() || !CanSelfUpdate) return;
+        try
+        {
+            if (InPlaceUpdate.Recover(AppContext.BaseDirectory))
+                logger.LogWarning("An update was cut off in the middle: the files of {Version} were put back", RunningVersion);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "What an earlier update left in {Folder} could not be cleared", AppContext.BaseDirectory);
         }
     }
 
@@ -304,8 +317,8 @@ public sealed class UpdateChecker(
     /// Windows: launches the already-downloaded, verified installer silently; it
     /// stops the service, replaces the binaries and starts it again (this process
     /// dies mid-way, which is expected).
-    /// Linux (systemd): extracts the verified tar.gz, swaps the install directory
-    /// in place and exits non-zero — Restart=on-failure brings up the new build.
+    /// Linux (systemd): puts the files of the verified tar.gz in the place of the program
+    /// (<see cref="InPlaceUpdate"/>) and exits non-zero — Restart=on-failure brings up the new build.
     /// Docker: there is no phase 1; Watchtower pulls the image and replaces the container.
     /// </summary>
     public (bool Ok, string Message) TryInstall()
@@ -365,7 +378,7 @@ public sealed class UpdateChecker(
             }
 
             logger.LogInformation("Applying update {Tag} from {Path}", _dlVersion, path);
-            InstallLinux(installer);
+            InPlaceUpdate.Apply(installer, AppContext.BaseDirectory);
             ScheduleRestartExit();
             return (true, $"Installing {_dlVersion} — the service will restart in a few seconds.");
         }
@@ -424,55 +437,6 @@ public sealed class UpdateChecker(
         _dlError = reason;
         _phase   = UpdatePhase.Failed;
         logger.LogWarning("The container was not updated to {Tag}: {Reason}", tag, reason);
-    }
-
-    /// <summary>
-    /// Extracts the verified release archive and swaps it over the install
-    /// directory. config.yml is never touched. Safe while running: each file is
-    /// written as "&lt;name&gt;.new" beside its target (same filesystem) and then
-    /// renamed over the original — rename(2) is atomic on Linux and legal even
-    /// for the currently executing binary (the old inode lives on until exit).
-    /// </summary>
-    [SupportedOSPlatform("linux")]
-    private static void InstallLinux(Stream archive)
-    {
-        string staging = Path.Combine(Path.GetTempPath(), "ameto-update-staging");
-        if (Directory.Exists(staging)) Directory.Delete(staging, recursive: true);
-        Directory.CreateDirectory(staging);
-        try
-        {
-            using (var gz = new GZipStream(archive, CompressionMode.Decompress, leaveOpen: true))
-                TarFile.ExtractToDirectory(gz, staging, overwriteFiles: true);
-
-            if (!File.Exists(Path.Combine(staging, "Ameto.Server")))
-                throw new InvalidOperationException("The archive does not contain Ameto.Server.");
-
-            SwapTree(staging, AppContext.BaseDirectory, isRoot: true);
-        }
-        finally
-        {
-            try { Directory.Delete(staging, recursive: true); } catch { /* best effort */ }
-        }
-    }
-
-    [SupportedOSPlatform("linux")]
-    private static void SwapTree(string source, string target, bool isRoot)
-    {
-        Directory.CreateDirectory(target);
-        foreach (var dir in Directory.EnumerateDirectories(source))
-            SwapTree(dir, Path.Combine(target, Path.GetFileName(dir)), isRoot: false);
-
-        foreach (var file in Directory.EnumerateFiles(source))
-        {
-            var name = Path.GetFileName(file);
-            if (isRoot && name == "config.yml") continue;   // preserve the user's config
-
-            var dest = Path.Combine(target, name);
-            var tmp  = dest + ".new";
-            File.Copy(file, tmp, overwrite: true);
-            File.SetUnixFileMode(tmp, File.GetUnixFileMode(file));   // keep the exec bit
-            File.Move(tmp, dest, overwrite: true);
-        }
     }
 
     /// <summary>

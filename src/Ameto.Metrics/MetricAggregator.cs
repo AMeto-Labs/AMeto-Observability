@@ -589,6 +589,8 @@ public sealed class MetricAggregator : IMetricAggregator
     /// they would render as separate lines. Points are concatenated and sorted by time
     /// (later fragment wins on exact-timestamp collisions — and inside one fragment, the later
     /// point: each point OVERWRITES its timestamp's slot, in fragment order then point order).
+    /// With <paramref name="latestOnly"/> a series that came in several fragments keeps only its latest
+    /// point, by the same rule; one that came in a single fragment is passed on as it is.
     /// </summary>
     private static List<MetricSeries> MergeFragments(IReadOnlyList<MetricSeries> raw, bool latestOnly = false)
     {
