@@ -1,6 +1,13 @@
 export type UserRole = 'admin' | 'manager' | 'viewer';
 export type UserProvider = 'local' | 'google' | 'microsoft';
 
+/** What a role can do, in the one line shown where it is chosen. The whole table: docs/ROLES.md. */
+export const ROLE_HINTS: Readonly<Record<UserRole, string>> = {
+  viewer:  'Sees the signals they are allowed, and the alerts. No Settings.',
+  manager: 'Also acknowledges and silences alerts, sees the server\'s state, and gives API keys within their own scopes.',
+  admin:   'Everything: alert rules, retention, users, AI access and updates, with every scope.',
+};
+
 /** Per-user read scopes (mirror of the server's ViewPermissions bit flags). */
 export const enum ViewPermission {
   Logs    = 1,

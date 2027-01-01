@@ -60,6 +60,13 @@
   max-width: 360px;
 }
 
+// The role with the line on what it can do: the line is longer than a field is wide.
+.role-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 .field-select {
   height: var(--ctl-h);
   padding: 0 8px;
