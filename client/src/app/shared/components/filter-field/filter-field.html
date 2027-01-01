@@ -3,7 +3,7 @@
   @if (off()) {
     <div class="filter-hl filter-hl--off" aria-hidden="true">{{ value() }}<span class="filter-off">off</span></div>
   } @else {
-    <div class="filter-hl" [innerHTML]="highlight()" aria-hidden="true"></div>
+    <app-expression class="filter-hl" [text]="value()" dialect="logs" aria-hidden="true" />
   }
   <textarea
     #area

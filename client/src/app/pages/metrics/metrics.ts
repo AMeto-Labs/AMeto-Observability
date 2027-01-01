@@ -1,3 +1,4 @@
+import { ExpressionComponent } from '../../shared/components/expression';
 import {
   Component, signal, computed, effect, inject, viewChild, ElementRef,
   ChangeDetectionStrategy, ChangeDetectorRef, OnInit, OnDestroy,
@@ -47,7 +48,7 @@ interface ExprSide { metric: string; agg: MetricAggregation; filters: string; }
  */
 @Component({
   selector: 'app-metrics',
-  imports: [FormsModule, LucideAngularModule, HeatmapComponent, SuggestInputDirective, SearchHistoryComponent],
+  imports: [ExpressionComponent, FormsModule, LucideAngularModule, HeatmapComponent, SuggestInputDirective, SearchHistoryComponent],
   templateUrl: './metrics.html',
   styleUrl: './metrics.scss',
   changeDetection: ChangeDetectionStrategy.OnPush,

@@ -1,3 +1,4 @@
+import { ExpressionComponent } from '../../shared/components/expression';
 import {
   Component, signal, computed, inject, OnInit, OnDestroy,
   ChangeDetectionStrategy, ElementRef, Injector, afterNextRender, viewChild,
@@ -34,7 +35,7 @@ function refusalLine(what: string, why: string): string {
  */
 @Component({
   selector: 'app-signals-page',
-  imports: [FormsModule, LucideAngularModule],
+  imports: [ExpressionComponent, FormsModule, LucideAngularModule],
   templateUrl: './signals.html',
   styleUrl: './signals.scss',
   changeDetection: ChangeDetectionStrategy.OnPush,

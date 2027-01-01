@@ -37,9 +37,11 @@
     <div class="phone-search-field">
       <lucide-icon name="search" [size]="13" class="fi-icon" />
       @if (traceqlMode()) {
-        <input class="fi-input code" [(ngModel)]="traceqlInput"
-               placeholder="TraceQL query" spellcheck="false" autocomplete="off"
-               (keyup.enter)="runTraceQLUser()" />
+        <app-expression dialect="traceql" [text]="traceqlInput" style="--query-inset: 27px 9px">
+          <input class="fi-input code" [(ngModel)]="traceqlInput"
+                 placeholder="TraceQL query" spellcheck="false" autocomplete="off"
+                 (keyup.enter)="runTraceQLUser()" />
+        </app-expression>
       } @else {
         <input class="fi-input" [(ngModel)]="filterName"
                placeholder="Operation / span name"
@@ -203,13 +205,15 @@
           <div class="traceql-bar">
             <div class="tql-wrap" [class.has-error]="traceqlError()">
               <lucide-icon name="braces" [size]="13" class="tql-icon" />
-              <input class="tql-input"
-                     [(ngModel)]="traceqlInput"
-                     [appSuggestInput]="traceqlSuggestions"
-                     (suggestSubmit)="runTraceQLUser()"
-                     placeholder='{ .http.status_code = 500 && duration > 500ms }'
-                     spellcheck="false"
-                     autocomplete="off" />
+              <app-expression dialect="traceql" [text]="traceqlInput" style="--query-inset: 29px">
+                <input class="tql-input"
+                       [(ngModel)]="traceqlInput"
+                       [appSuggestInput]="traceqlSuggestions"
+                       (suggestSubmit)="runTraceQLUser()"
+                       placeholder='{ .http.status_code = 500 && duration > 500ms }'
+                       spellcheck="false"
+                       autocomplete="off" />
+              </app-expression>
               @if (traceqlInput) {
                 <button class="tql-clear" (click)="clearTraceql()" title="Clear">
                   <lucide-icon name="x" [size]="11" />
@@ -229,10 +233,9 @@
           </div>
           <div class="tql-hints">
             <span class="tql-hint-label">Press <kbd>Ctrl</kbd>+<kbd>Space</kbd> for suggestions · Examples:</span>
-            <button class="tql-hint-chip" (click)="traceqlInput = '{ status = error }'">&#123; status = error &#125;</button>
-            <button class="tql-hint-chip" (click)="traceqlInput = '{ duration > 500ms }'">&#123; duration > 500ms &#125;</button>
-            <button class="tql-hint-chip" (click)="traceqlInput = '{ .http.status_code = 500 }'">&#123; .http.status_code = 500 &#125;</button>
-            <button class="tql-hint-chip" (click)="traceqlInput = '{ service = \'api\' && duration > 200ms }'">&#123; service = "api" &amp;&amp; duration > 200ms &#125;</button>
+            @for (example of traceqlExamples; track example) {
+              <button class="tql-hint-chip" (click)="traceqlInput = example"><app-expression dialect="traceql" [text]="example" /></button>
+            }
           </div>
         }
 

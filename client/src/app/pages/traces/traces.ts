@@ -1,3 +1,4 @@
+import { ExpressionComponent } from '../../shared/components/expression';
 import {
   Component, signal, computed, inject, OnInit, ElementRef,
   OnDestroy, HostListener, ChangeDetectionStrategy, ChangeDetectorRef,
@@ -169,7 +170,7 @@ const LOSS_SENTENCE: Readonly<Record<SegmentLoss, string>> = {
 
 @Component({
   selector: 'app-traces',
-  imports: [FormsModule, LucideAngularModule, ReadAgainComponent, ServiceGraphComponent, FlamegraphComponent, LatencyComponent, CompareTraceComponent, SpanMoreComponent, SuggestInputDirective, ModalComponent, EventDetailComponent, EventListRowComponent, PropertyMenuComponent, SearchHistoryComponent],
+  imports: [ExpressionComponent, FormsModule, LucideAngularModule, ReadAgainComponent, ServiceGraphComponent, FlamegraphComponent, LatencyComponent, CompareTraceComponent, SpanMoreComponent, SuggestInputDirective, ModalComponent, EventDetailComponent, EventListRowComponent, PropertyMenuComponent, SearchHistoryComponent],
   templateUrl: './traces.html',
   styleUrls: ['./traces.scss', './traces.responsive.scss'],
   providers: [WholeSpanStore],
@@ -280,6 +281,10 @@ export class TracesComponent implements OnInit, OnDestroy {
 
   // TraceQL
   traceqlInput   = '';
+  readonly traceqlExamples = [
+    '{ status = error }', '{ duration > 500ms }', '{ .http.status_code = 500 }',
+    "{ service = 'api' && duration > 200ms }",
+  ];
   traceqlMode    = signal(false);
   /** The SERVER'S OWN SENTENCE for a search the USER ran that ended in an error — '' when none
    *  did. Despite the name it is not TraceQL-specific: the filter-bar path streams too, and dies

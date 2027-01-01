@@ -1,56 +1,58 @@
-/**
- * Syntax-highlights a Seq Filter Expression string into an HTML string.
- *
- * Token priority (first match wins, left-to-right in regex alternation):
- *   1. String literals  'value'
- *   2. Keywords         and or not like in is null true false
- *   3. Operators        = <> != <= >= < > ^=
- *   4. Numbers          123  3.14
- *   5. Punctuation      ( ) [ ] ,
- *   6. Identifiers      @l  RequestPath  UserId  etc.
- */
+export type Dialect = 'logs' | 'traceql' | 'metrics';
+type Kind = 'clause' | 'keyword' | 'function' | 'name' | 'number' | 'literal' | 'string' | 'mark' | 'space';
+export interface Part { text: string; kind: Kind; }
 
-function esc(s: string): string {
-  return s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;');
+// Consume quoted text first, even while the closing quote is still being typed.
+const words = /'(?:[^'\\]|\\[\s\S]|'')*'?|"(?:[^"\\]|\\[\s\S]|"")*"?|\s+|[@.\p{L}_][\p{L}\p{N}_.@]*|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?:ns|us|µs|ms|s|m|h)?\b|&&|\|\||<>|!=|<=|>=|\^=|=~|!~|[\s\S]/gu;
+const metricParts = /[=,|·]|[^=,|·]+/g;
+const numeric = /^[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i;
+
+function metricTokens(text: string): Part[] {
+  const parts: Part[] = [];
+  let value = false;
+  let section = 0;
+  for (const [raw] of text.matchAll(metricParts)) {
+    if (/^[=,|·]$/.test(raw)) {
+      value = raw === '=' || raw === '|';
+      if (raw === '·') section++;
+      parts.push({ text: raw, kind: raw === '|' ? 'keyword' : 'mark' });
+    } else if (section === 1) {
+      parts.push({ text: raw, kind: 'function' });
+    } else if (section > 1 && !value && /^\s*group by\s/i.test(raw)) {
+      const split = raw.toLowerCase().indexOf('group by') + 8;
+      parts.push({ text: raw.slice(0, split), kind: 'clause' }, { text: raw.slice(split), kind: 'name' });
+    } else {
+      const token = raw.trim();
+      const kind = !value ? 'name' : numeric.test(token) ? 'number' :
+        /^(true|false)$/i.test(token) ? 'literal' : 'string';
+      parts.push({ text: raw, kind });
+    }
+  }
+  return parts;
 }
 
-const TOKEN_RE = new RegExp(
-  [
-    /('[^']*')/.source,                             // fh-str
-    /(\b(?:and|or|not|like|in|is|null|true|false)\b)/.source, // fh-kw  (case-insensitive via flag)
-    /(<>|!=|<=|>=|\^=|[=<>])/.source,              // fh-op
-    /(\b\d+(?:\.\d+)?\b)/.source,                  // fh-num
-    /([()[\],])/.source,                            // fh-paren
-    /(@?[A-Za-z_][A-Za-z0-9_.]*)/.source,          // fh-ident
-  ].join('|'),
-  'gi',
-);
-
-export function highlightFilterExpression(expr: string): string {
-  if (!expr) return '';
-
-  TOKEN_RE.lastIndex = 0;
-  let result = '';
-  let last = 0;
-  let m: RegExpExecArray | null;
-
-  while ((m = TOKEN_RE.exec(expr)) !== null) {
-    if (m.index > last) result += esc(expr.slice(last, m.index));
-
-    const [full, str, kw, op, num, paren] = m;
-    if      (str)   result += `<span class="fh-str">${esc(full)}</span>`;
-    else if (kw)    result += `<span class="fh-kw">${esc(full)}</span>`;
-    else if (op)    result += `<span class="fh-op">${esc(full)}</span>`;
-    else if (num)   result += `<span class="fh-num">${esc(full)}</span>`;
-    else if (paren) result += `<span class="fh-paren">${esc(full)}</span>`;
-    else            result += `<span class="fh-ident">${esc(full)}</span>`;
-
-    last = m.index + full.length;
+function classify(word: string, dialect: Dialect, next: string): Kind {
+  if (/^\s/.test(word)) return 'space';
+  if (/^['"]/.test(word)) return 'string';
+  if (/^\d/.test(word)) return 'number';
+  if (/^(true|false|null|nil)$/i.test(word)) return 'literal';
+  if (dialect === 'traceql') {
+    if (/^(status|duration|name|service|service\.name|span\.name|kind|nestedSetParent)$/i.test(word)) return 'clause';
+    if (/^(error|ok|unset|server|client|producer|consumer|internal|unspecified)$/i.test(word)) return 'literal';
+    if (word === '&&' || word === '||') return 'keyword';
+  } else {
+    if (/^(select|from|where|group|by|order|limit|having)$/i.test(word)) return 'clause';
+    if (/^(and|or|not|like|in|is|as|asc|desc)$/i.test(word)) return 'keyword';
   }
+  if (/^[@.\p{L}_]/u.test(word)) return next === '(' ? 'function' : 'name';
+  return 'mark';
+}
 
-  if (last < expr.length) result += esc(expr.slice(last));
-  return result;
+export function expressionParts(text: string, dialect: Dialect): Part[] {
+  if (dialect === 'metrics') return metricTokens(text);
+  const tokens = text.match(words) ?? [];
+  return tokens.map((word, i) => ({
+    text: word,
+    kind: classify(word, dialect, tokens[i + 1]?.trim() || tokens[i + 2] || ''),
+  }));
 }

@@ -59,8 +59,10 @@
                   }
                 </div>
                 <div class="rule-cond">
-                  <code>{{ cond.what }}@if (cond.where) { where {{ cond.where }} }</code>
-                  @if (cond.by) { <code class="by">by {{ cond.by }}</code> }
+                  <code><app-expression dialect="logs" [text]="cond.what" />@if (cond.where) {&ngsp;<span data-kind="clause">where</span>&ngsp;<app-expression
+                    [dialect]="r.source === 'Trace' ? 'traceql' : r.source === 'Metric' ? 'metrics' : 'logs'"
+                    [text]="cond.where" /> }</code>
+                  @if (cond.by) { <code class="by"><span data-kind="clause">by</span> {{ cond.by }}</code> }
                   <span class="cond-op">{{ condOp(r) }}</span>
                   <span class="cond-meta">window {{ fmtSecs(secsOf(r.window)) }}@if (secsOf(r.for)) { · for {{ fmtSecs(secsOf(r.for)) }} }</span>
                 </div>

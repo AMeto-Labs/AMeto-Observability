@@ -48,15 +48,6 @@
   vertical-align: 1px;
 }
 
-/* Token colours */
-.filter-hl ::ng-deep .fh-str   { color: var(--param-string); }
-.filter-hl ::ng-deep .fh-kw    { color: var(--syn-keyword); }
-.filter-hl ::ng-deep .fh-op    { color: var(--txt-dim);     }
-.filter-hl ::ng-deep .fh-num   { color: var(--param-integer); }
-.filter-hl ::ng-deep .fh-paren { color: var(--txt-muted);   }
-/* Highlighting must preserve the metrics of the textarea underneath. */
-.filter-hl ::ng-deep .fh-ident { color: var(--txt); }
-
 .filter-input {
   position: relative;
   display: block;

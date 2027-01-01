@@ -117,9 +117,11 @@
             <div class="lbl-row"><span>Filters (key=value, …)</span><span class="hint">As on the Metrics page · <code>a|b</code> for either · Ctrl+Space suggests this metric's labels</span></div>
             <div class="filter-frame" [class.bad]="labelsError()">
               <lucide-icon name="sliders-horizontal" [size]="13" class="filter-icon" />
-              <input class="frame-input" [ngModel]="labelsInput()" (ngModelChange)="setLabels($event)" [appSuggestInput]="labelKeys()"
-                     (suggestSubmit)="runPreview()" placeholder="service.name=checkout, http.route=/orders" aria-label="Label filters"
-                     [attr.aria-invalid]="labelsError() ? 'true' : null" spellcheck="false" autocomplete="off" />
+              <app-expression dialect="metrics" [text]="labelsInput()">
+                <input class="frame-input" [ngModel]="labelsInput()" (ngModelChange)="setLabels($event)" [appSuggestInput]="labelKeys()"
+                       (suggestSubmit)="runPreview()" placeholder="service.name=checkout, http.route=/orders" aria-label="Label filters"
+                       [attr.aria-invalid]="labelsError() ? 'true' : null" spellcheck="false" autocomplete="off" />
+              </app-expression>
               <span class="kbd-hint">Ctrl+Space</span>
             </div>
             @if (labelsError(); as err) {
@@ -158,14 +160,16 @@
             <div class="lbl-row"><span>Filter</span><span class="hint">TraceQL, as on the Traces page · the same suggestions · empty: every span</span></div>
             <div class="filter-frame" [class.bad]="filterError()">
               <lucide-icon name="braces" [size]="13" class="filter-icon" />
-              <input #tqlInput class="frame-input code" [ngModel]="draft().filter" (ngModelChange)="patch({ filter: $event })" [appSuggestInput]="traceqlTokens"
-                     (suggestSubmit)="runPreview()" placeholder='{ status = error && .http.route = "/pay" }' aria-label="TraceQL filter"
-                     [attr.aria-invalid]="filterError() ? 'true' : null" spellcheck="false" autocomplete="off" />
+              <app-expression dialect="traceql" [text]="draft().filter">
+                <input #tqlInput class="frame-input code" [ngModel]="draft().filter" (ngModelChange)="patch({ filter: $event })" [appSuggestInput]="traceqlTokens"
+                       (suggestSubmit)="runPreview()" placeholder='{ status = error && .http.route = "/pay" }' aria-label="TraceQL filter"
+                       [attr.aria-invalid]="filterError() ? 'true' : null" spellcheck="false" autocomplete="off" />
+              </app-expression>
               <span class="kbd-hint">Ctrl+Space</span>
             </div>
             <div class="chips examples">
               <span class="hint">Examples:</span>
-              @for (x of traceExamples; track x) { <button type="button" class="chip" (click)="useExample(x)"><code>{{ x }}</code></button> }
+              @for (x of traceExamples; track x) { <button type="button" class="chip" (click)="useExample(x)"><code><app-expression dialect="traceql" [text]="x" /></code></button> }
             </div>
             @if (filterError(); as err) {
               <p class="field-msg bad" role="alert"><lucide-icon name="circle-alert" [size]="12" /> {{ err }}</p>
@@ -473,7 +477,7 @@
                 <!-- A tab of its own: the draft here is not left behind. -->
                 <a [routerLink]="['/events']" [queryParams]="{ filter: q }" target="_blank" rel="noopener" class="open-link">
                   <lucide-icon name="external-link" [size]="11" /> Open in Logs</a></div>
-              <code class="q">{{ q }}</code>
+              <code class="q"><app-expression dialect="logs" [text]="q" /></code>
               @if (p.scanned != null) { <span class="hint">{{ fmtNum(p.scanned) }} events read for this window.</span> }
             </div>
           }
@@ -482,7 +486,7 @@
               <div class="lbl-row"><span>The same search on the Traces page</span>
                 <a [routerLink]="['/traces']" [queryParams]="{ ql: q }" target="_blank" rel="noopener" class="open-link">
                   <lucide-icon name="external-link" [size]="11" /> Open in Traces</a></div>
-              <code class="q">{{ q }}</code>
+              <code class="q"><app-expression dialect="traceql" [text]="q" /></code>
               @if (p.road === 'stats') {
                 <span class="hint">Read from the window's per-service statistics, with no span limit.</span>
               } @else if (p.scanned != null) {
@@ -497,14 +501,14 @@
             <div class="q-box">
               @if (metricsUnlinked(); as cannot) {
                 <div class="lbl-row"><span>The query, as the Metrics page writes it</span></div>
-                <code class="q">{{ q }}</code>
+                <code class="q"><app-expression dialect="metrics" [text]="q" /></code>
                 <span class="hint metrics-unlinked">Not opened on the Metrics page: {{ cannot }}
                   as the rule reads it, so it would show another query.</span>
               } @else {
                 <div class="lbl-row"><span>The same query on the Metrics page</span>
                   <a [routerLink]="['/metrics']" [queryParams]="metricsParams()" target="_blank" rel="noopener" class="open-link">
                     <lucide-icon name="external-link" [size]="11" /> Open in Metrics</a></div>
-                <code class="q">{{ q }}</code>
+                <code class="q"><app-expression dialect="metrics" [text]="q" /></code>
               }
             </div>
           }
