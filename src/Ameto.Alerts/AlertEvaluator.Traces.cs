@@ -48,15 +48,16 @@ public sealed partial class AlertEvaluator
             : new BuiltTraceQuery(null, error);
 
     /// <summary>
-    /// Where a trace rule's numbers come from — what its read does, so the editor can say so before
-    /// reading: a rule the per-service statistics can answer (<see cref="AlertTraceQuery.ByStats"/>,
-    /// or one saved before measures but for a mean) reads them, and its spans when they cannot vouch
-    /// for the window (<see cref="AlertReadRoad.StatsOrSpans"/>); any other rule reads its spans.
-    /// Null for a rule that is not a trace rule, or whose query does not build.
+    /// Where a trace rule's numbers come from — what its read does, so the editor can say so before reading: one that counts
+    /// traces walks the list of them; a rule the per-service statistics can answer (<see cref="AlertTraceQuery.ByStats"/>, or
+    /// one saved before measures but for a mean) reads them, and its spans when they cannot vouch for the window
+    /// (<see cref="AlertReadRoad.StatsOrSpans"/>); any other rule reads its spans. Null for a rule that is not a trace rule, or
+    /// whose query does not build.
     /// </summary>
     public static AlertReadRoad? TraceRoadOf(AlertRule rule)
     {
         if (rule.Source != AlertSource.Trace) return null;
+        if (rule.IsTraceCount) return AlertReadRoad.Traces;
         if (!rule.IsTraceQuery) return LegacyNeedsSpans(rule) ? AlertReadRoad.Spans : AlertReadRoad.StatsOrSpans;
         return AlertTraceQuery.TryBuild(rule.Filter, rule.Measure, rule.GroupBy, out var q, out _, out _)
             ? q!.ByStats ? AlertReadRoad.StatsOrSpans : AlertReadRoad.Spans
@@ -117,13 +118,78 @@ public sealed partial class AlertEvaluator
     }
 
     /// <summary>
-    /// A trace rule's reading: a TraceQL rule's (<see cref="TraceQueryAsync"/>), or a rule saved
-    /// before measures existed (<see cref="TraceLegacyAsync"/>). Neither takes a search slot: the
-    /// slots guard the log store, and a span read is bounded by its span limit and the rule's budget.
+    /// A trace rule's reading: of one that counts traces (<see cref="TraceCountAsync"/>), a TraceQL rule's
+    /// (<see cref="TraceQueryAsync"/>), or a rule saved before measures existed (<see cref="TraceLegacyAsync"/>).
+    /// None takes a search slot: the slots guard the log store, a span read is bounded by its span limit,
+    /// and what every one of them reads of the files by the rule's budget.
     /// </summary>
     private Task<AlertReading> TraceReadingAsync(
         AlertRule rule, DateTimeOffset from, DateTimeOffset to, DateTimeOffset readAt, CancellationToken ct, bool preview) =>
-        rule.IsTraceQuery ? TraceQueryAsync(rule, from, to, readAt, ct, preview) : TraceLegacyAsync(rule, from, to, readAt, ct, preview);
+        rule.IsTraceCount   ? TraceCountAsync(rule, from, to, ct, preview)
+        : rule.IsTraceQuery ? TraceQueryAsync(rule, from, to, readAt, ct, preview)
+                            : TraceLegacyAsync(rule, from, to, readAt, ct, preview);
+
+    /// <summary>
+    /// How many traces the Traces page lists for the rule's search in the window, as the page's own read finds them
+    /// (<see cref="ITraceSummaryProvider.CountTracesAsync"/>): every one of them, with no limit to their number.
+    ///
+    /// <para>NOT ALL OF A WINDOW MAY BE READ, for want of time or because some of the data cannot be. What was counted is then
+    /// taken for the least there can be, and decides what such a number can (<see cref="UsableOnPartial"/>). Data that may be
+    /// there on a second ask is asked for twice, both within the rule's budget, and the better answer is taken: a whole one, or
+    /// the greater of two that are not.</para>
+    ///
+    /// <para>For want of time it is the least, whatever is asked for: a walk that is stopped has whole rows. Of a trace that has a
+    /// part in data that cannot be read the row is made of the rest, as the page's own is, and it may be counted for what
+    /// that part would have spoken against: a failure, where traces that are well are counted.</para>
+    /// </summary>
+    private async Task<AlertReading> TraceCountAsync(
+        AlertRule rule, DateTimeOffset from, DateTimeOffset to, CancellationToken ct, bool preview)
+    {
+        // A save refuses such a search, so this is one that another build took.
+        if (!rule.TraceSearch!.TryRead(out var filter, out string? refusal)) return AlertReading.Failed(refusal);
+        var traces = _traceLists ?? throw new InvalidOperationException("No trace store to count traces in.");
+
+        using var budget = StartRuleBudget(ct);
+        var read = await traces.CountTracesAsync(filter, from, to, budget.Token, ct).ConfigureAwait(false);
+        if (read.AskAgain && !read.Stopped)
+        {
+            try
+            {
+                var again = await traces.CountTracesAsync(filter, from, to, budget.Token, ct).ConfigureAwait(false);
+                if (again.IsWhole || again.Traces > read.Traces) read = again;
+            }
+            catch (Exception ex) when (ex is not (OperationCanceledException or OutOfMemoryException))
+            {
+                if (!preview)
+                    _logger.LogWarning(ex,
+                        "Alert rule {Rule}: its count of traces met trace data it could not open, and asked again; "
+                      + "the second read failed, so the first one stands, with that data unread", rule.Id);
+            }
+        }
+        if (read.IsWhole) return Reading(null);
+
+        string why = (read.Stopped, IsUnread()) switch
+        {
+            (true, true) => $"{AlertReading.OutOfTimeReason}; {AlertReading.DataUnreadReason}",
+            (true, _)    => AlertReading.OutOfTimeReason,
+            _            => AlertReading.DataUnreadReason,
+        };
+        if (!preview) WarnPartialRead(rule, why, sampled: false);
+        return Reading(why);
+
+        AlertReading Reading(string? whyNotWhole) => new()
+        {
+            Values        = [new AlertGroupValue(AlertGroup.None, read.Traces)],
+            GroupsFound   = 1,
+            Partial       = whyNotWhole is not null,
+            PartialReason = whyNotWhole,
+            Sampled       = IsUnread(),
+            UnreadData    = IsUnread(),
+            Road          = AlertReadRoad.Traces,
+        };
+
+        bool IsUnread() => read.AskAgain || read.Unreadable;
+    }
 
     /// <summary>
     /// A TraceQL rule: its spans' measure, per group.

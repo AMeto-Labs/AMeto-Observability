@@ -106,7 +106,7 @@ public sealed class TraceEngineFaultTests : IDisposable
         [.. new[] { "scan", "list", "statistics", "one", "many" }.Where(kind => only is null || kind == only).Select(kind => kind switch
         {
             "scan"       => Scan(from, to),
-            "list"       => List(from, to),
+            "list"       => Counted(from, to, List(from, to)),
             "statistics" => Statistics(from, to),
             "one"        => One(trace),
             _            => Many(trace),
@@ -123,6 +123,20 @@ public sealed class TraceEngineFaultTests : IDisposable
     {
         var page = _engine.GetTraceListAsync(At(from), At(to), null, null, null, null, null, 1000).Result;
         return Said("list", page.Rows.Sum(static r => (int)r.SpanCount), page.Capped, page.Unreadable);
+    }
+
+    /// <summary>How many rows the list has, and the same word of what it lacks.</summary>
+    private TraceCount Count(long from, long to) => _engine.CountTracesAsync(default, At(from), At(to)).Result;
+
+    /// <summary>
+    /// What the list said, and the count says no other. Only that there may be more while the files are searched for: who asks
+    /// for a list asks for the availability too.
+    /// </summary>
+    private string Counted(long from, long to, string list)
+    {
+        var page = _engine.GetTraceListAsync(At(from), At(to), null, null, null, null, null, 1000).Result;
+        Assert.Equal(new TraceCount(page.Rows.Count, Stopped: false, page.Capped || _engine.Availability == QueryAvailability.Loading, page.Unreadable), Count(from, to));
+        return list;
     }
 
     private string Statistics(long from, long to)
@@ -252,6 +266,31 @@ public sealed class TraceEngineFaultTests : IDisposable
     }
 
     /// <summary>
+    /// A trace that starts in the window goes on after it, through the time of a file that is not there. Its row may lack what
+    /// was in that, and both the list and the number of its rows say so; a window of other traces is whole.
+    /// </summary>
+    [Fact]
+    public void A_trace_that_goes_on_through_a_lost_time_is_said_to_lack_something()
+    {
+        long ten = _noon - 2 * Hour;
+        void GoOn(long at, ulong span) => Assert.True(_engine.WriteSpan(new SpanIngestItem
+        {
+            TraceId = Trace(ten, 1), SpanId = new SpanId(span), ParentSpanId = new SpanId((ulong)(ten / Hour * 1000 + 11)), StartTimeUnixNano = at, DurationNanos = 1,
+            Name = "later", ServiceName = "shop", AttributesBytes = [],
+        }));
+        GoOn(_noon - Hour / 2, 77);
+        _engine.FlushHotTier();
+        string path = FileOf(_noon - Hour / 2).FilePath;
+        GoOn(_noon + Hour, 78);                                        // the last file knows where the trace has been
+        _engine.FlushHotTier();
+        Assert.Equal("list 22", Counted(ten - Second, ten + Hour / 2, List(ten - Second, ten + Hour / 2)));
+
+        Start(store => store.OpenFile = asked => asked != path ? SpanSegment.Open(asked) : throw new IOException("in use"));
+        string inPart = List(ten - Second, ten + Hour / 2), whole = List(ten + 2 * Second, ten + Hour / 2);
+        Assert.Equal(("list 22, lost", "list 12"), (Counted(ten - Second, ten + Hour / 2, inPart), Counted(ten + 2 * Second, ten + Hour / 2, whole)));
+    }
+
+    /// <summary>
     /// A file comes back just as a window is read that it was missing from. The read may have it or not; it asked what is
     /// missing before it looked at the files, so it never lacks one and says nothing.
     /// </summary>
@@ -346,18 +385,32 @@ public sealed class TraceEngineFaultTests : IDisposable
     /// itself then, and so are its older spans: put together here, since they are on one page of the list. That they may not be is
     /// said, and the next time it is one row wherever they are.
     /// </summary>
-    [Fact]
-    public void An_older_part_of_a_trace_that_cannot_be_read_just_now_is_missing_once_and_said()
+    /// <param name="isCounted">
+    /// The two rows are one trace. With the older one out of the window the other is there by mistake, and that is said of the
+    /// number too.
+    /// </param>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void An_older_part_of_a_trace_that_cannot_be_read_just_now_is_missing_once_and_said(bool isCounted)
     {
         var file = Eleven;
         GoOn();
         foreach (long offset in new[] { file.PlaceOf(SegmentPart.DirectoryBlocks).Offset, file.Pages[0].Offset })
         {
-            FailOnce(file, offset, () => Assert.Equal("list 61, lost", List(0, End)));
-            FailOnce(file, offset, () => Assert.Equal("list 21, lost", List(_noon, End)));
+            FailOnce(file, offset, () => Assert.Equal(isCounted ? "15, lost" : "list 61, lost", isCounted ? Number(0)     : List(0, End)));
+            FailOnce(file, offset, () => Assert.Equal(isCounted ? "6, lost"  : "list 21, lost", isCounted ? Number(_noon) : List(_noon, End)));
         }
         AssertWhole(3 * AFile + 1);
         Assert.Equal("list 20", List(_noon, End));                     // it began an hour before
+        Assert.Equal("5", Number(_noon));
+
+        string Number(long from)
+        {
+            var count = Count(from, End);
+            Assert.False(count.Stopped || count.AskAgain);
+            return $"{count.Traces}{(count.Unreadable ? ", lost" : "")}";
+        }
     }
 
     /// <summary>
@@ -401,6 +454,10 @@ public sealed class TraceEngineFaultTests : IDisposable
         Assert.Equal((true, false), (list.Capped, list.Unreadable));
         Assert.Equal((_noon - Hour + 4 * Second + 1, long.MinValue), (list.ScanFloorNano, list.StopFloorNano));   // above the row of trace 4, and the end
         Assert.Equal(52, list.Rows.Sum(static r => (int)r.SpanCount));
+
+        // How many there are is not known then: these, and there may be more.
+        FailOnce(file, page, () => Assert.Equal(new TraceCount(13, AskAgain: true), Count(0, End)));
+        Assert.Equal(new TraceCount(15), Count(0, End));
 
         AssertWhole();
         Assert.Empty(_log.Of(LogLevel.Error));

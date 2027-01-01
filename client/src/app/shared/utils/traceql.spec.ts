@@ -1,11 +1,12 @@
 import { Component, provideZonelessChangeDetection } from '@angular/core';
 import { TestBed } from '@angular/core/testing';
+import { DefaultUrlSerializer, convertToParamMap } from '@angular/router';
 import { describe, it, expect, afterEach } from 'vitest';
 
 import { SuggestInputDirective } from '../suggest/suggest-input.directive';
 import {
-  TRACEQL_KEYS, TRACEQL_TOKENS, TRACEQL_WORD, TraceFilterFields, boundNanos, eventAttribute, listRefuses, nameCondition, ruleNameFromFilters,
-  tqlPatternString, tqlString, traceqlFromFilters, windowForMinimum,
+  NO_FILTERS as none, TRACEQL_KEYS, TRACEQL_TOKENS, TRACEQL_WORD, boundNanos, eventAttribute, filtersFromParams, filtersToParams, listRefuses,
+  nameCondition, ruleNameFromFilters, searchWords, tqlPatternString, tqlString, traceqlFromFilters, windowForMinimum,
 } from './traceql';
 import spellings from './traceql-filter-spellings.json';
 
@@ -19,68 +20,60 @@ class TraceqlField {
   readonly word = TRACEQL_WORD;
 }
 
-const none: TraceFilterFields = { service: '', name: '', status: '', minMs: null, maxMs: null, http: '' };
-
 /**
- * The Traces page's Filter mode, handed to an alert rule as TraceQL (design canvas, «Алерты»,
- * Alerts-from-traces). The page lists TRACES — by their root span's name, duration and HTTP code, and
- * by a service or an error on any of their spans — and a query matches SPANS: the root's fields go
- * over with the root test, so the rule counts the traces the list shows; a service goes over without
- * it, and the rule counts that service's spans.
+ * The Traces page's Filter mode written as TraceQL: in the history of searches, and where a rule goes on in
+ * TraceQL from its fields. The page lists TRACES — by their root span's name, duration and HTTP code, and by a
+ * service or an error on any of their spans — and a query matches SPANS: the root's fields go over with the
+ * root test, one span a trace; a service goes over without it.
  */
 describe('a Traces filter as TraceQL', () => {
   // The table the server's AlertFromTracesMatchTests reads: what the client writes here is what the
   // server is shown to read as the list reads the fields.
   it('writes every row of the table the server reads', () => {
     for (const row of spellings.rows)
-      expect([row.fields, traceqlFromFilters({ ...none, ...row.fields })]).toEqual([row.fields, { query: row.query, counts: row.counts }]);
+      expect([row.fields, traceqlFromFilters({ ...none, ...row.fields })]).toEqual([row.fields, row.query]);
   });
 
-  it('is empty for no field, and counts spans: every span', () => {
-    expect(traceqlFromFilters(none)).toEqual({ query: '', counts: 'spans' });
-    expect(traceqlFromFilters({ ...none, service: '  ', name: ' ', http: ' ' })).toEqual({ query: '', counts: 'spans' });
+  it('is empty for no field: every span', () => {
+    expect(traceqlFromFilters(none)).toBe('');
+    expect(traceqlFromFilters({ ...none, service: '  ', name: ' ', http: ' ' })).toBe('');
   });
 
   it('puts the root test first for a root field, in the bar\'s order after it: durations inclusive, an HTTP class as its range', () => {
-    expect(traceqlFromFilters({ ...none, name: 'GET /pay', status: 'Error', minMs: 200, maxMs: 900, http: ' 5xx ' })).toEqual({
-      query: '{ nestedSetParent < 0 && status = error && name =~ ".*GET /pay.*" && duration >= 200ms && duration <= 900ms'
-        + ' && .http.status_code >= 500 && .http.status_code < 600 }',
-      counts: 'traces',
-    });
-    expect(traceqlFromFilters({ ...none, http: '2XX' }).query).toBe('{ nestedSetParent < 0 && .http.status_code >= 200 && .http.status_code < 300 }');
+    expect(traceqlFromFilters({ ...none, name: 'GET /pay', status: 'Error', minMs: 200, maxMs: 900, http: ' 5xx ' })).toBe(
+      '{ nestedSetParent < 0 && status = error && name =~ ".*GET /pay.*" && duration >= 200ms && duration <= 900ms'
+        + ' && .http.status_code >= 500 && .http.status_code < 600 }');
+    expect(traceqlFromFilters({ ...none, http: '2XX' })).toBe('{ nestedSetParent < 0 && .http.status_code >= 200 && .http.status_code < 300 }');
   });
 
   it('leaves the root test out beside a service: a service deep in its traces has no root span', () => {
     for (const f of [{ name: 'pay' }, { minMs: 200 }, { maxMs: 0 }, { http: '500' }, { status: 'Error' }, {}])
-      expect(traceqlFromFilters({ ...none, ...f, service: 'checkout' }).query).not.toContain('nestedSetParent');
-    expect(traceqlFromFilters({ ...none, service: 'checkout', name: 'pay' }))
-      .toEqual({ query: '{ service = "checkout" && name =~ ".*pay.*" }', counts: 'spans' });
+      expect(traceqlFromFilters({ ...none, ...f, service: 'checkout' })).not.toContain('nestedSetParent');
+    expect(traceqlFromFilters({ ...none, service: 'checkout', name: 'pay' })).toBe('{ service = "checkout" && name =~ ".*pay.*" }');
   });
 
   // The list trims neither a service nor a name (the server's NullIfEmpty): `pay ` lists the roots whose
   // name holds "pay ", not GET /pay. A blank one is none; a status and an HTTP status it trims.
   it('takes a service and a name as the list reads them: spaces around them kept, a blank one none', () => {
-    expect(traceqlFromFilters({ ...none, name: 'pay ' })).toEqual({ query: '{ nestedSetParent < 0 && name =~ ".*pay .*" }', counts: 'traces' });
-    expect(traceqlFromFilters({ ...none, name: ' GET /pay ' }).query).toBe('{ nestedSetParent < 0 && name =~ ".* GET /pay .*" }');
-    expect(traceqlFromFilters({ ...none, service: ' checkout ', name: 'pay' }))
-      .toEqual({ query: '{ service = " checkout " && name =~ ".*pay.*" }', counts: 'spans' });
-    expect(traceqlFromFilters({ ...none, service: '  ', name: '   ', minMs: 200 }))
-      .toEqual({ query: '{ nestedSetParent < 0 && duration >= 200ms }', counts: 'traces' });
+    expect(traceqlFromFilters({ ...none, name: 'pay ' })).toBe('{ nestedSetParent < 0 && name =~ ".*pay .*" }');
+    expect(traceqlFromFilters({ ...none, name: ' GET /pay ' })).toBe('{ nestedSetParent < 0 && name =~ ".* GET /pay .*" }');
+    expect(traceqlFromFilters({ ...none, service: ' checkout ', name: 'pay' })).toBe('{ service = " checkout " && name =~ ".*pay.*" }');
+    expect(traceqlFromFilters({ ...none, service: '  ', name: '   ', minMs: 200 })).toBe('{ nestedSetParent < 0 && duration >= 200ms }');
     expect(ruleNameFromFilters({ ...none, service: ' checkout', name: 'pay ' })).toBe('Traces: “pay ”,  checkout');
     expect(ruleNameFromFilters({ ...none, service: '  ', name: '   ', http: ' 5xx ' })).toBe('Traces: 5xx');
   });
 
   it('writes a status alone as it is, without the root test', () => {
-    expect(traceqlFromFilters({ ...none, status: 'Ok' })).toEqual({ query: '{ status = ok }', counts: 'spans' });
+    expect(traceqlFromFilters({ ...none, status: 'Ok' })).toBe('{ status = ok }');
   });
 
   it('writes a duration as the page sends it — a part of a millisecond, 0, an exponent — and a minimum of 0 as no bound', () => {
-    expect(traceqlFromFilters({ ...none, maxMs: 0 }).query).toBe('{ nestedSetParent < 0 && duration <= 0ms }');
-    expect(traceqlFromFilters({ ...none, minMs: 0.000249 }).query).toBe('{ nestedSetParent < 0 && duration >= 0.000249ms }');
-    expect(traceqlFromFilters({ ...none, minMs: 1e-7 }).query).toBe('{ nestedSetParent < 0 && duration >= 1e-7ms }');
+    expect(traceqlFromFilters({ ...none, maxMs: 0 })).toBe('{ nestedSetParent < 0 && duration <= 0ms }');
+    expect(traceqlFromFilters({ ...none, minMs: 0.000249 })).toBe('{ nestedSetParent < 0 && duration >= 0.000249ms }');
+    expect(traceqlFromFilters({ ...none, minMs: 1e-7 })).toBe('{ nestedSetParent < 0 && duration >= 1e-7ms }');
     // At any bound the list leaves out a trace whose root it has not read: the root test stays.
-    expect(traceqlFromFilters({ ...none, minMs: 0 })).toEqual({ query: '{ nestedSetParent < 0 }', counts: 'traces' });
-    expect(traceqlFromFilters({ ...none, minMs: 0, maxMs: 12.5 }).query).toBe('{ nestedSetParent < 0 && duration <= 12.5ms }');
+    expect(traceqlFromFilters({ ...none, minMs: 0 })).toBe('{ nestedSetParent < 0 }');
+    expect(traceqlFromFilters({ ...none, minMs: 0, maxMs: 12.5 })).toBe('{ nestedSetParent < 0 && duration <= 12.5ms }');
   });
 
   it('matches a part of the name in any case, with every sign a pattern reads escaped', () => {
@@ -127,8 +120,7 @@ describe('a Traces filter as TraceQL', () => {
     ])
       expect([text, tqlString(text)]).toEqual([text, literal]);
     // A service and a name no quote could hold as they are: both go over.
-    expect(traceqlFromFilters({ ...none, service: 'svc\\', name: 'a"b\'c`d' }))
-      .toEqual({ query: '{ service = "svc\\\\" && name =~ ".*a\\"b\'c`d.*" }', counts: 'spans' });
+    expect(traceqlFromFilters({ ...none, service: 'svc\\', name: 'a"b\'c`d' })).toBe('{ service = "svc\\\\" && name =~ ".*a\\"b\'c`d.*" }');
   });
 
   it('offers the span\'s fields and attributes as split keys, not the duration a measure reads', () => {
@@ -187,8 +179,67 @@ describe('a Traces filter the list refuses', () => {
   });
 });
 
-/** A rule's name from the search: its fields as the bar shows them, in its order — the notification's title. */
+/**
+ * What a link to the page's search says: the button that makes a rule of it, the rule's link back to the traces
+ * it counted, and the page's own address.
+ */
+describe('a Traces filter in the page\'s address', () => {
+  const read = (params: Record<string, string>) => filtersFromParams(convertToParamMap(params));
+
+  it('has a name for each field, and null for one that is not set', () => {
+    expect(filtersToParams({ service: 'checkout', name: 'pay', status: 'Error', minMs: 200, maxMs: 900.5, http: '5xx' }))
+      .toEqual({ svc: 'checkout', name: 'pay', status: 'Error', http: '5xx', min: '200', max: '900.5' });
+    expect(filtersToParams(none)).toEqual({ svc: null, name: null, status: null, http: null, min: null, max: null });
+  });
+
+  it('carries every bound that bounds something, 0 and a part of a millisecond too, and no text that is no number', () => {
+    for (const [ms, text] of [[0, '0'], [0.5, '0.5'], [1e-7, '1e-7'], [NaN, null], [Infinity, null]] as const)
+      expect([ms, filtersToParams({ ...none, minMs: ms, maxMs: ms })]).toEqual([ms, { ...filtersToParams(none), min: text, max: text }]);
+  });
+
+  it('comes back as the fields it was made of, spaces around a service and a name too', () => {
+    for (const fields of [
+      none,
+      { service: ' checkout', name: 'pay ', status: 'Error', minMs: 0, maxMs: 0.000249, http: '503' },
+      { service: 'a"b\'c`d', name: 'GET /pay?x=1&y=%20#z', status: 'Unset', minMs: 1e-7, maxMs: null, http: '5xx' },
+    ]) {
+      const { svc, name, status, http, min, max } = filtersToParams(fields);
+      const sent = Object.fromEntries(Object.entries({ svc, name, status, http, min, max }).filter(([, v]) => v !== null)) as Record<string, string>;
+      expect(read(sent)).toEqual(fields);
+    }
+  });
+
+  // What a notification links to is written by the server, and by the same table its AlertFromTracesMatchTests holds it to.
+  it('reads the address of every row of the table as the fields, as a notification has it', () => {
+    for (const { fields, address } of spellings.rows) {
+      const { queryParamMap } = new DefaultUrlSerializer().parse(`/traces?${address}&range=custom`);
+      const blankIsNone = Object.fromEntries(Object.entries(fields).filter(([, v]) => typeof v !== 'string' || v.trim()));
+      expect([fields, filtersFromParams(queryParamMap)]).toEqual([fields, { ...none, ...blankIsNone }]);
+      expect(queryParamMap.get('range')).toBe('custom');
+    }
+  });
+
+  it('is read leniently where somebody typed it: a status in any case, a bound that is no number as none', () => {
+    expect(read({ status: ' eRROR ', http: ' 5xx ', min: ' 1e3 ', max: 'abc' })).toEqual({ ...none, status: 'Error', http: '5xx', minMs: 1000 });
+    for (const blank of ['', ' ', 'NaN', 'Infinity', '5e']) expect([blank, read({ min: blank }).minMs]).toEqual([blank, null]);
+    // What the list does not know stands, for the list to refuse in its own words.
+    expect(read({ status: 'Eror', http: 'teapot' })).toEqual({ ...none, status: 'Eror', http: 'teapot' });
+  });
+});
+
+/**
+ * The fields in words: in a rule's name, which is the title of its notifications, in the list of rules, and
+ * beside the traces it counted.
+ */
 describe('a rule\'s name from a Traces filter', () => {
+  // The words of AlertFromTracesMatchTests and AlertRuleStoreTests, which hold the server's spelling of the same.
+  it('says the fields that are set, in the bar\'s order', () => {
+    expect(searchWords({ service: 'checkout', name: 'pay', status: 'Error', minMs: 200, maxMs: null, http: '5xx' }))
+      .toEqual(['“pay”', 'checkout', 'Error', '≥ 200 ms', '5xx']);
+    expect(searchWords({ ...none, status: 'ok', minMs: 200, maxMs: 500 })).toEqual(['OK', '200–500 ms']);
+    expect(searchWords(none)).toEqual([]);
+  });
+
   it('names the fields, the span name in quotes', () => {
     expect(ruleNameFromFilters({ ...none, name: 'pay', minMs: 200, http: '5xx' })).toBe('Traces: “pay”, ≥ 200 ms, 5xx');
     expect(ruleNameFromFilters({ ...none, name: 'pay', status: 'Error' })).toBe('Traces: “pay”, Error');
@@ -196,14 +247,14 @@ describe('a rule\'s name from a Traces filter', () => {
     expect(ruleNameFromFilters({ ...none, status: 'Ok' })).toBe('Traces: OK');
     expect(ruleNameFromFilters({ ...none, maxMs: 0.5 })).toBe('Traces: ≤ 0.5 ms');
     expect(ruleNameFromFilters({ ...none, minMs: 1, maxMs: 2.5 })).toBe('Traces: 1–2.5 ms');
-    expect(ruleNameFromFilters(none)).toBe('');
+    expect(ruleNameFromFilters(none)).toBe('All traces');
   });
 });
 
 /**
- * THE WINDOW FOR A LONG MINIMUM. A span is counted by its start and arrives once it has ended: one
- * longer than the window is never counted live (AlertTraceRuleTests' trap test). Past half of the
- * 5 minutes a new rule watches, the window is twice the minimum, up to a whole minute.
+ * THE WINDOW FOR A LONG MINIMUM. A trace is counted by the start of its root span, which arrives once it has
+ * ended: one longer than the window is never counted (AlertTraceRuleTests' trap test). Past half of the 5
+ * minutes a new rule watches, the window is twice the minimum, up to a whole minute.
  */
 describe('the window for a Traces filter\'s minimum duration', () => {
   it('is twice the minimum, up to a whole minute, past half of 5 minutes', () => {

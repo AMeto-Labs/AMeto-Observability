@@ -2,7 +2,7 @@ import { describe, it, expect } from 'vitest';
 
 import { AlertMeasureKind, AlertRule } from '../../core/models/alert.model';
 import {
-  QUANTILES, blankDraft, definitionOnly, draftToRequest, fmtCover, fmtThreshold, fmtValue, isTraceQuery, metricQueryText, newChannel,
+  QUANTILES, RuleDraft, blankDraft, definitionOnly, draftToRequest, fmtCover, fmtThreshold, fmtValue, isTraceCount, isTraceQuery, metricQueryText, newChannel,
   quantileLabel, ruleToDraft, ruleToRequest, secondsOf, traceMeasureText, traceMeasureUnit,
 } from './rule-draft';
 
@@ -156,7 +156,69 @@ describe('a trace or metric rule as a request', () => {
     expect([req.measure, req.filter, req.groupBy, req.perGroup, req.maxGroups]).toEqual([undefined, undefined, undefined, undefined, undefined]);
   });
 
-  it('makes a new trace rule a TraceQL rule that counts', () => {
+  it('sends a rule that counts traces its search, and nothing that reads spans', () => {
+    const rule: AlertRule = {
+      ...base, source: 'Trace', groupBy: [], perGroup: true, maxGroups: 30,
+      // Stored beside the search for a release that knows no such rules.
+      filter: '{ service = "checkout" && name =~ ".*pay .*" }', measure: { kind: 'Count', property: null },
+      traceSearch: { service: 'checkout', name: 'pay ', status: 'Error', minDurationMs: 0.5, maxDurationMs: 900, httpStatus: '5xx' },
+    };
+    const d = ruleToDraft(rule);
+    expect([d.legacyTrace, isTraceQuery(d), isTraceCount(d), d.filter]).toEqual([false, false, true, '']);
+    expect(d.traceSearch).toEqual({ service: 'checkout', name: 'pay ', status: 'Error', minMs: 0.5, maxMs: 900, http: '5xx' });
+    const req = ruleToRequest(rule);   // as the list's switch sends it
+    expect(req.traceSearch).toEqual(rule.traceSearch);
+    expect([req.groupBy, req.perGroup, req.maxGroups, req.service, req.traceMetric]).toEqual(Array(5).fill(undefined));
+    // What is blank is not asked for, as on the page.
+    expect(draftToRequest({ ...d, traceSearch: { service: ' ', name: '', status: '', minMs: null, maxMs: 0, http: '' } }).traceSearch)
+      .toEqual({ service: null, name: null, status: null, minDurationMs: null, maxDurationMs: 0, httpStatus: null });
+    // A minimum of 0 is one: it is in the address of the page and in the words of the rule.
+    expect(draftToRequest({ ...d, traceSearch: { ...d.traceSearch!, minMs: 0 } }).traceSearch!.minDurationMs).toBe(0);
+  });
+
+  /**
+   * THE PAGE WAS OPEN WHILE THE SERVER WENT BACK TO THE RELEASE BEFORE. That one passes over the search, and a trace rule with
+   * neither a filter nor a measure is there an error rate of every service: the list's switch would have made one of it.
+   */
+  it('sends what is stored beside a search with it, as long as the search is the stored one', () => {
+    const near = '{ service = "checkout" && duration >= 200ms }';
+    const rule: AlertRule = {
+      ...base, source: 'Trace', filter: near, measure: { kind: 'Count', property: null },
+      traceSearch: { service: 'checkout', name: null, status: null, minDurationMs: 200, maxDurationMs: null, httpStatus: null },
+    };
+    const beside = (d: RuleDraft) => { const r = draftToRequest(d); return [r.filter, r.measure]; };
+    const d = ruleToDraft(rule);
+    expect(beside(d)).toEqual([near, { kind: 'Count', property: null }]);
+    expect(beside({ ...d, threshold: 7, name: 'other', windowSeconds: 60 })).toEqual([near, { kind: 'Count', property: null }]);
+    // Of every trace the text is empty, and it is the text all the same.
+    expect(beside(ruleToDraft({ ...rule, filter: '', traceSearch: {} }))).toEqual(['', { kind: 'Count', property: null }]);
+
+    // Another search: what is stored is not near to it. And given back what it was, it is the stored one again.
+    const other = { ...d, traceSearch: { ...d.traceSearch!, minMs: 300 } };
+    expect(beside(other)).toEqual([undefined, undefined]);
+    expect(beside({ ...other, traceSearch: { ...other.traceSearch, minMs: 200 } })).toEqual([near, { kind: 'Count', property: null }]);
+    // A rule that has never been saved has none, and one that measures spans sends its own.
+    expect(beside({ ...blankDraft(), source: 'Trace', traceSearch: d.traceSearch })).toEqual([undefined, undefined]);
+    expect(beside({ ...d, traceSearch: null, filter: '{ status = error }', measureKind: 'P95' })).toEqual(['{ status = error }', { kind: 'P95', property: null }]);
+    expect(beside({ ...d, source: 'Metric' })).toEqual([undefined, undefined]);
+
+    // What is asked about is the search alone.
+    const asked = definitionOnly(draftToRequest(d));
+    expect([asked.filter, asked.measure, asked.traceSearch]).toEqual([undefined, undefined, rule.traceSearch]);
+    expect(definitionOnly(draftToRequest(ruleToDraft(traceql)))).toMatchObject({ filter: traceql.filter, measure: traceql.measure });
+  });
+
+  it('says of every other rule that it has no search: without the word, the server keeps the one it has stored', () => {
+    const rules: AlertRule[] = [
+      base, traceql, { ...base, source: 'Metric', metric: 'x' }, { ...base, source: 'Trace', service: 'checkout', traceMetric: 'P95Ms' },
+    ];
+    for (const rule of rules) expect([rule.source, JSON.parse(JSON.stringify(ruleToRequest(rule))).traceSearch]).toEqual([rule.source, null]);
+    // Nor has a rule of another source one, whatever its draft still holds.
+    const log = { ...blankDraft(), name: 'n', traceSearch: { service: 'checkout', name: '', status: '', minMs: null, maxMs: null, http: '' } };
+    expect([draftToRequest(log).traceSearch, isTraceCount(log)]).toEqual([null, false]);
+  });
+
+  it('makes a new trace rule without a search a TraceQL rule that counts', () => {
     const req = draftToRequest({ ...blankDraft(), name: 'n', source: 'Trace' });
     expect(req.measure).toEqual({ kind: 'Count', property: null });
     expect(req.filter).toBe('');

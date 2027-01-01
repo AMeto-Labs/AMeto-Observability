@@ -64,6 +64,9 @@ internal readonly record struct TraceListAsk(
 /// longer: a part that lies outside of it is not in it. Such a part has a row of its own, and those that
 /// come to be on one page of the list are made one. Two of them may lie in one page of a file: what is there of a trace
 /// is passed over row by row then, and those that no outline is of make a row (<see cref="KeepRest"/>).</para>
+///
+/// <para>HOW MANY ROWS THERE ARE (<see cref="Count"/>) is found by this same walk, all the way down, so that a number never says
+/// other than the list does. It keeps no row, and mostly makes none: that a trace is there is known before its outline is.</para>
 /// </summary>
 internal sealed class TraceListRead : IDisposable
 {
@@ -98,6 +101,9 @@ internal sealed class TraceListRead : IDisposable
 
     /// <summary>The newest rows, the lowest of them on top. Between rows at one time the greater id counts as the newer.</summary>
     private readonly PriorityQueue<TraceOutline, (long At, ulong High, ulong Low)> _rows = new();
+
+    /// <summary>What the rows go to when they are only counted; then there are none in <see cref="_rows"/>.</summary>
+    private TraceTally? _tally;
 
     /// <summary>
     /// What the outlines read so far are of, by the trace and a number, mostly 0 alone; and whether one has no row, as a newer one meets it, or a span that is in no file. Those that a
@@ -156,7 +162,22 @@ internal sealed class TraceListRead : IDisposable
     /// When it is cancelled the walk ends where it is, having come down from the top of the window by
     /// a millisecond at least. The rows above that height are all there are, and none below is given.
     /// </param>
-    public TraceListPage Read(CancellationToken soon, CancellationToken ct)
+    public TraceListPage Read(CancellationToken soon, CancellationToken ct) => ToPage(Walk(soon, ct));
+
+    /// <summary>How many traces have a row, whatever the limit is that was asked for.</summary>
+    /// <param name="soon">When it is cancelled the walk ends where it is, and what it has come by is counted.</param>
+    public TraceCount Count(CancellationToken soon, CancellationToken ct)
+    {
+        using var tally = _tally = new TraceTally();
+        bool stopped    = Walk(soon, ct) != long.MinValue;
+        return new TraceCount(tally.Total(), stopped, AskAgain: _floor != long.MinValue, _unreadable);
+    }
+
+    /// <summary>
+    /// Goes down the window for as long as there is something to read, or a row to be kept. Returns where it ended before that
+    /// for want of time; else the lowest there is.
+    /// </summary>
+    private long Walk(CancellationToken soon, CancellationToken ct)
     {
         foreach (var trace in _unflushed.Values)
             if (_ask.Takes(trace)) Keep(trace);
@@ -173,15 +194,10 @@ internal sealed class TraceListRead : IDisposable
             }
         }
 
-        long stoppedAt = long.MinValue;
         while (TryPeek(out _at))
         {
             if (IsFull && Lowest > _at) break;
-            if (soon.IsCancellationRequested && (ulong)(_ask.To - _at) >= LeastWay)
-            {
-                stoppedAt = _at;
-                break;
-            }
+            if (soon.IsCancellationRequested && (ulong)(_ask.To - _at) >= LeastWay) return _at;
             ct.ThrowIfCancellationRequested();
             var item = _items.Dequeue();
             if (item.Row == Block)
@@ -192,11 +208,11 @@ internal sealed class TraceListRead : IDisposable
             try
             {
                 if (item.Row == Page) ReadPage(_files[item.File], item.Number);
-                else if (IsNewest(item.Id, item.Part)) Keep(OpenBlock(item.File, item.Number).Outline(item.Row, _pools));
+                else if (IsNewest(item.Id, item.Part) && !IsCounted(item.Id)) Keep(OpenBlock(item.File, item.Number).Outline(item.Row, _pools));
             }
             catch (Exception ex) when (SpanSegment.IsReadFault(ex)) { Missed(_files[item.File], ex); }
         }
-        return ToPage(stoppedAt);
+        return long.MinValue;
     }
 
     /// <summary>The height of the next item, those of a file added when the walk is down where it begins.</summary>
@@ -234,9 +250,25 @@ internal sealed class TraceListRead : IDisposable
 
     private long Lowest => _rows.TryPeek(out _, out var lowest) ? lowest.At : long.MinValue;
 
+    /// <summary>
+    /// Counts a row that nothing is asked of but that it is there. Not when some time was lost: the trace may reach into it,
+    /// and its outline says so.
+    /// </summary>
+    private bool IsCounted(TraceId id)
+    {
+        if (_tally is null || !_lost.IsEmpty) return false;
+        _tally.Add(id);
+        return true;
+    }
+
     private void Keep(TraceOutline trace)
     {
-        if (IsFull) _rows.EnqueueDequeue(trace, PlaceOf(trace));
+        if (_tally is not null)
+        {
+            _tally.Add(trace.Id);
+            _unreadable |= IsLost(trace);
+        }
+        else if (IsFull) _rows.EnqueueDequeue(trace, PlaceOf(trace));
         else _rows.Enqueue(trace, PlaceOf(trace));
     }
 
@@ -257,11 +289,16 @@ internal sealed class TraceListRead : IDisposable
         for (int i = 0; i < page.Length; i++)
         {
             page[i] = rows[i].ToSummary();
-            // A trace that starts in the window goes on after it, and what is lost there is of its row.
-            _unreadable |= _lost.Overlaps(rows[i].FirstStart, rows[i].LastKnown);
+            _unreadable |= IsLost(rows[i]);
         }
         return new TraceListPage(page, _floor != long.MinValue, _floor, StopFloorNano: end, Unreadable: _unreadable);
     }
+
+    /// <summary>
+    /// Whether some of a trace may be lost. One that starts in the window goes on after it, and what is lost there is of its
+    /// row.
+    /// </summary>
+    private bool IsLost(TraceOutline trace) => _lost.Overlaps(trace.FirstStart, trace.LastKnown);
 
     /// <summary>
     /// Of a trace that is cut, and no outline says so, each part makes a row: some file could not be read
@@ -492,6 +529,7 @@ internal sealed class TraceListRead : IDisposable
                 if (!IsInAnotherRow(id, from, to)) KeepRest(page, t);
                 continue;
             }
+            if (IsCounted(id)) continue;
             var trace = new TraceOutline();
             trace.Add(page, t, _pools);
             Keep(trace);

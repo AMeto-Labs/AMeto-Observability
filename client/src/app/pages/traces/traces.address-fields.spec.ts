@@ -52,7 +52,9 @@ describe('the fields of a search off the address', () => {
     const entries = (s: HTMLSelectElement) => [...s.options].map(o => o.textContent!.trim());
     const apply = async () => { (fixture.nativeElement as HTMLElement).querySelector<HTMLElement>('.btn-apply')!.click(); await settle(); };
     const alerts = () => [...(fixture.nativeElement as HTMLElement).querySelectorAll('.tql-error[role=alert]')].map(e => e.textContent!.trim());
-    return { asked, service, status, http, shown, entries, settle, apply, alerts };
+    const window = () => [...(fixture.nativeElement as HTMLElement).querySelectorAll<HTMLInputElement>('input[type=datetime-local]')]
+      .map(i => i.value && new Date(i.value).toISOString());
+    return { asked, service, status, http, shown, entries, settle, apply, alerts, window };
   }
 
   afterEach(() => TestBed.resetTestingModule());
@@ -87,6 +89,21 @@ describe('the fields of a search off the address', () => {
     // Spaces around it are the address's: the list takes them off too.
     const p = await bootAt('/?http=%20500%20');
     expect([p.asked.at(-1)!.httpStatus, p.shown(p.http), p.entries(p.http)]).toEqual(['500', '500', HTTP_MENU]);
+  });
+
+  // The page writes the browser's own time; the server, which cannot know it, writes UTC into a notification's link.
+  it('a window is the one the address names, in the browser\'s time or in UTC', async () => {
+    const at = (text: string) => new Date(text).toISOString();
+    for (const [from, to, sent] of [
+      ['2027-01-01T07:10:30Z', '2027-01-01T07:15:31Z', ['2027-01-01T07:10:30.000Z', '2027-01-01T07:15:31.000Z']],
+      ['2027-07-01T07:10:30Z', '2027-07-01T07:15:31Z', ['2027-07-01T07:10:30.000Z', '2027-07-01T07:15:31.000Z']],
+      ['2027-01-01T07:10:30', '2027-01-01T07:15', [at('2027-01-01T07:10:30'), at('2027-01-01T07:15')]],
+    ] as const) {
+      const p = await bootAt(`/?svc=billing&range=custom&cfrom=${from}&cto=${to}`);
+      expect([p.asked.at(-1)!.from, p.asked.at(-1)!.to]).toEqual(sent);
+      expect(p.window()).toEqual(sent);                    // a field of the page is blank when it is given a time of another zone
+      TestBed.resetTestingModule();
+    }
   });
 
   it('what the list says of a value it refuses is said out loud', async () => {

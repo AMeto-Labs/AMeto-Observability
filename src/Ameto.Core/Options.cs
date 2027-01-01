@@ -928,6 +928,13 @@ public sealed class ServerOptions
     /// </summary>
     public string           BasePath         { get; init; } = "";
 
+    /// <summary>
+    /// The address people open Ameto at, with the prefix if there is one: <c>https://logs.example.com/ameto</c>. A link in a
+    /// notification begins with it, and without it there is none: a notification goes out with no request at hand to take
+    /// an address from. What is not an address is named at startup and left out (<see cref="PublicAddress"/>).
+    /// </summary>
+    public string           PublicUrl        { get; init; } = "";
+
     public string           SslCertPath      { get; init; } = "";
     public string           SslCertPassword  { get; init; } = "";
 

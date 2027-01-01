@@ -256,6 +256,7 @@ public sealed class TraceEngineTests(ITestOutputHelper log) : IDisposable
         // The list of traces.
         var ask = Ask(rng, sent, Millisecond);
         AssertPage(truth.Rows(), ask, engine.GetTraceListAsync(At(ask.From), At(ask.To), ask.Service, ask.Name, ask.Status, ask.Shortest, ask.Longest, ask.Limit, ask.Http).Result);
+        Assert.Equal(new TraceCount(Asked(truth.Rows(), ask).Count), engine.CountTracesAsync(FilterOf(ask), At(ask.From), At(ask.To)).Result);
 
         // A window in figures.
         (from, to) = Window(rng, sent, Millisecond);
@@ -382,6 +383,7 @@ public sealed class TraceEngineTests(ITestOutputHelper log) : IDisposable
         switch (what)
         {
             case "list":                       await engine.GetTraceListAsync(from, to, null, null, null, null, null, 1000, ct: ct); return;
+            case "count":                      await engine.CountTracesAsync(default, from, to, ct: ct); return;
             case "volume":                     await engine.GetTraceVolumeAsync(from, to, 10, ct); return;
             case "statistics":                 await engine.GetWindowStatsAsync(from, to, ct); return;
             case "statistics, the older way":  await engine.GetAggregateStatsAsync(from, to, ct); return;
@@ -412,6 +414,8 @@ public sealed class TraceEngineTests(ITestOutputHelper log) : IDisposable
     [Theory]
     [InlineData("list")]
     [InlineData("list", true)]
+    [InlineData("count")]
+    [InlineData("count", true)]
     [InlineData("volume")]
     [InlineData("volume", true)]
     [InlineData("statistics")]

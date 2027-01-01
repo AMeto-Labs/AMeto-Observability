@@ -120,6 +120,9 @@ internal static class SpanQuestions
             rng.Next(4) == 0 ? new HttpStatusRange[] { new(200, 200), new(500, 599), new(0, 299), new(300, 100_000), new(-70_000, 70_000), new(600, 599) }[rng.Next(6)] : null);
     }
 
+    /// <summary>What an ask says of a trace, its window and its limit aside.</summary>
+    public static TraceListFilter FilterOf(TraceListAsk ask) => new(ask.Service, ask.Name, ask.Status, ask.Shortest, ask.Longest, ask.Http);
+
     /// <summary>Those of <paramref name="rows"/> the list is asked for, in their order.</summary>
     public static List<SpanTruth.ListRow> Asked(List<SpanTruth.ListRow> rows, TraceListAsk ask) => rows.FindAll(r =>
         r.Start >= ask.From && r.Start <= ask.To

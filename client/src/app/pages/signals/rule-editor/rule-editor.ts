@@ -6,7 +6,7 @@ import { FormsModule } from '@angular/forms';
 import { HttpErrorResponse } from '@angular/common/http';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { LucideAngularModule } from 'lucide-angular';
-import { EMPTY, Subject, catchError, concat, distinctUntilChanged, map, of, switchMap, timer } from 'rxjs';
+import { EMPTY, Subject, catchError, concat, distinctUntilChanged, filter, map, of, switchMap, take, timer } from 'rxjs';
 
 import { ApiService } from '../../../core/services/api.service';
 import { AuthService } from '../../../core/services/auth.service';
@@ -20,15 +20,17 @@ import {
 import { FilterFieldComponent } from '../../../shared/components/filter-field/filter-field';
 import { SuggestInputDirective } from '../../../shared/suggest/suggest-input.directive';
 import { serverSentence, unavailableMessage } from '../../../shared/utils/unavailable';
+import { msToLocal } from '../../../shared/utils/time-range';
 import {
-  ROOT_CONDITION, TRACEQL_KEYS, TRACEQL_TOKENS, TRACEQL_WORD, asTheListReads, durationCondition, tqlString, windowForMinimum,
+  NO_FILTERS, TRACEQL_KEYS, TRACEQL_TOKENS, TRACEQL_WORD, TRACE_HTTP_STATUSES, TraceFilterFields, filtersFromParams, filtersToParams, ruleNameFromFilters,
+  searchWords, tqlString, traceqlFromFilters, windowForMinimum,
 } from '../../../shared/utils/traceql';
 import { groupByParam, metricFiltersText, parseMetricFilters, unparsedMetricFilters } from '../../../shared/utils/metric-filters';
 import { BUILTIN_SUGGESTIONS } from '../../events/store/events-filter.util';
 import { RuleChannelsComponent } from '../rule-channels/rule-channels';
 import {
   MAX_GROUPS_LIMIT, QUANTILES, RuleDraft, TRACE_MEASURES, blankDraft, clampGroups, definitionOnly, draftToRequest,
-  fmtCover as coverText, fmtThreshold as thresholdText, fmtValue, isTraceQuery, measureText, metricQueryText, previewVerdict,
+  fieldsOfSearch, fmtCover as coverText, fmtThreshold as thresholdText, fmtValue, isTraceCount, isTraceQuery, measureText, metricQueryText, previewVerdict,
   quantileLabel as quantileText, ruleToDraft, traceMeasureText, traceMeasureUnit,
 } from '../rule-draft';
 import { RuleChart, ruleChart, suggestThreshold } from './rule-chart';
@@ -46,13 +48,17 @@ interface PreviewRun {
   key: string;
   range: PreviewRange;
   comparator: AlertComparator;
+  askedAt: number;
 }
 
 /** The page a rule was started from: its Alert button hands over what the page showed. */
 type FromPage = 'Logs' | 'Traces' | 'Metrics';
 
 /** What one source watches — a log filter is not TraceQL, a property is not a span attribute or a label. */
-type SourceFields = Pick<RuleDraft, 'filter' | 'measureKind' | 'measureProperty' | 'groupBy' | 'perGroup' | 'noData'>;
+type SourceFields = Pick<RuleDraft, 'filter' | 'measureKind' | 'measureProperty' | 'groupBy' | 'perGroup' | 'noData' | 'traceSearch'>;
+
+/** What a trace rule in TraceQL watches. */
+type TraceQLFields = Pick<RuleDraft, 'filter' | 'measureKind' | 'groupBy' | 'perGroup'>;
 
 /**
  * Group-by keys a notification may carry without a second thought: each source's built-in fields,
@@ -96,8 +102,8 @@ const DURATIONS = [0, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 21600, 4
 
 /**
  * A rule on a page of its own (design canvas, «Алерты»): what to watch in the language of its
- * source's page — the Logs page's filter field for a log rule, the Traces page's TraceQL for a trace
- * rule, the Metrics page's metric and label filter for a metric rule — what to compute, how to
+ * source's page — the Logs page's filter field for a log rule, the Traces page's fields or its TraceQL
+ * for a trace rule, the Metrics page's metric and label filter for a metric rule — what to compute, how to
  * split it, the condition and the channels; beside it, the preview — the rule's value now and
  * replayed over a range, read by the server exactly as a check reads it.
  *
@@ -162,21 +168,16 @@ export class RuleEditorComponent implements MayLeave {
   readonly draftError = signal<string | null>(null);
   readonly isNew      = signal(true);
   readonly fromPage   = signal<FromPage | null>(null);
-  /**
-   * From the Traces page's Filter mode: what a rule on its search counts — the traces the list shows,
-   * by their root span, or spans — and the service and the status the search named, for the words
-   * under the filter (filterModeNote). Null from anywhere else.
-   */
-  readonly tracesSearch = signal<{ counts: 'traces' | 'spans'; service: string; status: string } | null>(null);
-  /**
-   * The Filter mode's minimum duration, in milliseconds as the page sent it, when it is past half of
-   * the window a new rule watches, and the window it set for it — twice the minimum, up to a whole
-   * minute (windowForMinimum) — for the line under the window (windowNote).
-   */
-  readonly traceMinimum = signal<{ ms: number; windowSeconds: number } | null>(null);
   /** A Logs table with several value columns: the ones the rule could watch. */
   readonly columns    = signal<AlertDraft['measures']>([]);
   readonly propNames  = signal<string[]>([]);
+  /** The services that have sent traces lately, for someone who may view them. */
+  readonly services   = signal<readonly string[]>([]);
+  /**
+   * The bounds of a duration whose field holds text that is no number ("5e"). The draft has no bound then, and
+   * the rule is not sent anywhere.
+   */
+  private readonly unread = signal<{ readonly minMs?: boolean; readonly maxMs?: boolean }>({});
   /** The metrics the store has seen — names, kinds and label keys — for someone who may view metrics. */
   readonly catalog    = signal<MetricCatalogDto[] | null>(null);
   readonly newKey     = signal('');
@@ -198,6 +199,17 @@ export class RuleEditorComponent implements MayLeave {
   private readonly previewRuns = new Subject<PreviewRun | null>();
   /** What each source watched before the source was changed — given back on return. */
   private readonly stash = new Map<AlertSource, SourceFields>();
+  /**
+   * What a trace rule watched in Filter and in TraceQL before it was switched to the other — given back on
+   * return.
+   */
+  private fieldsAside: TraceFilterFields | null = null;
+  private traceqlAside: TraceQLFields | null = null;
+  /**
+   * The window that a long minimum duration set, and the one it stands for — given back when there is no such
+   * minimum any more.
+   */
+  private widened: { to: number; from: number } | null = null;
   readonly saving     = signal(false);
   readonly saveError  = signal<AlertRuleError | null>(null);
   readonly testStatus = signal('');
@@ -218,6 +230,11 @@ export class RuleEditorComponent implements MayLeave {
   readonly isTrace       = computed(() => this.draft().source === 'Trace');
   /** A trace rule set by TraceQL and a measure; a trace rule saved before them is not one. */
   readonly isTraceQL     = computed(() => isTraceQuery(this.draft()));
+  /**
+   * A trace rule set by the fields of the Traces page's Filter mode, which counts the traces that the page
+   * lists for them.
+   */
+  readonly isTraceCount  = computed(() => isTraceCount(this.draft()));
   readonly isSplit       = computed(() => (this.isLog() || this.isTraceQL() || this.isMetric()) && this.draft().groupBy.length > 0);
   readonly needsProperty = computed(() => this.isLog() && this.draft().measureKind !== 'Count');
   /** The value is a count of what the window holds: a group with none of it is at 0. */
@@ -226,8 +243,8 @@ export class RuleEditorComponent implements MayLeave {
   readonly effectiveThreshold  = computed(() => this.isLog() && this.draft().noData ? 1 : +this.draft().threshold);
   readonly firesAbove    = computed(() => this.effectiveComparator() === 'GreaterThan' || this.effectiveComparator() === 'GreaterOrEqual');
   readonly title         = computed(() => this.draft().name.trim() || (this.isNew() ? 'New rule' : 'Rule'));
-  readonly kindLabel     = computed(() =>
-    `${this.draft().source}${this.isSplit() ? (this.draft().perGroup ? ' · per group' : ' · worst group') : ''}`);
+  readonly kindLabel     = computed(() => this.isTraceCount() ? 'Traces'
+    : `${this.draft().source}${this.isSplit() ? (this.draft().perGroup ? ' · per group' : ' · worst group') : ''}`);
   readonly measureLabel  = computed(() => this.isTraceQL()
     ? traceMeasureText(this.draft().measureKind)
     : measureText(this.draft().measureKind, this.draft().measureProperty || '…'));
@@ -235,6 +252,7 @@ export class RuleEditorComponent implements MayLeave {
   readonly unit = computed(() => {
     const d = this.draft();
     if (this.isTraceQL()) return traceMeasureUnit(d.measureKind);
+    if (this.isTraceCount()) return '';
     if (this.isTrace()) return d.traceMetric === 'ErrorRatePct' ? '%' : d.traceMetric === 'SpanCount' ? '' : 'ms';
     return '';
   });
@@ -255,39 +273,25 @@ export class RuleEditorComponent implements MayLeave {
   readonly previewComparator = computed(() => this.previewed()?.comparator ?? this.effectiveComparator());
   /** The preview on screen was read with a condition that fires above the threshold. */
   readonly previewFiresAbove = computed(() => this.previewComparator() === 'GreaterThan' || this.previewComparator() === 'GreaterOrEqual');
-  /**
-   * What a rule made from the Traces page's Filter mode counts, against what the page listed — the
-   * words of the design canvas («Алерты», Alerts-from-traces), as one sentence or two. A search of the
-   * root's fields: the rule counts traces, by their root — and a status, which it reads off the root
-   * alone, is the one place where its count and the list differ. A service: the spans of that
-   * service. Only a status, or nothing: spans. A note on the root holds while the filter still has
-   * the root condition, and one on the service while it still has that service: a filter edited
-   * away from them counts spans, and says so in the last words. Null from anywhere else.
-   */
-  readonly filterModeNote = computed(() => {
-    const search = this.tracesSearch();
-    if (!search) return null;
-    const filter = this.draft().filter;
-    if (search.counts === 'traces' && filter.includes(ROOT_CONDITION)) {
-      const status = search.status.toLowerCase();
-      if (status === 'error') return `${COUNTS_TRACES} ${ERROR_BESIDE}`;
-      if (status === 'ok' || status === 'unset') return `${COUNTS_TRACES} ${okBeside(status === 'ok' ? 'OK' : 'Unset')}`;
-      return COUNTS_TRACES;
-    }
-    if (search.service && filter.includes(`service = ${tqlString(search.service)}`)) return countsServiceSpans(search.service);
-    return COUNTS_SPANS;
+  /** The services the menu offers, the rule's own among them: it may have sent nothing lately. */
+  readonly serviceChoices = computed(() => {
+    const own = this.draft().traceSearch?.service;
+    return own && !this.services().includes(own) ? [...this.services(), own] : this.services();
   });
+  readonly httpStatuses = TRACE_HTTP_STATUSES;
+  /** The bound that is no number, as its field is called; null when there is none. */
+  readonly unreadBound = computed(() => this.unread().minMs ? 'Min ms' : this.unread().maxMs ? 'Max ms' : null);
 
-  /**
-   * The line under the window for a long minimum duration of the Traces page's Filter mode: the window
-   * it set, and why — while the window and the bound are the ones the search set. Null otherwise.
-   */
+  /** Under a window that is as long as a long minimum duration needs, and under one that no such trace fits in: why. */
   readonly windowNote = computed(() => {
-    const min = this.traceMinimum();
     const d = this.draft();
-    if (!min || d.windowSeconds !== min.windowSeconds || !d.filter.includes(durationCondition('>=', min.ms))) return null;
-    const shown = min.ms % 1000 === 0 ? this.fmtSpan(min.ms / 1000) : `${String(min.ms)} ms`;
-    return `Twice the Traces filter's minimum duration, ${shown}: a span counts only once it has ended, and one longer than the window never does.`;
+    const min = d.traceSearch?.minMs ?? null;
+    if (min === null) return null;
+    const isTwice = d.windowSeconds === windowForMinimum(min);
+    if (!isTwice && d.windowSeconds * 1000 > min) return null;
+    const shown = min % 1000 === 0 ? this.fmtSpan(min / 1000) : `${String(min)} ms`;
+    return `${isTwice ? 'Twice' : 'No longer than'} the minimum duration, ${shown}: `
+      + 'a trace counts only once its root span has ended, and one longer than the window never does.';
   });
 
   /**
@@ -337,22 +341,23 @@ export class RuleEditorComponent implements MayLeave {
   readonly aggregationError = this.fieldError('aggregation');
   readonly quantileError    = this.fieldError('quantile');
   readonly labelsError      = this.fieldError('labels');
+  readonly searchError      = this.fieldError('traceSearch');
 
   /** What the validate call and the preview depend on; the preview goes stale when it changes. */
   private readonly definitionKey = computed(() => {
     const d = this.draft();
     return JSON.stringify([
       d.source, d.filter, d.measureKind, d.measureProperty, d.groupBy, d.noData, d.perGroup, d.maxGroups,
-      d.metric, d.aggregation, d.quantile, d.labels, d.legacyTrace, d.service, d.traceMetric, d.windowSeconds, d.forSeconds,
+      d.metric, d.aggregation, d.quantile, d.labels, d.traceSearch, d.legacyTrace, d.service, d.traceMetric, d.windowSeconds, d.forSeconds,
       d.threshold, d.comparator,
     ]);
   });
   readonly previewStale = computed(() => this.preview() !== null && this.previewed()?.key !== this.definitionKey());
 
   /**
-   * The part of a rule the server checks — a log rule's filter, measure and keys; a TraceQL rule's
-   * filter, measure and keys; a metric rule's aggregation, label filter and keys; a trace rule saved
-   * before TraceQL rules, for its road. Null: nothing to check.
+   * The part of a rule the server checks — a log rule's filter, measure and keys; a TraceQL rule's filter,
+   * measure and keys; the fields of one that counts traces; a metric rule's aggregation, label filter and keys;
+   * a trace rule saved before TraceQL rules, for its road. Null: nothing to check.
    */
   private readonly validationKey = computed(() => {
     const d = this.draft();
@@ -363,15 +368,17 @@ export class RuleEditorComponent implements MayLeave {
       case 'Metric': return d.metric.trim()
         ? JSON.stringify([d.source, d.metric.trim(), d.aggregation, d.quantile, d.labels, d.groupBy, d.perGroup])
         : null;
-      default:       return d.legacyTrace
-        ? JSON.stringify([d.source, 'legacy', d.service, d.traceMetric])
-        : JSON.stringify([d.source, d.filter, d.measureKind, d.groupBy, d.perGroup]);
+      default:
+        if (d.traceSearch) return this.unreadBound() ? null : JSON.stringify([d.source, 'traces', d.traceSearch]);
+        return d.legacyTrace
+          ? JSON.stringify([d.source, 'legacy', d.service, d.traceMetric])
+          : JSON.stringify([d.source, d.filter, d.measureKind, d.groupBy, d.perGroup]);
     }
   });
 
   /** Drawn against the draft's own condition — moving the threshold moves the line and the shading at once. */
   readonly chart = computed<RuleChart | null>(() =>
-    ruleChart(this.preview()?.history ?? null, this.effectiveThreshold(), this.effectiveComparator()));
+    ruleChart(this.preview()?.history ?? null, this.effectiveThreshold(), this.effectiveComparator(), this.isTraceCount() ? 'traces' : 'value'));
   readonly suggested = computed(() =>
     this.firesAbove() ? suggestThreshold(this.preview()?.history?.p95 ?? null) : null);
   /**
@@ -393,6 +400,24 @@ export class RuleEditorComponent implements MayLeave {
     const c = this.check();
     if (!this.isTraceQL() || c.state === 'checking' || c.state === 'error') return null;
     return this.draft().filter.trim();
+  });
+  /**
+   * What the preview on screen counted, for a rule that counts traces: the search in words, how many traces it
+   * found in what length of time, and the address of the Traces page that lists them — the same fields over the
+   * same time, by the server's clock where the history says it.
+   */
+  readonly tracesCounted = computed(() => {
+    const p = this.preview(), run = this.previewed();
+    if (!p || !run?.req.traceSearch) return null;
+    const fields = fieldsOfSearch(run.req.traceSearch);
+    const end = Date.parse(p.history?.points.at(-1)?.at ?? '') || run.askedAt;
+    return {
+      words: searchWords(fields).join(' · ') || 'all traces',
+      traces: p.value ?? p.atLeast ?? null,
+      windowSeconds: run.req.windowSeconds,
+      // To whole seconds, as the page's own fields: none of the time that was read is left out.
+      params: { ...filtersToParams(fields), range: 'custom', cfrom: msToLocal(end - run.req.windowSeconds * 1000), cto: msToLocal(end + 999) },
+    };
   });
   /**
    * A metric rule's query as the Metrics page shows it, and the page's own address for it. The editor
@@ -502,6 +527,17 @@ export class RuleEditorComponent implements MayLeave {
       }
     });
 
+    // The services of the menu: asked once, and only for a rule that has it.
+    toObservable(this.isTraceCount).pipe(
+      filter(has => has && this.auth.can(ViewPermission.Traces)),
+      take(1),
+      switchMap(() => this.api.getLatency(new Date(Date.now() - SERVICES_SEEN_DAYS * 86_400_000).toISOString())),
+      takeUntilDestroyed(),
+    ).subscribe({
+      next: rows => this.services.set(rows.map(r => r.service).filter(Boolean).sort((a, b) => a.localeCompare(b))),
+      error: () => {},
+    });
+
     this.load();
   }
 
@@ -565,27 +601,18 @@ export class RuleEditorComponent implements MayLeave {
   }
 
   /**
-   * The Traces page's search: its TraceQL as typed — the server's parser reads it here as it does
-   * there — counted until another measure is chosen. From the Filter mode: what the rule counts, the
-   * service and the status, for the words under the filter; the name made of the search's fields;
-   * and a long minimum duration, which sets the window to twice it.
+   * The Traces page's search. In Filter mode its fields, and the rule counts the traces the page lists for
+   * them. In TraceQL the query as typed — the server's parser reads it here as it does there — counted until
+   * another measure is chosen. An address with a query is TraceQL whatever mode it names: a release before this
+   * one wrote the fields as one.
    */
   private fromTraces(qp: { get(name: string): string | null }): void {
     this.fromPage.set('Traces');
-    const filterMode = qp.get('mode') === 'filter';
-    this.tracesSearch.set(filterMode ? {
-      counts: qp.get('counts') === 'traces' ? 'traces' : 'spans',
-      // The service as the rule's query holds it, spaces around it too: the words name what it counts.
-      service: asTheListReads(qp.get('service') ?? ''), status: qp.get('status')?.trim() ?? '',
-    } : null);
-    const min = filterMode ? Number(qp.get('min') || NaN) : NaN;
-    const windowSeconds = Number.isFinite(min) ? windowForMinimum(min) : null;
-    this.traceMinimum.set(windowSeconds != null ? { ms: min, windowSeconds } : null);
     const filter = (qp.get('q') ?? '').trim();
+    const traceSearch = qp.get('mode') === 'filter' && !filter ? filtersFromParams(qp) : null;
     this.patch({
-      source: 'Trace', legacyTrace: false, filter, measureKind: 'Count', measureProperty: '', groupBy: [], perGroup: true,
-      name: (filterMode && qp.get('name')?.trim()) || nameFor(filter, null, [], 'all spans'),
-      ...(windowSeconds != null ? { windowSeconds } : {}),
+      source: 'Trace', legacyTrace: false, traceSearch, filter, measureKind: 'Count', measureProperty: '', groupBy: [], perGroup: true,
+      name: madeName({ traceSearch, filter }), windowSeconds: this.windowFor(traceSearch?.minMs ?? null),
     });
     this.ready();
   }
@@ -652,28 +679,94 @@ export class RuleEditorComponent implements MayLeave {
   patch(p: Partial<RuleDraft>): void { this.draft.update(d => ({ ...d, ...p })); }
 
   /**
-   * Another source: what the one before watched — its filter, measure and keys — is kept aside and
-   * given back on return; the new one starts from what it had, or from nothing. A log filter is not
-   * TraceQL, and a property is neither a span attribute nor a label. A preview on its way is
-   * cancelled: its answer is the source's before.
+   * Another source: what the one before watched — its filter, measure and keys — is kept aside and given back
+   * on return; the new one starts from what it had, or from nothing — Traces as its page does, in Filter. A log
+   * filter is not TraceQL, and a property is neither a span attribute nor a label.
    */
   setSource(source: AlertSource): void {
     const d = this.draft();
     if (d.source === source) return;
     this.stash.set(d.source, {
       filter: d.filter, measureKind: d.measureKind, measureProperty: d.measureProperty,
-      groupBy: d.groupBy, perGroup: d.perGroup, noData: d.noData,
+      groupBy: d.groupBy, perGroup: d.perGroup, noData: d.noData, traceSearch: d.traceSearch,
     });
-    this.patch({
-      source,
-      ...(this.stash.get(source) ?? { filter: '', measureKind: 'Count', measureProperty: '', groupBy: [], perGroup: true, noData: false }),
-    });
+    const next = this.stash.get(source) ?? {
+      filter: '', measureKind: 'Count', measureProperty: '', groupBy: [], perGroup: true, noData: false, traceSearch: source === 'Trace' ? NO_FILTERS : null,
+    };
+    // The window that a minimum duration has made longer is for that duration alone.
+    this.patch({ source, ...next, windowSeconds: this.windowFor(next.traceSearch?.minMs ?? null) });
+    this.watchesAnew();
+  }
+
+  /**
+   * The two ways the Traces page searches: by its fields, where a rule counts the traces the page lists, and in
+   * TraceQL, where it measures spans. What the other way watched is kept aside and given back on return.
+   * TraceQL that nobody has written yet starts as near to the fields as it comes.
+   */
+  setTraceMode(mode: 'filter' | 'traceql'): void {
+    const d = this.draft();
+    if (mode === (d.traceSearch ? 'filter' : 'traceql')) return;
+    let next: TraceQLFields & Pick<RuleDraft, 'traceSearch'>;
+    if (d.traceSearch) {
+      this.fieldsAside = d.traceSearch;
+      next = { traceSearch: null, ...(this.traceqlAside ?? inTraceQL(d.traceSearch)) };
+    } else {
+      const traceSearch = this.fieldsAside ?? NO_FILTERS;
+      const { filter, measureKind, groupBy, perGroup } = d;
+      // Written for these fields and not touched since: written anew for what they are by the next time.
+      const untouched = measureKind === 'Count' && !groupBy.length && filter === inTraceQL(traceSearch).filter;
+      this.traceqlAside = untouched ? null : { filter, measureKind, groupBy, perGroup };
+      next = { traceSearch, ...inTraceQL(NO_FILTERS) };
+    }
+    this.patch({ ...next, name: d.name === madeName(d) ? madeName(next) : d.name });
+    this.watchesAnew();
+  }
+
+  /** The preview on screen, and one on its way, are of what the rule watched before. */
+  private watchesAnew(): void {
+    this.unread.set({});
     this.preview.set(null);
     this.previewError.set(null);
     this.previewed.set(null);
     this.inFlight = null;
     this.previewing.set(false);
     this.previewRuns.next(null);
+  }
+
+  /**
+   * One of the Traces page's fields. A name made of them, and the window that a long minimum duration needs,
+   * follow.
+   */
+  setSearch(change: Partial<TraceFilterFields>): void {
+    const d = this.draft();
+    if (!d.traceSearch) return;
+    const traceSearch = { ...d.traceSearch, ...change };
+    this.patch({
+      traceSearch,
+      name: d.name === madeName(d) ? madeName({ ...d, traceSearch }) : d.name,
+      windowSeconds: 'minMs' in change ? this.windowFor(traceSearch.minMs) : d.windowSeconds,
+    });
+  }
+
+  /**
+   * A bound of the duration, as its field hands it over. That the field holds text which is no number only the
+   * field knows: its value is null then.
+   */
+  setBound(bound: 'minMs' | 'maxMs', ms: number | null, field: HTMLInputElement): void {
+    this.unread.update(u => ({ ...u, [bound]: field.validity.badInput }));
+    this.setSearch({ [bound]: ms });
+  }
+
+  /**
+   * The window for a minimum duration: the one the rule has, or had before such a minimum, and a longer one
+   * where that minimum needs it (windowForMinimum).
+   */
+  private windowFor(minMs: number | null): number {
+    const now  = this.draft().windowSeconds;
+    const own  = this.widened?.to === now ? this.widened.from : now;
+    const long = windowForMinimum(minMs) ?? 0;
+    this.widened = long > own ? { to: long, from: own } : null;
+    return Math.max(own, long);
   }
 
   /** The dead-man's switch counts: turned on, it takes the measure back to a count, which the server requires. */
@@ -753,6 +846,7 @@ export class RuleEditorComponent implements MayLeave {
 
   runPreview(range: PreviewRange = this.range()): void {
     if (!this.canSave()) return;   // the server's to refuse; the panel says so instead
+    if (this.unreadBound()) return;   // said under the fields
     const key = this.definitionKey();
     // The same read already on its way — an Enter held down — is not asked again.
     if (this.inFlight && this.inFlight.key === key && this.inFlight.range === range) return;
@@ -761,7 +855,7 @@ export class RuleEditorComponent implements MayLeave {
     this.previewError.set(null);
     const run: PreviewRun = {
       req: { ...definitionOnly(draftToRequest(this.draft())), range },
-      key, range, comparator: this.effectiveComparator(),
+      key, range, comparator: this.effectiveComparator(), askedAt: Date.now(),
     };
     this.inFlight = run;
     this.previewRuns.next(run);
@@ -779,7 +873,7 @@ export class RuleEditorComponent implements MayLeave {
 
   save(): void {
     const d = this.draft();
-    if (!d.name.trim() || this.saving()) return;
+    if (!d.name.trim() || this.saving() || this.unreadBound()) return;
     this.saving.set(true);
     this.saveError.set(null);
     const req = draftToRequest(d);
@@ -824,6 +918,9 @@ export class RuleEditorComponent implements MayLeave {
     return `${s} s`;
   }
 
+  /** Lengths of time added up: "18 h 30 min". */
+  readonly fmtTotal = coverText;
+
   /**
    * A read stopped at its span limit, as the preview says it: by how many spans, how much of the
    * window they cover, and whether part of its data could not be read too — as the notification
@@ -862,17 +959,18 @@ export class RuleEditorComponent implements MayLeave {
   }
 }
 
-// The words under the filter of a rule made from the Traces page's Filter mode (filterModeNote), as
-// the design canvas has them («Алерты», Alerts-from-traces).
-const COUNTS_TRACES = 'This rule counts traces, as the Traces page lists them: it reads each trace\'s root span.';
-const ERROR_BESIDE = 'The page also lists a trace in which another span failed and the root did not; this rule does not count it.';
-const okBeside = (status: string) =>
-  `The page leaves out a trace in which another span failed and the root is ${status}; this rule counts it.`;
-const countsServiceSpans = (service: string) =>
-  'The Traces page lists traces: by their root span\'s name, duration and HTTP code, and by a service or an error on any of '
-  + `their spans. This rule counts the spans of “${service}” that meet every condition themselves.`;
-const COUNTS_SPANS = 'The Traces page\'s filter lists traces — by their root span\'s name, duration and HTTP code, and by a service '
-  + 'or an error on any of their spans. This rule counts spans, each of which meets every condition on its own.';
+/** How far back a service must have sent traces to be in the menu. */
+const SERVICES_SEEN_DAYS = 30;
+
+/** A name for a trace rule that nobody has named: what it watches, briefly. */
+function madeName(d: Pick<RuleDraft, 'traceSearch' | 'filter'>): string {
+  return d.traceSearch ? ruleNameFromFilters(d.traceSearch) : nameFor(d.filter, null, [], 'all spans');
+}
+
+/** A rule in TraceQL that goes on from the fields of the Filter mode. */
+function inTraceQL(fields: TraceFilterFields): TraceQLFields {
+  return { filter: traceqlFromFilters(fields), measureKind: 'Count', groupBy: [], perGroup: true };
+}
 
 /** The 400 of a validate call or a save — the parser's message and the part of the rule it is about. */
 function ruleError(e: unknown): AlertRuleError | null {

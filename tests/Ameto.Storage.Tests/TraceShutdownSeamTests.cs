@@ -558,6 +558,9 @@ public sealed class TraceShutdownSeamTests : IDisposable
             Assert.Empty(page.Rows);
             Assert.False(page.Capped);
 
+            // A closed engine's zero is not a quiet window's, and says so.
+            Assert.Equal(new TraceCount(0, Unreadable: true), await engine.CountTracesAsync(default, From, To));
+
             var volume = await engine.GetTraceVolumeAsync(From, To, 10);
             Assert.Equal(0, volume.TotalTraces);
         });
