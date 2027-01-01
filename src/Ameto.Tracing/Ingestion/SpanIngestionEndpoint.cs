@@ -245,6 +245,10 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
     // ANY OTHER CLOCK is measured by the first span that comes from it, as one that ended when it came, and those that follow are
     // moved by just as much. So either way the spans of a trace lie to each other as they were sent. With each of them at the time
     // it came, they would all begin at once.
+    //
+    // ONLY WHERE TWO SPANS OF A CLOCK FALL ON EITHER SIDE OF A LIMIT BELOW is one moved by another number than the other, or not at
+    // all. That takes a clock that is off by about as much as a limit says, a request that was minutes on its way, or a span of more
+    // than a day.
 
     /// <summary>How long after it came a span may say it starts, and is believed: clocks are a little off.</summary>
     internal const long MostAheadNanos = 3600L * 1_000_000_000;
@@ -278,8 +282,8 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
 
     /// <summary>
     /// By how much the clock is ahead that was the last to be seen so; 0, as the right one is, while there has been none. One is
-    /// enough to remember: a local time comes out at the same number every time, and any other such clock is rare. Where there are
-    /// two, each is measured anew when its turn comes, as the only one is after a restart, and comes out some seconds more or less ahead.
+    /// enough to remember: a local time comes out at the same number every time, and any other such clock is rare. That one is
+    /// measured anew behind another that is ahead, as it is after a restart, and comes out some seconds more or less ahead.
     /// </summary>
     private long _lastAhead;
 
@@ -298,8 +302,8 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
     /// back for the clock seen last, one that has just been sent ends in the last ten minutes, or, as clocks are a little off,
     /// in the next one. So the span of a long job need not start ahead itself.
     ///
-    /// <para>A clock that is an hour ahead is believed, and that holds where it is a little off as well: otherwise some spans of such a
-    /// sender would be moved and some not.</para>
+    /// <para>A clock that is an hour ahead is believed, and that holds where it is off by a minute as well: otherwise some spans of such
+    /// a sender would be moved and some not.</para>
     /// </summary>
     private long HowFarAhead(in RawBatch batch, long startTimeUnixNano, long durationNanos)
     {

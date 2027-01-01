@@ -157,7 +157,7 @@ public sealed class SpanStartAheadTests
     /// <summary>
     /// A SENDER THAT GIVES ITS LOCAL TIME FOR UTC: its spans are stored under the time they were at, whatever they took, up to ten minutes on their way, and up to a minute before they say they ended, as its
     /// clock is a little off as well. So a trace across such services is the trace it was. Each that starts far enough ahead shows it by itself, whatever came before it, if it was on its way for five minutes
-    /// at the most: after a restart, the spans that could not be sent meanwhile are the first to come. Any other is known once one of that clock has come, in whichever request.
+    /// at the most: after a restart, the spans that could not be sent meanwhile are the first to come. Any other is known when the last one that was moved was of that clock, in whichever request.
     /// </summary>
     [Theory]
     [InlineData(5 * 60)]
@@ -199,7 +199,7 @@ public sealed class SpanStartAheadTests
 
     /// <summary>
     /// ANY OTHER CLOCK is ahead by what its first span shows, for every request from then on, and for the one that had begun before: whoever sends the spans of a trace, they lie to each
-    /// other as they were sent. It is measured anew behind another clock, and behind a span that no longer fits it.
+    /// other as they were sent. It is measured anew behind another clock, and behind a span that no longer fits it; and one that was on its way until it fits a zone goes by that.
     /// </summary>
     [Fact]
     public void A_clock_that_is_ahead_is_known_to_every_request()
@@ -220,6 +220,10 @@ public sealed class SpanStartAheadTests
             (2 * Hour + 3 * Minute,             0),                               // another clock
             (Ahead - 3 * Second,                0),
             (Ahead,                             3 * Second),
+            (Hour + Took + 1,                   Hour + Took + 1),                 // one that is an hour ahead is believed, and not remembered
+            (Ahead - 6 * Second,                -3 * Second),
+            (Ahead - 4 * Minute,                3 * Second - Minute),             // where a clock three minutes less ahead would be a zone's
+            (Ahead,                             0),
         ];
         using var intake = new Intake();
         Assert.True(intake.Send(CameAt - Second));
@@ -261,6 +265,18 @@ public sealed class SpanStartAheadTests
         Assert.Equal(spans.SelectMany(static s => new[] { 0, -s.Age }), intake.Take().Select(static s => s.Fields.StartTimeUnixNano - CameAt));
     }
 
+    /// <summary>The hour is one of the start, not of the end: a span of two minutes that starts an hour ahead is believed, and one that starts a nanosecond later is not.</summary>
+    [Theory]
+    [InlineData(Hour, 0)]
+    [InlineData(Hour + 1, Hour + 2 * Minute + 1)]
+    public void The_hour_is_one_of_the_start(long ahead, long by)
+    {
+        using var intake = new Intake();
+        Assert.True(intake.Send(CameAt + ahead, took: 2 * Minute));
+        intake.EndRequest();
+        Assert.Equal(CameAt + ahead - by, Assert.Single(intake.Take()).Fields.StartTimeUnixNano);
+    }
+
     /// <summary>The span of a long job may have begun before all others, and ended from ten minutes before the time they give to a minute after it.</summary>
     [Theory]
     [InlineData(50 * Minute - 1, false)]
@@ -279,7 +295,8 @@ public sealed class SpanStartAheadTests
     }
 
     /// <summary>
-    /// A zone that is an hour ahead is believed, also where its clock is a little off and a span of it starts later still: each of its spans stays where the others are, whichever clocks came before.
+    /// A zone that is an hour ahead is believed, also where its clock is a little off and a span of it starts later still: each of its spans that was on its way for five minutes at the most stays where the
+    /// others are, whichever clocks came before.
     /// </summary>
     [Theory]
     [InlineData(0)]
@@ -396,7 +413,7 @@ public sealed class SpanStartAheadTests
     }
 
     /// <summary>
-    /// The spans of a clock lie to each other as they were sent, whatever lies between them in the request. That holds where a span that has just been sent may have ended: from ten minutes before, and, as the
+    /// The spans of a zone lie to each other as they were sent, whatever lies between them in the request. That holds where a span that has just been sent may have ended: from ten minutes before, and, as the
     /// clocks are a little off, to a minute after. One that ended anywhere else is of another clock, and is the first of it.
     /// </summary>
     [Fact]
@@ -435,7 +452,7 @@ public sealed class SpanStartAheadTests
             DateTime.UnixEpoch.AddTicks(start / 100).ToString("yyyy-MM-dd'T'HH:mm:ss.fffffff", CultureInfo.InvariantCulture) + (start % 100).ToString("D2", CultureInfo.InvariantCulture) + "Z";
     }
 
-    /// <summary>A collector sends the spans of many at once: whoever's clock is right is not taken for one whose is not, and a duration that is wrong does not make them so.</summary>
+    /// <summary>A collector sends the spans of many at once: whoever's clock is right is not taken for one whose is not, and a duration of more than a day does not make them so.</summary>
     [Fact]
     public void The_spans_of_others_in_the_same_request_stay_where_they_are()
     {
