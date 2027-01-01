@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.IO.MemoryMappedFiles;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using Ameto.Core;
@@ -48,6 +49,10 @@ public sealed class ProcessLimitsProcessTests
         // 256 MB held of 512, and the child itself: measured against its own limit, not the machine.
         Assert.Equal(1, child["pressureIsOurs"]);
         Assert.InRange(child["pressureHolding256MB"], 50, 90);
+        // Shared memory with no file behind it, as the code the JIT makes is on Linux. Windows commits
+        // it to the section and not to the process, so its figure does not have it.
+        if (OperatingSystem.IsLinux())
+            Assert.InRange(child["pressureSharing256MB"], 50, 90);
         Assert.Equal(1, child["poolLoadIsOurs"]);
         Assert.Equal(512 * MB, child["poolLoadScale"]);
 
@@ -98,6 +103,7 @@ public sealed class ProcessLimitsProcessTests
         if (cores > 0)
         {
             Print("pressureHolding256MB", TouchNative(256 * MB, static () => RamPressureService.GetSystemRamPercent()));
+            Print("pressureSharing256MB", TouchShared(256 * MB, static () => RamPressureService.GetSystemRamPercent()));
             Print("heapStoppedAtMB",      FillHeap(upToMB: 1024));
             Print("workingSetMB",         TouchNative(640 * MB, static () => Environment.WorkingSet) / MB);
         }
@@ -132,6 +138,15 @@ public sealed class ProcessLimitsProcessTests
             return reading();
         }
         finally { NativeMemory.Free(block); }
+    }
+
+    /// <summary>The same of shared memory that no file stands behind.</summary>
+    private static long TouchShared(long bytes, Func<long> reading)
+    {
+        using var block = MemoryMappedFile.CreateNew(null, bytes);
+        using var view  = block.CreateViewAccessor();
+        for (long i = 0; i < bytes; i += 4096) view.Write(i, (byte)1);
+        return reading();
     }
 
     /// <summary>What the OPERATING SYSTEM says this process may run on, and whether every thread of it is told the same.</summary>

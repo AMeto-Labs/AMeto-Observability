@@ -28,6 +28,12 @@ data is in `C:\Windows\System32\data`. Its uninstall names another directory and
 How to move the data to a better place:
 [install guide](https://github.com/AMeto-Labs/AMeto-Observability/blob/main/install/README.md#installed-with-an-older-script).
 
+**The server takes less memory, and its program file is twice as large:** about 130 MB less on Linux and 65 MB less on
+Windows, for a file of 114 and 119 MB instead of 56. The downloads are no larger, and the Docker image is as it was. On
+Linux **Settings → Updates** needs about 300 MB free for it, in `/tmp` and the install folder together. With less the
+update fails with `No space left on device` and the server goes on running the version it has: make room and press the
+button again.
+
 ## Upgrading from 1.0.7.179 or earlier
 
 **Traces recorded by those releases are set aside, not read or converted**: trace files have a new format. The first
