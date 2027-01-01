@@ -47,7 +47,15 @@ export interface AlertTraceSearch {
 }
 
 // ── Channels ────────────────────────────────────────────────────────────────
-export interface AlertChannel { type: string; }
+export interface AlertChannel {
+  type: string;
+  /**
+   * On a response, the channel's secrets the server cannot read — encrypted with another master key,
+   * or damaged: the name of the field (`botToken`), of a webhook's header or of an HTTP flow's variable.
+   * Nothing is sent to such a channel. Absent when there are none.
+   */
+  unreadableSecrets?: string[];
+}
 export interface WebhookChannel  extends AlertChannel { type: 'webhook';  url: string; headers?: Record<string, string>; }
 export interface SmtpChannel     extends AlertChannel { type: 'smtp'; host: string; port: number; useSsl: boolean; username?: string; password?: string; from: string; to: string; }
 export interface TelegramChannel extends AlertChannel { type: 'telegram'; botToken: string; chatId: string; }

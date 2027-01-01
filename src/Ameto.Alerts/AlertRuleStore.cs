@@ -14,7 +14,9 @@ namespace Ameto.Alerts;
 /// Row-level storage is deliberately robust: each rule is loaded independently,
 /// so a single unparseable rule is skipped (and logged) instead of taking the
 /// whole rule set down — the failure mode the old single-JSON-file store had.
-/// Channel secrets stay encrypted at rest inside each row's payload.
+/// Channel secrets stay encrypted at rest inside each row's payload. One that cannot be decrypted —
+/// the server was started with another master key, or the value is damaged — stays so in the loaded
+/// rule too, and saving the rule writes it back as it was: with the old key it is read again.
 ///
 /// A one-time migration imports a legacy <c>alerts.json</c> on first start and
 /// renames it aside.
@@ -220,6 +222,20 @@ public sealed class AlertRuleStore : IDisposable
         _unread = unread;
         _rules  = rules.AsReadOnly();
         _logger.LogInformation("Loaded {Count} alert rule(s) from the database", _rules.Count);
+        WarnOfUnreadableSecrets();
+    }
+
+    /// <summary>Says once, at the start, which rules have a channel that gets nothing for a secret that cannot be read.</summary>
+    private void WarnOfUnreadableSecrets()
+    {
+        const int Named = 10;
+        var names = _rules.Where(static r => r.Channels.Any(static c => c.FindUnreadableSecrets().Count > 0))
+                          .Select(static r => r.Name).ToList();
+        if (names.Count == 0) return;
+        _logger.LogWarning(
+            "{Count} alert rule(s) have a channel whose secret cannot be read: it was encrypted with another master key, or it is damaged. "
+          + "Nothing is sent to such a channel until the server is started with the old key, or the secret is entered again in the rule: {Rules}",
+            names.Count, string.Join(", ", names.Take(Named)) + (names.Count > Named ? $" and {names.Count - Named} more" : ""));
     }
 
     private void WriteRow(AlertRule rule)
@@ -406,7 +422,19 @@ public sealed class AlertRuleStore : IDisposable
     // Channel objects are init-only, so protecting/unprotecting produces a fresh copy.
 
     private AlertChannel ProtectChannel(AlertChannel ch) => Transform(ch, _protector.Protect);
-    private AlertChannel UnprotectChannel(AlertChannel ch) => Transform(ch, _protector.Unprotect);
+    private AlertChannel UnprotectChannel(AlertChannel ch) => Transform(ch, ReadSecret);
+
+    /// <summary>
+    /// A stored secret's value; of one that cannot be decrypted, which <see cref="ISecretProtector.Unprotect"/>
+    /// answers with an empty string, the stored text itself. An empty one would be written over it by the next
+    /// save; this one passes through <see cref="ISecretProtector.Protect"/> unchanged, and is known for what it
+    /// is (<see cref="AlertChannel.FindUnreadableSecrets"/>).
+    /// </summary>
+    private string ReadSecret(string? stored)
+    {
+        string value = _protector.Unprotect(stored);
+        return value.Length == 0 && _protector.IsProtected(stored) ? stored! : value;
+    }
 
     private static AlertChannel Transform(AlertChannel ch, Func<string?, string> f)
     {

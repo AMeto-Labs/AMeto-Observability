@@ -361,6 +361,8 @@ A skipped tick does not count toward a rule's `For`. The evaluator logs one Warn
 
 Evaluating on a degraded store reads the window it failed to load as a quiet one for a log or metric rule: a `<` rule can fire, and a `>` rule can resolve, on data that exists but was not loaded. That is why it is off by default. A trace rule reads such a window in part and says so (above): its count is a floor — a `>` rule can fire on it, and a `<` rule resolve, never the other way round — and its other measures are those of the spans that could be read — but a service a span read found in the window, none of whose spans there the per-service statistics surely counted, has no value, and a rule by its worst group waits for it unless a group with a value is past the threshold (see [Trace rules](API.md#trace-rules-traceql-measure-groups)). Set `EvaluateOnDegradedStore: true` when rules that can misfire suit you better than rules that stay silent while the store is degraded; for a log or metric rule the store's startup Error is then the only word about it, while a trace rule's notification says `part of the window's trace data could not be read`. A loading or closed store is skipped either way.
 
+**The secrets of channels** — bot tokens, webhook addresses and headers, routing keys, SMTP passwords — are stored in `Ameto.db`, encrypted with the master key (`Ameto:MasterKey`, otherwise `secret.key` in the data directory). A server started with a different master key cannot read them, and a damaged value cannot be read either. The rules are then checked as before and fire on the Alerts page, but nothing is sent to a channel whose secret cannot be read. A warning at the start names the rules, the Alerts page says it on each of them, and the log says it for each notification. Two things help: start the server with the old master key, or enter the secret again in the rule. Saving a rule keeps the stored value of every secret that was not entered again, so the old key brings it back.
+
 ---
 
 ## AI endpoint (`Ameto:Mcp`)
@@ -371,7 +373,10 @@ Evaluating on a degraded store reads the window it failed to load as a quiet one
 
 The endpoint answers nobody until an admin creates an AI profile: every request without a profile key is a `401`. Everything else about it — profiles and their keys, the masking rules, the detectors, the limits, a switch that answers `503` without a restart — is set in **Settings → AI / MCP** and kept in `Ameto.db`, not in this file. See [MCP.md](MCP.md).
 
-The secret the masking tokens are made with is generated on first start and stored in `Ameto.db`, encrypted with the master key (`Ameto:MasterKey`). A server started with a different master key cannot read it and refuses to start, rather than minting a new secret and changing every token.
+The secret the masking tokens are made with is generated on first start and stored in `Ameto.db`, encrypted with the master key (`Ameto:MasterKey`, otherwise `secret.key` in the data directory). A server started with a different master key cannot read it, and a damaged value cannot be read either. The server starts all the same and keeps `/mcp` closed: the endpoint answers `503` whether or not it is switched on. A warning at the start and a line in **Settings → AI / MCP** say so. Two things help:
+
+- **Start the server with the old master key.** The secret in `Ameto.db` is kept as it was, so the tokens are the same as before.
+- **Make a new secret**: **Rotate secret** under **Settings → AI / MCP → Masking**, or `POST /api/mcp/secret/rotate`. Every token changes, and the endpoint, if it is switched on, opens at once. The server never does this by itself.
 
 ---
 

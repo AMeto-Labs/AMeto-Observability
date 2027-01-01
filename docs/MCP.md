@@ -82,7 +82,7 @@ ones are kept.
 | Answer | Meaning |
 |--------|---------|
 | `401` | No profile key, or a key that belongs to no profile. An ingest or read API key is not a profile key, and neither is a user's token. |
-| `503` | The endpoint is switched off in Settings. |
+| `503` | The endpoint is switched off in Settings, or the server cannot read [the secret of its tokens](#tokens). `error` says which. |
 
 ## In the UI
 
@@ -1032,6 +1032,11 @@ of the digits are decimal that they could read as a phone number or an IIN, one 
   Where tokens have to match across fields, store the value in one spelling.
 - **A token cannot be turned back into its value** without the secret. Rotating the secret
   (Settings → Masking, or `POST /api/mcp/secret/rotate`) changes every token.
+- **Without the secret there are no answers.** The secret is encrypted with the server's master key.
+  While the server cannot read it — it was started with another master key, or the value is
+  damaged — the endpoint answers `503`, switched on or not, and so do the preview and a tool's test
+  run in Settings. The old master key brings the same tokens back; rotating the secret opens the
+  endpoint with new ones ([CONFIGURATION.md](CONFIGURATION.md#ai-endpoint-ametomcp)).
 
 **Searching by a token.** In `CardNumber = 'h:92f7e6d86459'` the server puts the value in the
 token's place, so the search uses the index as any other. It does that in the parsed filter, where
@@ -1381,10 +1386,10 @@ Under `/api/mcp`, for the `admin` role: reading as well as every change ([ROLES.
 
 | Endpoint | |
 |----------|---|
-| `GET /api/mcp` | The section: `path`, `enabled`, `signals` (what this server keeps: `logs`, `traces` unless tracing is switched off, and `metrics`), `limits`, `detectors`, `tools` (the built-in ones, each with its `signal`, the `group` it is listed under — its signal, `queries` or `alerts` —, `writes` — it leaves something behind for people —, `defaultOn` — given to a new profile: the log tools —, `available` — false when the server keeps nothing of the tool's signal, so no profile is offered it — and `enabled`), `secretCreatedAt`. |
+| `GET /api/mcp` | The section: `path`, `enabled`, `signals` (what this server keeps: `logs`, `traces` unless tracing is switched off, and `metrics`), `limits`, `detectors`, `tools` (the built-in ones, each with its `signal`, the `group` it is listed under — its signal, `queries` or `alerts` —, `writes` — it leaves something behind for people —, `defaultOn` — given to a new profile: the log tools —, `available` — false when the server keeps nothing of the tool's signal, so no profile is offered it — and `enabled`), `secretCreatedAt`, `secretReadable` (false while the server cannot read [the secret of the tokens](#tokens): the endpoint is then closed, whatever `enabled` says). |
 | `PUT /api/mcp/settings` | `enabled`, `detectors` (ids), `disabledTools` (names of built-in tools), `responseBudgetTokens`, `maxWindowMinutes`, `maxEvents`, `callsPerMinute`, `maxConcurrent`. A field left out keeps its value. |
 | `GET /api/mcp/summary` | The calls of the last `hours` (24 by default) added up: `calls`, `profiles`, `events`, `medianEvents` (of the calls that returned any), `masked` and `maskedBy` (`rules`, `strict`, `detectors`), `statuses`, `signals` (the calls by the signal they read), `refusals` by kind, `unrecorded`, and the hidden values by rule id (`rules`) and by detector id (`detectors`). `calls` and `statuses` count the calls that were written down. Refusals past a profile's minute are counted by what their records say (`Repeats`), not by how many records there are: `refusals.limit` is at least that many, `unrecorded` is how many of them left no record of their own, and `thinned` is true whenever there are any — then every figure they are part of is a floor, `unrecorded` 0 included: a minute whose last record is its 2nd refusal may have had a 3rd. `partial` is true when the window holds more than 50 000 calls or the read ran out of time: the figures are then of the newest calls only. |
-| `POST /api/mcp/secret/rotate` | A new token secret. |
+| `POST /api/mcp/secret/rotate` | A new token secret → `{ secretCreatedAt }`. It also opens an endpoint that was closed because the secret before it could not be read. |
 | `GET /api/mcp/profiles` | Profiles, each with an 8-character preview of its key's hash and the ids of the published tools it is granted (`publishedTools`). |
 | `POST /api/mcp/profiles` | Create: `name`, `description`, `toolsMode`, `tools`, `services`, `maskingMode`, `freeFilters`, `maxEvents`, `maxWindowMinutes`, `callsPerMinute`, `publishedTools`. Answers `{ profile, key }` — the only time the key is returned. |
 | `PUT /api/mcp/profiles/{id}` | Change the profile's settings. A field left out keeps its value, as for `PUT /api/mcp/settings`: `{ "name": "…" }` renames the profile and changes nothing else. A list that is given is the whole list — `services: []` is every service, and a tool left out of `publishedTools` is withdrawn. `maskingMode` and `toolsMode` are names; a number is refused. |

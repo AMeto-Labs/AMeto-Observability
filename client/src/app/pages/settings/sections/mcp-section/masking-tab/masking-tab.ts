@@ -442,10 +442,13 @@ export class MaskingTabComponent {
   async rotateSecret(): Promise<void> {
     this.rotating.set(true);
     this.rotateError.set(null);
+    // With no secret to make tokens with, the preview was refused, and there is none to take again.
+    const wasRefused = this.store.secretUnreadable();
     try {
       await this.store.rotateSecret();
       this.confirmingRotate.set(false);
       this.retakePreview();
+      if (wasRefused && !this.previewing()) this.runPreview();
     } catch (e) {
       this.rotateError.set(mcpError(e, 'The secret could not be rotated.').error);
     } finally {

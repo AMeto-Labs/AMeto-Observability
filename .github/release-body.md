@@ -13,6 +13,10 @@ A script that reads `GET /api/diagnostics` or `GET /api/replication/nodes` needs
 or delete. Keys that exist go on working with the rights they have, so look through **Settings → API Keys** after the
 upgrade: the list says who made each key and what it covers.
 
+**AI endpoint:** `/mcp` answers `503` while the server cannot read the secret its masking tokens are made with, as after a
+change of the master key. If your AI clients get a `503` after the upgrade, **Settings → AI / MCP** says why and what
+helps: the old master key, or a new secret, which changes every token.
+
 **Installed on Linux with `install.sh`? Do not uninstall with the script of 1.1.0 or earlier: it deletes the data even if
 you answer N.** That script also ignored `--port` and `--data`: the server listens on 5341 and its data is in
 `/opt/ameto/data`, whatever the script printed.
@@ -31,6 +35,10 @@ data is in `C:\Windows\System32\data`. Its uninstall names another directory and
 
 How to move the data to a better place:
 [install guide](https://github.com/AMeto-Labs/AMeto-Observability/blob/main/install/README.md#installed-with-an-older-script).
+
+**Alert channels:** nothing is sent to a channel whose token, address or password the server cannot read, as after a
+change of the master key. The Alerts page says so on each such rule, and a warning at the start names them: start the
+server with the old master key, or enter the secret again in the rule. Saving a rule keeps what was not entered again.
 
 **The server takes less memory, and its program file is twice as large:** about 130 MB less on Linux and 65 MB less on
 Windows, for a file of 114 and 119 MB instead of 56. The downloads are no larger, and the Docker image is as it was. On

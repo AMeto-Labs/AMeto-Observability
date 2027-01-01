@@ -491,8 +491,9 @@ export class ApiService {
   draftAlert(query: string): Observable<AlertDraft> {
     return this.http.post<AlertDraft>('/api/alerts/draft', { query });
   }
-  testAlert(req: AlertRuleUpsertRequest): Observable<{ sent: number }> {
-    return this.http.post<{ sent: number }>('/api/alerts/test', req);
+  /** `unreadable`: the channels that were sent nothing, as a secret of theirs cannot be read. */
+  testAlert(req: AlertRuleUpsertRequest): Observable<{ sent: number; unreadable?: number }> {
+    return this.http.post<{ sent: number; unreadable?: number }>('/api/alerts/test', req);
   }
   /** Acknowledges the rule — or, with `group`, one group of it. */
   ackAlert(id: string, group?: string): Observable<void> {
