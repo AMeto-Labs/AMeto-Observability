@@ -108,8 +108,8 @@ systemctl restart ameto
 
 Config lives at `/opt/ameto/config.yml` (preserved across re-installs).
 
-`config.yml` and the data directory can be read by the user and the group `ameto` alone. `install.sh` sets this on a
-new install and on an upgrade; look into them with `sudo`. In a directory that holds more than Ameto, such as `/srv`,
+`config.yml` and the data directory can be read by the user and the group of the service alone, `ameto` unless you set
+others. `install.sh` sets this on a new install and on an upgrade; look into them with `sudo`. In a directory that holds more than Ameto, such as `/srv`,
 only the files of the server are closed.
 
 ---
@@ -119,14 +119,30 @@ only the files of the server are closed.
 **Run over an install that is there, the script upgrades it.** `config.yml` stays as it is and the server goes on with
 the data where it is. `--port` (`-HttpPort`) changes the port. `--data` (`-DataDirectory`) naming another directory
 than the one in use is refused before anything is changed, and the script prints the commands that move the data there.
-Move it with them and run the script again.
+Move it with them and run the script again. An upgrade that fails half way, as on a full disk, leaves the server running.
+
+**On Linux the unit file is written anew, and your lines in it are taken over:** every setting that the script itself does
+not write (`MemoryMax`, `LimitNOFILE`, `EnvironmentFile`), every `Environment=`, and the arguments after the program in
+`ExecStart`. Where you changed a line of the script's own, such as `RestartSec`, the script's stands: it names your line
+and keeps your file as `/etc/systemd/system/ameto.service.old`. Put such a line into a drop-in
+(`sudo systemctl edit ameto`), which no upgrade touches. On Windows the arguments and the environment of the service stay.
+
+**`config.yml` has to have `Ameto:` once, on a line of its own, with its keys indented under it,** as in the file that
+ships. In another form of YAML, such as `Ameto: { HttpPort: 5341 }`, the script does not read it, and changes nothing.
 
 **`--uninstall` (`-Uninstall`) names the data directory and deletes it only after you type `yes`.** Any other answer
-keeps it, and so does a run without a terminal. The data stays where it is, `config.yml` stays with it, the script
-prints both, and a later install goes on with them.
+keeps it, and so does a run without a terminal. The data stays where it is, `config.yml` stays with it and names its
+directory, the script prints both, and a later install goes on with them.
 
-**Which directory that is** stands in `DataDirectory` of `config.yml`, or in `Ameto__DataDirectory` in the environment of
-the service, which goes before it. A relative one counts from `/opt/ameto` on
+**What else is in the program directory stays too.** On Linux the script removes the files of the release from
+`/opt/ameto` and names what it leaves there, such as a certificate or a backup. On Windows it leaves the whole directory.
+
+**Several installs on one machine** have a name and a directory each: `--service NAME --install-dir DIR`
+(`-ServiceName`, `-InstallDir`), for an uninstall as well. The program and the data that another Ameto service uses are
+never touched, and two services cannot share one data directory.
+
+**Which directory that is** stands in `DataDirectory` of `config.yml`. `Ameto__DataDirectory` in the environment of the
+service goes before it, and `--Ameto:DataDirectory=` in the arguments of the service before both. A relative one counts from `/opt/ameto` on
 Linux, and from `C:\Windows\System32` for a Windows service.
 
 ### Installed with an older script

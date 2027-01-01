@@ -11,7 +11,7 @@ release: nothing else changes `main`, and nothing else publishes.
 
 | Step | What runs | Workflow |
 |------|-----------|----------|
-| PR of a feature into `release/v*` | the solution is built; the test classes the PR adds or changes; the client with its tests when `client/` is touched | `feature.yml` |
+| PR of a feature into `release/v*` | the solution is built; the test classes the PR adds or changes, and those of the install scripts when it changes one; the client with its tests when `client/` is touched | `feature.yml` |
 | PR of the release into `main` | the full suite, and a check that the version can be released | `tests.yml` |
 | Merge of the release | the full suite on the merge commit (seconds when the PR passed on the same files), then the release | `release.yml` |
 | By hand on a release branch | a demo build, without tests | `demo.yml` |
