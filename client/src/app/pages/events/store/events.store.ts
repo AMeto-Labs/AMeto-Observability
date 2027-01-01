@@ -23,6 +23,14 @@ import {
 import { COLUMN_KEY, DEFAULT_COLUMNS, loadColumns, WIDTH_KEY, ColumnWidths, clampWidth, loadWidths } from './event-columns';
 import { QUICK_RANGE_LABELS } from '../../../shared/utils/time-range';
 
+/** What the server says after the rows of a search that is a part, before its reason or after it (`EndpointMapper`). */
+const PARTIAL = 'Results shown are partial';
+
+/** What of the list's message stands while another page is added to it: the rows it says are missing still are. */
+function stillPartial(error: string | null): string | null {
+  return error?.includes(PARTIAL) ? error : null;
+}
+
 /** Page sizes offered next to the event counter — also the whitelist for the `size` URL param. */
 const PAGE_SIZE_OPTIONS = [50, 100, 150, 300, 500];
 
@@ -1271,7 +1279,7 @@ export const EventsStore = signalStore(
 
       const afterTsTicks = isoToDotNetUtcTicksString(last['@t']);
 
-      patchState(store, { loadingMore: true, error: null });
+      patchState(store, { loadingMore: true, error: stillPartial(store.error()) });
 
       const acc: EventDto[] = [];
       const size = store.pageSize();
@@ -1330,7 +1338,7 @@ export const EventsStore = signalStore(
       const first = store.events()[0];
       if (!first) return;
 
-      patchState(store, { loadingNewer: true, error: null });
+      patchState(store, { loadingNewer: true, error: stillPartial(store.error()) });
 
       const acc: EventDto[] = [];
       const size = store.pageSize();

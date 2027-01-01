@@ -105,7 +105,7 @@ describe('Events page — the SERVICE column fits its longest name, up to 140px'
   });
 
   it('stops at 140px, however long a name is', async () => {
-    const page = await render(['WalletOperator.API.Controllers.Dealer']);
+    const page = await render(['LedgerOperator.API.Controllers.Broker']);
     expect(page.svcColWidth()).toBe(140);
   });
 });

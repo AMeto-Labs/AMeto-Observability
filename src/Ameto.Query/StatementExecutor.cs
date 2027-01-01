@@ -67,7 +67,7 @@ public sealed class StatementExecutor(IQueryExecutor executor, Ameto.Storage.Sto
                 Scanned        = result.Scanned,
                 More           = result.More,
                 OmittedColumns = result.OmittedColumns,
-                PartialReason  = scan.PartialReason ?? result.PartialReason,
+                PartialReason  = scan.Unread ?? result.PartialReason ?? scan.Filter.PartialReason,
             };
         }
 
@@ -82,7 +82,7 @@ public sealed class StatementExecutor(IQueryExecutor executor, Ameto.Storage.Sto
                 Scanned       = result.Scanned,
                 More          = result.GroupsFound > result.Rows.Count,
                 GroupsFound   = result.GroupsFound,
-                PartialReason = scan.PartialReason ?? result.PartialReason,
+                PartialReason = scan.Unread ?? result.PartialReason ?? scan.Filter.PartialReason,
             };
         }
 
@@ -100,7 +100,7 @@ public sealed class StatementExecutor(IQueryExecutor executor, Ameto.Storage.Sto
             Scanned       = counted.Scanned,
             More          = counted.GroupsFound > counted.Rows.Count,
             GroupsFound   = counted.GroupsFound,
-            PartialReason = scan.PartialReason ?? counted.PartialReason,
+            PartialReason = scan.Unread ?? counted.PartialReason,   // the filter's own is in the count's
         };
 
         object? Key(AggregationRow row, int index) =>

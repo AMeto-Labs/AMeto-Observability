@@ -81,16 +81,15 @@ public abstract class TraceStreamOverFiles : IClassFixture<AmetoWebAppFactory>
 
     /// <summary>A stream, and the pages it was read in.</summary>
     /// <param name="time">What a page may take: null, as long as it has to, and not what the machine is quick enough for.</param>
-    /// <param name="before">
-    /// So many milliseconds at most are gone before the page has looked at anything: it looks as soon as its time is over, if that is sooner.
-    /// </param>
-    private protected async Task<(TestHelpers.SseCapture Got, int Pages)> InPages(Func<Task<TestHelpers.SseCapture>> stream, TimeSpan? time = null, int before = 0)
+    /// <param name="before">Called before a page has looked at anything, with the token that says its time is over.</param>
+    private protected async Task<(TestHelpers.SseCapture Got, int Pages)> InPages(
+        Func<Task<TestHelpers.SseCapture>> stream, TimeSpan? time = null, Action<CancellationToken>? before = null)
     {
         int pages   = 0;
         var restore = TraceQueryEndpointMapper.StreamPageTime;
         TraceQueryEndpointMapper.StreamPageTime = time ?? TimeSpan.FromMinutes(1);
         Traces._beforeTraceListScan  = _ => pages++;
-        Traces._traceListSoonForTest = soon => { if (before > 0) soon.WaitHandle.WaitOne(before); };
+        Traces._traceListSoonForTest = before;
         try { return (await stream(), pages); }
         finally
         {
@@ -367,11 +366,21 @@ public sealed class TraceStreamPagingFloorTests(AmetoWebAppFactory factory) : Tr
             WriteFile(() => { for (int k = 0; k < 10; k++) Write(Service, from + (f * 20 + k) * Ms); });
 
         string url = $"/api/traces/stream?service={Service}&name=nothing-is-called-so&{Window(from - Sec, from + Sec)}";
-        // Every page whose time is under a second looks only once that time is over; the one after them has some of its own left.
-        var (got, pages) = await InPages(() => Capture(url), TimeSpan.FromMilliseconds(5), before: 1_000);
+        // The first eight look only once their time is over, however late they are told; those after them have all of theirs.
+        const int Late = 8;
+        var waited = new List<TimeSpan>();
+        var (got, pages) = await InPages(() => Capture(url), TimeSpan.FromMilliseconds(5), soon =>
+        {
+            if (waited.Count == Late) return;
+            long since = System.Diagnostics.Stopwatch.GetTimestamp();
+            Assert.True(soon.WaitHandle.WaitOne(TimeSpan.FromSeconds(30)), "the page was never told that its time is over");
+            waited.Add(System.Diagnostics.Stopwatch.GetElapsedTime(since));
+        });
         AssertRows([], got);
         AssertReadOut(got);
-        Assert.InRange(pages, 4, Files / 2);
+        Assert.InRange(pages, Late + 1, Files / 2);
+        // 5 ms, and twice as long seven times: 640. Less is waited here where the machine paused on the way to a page's look, so a part is asked for, of any.
+        Assert.True(waited.Max() > TimeSpan.FromMilliseconds(160), $"no page had more than {waited.Max().TotalMilliseconds:N0} ms");
     }
 
     /// <summary>
