@@ -305,7 +305,7 @@ public sealed class RoleTableTests(RoleTableTests.Host host) : IClassFixture<Rol
 
     /// <summary>
     /// A key is no user, whatever it may read: with every right a key has, it opens the endpoints
-    /// of the view scopes and nothing of a role's.
+    /// of the view scopes and nothing of a role's, nor the queries a user keeps: a key keeps none.
     /// </summary>
     [Fact]
     public async Task An_API_key_with_every_right_opens_nothing_that_is_a_role_s()
@@ -314,7 +314,7 @@ public sealed class RoleTableTests(RoleTableTests.Host host) : IClassFixture<Rol
         var wrong = new List<string>();
         foreach (var (route, whose) in UserRoutes)
         {
-            if (whose is not (Whose.SignedIn or Whose.Manager or Whose.Admin)) continue;
+            if (whose is not (Whose.SignedIn or Whose.Manager or Whose.Admin) && !route.Contains(" /api/query/saved", StringComparison.Ordinal)) continue;
             using var request  = Ask(route, caller: null);
             using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
             if (response.StatusCode != HttpStatusCode.Unauthorized) wrong.Add($"{route} answered {(int)response.StatusCode}");

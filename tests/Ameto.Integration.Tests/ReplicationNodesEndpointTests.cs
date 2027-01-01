@@ -1,7 +1,10 @@
 using System.Net;
 using System.Net.Http.Json;
+using Ameto.Core;
 using Ameto.Replication;
 using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 
 namespace Ameto.Integration.Tests;
 
@@ -52,6 +55,29 @@ public sealed class ReplicationNodesEndpointTests
         Assert.InRange(nodes[0].LastSeenUtc, now.AddSeconds(-1), DateTimeOffset.UtcNow.AddSeconds(1));
         Assert.Equal(new Node(7, "http://node7:5341", now, Healthy: true, Local: false), nodes[1]);
         Assert.Equal(new Node(9, "http://node9:5341", now.AddMinutes(-5), Healthy: false, Local: false), nodes[2]);
+    }
+
+    /// <summary>What a peer sends is taken on the shared secret alone: no API key stands in for it, and no user.</summary>
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("another-secret")]
+    public async Task A_peer_without_the_shared_secret_is_refused_and_leaves_nothing(string? secret)
+    {
+        await using var factory = new NodeFactory(replication: true);
+        using var client = factory.CreateClient();   // signed in as an administrator, with an API key beside
+        if (secret is not null) client.DefaultRequestHeaders.Add("X-Ameto-Replication", secret);
+
+        using var ping = await client.PostAsJsonAsync("/api/replication/ping",
+            new PeerPayload { NodeId = 7, Address = "http://node7:5341", Timestamp = DateTimeOffset.UtcNow });
+        Assert.Equal(HttpStatusCode.Unauthorized, ping.StatusCode);
+
+        using var segment = await client.PostAsync("/api/replication/segments/7/1", new ByteArrayContent([1, 2, 3]));
+        Assert.Equal(HttpStatusCode.Unauthorized, segment.StatusCode);
+
+        Assert.Equal([0u], (await client.GetFromJsonAsync<Node[]>(Path))!.Select(static n => n.Id));
+        Assert.Empty(Directory.EnumerateFiles(
+            factory.Services.GetRequiredService<IOptions<ServerOptions>>().Value.DataDirectory, "7-1.*", SearchOption.AllDirectories));
     }
 
     [Fact]
