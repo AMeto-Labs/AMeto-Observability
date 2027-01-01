@@ -42,11 +42,26 @@ public sealed class McpKeptQueryTests
         return (kept.Error!, kept.Kind);
     }
 
-    private static string Show(string kept, MaskingPolicy logs, McpProfile profile, MaskingPolicy? traces = null)
+    /// <summary>The same as the AI is shown it: with its tokens.</summary>
+    private string Asked(string query, MaskingPolicy logs, McpProfile profile, MaskingPolicy? traces = null)
     {
-        var (text, why) = KeptQuery.Show(kept, logs, traces, profile, new MaskStats());
+        var kept = KeptQuery.Keep(query, logs, traces, _vault, profile);
+        Assert.True(kept.Error is null, $"{query}\n{kept.Error}");
+        return kept.Asked!;
+    }
+
+    private static string Show(string asked, MaskingPolicy logs, McpProfile profile, MaskingPolicy? traces = null)
+    {
+        var (text, why) = KeptQuery.Show(asked, logs, traces, profile, new MaskStats());
         Assert.True(why is null, why);
         return text!;
+    }
+
+    private static string? WhyNotShown(string asked, MaskingPolicy? logs, McpProfile profile, MaskingPolicy? traces = null)
+    {
+        var (text, why) = KeptQuery.Show(asked, logs, traces, profile, new MaskStats());
+        Assert.Null(text);
+        return why;
     }
 
     // ── As it was written ─────────────────────────────────────────────────────
@@ -126,7 +141,7 @@ public sealed class McpKeptQueryTests
         string asked  = query.Replace("TOKEN", policy.TokenOfText(Card, isNumber: false));
         string kept   = Keep(asked, policy, Profile());
         Assert.Equal(query.Replace("TOKEN", Card), kept);
-        Assert.Equal(asked, Show(kept, policy, Profile()));
+        Assert.Equal(asked, Show(Asked(asked, policy, Profile()), policy, Profile()));
     }
 
     [Fact]
@@ -136,7 +151,8 @@ public sealed class McpKeptQueryTests
         string token  = policy.TokenOfText("6456116363", isNumber: true);
         string kept   = Keep($"select @t from events where MerchantId = '{token}'", policy, Profile());
         Assert.Equal("select @t from events where MerchantId = 6456116363", kept);
-        Assert.Equal($"select @t from events where MerchantId = '{token}'", Show(kept, policy, Profile()));
+        string asked = Asked($"select @t from events where MerchantId = '{token}'", policy, Profile());
+        Assert.Equal($"select @t from events where MerchantId = '{token}'", Show(asked, policy, Profile()));
     }
 
     /// <summary>A value is put into the tree and not into the text: whatever is in it, it stays one value.</summary>
@@ -156,7 +172,41 @@ public sealed class McpKeptQueryTests
         var and = Assert.IsType<AndNode>(FilterParser.Parse(query.FilterText));
         Assert.Equal(("Secret", value), (Assert.IsType<CompareNode>(and.Left).Property, Assert.IsType<CompareNode>(and.Left).Value));
         Assert.Equal(("@service", "pay"), (Assert.IsType<CompareNode>(and.Right).Property, Assert.IsType<CompareNode>(and.Right).Value));
-        Assert.DoesNotContain("group", Show(kept, policy, Profile("pay")));
+        string shown = Show(Asked($"select @t from events where Secret = '{token}' limit 9", policy, Profile("pay")), policy, Profile("pay"));
+        Assert.Equal($"select @t from events where Secret = '{token}' and @service = 'pay' limit 9", shown);
+    }
+
+    /// <summary>
+    /// A value the AI typed in is not given back as its token: a list of all there can be would come back as the key to every
+    /// token of the field. What an answer gave it stays, and only that.
+    /// </summary>
+    [Fact]
+    public void ValuesMadeUp_AreNotTurnedIntoTokens()
+    {
+        var    policy = Policy(Rule("Pin"));
+        string token  = policy.TokenOfText("4821", isNumber: false);
+        string shown  = Show(Asked($"select count(where Pin = '4821') as 'h:0123456789ab', count(*) where Pin in ['4820', '4821', '{token}', 4822]", policy, Profile()), policy, Profile());
+        Assert.Equal($"select count(where Pin = '(hidden)') as 'h:0123456789ab', count(*) where Pin in ['(hidden)', '(hidden)', '{token}', '(hidden)']", shown);
+
+        // Nor is one a detector would find, in a condition or beside it.
+        shown = Show(Asked($"select count(where Other = '{Card}') as 'card {Card}' from events where Note like '{Card}%'", policy, Profile()), policy, Profile());
+        Assert.DoesNotContain("h:", shown);
+        Assert.DoesNotContain(Card, shown);
+    }
+
+    /// <summary>Whether a query is too long is not a question about the values behind its tokens.</summary>
+    [Fact]
+    public void HowLongAValueIs_IsNotToldByARefusal()
+    {
+        var policy = Policy(Rule("Holder"));
+        string[] tokens = [.. new[] { "B", new string('x', 256) }.Select(value => policy.TokenOfText(value, isNumber: false))];
+        for (int n = 28; n <= 34; n++)
+        {
+            var kept = tokens.Select(token => KeptQuery.Keep(
+                $"select @t from events where Holder in [{string.Join(", ", Enumerable.Repeat($"'{token}'", n))}]", policy, null, _vault, Profile())).ToArray();
+            Assert.Equal(kept[0].Error, kept[1].Error);
+            Assert.Equal(n <= 30, kept[0].Error is null);
+        }
     }
 
     /// <summary>What <c>logs_query</c> would not run is not kept, and it is said why in the same words.</summary>
@@ -190,7 +240,7 @@ public sealed class McpKeptQueryTests
     public void AValueTypedIn_IsHiddenFromTheAIAsAnAnswerHidesIt()
     {
         var logs = Policy(Rule("CardNumber"), Rule("Pan", MaskAction.KeepLast4), Rule("Pin"), Rule("Note", MaskAction.Keep), Rule("Iin", MaskAction.Hash, "pay"));
-        string kept = Keep(
+        string kept = Asked(
             $"select @t, count(where Email = 'somebody@example.com') as 'for somebody@example.com' from events where CardNumber = '{Card}' and Pan = 5500005555555559 " +
             $"and Other = '{Card}' and Note = '{Card}' and fromJson(Body).Pin = '7788' and fromXml(Body, '/a/Pin') != '7789' and Iin = '123' and Elapsed > 2000 and @service = 'pay' group by @t",
             logs, Profile());
@@ -201,13 +251,13 @@ public sealed class McpKeptQueryTests
         Assert.Contains($"Note = '{Card}'", shown);
         Assert.Contains("Elapsed > 2000 and @service = 'pay'", shown);
         // To a profile that reads only where the rule does not hide it, it is shown.
-        Assert.Contains("'123'", Show(Keep("select @t from events where Iin = '123'", logs, Profile("orders")), logs, Profile("orders")));
+        Assert.Contains("'123'", Show(Asked("select @t from events where Iin = '123'", logs, Profile("orders")), logs, Profile("orders")));
     }
 
     [Fact]
     public void ARuleNewerThanTheQuery_HidesInItToo()
     {
-        string kept  = Keep("select @t from events where Customer like 'Ann%' and regexMatch(City, 'Al[a-z]+')", Policy(), Profile());
+        string kept  = Asked("select @t from events where Customer like 'Ann%' and regexMatch(City, 'Al[a-z]+')", Policy(), Profile());
         string shown = Show(kept, Policy(Rule("Customer"), Rule("City")), Profile());
         Assert.DoesNotContain("Ann", shown);
         Assert.DoesNotContain("Al[", shown);
@@ -218,20 +268,50 @@ public sealed class McpKeptQueryTests
     public void AProfileThatSeesLessThanItDid_IsNotShownTheText()
     {
         var policy = Policy();
-        string gateway = Keep("select @t from events where @service = 'gateway'", policy, Profile());
-        Assert.Equal((null, "it asks for a service this profile does not see"), KeptQuery.Show(gateway, policy, null, Profile("pay"), new MaskStats()));
+        const string Elsewhere = "it reads services this profile does not see";
+        Assert.Equal(Elsewhere, WhyNotShown(Asked("select @t from events where @service = 'gateway'", policy, Profile()), policy, Profile("pay")));
 
-        string spans = Keep("select @name from spans", policy, Profile(), traces: policy);
+        string spans = Asked("select @name from spans", policy, Profile(), traces: policy);
         Assert.Equal("select @name from spans", Show(spans, policy, Profile(), traces: policy));
-        Assert.Equal((null, "it reads spans, and this profile does not"), KeptQuery.Show(spans, policy, null, Profile(), new MaskStats()));
-        Assert.Equal((null, "it cannot be read any more"), KeptQuery.Show("select nothing of this(", policy, null, Profile(), new MaskStats()));
+        Assert.Equal("it reads spans, and this profile does not", WhyNotShown(spans, policy, Profile()));
+        string events = Asked("select @t from events", policy, Profile(), traces: policy);
+        Assert.Equal("it reads log events, and this profile does not", WhyNotShown(events, null, Profile(), traces: policy));
+        Assert.Equal("it cannot be read any more", WhyNotShown("select nothing of this(", policy, Profile()));
+
+        // One of every service, saved when the profile saw every service, and one of two of which it has one left: what it
+        // holds may be of a service the profile does not read now, hidden there and not here.
+        Assert.Equal(Elsewhere, WhyNotShown(Asked("select count(*) where Pin = '7788'", policy, Profile()), policy, Profile("pay")));
+        Assert.Equal(Elsewhere, WhyNotShown(Asked("select count(*)", policy, Profile()), policy, Profile("pay")));
+        string ofTwo = Asked("select count(*) where Pin = '7788'", policy, Profile("pay", "orders"));
+        Assert.Equal(Elsewhere, WhyNotShown(ofTwo, policy, Profile("pay")));
+        Assert.Equal(ofTwo, Show(ofTwo, policy, Profile("pay", "orders", "gateway")));
+        Assert.Equal(Elsewhere, WhyNotShown(Asked("select @t where @service = 'pay' and @tr in (select @tr where Pin = '7788')", policy, Profile()), policy, Profile("pay")));
+        Assert.Equal(Elsewhere, WhyNotShown(Asked("select @t where @service = 'pay' and not @tr in (select @tr from events)", policy, Profile()), policy, Profile("pay")));
+    }
+
+    /// <summary>A subquery of all there is, and a condition with no space about it, are written as they have to be.</summary>
+    [Theory]
+    [InlineData("select @t, @mt from events where @tr in (select @tr from events) limit 5", "select @t, @mt from events where @tr in (select @tr from events) limit 5")]
+    [InlineData("select count(*) from events where(Pin = 'TOKEN')", "select count(*) from events where Pin = '7788'")]
+    [InlineData("select count(where(Pin = 'TOKEN')) as n, count(*) from events", "select count(where Pin = '7788') as n, count(*) from events")]
+    [InlineData("select count(*) where(A = 1 or Pin = 'TOKEN')group by @l", "select count(*) where A = 1 or Pin = '7788' group by @l")]
+    [InlineData("select count(*) where['x'] = 'TOKEN' group by @l", "select count(*) where x = '7788' group by @l")]
+    public void AConditionWrittenAnew_StandsByItself(string query, string kept)
+    {
+        var    policy = Policy(Rule("Pin"), Rule("x"));
+        string token  = policy.TokenOfText("7788", isNumber: false);
+        string asked = query.Replace("TOKEN", token);
+        Assert.Equal(kept, Keep(asked, policy, Profile()));
+        Assert.Equal(asked, Show(Asked(asked, policy, Profile()), policy, Profile()));
+        // And when a value in it is hidden.
+        Assert.Equal(kept.Replace("7788", "(hidden)"), Show(Asked(query.Replace("TOKEN", "1234"), policy, Profile()), policy, Profile()));
     }
 
     [Fact]
     public void OfSpansAndOfBoth_ByTheRulesOfEach()
     {
         MaskingPolicy logs = Policy(Rule("InLogs")), traces = new(McpMaskingMode.Standard, [Rule("InSpans")], MaskDetectors.All, Secret, _vault, McpSignals.Traces);
-        string kept = Keep(
+        string kept = Asked(
             "select @t, @service from events, spans where InLogs = 'a-secret' and InSpans = 'b-secret' and Shown = 'c' and @tr in (select @tr from spans where InSpans = 'd-secret' and InLogs = 'e')",
             logs, Profile("pay"), traces);
         Assert.Contains("@service = 'pay'", kept);

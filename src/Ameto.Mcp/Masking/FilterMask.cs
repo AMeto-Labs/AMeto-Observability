@@ -1,19 +1,45 @@
 using System.Globalization;
+using System.Text;
 using Ameto.Mcp.Tools;
 using Ameto.Query.Filtering;
 
 namespace Ameto.Mcp.Masking;
 
 /// <summary>
-/// A filter that was kept, as the AI may read it: every value in it is hidden as an answer hides the value of the field it is
-/// compared with. A token the filter was written with was replaced by its value when it was kept, a person may have typed a
-/// value in, and a rule may be newer than the filter: so it is asked here, by the rules of the moment, of each value.
+/// A filter that was kept, as the AI may read it: a value an answer would hide is hidden in it too, by the rules of the
+/// moment. A person may have typed one in, and a rule may be newer than the filter.
 ///
-/// <para>A value of a hidden field is its token, which a filter can be written with again; the rest go past the detectors.</para>
+/// <para><b>It is hidden as <see cref="Hidden"/>, and not as its token.</b> An answer gives a token for a value it found in
+/// the data. Here the value may be one the AI typed in, and a list of a thousand made up would come back as their thousand
+/// tokens: enough of them to read every token of a short field. A token that stands in the filter as it was written stays.</para>
 /// </summary>
 /// <param name="policyOf">The rules for what reads a source.</param>
 internal sealed class FilterMask(Func<QuerySource, MaskingPolicy> policyOf, IReadOnlyList<string> services, MaskStats stats)
 {
+    /// <summary>What stands in the place of a value the AI may not read.</summary>
+    public const string Hidden = "(hidden)";
+
+    /// <summary>A text past the detectors, with <see cref="Hidden"/> where they would put a token.</summary>
+    public static string Text(string text, MaskingPolicy policy, MaskStats stats) => WithoutNewTokens(policy.MaskText(text, stats), text);
+
+    /// <summary>The tokens of <paramref name="shown"/> that <paramref name="written"/> does not hold were made of what it does.</summary>
+    private static string WithoutNewTokens(string shown, string written)
+    {
+        if (ReferenceEquals(shown, written) || !shown.Contains(MaskToken.Prefix, StringComparison.Ordinal)) return shown;
+        var sb = new StringBuilder(shown.Length);
+        for (int at = 0; at < shown.Length;)
+        {
+            if (at + MaskToken.Length <= shown.Length && MaskToken.TryParse(shown.AsSpan(at, MaskToken.Length), out _)
+                && !written.Contains(shown.Substring(at, MaskToken.Length), StringComparison.Ordinal))
+            {
+                sb.Append(Hidden);
+                at += MaskToken.Length;
+            }
+            else sb.Append(shown[at++]);
+        }
+        return sb.ToString();
+    }
+
     /// <exception cref="NotSupportedException">It holds a node no guarded filter does, whose values are not known.</exception>
     public FilterNode Hide(FilterNode node, QuerySource source)
     {
@@ -68,18 +94,19 @@ internal sealed class FilterMask(Func<QuerySource, MaskingPolicy> policyOf, IRea
         // A built-in field is in every answer as it is stored, but for a text a service wrote.
         object? Of(string property, object? value) =>
             !BuiltinFields.TryResolve(property, out var field) ? InPlace(FilterGuard.RulePath(property), value)
-            : FilterGuard.IsWrittenText(field) && value is string text ? policy.MaskText(text, stats)
+            : FilterGuard.IsWrittenText(field) && value is string text ? Text(text, policy, stats)
             : value;
 
         object? InPlace(string path, object? value)
         {
             if (value is null or bool) return value;   // there are two of them, and whoever wrote the filter wrote this one
-            string shown = policy.MaskValue(policy.PlaceOf(path, services), value, stats)!;
-            // Whatever an answer shows of it, or nothing: a token is what stands in a filter.
-            if (policy.HidesField(path, services))
-                return policy.TokenOfText(Convert.ToString(value, CultureInfo.InvariantCulture)!, isNumber: value is not string);
+            string written = Convert.ToString(value, CultureInfo.InvariantCulture)!;
+            if (MaskToken.TryParse(written, out _)) return value;
+            string shown = WithoutNewTokens(policy.MaskValue(policy.PlaceOf(path, services), value, stats)!, written);
+            // Whatever an answer shows of it, the last four characters of a card too.
+            if (policy.HidesField(path, services)) return Hidden;
             // A number that shows is the number it was, however an answer spells it.
-            return value is string || shown.Contains(MaskToken.Prefix, StringComparison.Ordinal) ? shown : value;
+            return value is string || shown.Contains(Hidden, StringComparison.Ordinal) ? shown : value;
         }
     }
 }

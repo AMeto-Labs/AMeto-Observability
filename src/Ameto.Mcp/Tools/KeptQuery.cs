@@ -7,8 +7,8 @@ using ConditionPlaces = Ameto.Query.Filtering.AggregationParser.ConditionPlaces;
 namespace Ameto.Mcp.Tools;
 
 /// <summary>
-/// The text of a query the AI keeps for people (<c>queries_save</c>), and the same text as the AI reads it back
-/// (<c>queries_list</c>).
+/// The text of a query the AI keeps for people (<c>queries_save</c>), and the same with its tokens in it, as the AI reads it
+/// back (<c>queries_list</c>).
 ///
 /// <para><b>It is judged as one that runs</b> (<see cref="QueryGuard"/>): whatever <c>logs_query</c> would refuse is refused
 /// here in the same words. People run it with their own rights and see the values, so a token in it, which means nothing on
@@ -21,11 +21,16 @@ namespace Ameto.Mcp.Tools;
 /// </summary>
 internal static class KeptQuery
 {
-    /// <summary>A longer one could not be run from the page, where it goes in an address.</summary>
+    /// <summary>
+    /// A longer one could not be run from the page, where it goes in an address. A token is counted as the longest value one
+    /// stands for: a refusal that came of the values would tell how long they are.
+    /// </summary>
     public const int MaxChars = 8_000;
 
+    /// <param name="Text">What people run.</param>
+    /// <param name="Asked">The same with the tokens it was asked with, and not their values.</param>
     /// <param name="Reads">What it reads, its subqueries too: what whoever runs it has to be allowed.</param>
-    internal sealed record Kept(string? Text, QuerySource Reads, string? Error = null, RefusalKind Kind = RefusalKind.None)
+    internal sealed record Kept(string? Text, string? Asked, QuerySource Reads, string? Error = null, RefusalKind Kind = RefusalKind.None)
     {
         /// <summary>Whether the profile's services were written into it.</summary>
         public bool Narrowed { get; init; }
@@ -41,7 +46,7 @@ internal static class KeptQuery
     {
         text = text?.Trim();
         var judged = QueryGuard.Prepare(text, logs, vault, profile, SelectQuery.MaxLimit, traces: traces);
-        if (judged.Statement is not { } runs) return new Kept(null, 0, judged.Error, judged.Kind);
+        if (judged.Statement is not { } runs) return Refused(judged.Error!, judged.Kind);
 
         bool narrowed = false;
         FilterNode? Confined(FilterNode? condition)
@@ -53,46 +58,72 @@ internal static class KeptQuery
 
         var policy = QueryGuard.PolicyOf(runs.Source, logs, traces);
         var terms  = QueryGuard.TermsOf(runs.Source, policy, logs, traces, vault, profile, (condition, _) => Confined(condition));
-        try
+
+        // Written as it was judged, and read back: null where the text that came of it is not the query that was judged.
+        string? Written(FilterGuard.Terms by)
         {
-            var (kept, asJudged) = Rewrite(text!, static aside => aside, (condition, isClause) =>
+            var (written, asJudged) = Rewrite(text!, static aside => aside, (condition, isClause) =>
             {
                 int words    = 0;   // counted already, all of the query's together
-                var prepared = FilterGuard.Prepare(condition, runs.Source, isClause ? terms : terms with { Within = null }, ref words);
+                var prepared = FilterGuard.Prepare(condition, runs.Source, isClause ? by : by with { Within = null }, ref words);
                 if (prepared.Error is not null) throw new RefusedException(prepared.Error, prepared.Kind);
                 if (ServiceScope.FirstUnseen(prepared.Node, profile) is { } service)
                     throw new RefusedException(ServiceScope.Refusal(profile, service, "query"), RefusalKind.Scope);
                 return isClause ? Confined(prepared.Node) : prepared.Node;
             });
-            if (kept.Length > MaxChars)
-                // Not how long it came out: that tells the length of a value a token stood for.
-                return new Kept(null, 0, $"The query is too long to be kept: with its tokens as values and the services of this profile written in, it may have at most {MaxChars} characters.", RefusalKind.Input);
-
-            var back = AggregationParser.ParseStatement(kept);
-            if (Describe(back, (condition, _) => FilterGuard.Describe(FilterGuard.Read(condition, back.Source))) != asJudged) return NotExact;
-            return new Kept(kept, runs.Reads) { Narrowed = narrowed };
+            var back = AggregationParser.ParseStatement(written);
+            return Describe(back, (condition, _) => FilterGuard.Describe(FilterGuard.Read(condition, back.Source))) == asJudged ? written : null;
         }
-        catch (RefusedException refused)                                          { return new Kept(null, 0, refused.Message, refused.Kind); }
+
+        try
+        {
+            if (Written(terms with { LeavesTokens = true }) is not { } asked) return NotExact;
+            if (asked.Length + Tokens(asked) * (TokenVault.MaxValueLength - MaskToken.Length) > MaxChars)
+                return Refused(
+                    $"The query is too long to be kept: with the services of this profile written in, and each token counted as the {TokenVault.MaxValueLength} characters its value may have, " +
+                    $"it may have at most {MaxChars} characters.", RefusalKind.Input);
+            return Written(terms) is { } kept ? new Kept(kept, asked, runs.Reads) { Narrowed = narrowed } : NotExact;
+        }
+        catch (RefusedException refused)                                          { return Refused(refused.Message, refused.Kind); }
         catch (Exception e) when (e is FormatException or InvalidOperationException) { return NotExact; }
     }
 
+    private static Kept Refused(string why, RefusalKind kind) => new(null, null, 0, why, kind);
+
     private static readonly Kept NotExact =
-        new(null, 0, "The query holds something this server cannot keep exactly as it was asked. Write it more simply.", RefusalKind.Input);
+        Refused("The query holds something this server cannot keep exactly as it was asked. Write it more simply.", RefusalKind.Input);
+
+    private static int Tokens(string text)
+    {
+        int tokens = 0;
+        for (int at = text.IndexOf(MaskToken.Prefix, StringComparison.Ordinal); at >= 0; at = text.IndexOf(MaskToken.Prefix, at + 1, StringComparison.Ordinal))
+            if (at + MaskToken.Length <= text.Length && MaskToken.TryParse(text.AsSpan(at, MaskToken.Length), out _)) tokens++;
+        return tokens;
+    }
 
     /// <summary>
-    /// A kept query as its profile may read it now: with its values hidden, or null and why it is not shown. The profile may
-    /// see less than it did when it was kept.
+    /// A query its profile kept, as the profile may read it now: with the tokens it was asked with, and hidden in it what an
+    /// answer would hide (<see cref="FilterMask"/>); or null and why it is not shown. The profile may see less than it did when
+    /// the query was kept: one that reads past what it sees now is not shown.
     /// </summary>
-    public static (string? Text, string? Why) Show(string kept, MaskingPolicy logs, MaskingPolicy? traces, McpProfile profile, MaskStats stats)
+    /// <param name="asked">The query as <see cref="Kept.Asked"/> has it.</param>
+    /// <param name="logs">The logs rules; null for a profile that does not read the logs.</param>
+    /// <param name="traces">The traces rules, for a profile that may read spans.</param>
+    public static (string? Text, string? Why) Show(
+        string asked, MaskingPolicy? logs, MaskingPolicy? traces, McpProfile profile, MaskStats stats)
     {
         try
         {
-            var query = AggregationParser.ParseStatement(kept);
+            var query = AggregationParser.ParseStatement(asked);
             if (traces is null && (query.Reads & QuerySource.Spans) != 0) return (null, "it reads spans, and this profile does not");
+            if (logs is null && (query.Reads & QuerySource.Events) != 0)  return (null, "it reads log events, and this profile does not");
+            if (!ServiceScope.IsConfinedThroughout(query.FilterText is { } filter ? FilterGuard.Read(filter, query.Source) : null, profile))
+                return (null, "it reads services this profile does not see");
 
-            var table = QueryGuard.PolicyOf(query.Source, logs, traces);
-            var mask  = new FilterMask(source => source == query.Source ? table : QueryGuard.PolicyOf(source, logs, traces), profile.Services, stats);
-            var (text, _) = Rewrite(kept, aside => table.MaskText(aside, stats), (condition, _) =>
+            MaskingPolicy Of(QuerySource source) => source == QuerySource.Spans ? traces! : QueryGuard.PolicyOf(source, logs!, traces);
+            var table = Of(query.Source);
+            var mask  = new FilterMask(source => source == query.Source ? table : Of(source), profile.Services, stats);
+            var (text, _) = Rewrite(asked, aside => FilterMask.Text(aside, table, stats), (condition, _) =>
             {
                 if (condition is null) return null;
                 var node = FilterGuard.Read(condition, query.Source);
@@ -140,7 +171,13 @@ internal static class KeptQuery
             var    now     = change(place.Text, isClause) ?? was;
             string nowSays = said[(place.Text, isClause)] = FilterGuard.Describe(now);
             if (FilterGuard.Describe(was) == nowSays) sb.Append(text, place.At, place.Text.Length);
-            else sb.Append(FilterGuard.Write(now, query.Source));
+            else
+            {
+                // Written anew it begins and ends with a word, where there may have been a bracket: where(A = 1)group by B.
+                if (sb.Length > 0 && !char.IsWhiteSpace(sb[^1])) sb.Append(' ');
+                sb.Append(FilterGuard.Write(now, query.Source));
+                if (from < text.Length && !char.IsWhiteSpace(text[from]) && text[from] != ')') sb.Append(' ');
+            }
         }
         sb.Append(aside(text[from..]));
         return (sb.ToString(), Describe(query, (condition, isClause) => said[(condition, isClause)], said.GetValueOrDefault(("", true))));

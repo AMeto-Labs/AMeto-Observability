@@ -28,7 +28,7 @@ internal sealed class SavedQueryTools(McpStore store, AiQueryStore queries)
         if ((kept.Reads & QuerySource.Events) != 0 && !call.ReadsLogs)
             return ToolResult.Refused(RefusalKind.Scope, "The query reads log events, and this profile has no tool that reads the logs. Save one that reads from spans alone.", query);
 
-        var outcome = queries.Save(call.Profile, name, text, kept.Reads, call.Now);
+        var outcome = queries.Save(call.Profile, name, text, kept.Asked!, kept.Reads, call.Now);
         if (outcome == AiQueryStore.Outcome.TooMany)
             return ToolResult.Refused(RefusalKind.Limit,
                 $"This profile keeps {AiQueryStore.MaxPerProfile} queries, the most it may. Save under the name of one of them, to replace it ({BuiltInTools.QueriesList} names them), " +
@@ -53,9 +53,9 @@ internal sealed class SavedQueryTools(McpStore store, AiQueryStore queries)
         {
             var own   = new MaskStats(stats);
             int start = sb.Length;
-            sb.Append('\n').Append(call.Policy.MaskText(query.Name, own)).Append("  (saved ")
+            sb.Append('\n').Append(FilterMask.Text(query.Name, call.Policy, own)).Append("  (saved ")
               .Append(query.SavedAt.UtcDateTime.ToString("yyyy-MM-dd HH:mm", CultureInfo.InvariantCulture)).Append(" UTC)\n");
-            var (text, why) = KeptQuery.Show(query.Query, call.Policy, TracesOf(call), call.Profile, own);
+            var (text, why) = KeptQuery.Show(query.Asked, call.ReadsLogs ? call.Policy : null, TracesOf(call), call.Profile, own);
             sb.Append(text ?? $"(not shown: {why})").Append('\n');
             if (shown > 0 && sb.Length > call.BudgetChars)
             {

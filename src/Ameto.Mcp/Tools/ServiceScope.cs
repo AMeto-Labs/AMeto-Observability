@@ -23,15 +23,29 @@ internal static class ServiceScope
         _                                                    => false,
     };
 
+    /// <summary>The same of a condition and of every subquery in it: that nothing it reads is of a service the profile does not see.</summary>
+    public static bool IsConfinedThroughout(FilterNode? condition, McpProfile profile) =>
+        profile.Services.Count == 0 || condition is not null && IsConfined(condition, profile) && HasConfinedSubqueries(condition, profile);
+
+    private static bool HasConfinedSubqueries(FilterNode condition, McpProfile profile) => condition switch
+    {
+        AndNode or OrNode       => FilterGuard.Members(condition).TrueForAll(member => HasConfinedSubqueries(member, profile)),
+        NotNode not             => HasConfinedSubqueries(not.Operand, profile),
+        InSubqueryNode subquery => IsConfinedThroughout(subquery.Where, profile),
+        _                       => true,
+    };
+
     /// <summary>A condition, or none, that lets through only what the profile sees. One that does as it is comes back as it is.</summary>
     public static FilterNode? Confine(FilterNode? condition, McpProfile profile)
     {
         if (profile.Services.Count == 0 || condition is not null && IsConfined(condition, profile)) return condition;
-        FilterNode services = profile.Services.Count == 1
-            ? FilterGuard.Equal("@service", profile.Services[0])
-            : new InNode("@service", [.. profile.Services]);
-        return condition is null ? services : new AndNode(condition, services);
+        return condition is null ? Clause(profile) : new AndNode(condition, Clause(profile));
     }
+
+    /// <summary>The services of a limited profile, as a condition.</summary>
+    public static FilterNode Clause(McpProfile profile) => profile.Services.Count == 1
+        ? FilterGuard.Equal("@service", profile.Services[0])
+        : new InNode("@service", [.. profile.Services]);
 
     /// <summary>The first service the condition asks for that the profile does not see, in a subquery too; null where there is none.</summary>
     public static string? FirstUnseen(FilterNode? condition, McpProfile profile)

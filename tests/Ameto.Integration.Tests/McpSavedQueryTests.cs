@@ -80,7 +80,7 @@ public sealed class McpSavedQueryTests(McpEndpointTests.Host host) : IClassFixtu
         Assert.Contains("is not offered to this profile", await RefusedAsync(client, "x", "select count(*)"));
 
         var admin = await host.AdminAsync();
-        (await admin.PutAsJsonAsync($"/api/mcp/profiles/{id}", new { tools = Saving })).EnsureSuccessStatusCode();
+        (await admin.PutAsJsonAsync($"/api/mcp/profiles/{id}", new { tools = (string[])[.. Saving, "logs_overview"] })).EnsureSuccessStatusCode();
         var tools = await client.ListToolsAsync();
         Assert.False(tools.Single(static t => t.Name == "queries_save").ProtocolTool.Annotations!.ReadOnlyHint);
         Assert.True(tools.Single(static t => t.Name == "queries_list").ProtocolTool.Annotations!.ReadOnlyHint);
@@ -91,6 +91,9 @@ public sealed class McpSavedQueryTests(McpEndpointTests.Host host) : IClassFixtu
         (await admin.PutAsJsonAsync($"/api/mcp/profiles/{id}", new { freeFilters = false })).EnsureSuccessStatusCode();
         Assert.Contains("is not offered to this profile", await RefusedAsync(client, "y", "select count(*)"));
         Assert.Contains("select count(*)", await ListAsync(client));
+        // But not once it has no tool that reads the logs.
+        (await admin.PutAsJsonAsync($"/api/mcp/profiles/{id}", new { tools = Saving })).EnsureSuccessStatusCode();
+        Assert.Contains("(not shown: it reads log events, and this profile does not)", await ListAsync(client));
 
         (await admin.PutAsJsonAsync($"/api/mcp/profiles/{id}", new { freeFilters = true, toolsMode = "publishedOnly" })).EnsureSuccessStatusCode();
         Assert.Empty(await client.ListToolsAsync());
@@ -213,7 +216,7 @@ public sealed class McpSavedQueryTests(McpEndpointTests.Host host) : IClassFixtu
         var store = host.Services.GetRequiredService<AiQueryStore>();
         var owner = host.Services.GetRequiredService<McpStore>().Current.FindProfile(id)!;
         for (int n = 1; n < AiQueryStore.MaxPerProfile; n++)
-            store.Save(owner, $"query {n}", "select count(*)", Query.Filtering.QuerySource.Events, DateTimeOffset.UtcNow);
+            store.Save(owner, $"query {n}", "select count(*)", "select count(*)", Query.Filtering.QuerySource.Events, DateTimeOffset.UtcNow);
 
         await SavedAsync(client, "the last", "select count(*)");
         Assert.Contains("keeps 50 queries, the most it may", await RefusedAsync(client, "one more", "select count(*)"));

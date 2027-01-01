@@ -274,8 +274,10 @@ to say something else:
 - **Plain words** become the conditions the search ran with: on the message template and the exception.
 
 The assistant reads its queries back with `queries_list`, its own and no other profile's, **by the rules of
-that moment**: a value a rule or a detector hides is a token again, also one a person's rule hides since. Where
-the profile sees less than it did — a service was taken from it, or the spans — the text is not shown.
+that moment**. A token it wrote the query with is that token again. Any other value that a rule or a detector
+hides stands as `(hidden)`, also one a rule hides since: it is not turned into a token, or a list of made-up
+values would come back as the tokens of them all. Where the profile sees less than it did — it is limited to
+services the query goes beyond, or lost the logs or the spans — the text is not shown.
 
 A profile keeps at most 50 queries. One saved under a name it has used, in any case, takes the place of
 that query. A query outlives its profile and keeps its name. Each save is in
@@ -1110,7 +1112,9 @@ asked only about the spans the profile sees.
   field no rule hides is let through only when its value is a card number, an IIN or an email
   address, so whether a value hidden by a rule has one of those shapes can be told.
 - **A saved query shows people the value a token stood for.** That is what it is for: whoever opens it may
-  read the field on the Logs page too. It is not shown to an assistant again, but by the rules above.
+  read the field on the Logs page too. It is not shown to an assistant again, but by the rules above. A
+  token taken from a span may be saved in a query over events, where a rule hides the field in both: then
+  somebody with the Logs scope and without Traces reads a value that came of a span.
 - **Built-in fields are never hidden**: the timestamp, level, service, trace and span ids, event
   references. Of a span: its ids, service, kind, status, start and duration — and its name, but
   for a rule on `@name` for traces.
@@ -1131,7 +1135,7 @@ asked only about the spans the profile sees.
 | AI searches at once | 2 | A third call waits up to 10 s for a place, then is refused. |
 | Filter or query | 4 000 characters | Fixed. Parentheses nest at most 32 deep. |
 | Arguments of one call | 6 000 characters of JSON | Fixed. |
-| Saved queries of a profile | 50 | Fixed. A query as it is kept has at most 8 000 characters. |
+| Saved queries of a profile | 50 | Fixed. A query has at most 8 000 characters with the services of the profile written in, and each token counted as 256. |
 
 The two before the last are what the record of calls keeps of a call, whole. A call is refused rather than
 run with more than its record holds, so there is no part of a filter past the record's reach.

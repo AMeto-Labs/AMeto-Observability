@@ -91,6 +91,9 @@ internal static class FilterGuard
         MaskingPolicy Policy, TokenVault Vault, IReadOnlyList<string>? Services,
         Func<QuerySource, MaskingPolicy>? Of = null, Func<FilterNode?, QuerySource, FilterNode?>? Within = null)
     {
+        /// <summary>A token is judged, and then left as it is written: for the text of a filter that is kept, as the AI is shown it.</summary>
+        public bool LeavesTokens { get; init; }
+
         public MaskingPolicy PolicyOf(QuerySource source) =>
             Of is not null ? Of(source) : source == QuerySource.Events ? Policy : throw new InvalidOperationException("Spans are read here by no rules.");
     }
@@ -750,6 +753,7 @@ internal static class FilterGuard
                 Refuse(Prepared.Hidden(TokenInTheOpen(written!, property, _source)));
                 return false;
             }
+            if (terms.LeavesTokens) return true;
             // A number is put back as a number, so that it equals the number it was read from.
             value = entry.IsNumber && TryNumber(entry.Text, out object? number) ? number : entry.Text;
             return true;
@@ -988,8 +992,8 @@ internal static class FilterGuard
                 WritePath(sb, subquery.Property, bracketed);
                 sb.Append(" in (select ");
                 WritePath(sb, subquery.Selected, bracketed);
-                sb.Append(" from ").Append(QuerySources.Written(subquery.Source)).Append(" where ");
-                Write(sb, subquery.Where, bracketed);
+                sb.Append(" from ").Append(QuerySources.Written(subquery.Source));
+                if (subquery.Where is not MatchAllNode) Write(sb.Append(" where "), subquery.Where, bracketed);
                 sb.Append(')');
                 break;
 
@@ -1318,6 +1322,8 @@ internal static class FilterGuard
                 Describe(sb, subquery.Where, values);
                 sb.Append(')');
                 break;
+
+            case MatchAllNode: sb.Append("all()"); break;   // of a subquery with no 'where'
 
             // Anything else has no line of its own, so no tree that holds one equals another.
             default: sb.Append('?').Append(node.GetType().Name).Append('#').Append(Guid.NewGuid().ToString("N")); break;
