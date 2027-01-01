@@ -261,6 +261,7 @@ public static class BuiltInTools
         new(AlertsList, "Alert rules and what fires now",
             "The alert rules over what this profile reads: what each watches, its threshold, its value at the last check, the groups that fire, the silences " +
             "and the kinds of channels it is sent by; then the drafts of this profile that wait for an admin. " +
+            $"A value this profile may not read stands as {FilterMask.Hidden}, which is not the value: to write a draft anew, write the value or its token there. " +
             "Look here before proposing a rule, so as not to propose one there is.",
             Schema("""
                 { "type": "object", "properties": {

@@ -332,7 +332,8 @@ With `group_by`, an alert for each group, or with `per_group: false` one for the
 `comparator`, `window` (5 minutes by default, at least one), `for`, `severity`. The rule goes through the checks the
 page saves one by ([API](API.md#alerts)), and a refusal begins with the argument it is about: `filter: …`,
 `group_by: …`. A character that does not show, such as one that turns the direction of the writing, is refused anywhere in it: the
-admin has to read the rule that will work.
+admin has to read the rule that will work. So is `(hidden)`, which stands in `alerts_list` for a value the profile may
+not read, in the place of a value: a draft written anew with it would watch for that word.
 
 **It is judged as a search is, and then kept as a [saved query](#saved-queries) is.** The filter passes the guard in
 the same words; a hidden field can be counted and grouped by, and not summed or put against a threshold of its own;

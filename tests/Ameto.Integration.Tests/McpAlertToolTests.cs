@@ -663,6 +663,45 @@ public sealed class McpAlertToolTests(McpEndpointTests.Host host) : IClassFixtur
         Assert.Contains("now: 2500000001 — past the threshold", text);
     }
 
+    /// <summary>
+    /// An assistant that changes its draft reads it first, and a value it typed in may be hidden there. Written back, the word that
+    /// stands for the value would be in its place: the rule an admin approves would watch for the word.
+    /// </summary>
+    [Fact]
+    public async Task ADraftWrittenAnewFromTheList_DoesNotLoseItsHiddenValues()
+    {
+        string service = McpTesting.NewService(), metric = "queue." + Guid.NewGuid().ToString("N")[..8];
+        await GaugeAsync(metric, (service, "/pay", "900101300111", 7));
+        await using var assistant = await AssistantAsync();
+
+        int asked = 0;
+        async Task RefusedAnewAsync((string, object?)[] args, string argument, string shown, params (string, object?)[] back)
+        {
+            string id = await DraftAsync(assistant, $"One customer, {asked++}", args);
+            string before = (await DraftsOf(assistant)).Single(d => d.GetProperty("id").GetString() == id).GetProperty("rule").GetRawText();
+            Assert.Contains(shown, await assistant.Ok("alerts_list"));
+            Assert.StartsWith(argument + ": (hidden) is not a value", await assistant.Refused("alerts_create", Rule("One customer", [.. back, ("threshold", 5), ("draft", id)])));
+            Assert.Equal(before, (await DraftsOf(assistant)).Single(d => d.GetProperty("id").GetString() == id).GetProperty("rule").GetRawText());
+            if (argument != "trace_search")
+                Assert.StartsWith(argument + ": (hidden) is not a value", await assistant.Refused("alerts_preview", [.. back, ("threshold", 5)]));
+        }
+
+        await RefusedAnewAsync([("signal", "logs"), ("filter", "Who = 'ann@example.com' and Amount > 5"), ("threshold", 1)], "filter", "Who = '(hidden)' and Amount > 5",
+                               ("signal", "logs"), ("filter", "Who = '(hidden)' and Amount > 5"));
+        await RefusedAnewAsync([("signal", "traces"), ("filter", "{ .who = \"ann@example.com\" }"), ("threshold", 1)], "filter", ".who = \"(hidden)\"",
+                               ("signal", "traces"), ("filter", "{ .who = \"(hidden)\" }"));
+        await RefusedAnewAsync([("signal", "traces"), ("trace_search", new { name = "mail ann@example.com" }), ("threshold", 1)], "trace_search", "mail (hidden)",
+                               ("signal", "traces"), ("trace_search", new { name = "mail (hidden)" }));
+        await RefusedAnewAsync([("signal", "metrics"), ("metric", metric), ("labels", new Dictionary<string, string> { ["Customer.Iin"] = "900101300111" }), ("threshold", 1)], "labels", "Customer.Iin=(hidden)",
+                               ("signal", "metrics"), ("metric", metric), ("labels", new Dictionary<string, string> { ["Customer.Iin"] = "(hidden)" }));
+
+        Assert.Contains("'name' holds (hidden)", await assistant.Refused("alerts_create", Rule("Of (hidden)", ("signal", "logs"), ("threshold", 1))));
+        Assert.Contains("'why' holds (hidden)", await assistant.Refused("alerts_create", [("name", "x"), ("why", "asked by (hidden)"), ("signal", "logs"), ("threshold", 1)]));
+        // A property may be called that.
+        await DraftAsync(assistant, "Called so", ("signal", "logs"), ("filter", "has(hidden) and length(hidden) > 3"), ("group_by", new[] { "hidden" }), ("threshold", 1));
+        await DraftAsync(assistant, "Called so too", ("signal", "traces"), ("filter", "{ .hidden = 1 }"), ("threshold", 1));
+    }
+
     [Theory]
     [InlineData("""{ "signal": "logs", "filter": "Note = 'paid \u202E'" }""",                          "filter: ")]
     [InlineData("""{ "signal": "logs", "group_by": ["No\u200Bte"] }""",                                 "group_by: ")]

@@ -117,6 +117,7 @@ internal static class KeptQuery
         try
         {
             string asked = Written(terms with { LeavesTokens = true });
+            if (filter is not null && HoldsHidden(filter)) return Refused(HiddenIsNoValue, RefusalKind.Input);
             return TooLong(asked) ?? new Kept(Written(terms), asked, QuerySource.Events) { Narrowed = narrowed };
         }
         catch (RefusedException refused)                                          { return Refused(refused.Message, refused.Kind); }

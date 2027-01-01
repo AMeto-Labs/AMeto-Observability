@@ -130,6 +130,8 @@ internal static class TraceGuard
             string? asked = Text(new Judge(policy, vault, profile.Services) { LeavesTokens = true });
             string? kept  = refusal is null ? Text(new Judge(policy, vault, profile.Services)) : null;
             return refusal is not null ? KeptQuery.Refused(refusal.Error!, refusal.Kind)
+                 : TraceQLLexer.Tokenize(filter).Exists(static token => token.Kind == Ameto.Tracing.TraceQL.TokenKind.String && token.Text.Contains(FilterMask.Hidden, StringComparison.Ordinal))
+                                                 ? KeptQuery.Refused(KeptQuery.HiddenIsNoValue, RefusalKind.Input)
                  : asked is null || kept is null ? KeptQuery.NotExact
                  : KeptQuery.TooLong(asked)
                    ?? new KeptQuery.Kept(kept, asked, QuerySource.Spans) { Narrowed = !confined && profile.Services.Count > 0 };

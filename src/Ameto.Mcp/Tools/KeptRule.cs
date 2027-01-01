@@ -76,6 +76,11 @@ internal sealed class KeptRule
 
         foreach (var (argument, value) in call.Args)
             if (UnseenIn(value) is { } unseen) throw Wrong($"{Clip(argument)}: it holds {unseen}, which does not show. The admin has to read the rule that will work: write it without.");
+        // As alerts_list shows a hidden value: in a label and in what traces are searched by, whose texts are values whole. A filter's are its guard's to tell.
+        foreach (string argument in (ReadOnlySpan<string>)["labels", "trace_search"])
+            if (call.Args.TryGetValue(argument, out var sent) && sent.ValueKind == JsonValueKind.Object
+                && sent.EnumerateObject().Any(static one => one.Value.ValueKind == JsonValueKind.String && one.Value.GetString()!.Contains(FilterMask.Hidden, StringComparison.Ordinal)))
+                throw Wrong($"{argument}: {KeptQuery.HiddenIsNoValue}");
 
         string comparator = call.Str("comparator") switch
         {
