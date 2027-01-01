@@ -5,12 +5,21 @@
 # suite that ran nowhere but one developer's machine — and at least one of those tests is known to
 # behave differently under optimisation, so "it passed locally" was not even the same statement as
 # "it passes".
+#
+# THIS IS THE FULL RUN, AND IT IS THE RELEASE'S. Features go to a release branch, where feature.yml
+# runs the tests they change; the pull request of that branch into main runs everything here, and
+# the merge runs it once more before it publishes (release.yml). docs/RELEASING.md.
 name: tests
 
 on:
-  push:
-    branches: [main]
   pull_request:
+    branches: [main]
+  workflow_call:
+    inputs:
+      ref:
+        description: The commit to test, in place of the one the caller runs on.
+        type: string
+        required: true
 
 # THE TOKEN OF THESE JOBS READS, AND NOTHING ELSE.
 #
@@ -37,20 +46,19 @@ permissions:
 # left three ~25-minute Windows jobs outstanding, one of which waited 31 minutes to start. This
 # holds one runner slot per PR ref instead of N, which is reason enough on its own.
 #
-# MAIN IS OUT OF THE GROUP ENTIRELY, not merely exempt from cancellation. `cancel-in-progress:
-# false` still serialises the group, and GitHub then cancels any PREVIOUSLY PENDING run in it — so
-# three pushes to main would have given the middle commit no verdict at all, which is precisely the
-# history a bisect needs. Keying main's group by SHA gives every commit its own group and its own
-# run, while PR refs keep sharing one and cancelling.
+# A RELEASE IS OUT OF THE GROUP ENTIRELY, not merely exempt from cancellation. `cancel-in-progress:
+# false` still serialises the group, and GitHub then cancels any PREVIOUSLY PENDING run in it, so a
+# merge could be left without a verdict and without its release. Keying a release's group by its
+# commit gives every merge its own run, while PR refs keep sharing one and cancelling.
 concurrency:
-  group: tests-${{ github.workflow }}-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha || '' }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  group: tests-${{ inputs.ref || github.ref }}
+  cancel-in-progress: ${{ !inputs.ref }}
 
 # WHAT HAS PASSED ON THESE FILES IS NOT RUN AGAIN.
 #
 # A test job's verdict is about the files it ran on, and the same files come back: a commit pushed
-# to a second pull request, a branch moved forward to a commit that was tested already, and main
-# right after a merge, whose merge commit holds what the pull request's last run tested when main
+# to a second pull request, a branch moved forward to a commit that was tested already, and a release
+# right after its merge, whose merge commit holds what the pull request's last run tested when main
 # had not moved meanwhile. On 2026-12-25 a commit with a whole green run 26 minutes old had every
 # job started again, because the same commit became the head of another pull request.
 #
@@ -67,6 +75,24 @@ concurrency:
 # job whose setup was skipped and fail there, which is the loud way round. The `backend` job that
 # sums the parts up has no tests of its own and always runs.
 jobs:
+  # MAIN TAKES RELEASES ONLY, AND THE VERSION MUST BE ONE THAT CAN BE RELEASED. A pull request from
+  # any other branch is red here, and so is one whose version is out already or is below the newest:
+  # found after the merge, it would leave main ahead of every release. release.yml asks the same of
+  # the merge itself, so a called run does not.
+  release-branch:
+    if: ${{ !inputs.ref }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        env:
+          BRANCH: ${{ github.head_ref }}
+          OWN: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+        run: |
+          if [ "$OWN" != "true" ]; then echo "::error::a release is a branch of this repository, not of a fork"; exit 1; fi
+          bash .github/scripts/release-version.sh "$BRANCH"
+
   # THE SUITE ON WINDOWS, ONE JOB PER PART.
   #
   # Until 2026-12-25 this was one job that ran `dotnet test` at the root: seven projects on one
@@ -133,6 +159,8 @@ jobs:
             projects: tests/Ameto.Perf
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
       - name: Has this part already passed on these files?
         id: seen
         uses: ./.github/actions/already-passed
@@ -344,6 +372,8 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
       - name: Every test project is in a part, and every part passed
         shell: bash
         env:
@@ -418,6 +448,8 @@ jobs:
       AMETO_REQUIRE_THP: '1'
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
       - name: Has this job already passed on these files?
         id: seen
         uses: ./.github/actions/already-passed
@@ -783,6 +815,8 @@ jobs:
         working-directory: client
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
       - name: Has this job already passed on these files?
         id: seen
         uses: ./.github/actions/already-passed

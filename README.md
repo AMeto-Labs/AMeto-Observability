@@ -197,6 +197,10 @@ Ameto.slnx
     └── Ameto.Perf/           — BenchmarkDotNet benchmarks + allocation/parity probes
 ```
 
+## Contributing and releases
+
+A feature goes by pull request into the open release branch, and that branch into `main`, which publishes the version: [docs/RELEASING.md](docs/RELEASING.md).
+
 ## License
 
 MIT

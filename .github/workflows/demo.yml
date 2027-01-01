@@ -1,0 +1,60 @@
+name: Demo build
+
+# A BUILD OF A RELEASE BRANCH FOR THE DEMO SERVERS, before the release.
+#
+# Actions → "Demo build" → Run workflow → the branch release/v1.1.0, or
+#   gh workflow run demo.yml --ref release/v1.1.0
+#
+# It publishes the branch as v1.1.0-rc.N: the Docker image under that tag and the moving tag `rc`, and
+# a GitHub pre-release with the Linux archive. It runs no tests. N is the number of the run of this
+# workflow: it goes up by one each time and does not start again for the next release, so that two
+# commits never share a tag, whatever failed between them.
+# `latest` stays where it is, and no server is offered the build as an update: the update checker
+# reads the latest full release.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One at a time, for `rc` is whatever was pushed last. Of several that wait, the newest is built.
+concurrency:
+  group: demo
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Number of the build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      previous: ${{ steps.v.outputs.previous }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        shell: bash
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          found=$(bash .github/scripts/release-version.sh "$BRANCH")
+          version="$(sed -n 's/^version=//p' <<< "$found")-rc.$GITHUB_RUN_NUMBER"
+          {
+            echo "version=$version"
+            sed -n '/^previous=/p' <<< "$found"
+          } | tee -a "$GITHUB_OUTPUT"
+          echo "Demo build **$version** of $BRANCH, commit $GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    name: Publish
+    needs: version
+    permissions:
+      contents: write
+      packages: write
+    uses: ./.github/workflows/publish.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+      previous: ${{ needs.version.outputs.previous }}
+      ref: ${{ github.sha }}
+      prerelease: true
