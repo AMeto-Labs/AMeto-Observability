@@ -158,6 +158,13 @@
                 }
               </div>
             }
+            @if (muteChannels(r); as mute) {
+              <!-- Beside what its checks say: the rule may fire, and nobody is told. -->
+              <div class="rule-error" role="status">
+                <lucide-icon name="circle-alert" [size]="13" />
+                <span>{{ mute }} @if (canWrite()) { <button type="button" class="link" (click)="edit(r)">Edit to fix</button> }</span>
+              </div>
+            }
 
             @if (split && st && st.groups === null && st.groupsTotal) {
               <div class="groups-hidden"><lucide-icon name="lock" [size]="11" /> Group names need the permission to view this rule's source.</div>

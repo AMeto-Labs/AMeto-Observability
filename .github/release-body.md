@@ -28,6 +28,10 @@ data is in `C:\Windows\System32\data`. Its uninstall names another directory and
 How to move the data to a better place:
 [install guide](https://github.com/AMeto-Labs/AMeto-Observability/blob/main/install/README.md#installed-with-an-older-script).
 
+**Alert channels:** nothing is sent to a channel whose token, address or password the server cannot read, as after a
+change of the master key. The Alerts page says so on each such rule, and a warning at the start names them: start the
+server with the old master key, or enter the secret again in the rule. Saving a rule keeps what was not entered again.
+
 **The server takes less memory, and its program file is twice as large:** about 130 MB less on Linux and 65 MB less on
 Windows, for a file of 114 and 119 MB instead of 56. The downloads are no larger, and the Docker image is as it was. On
 Linux **Settings → Updates** needs about 300 MB free for it, in `/tmp` and the install folder together. With less the

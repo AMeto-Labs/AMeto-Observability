@@ -93,6 +93,28 @@ describe('the alert rules list', () => {
     expect(note()).not.toContain('more seen');
   });
 
+  it('says which channels of a rule get nothing, beside what its checks say, and only to an admin how to go and fix it', () => {
+    const rules: AlertRule[] = [
+      { ...base, id: 'one', name: 'One', channels: [{ type: 'telegram', unreadableSecrets: ['botToken'] }, { type: 'slack' }] },
+      { ...base, id: 'two', name: 'Two', channels: [{ type: 'telegram', unreadableSecrets: ['botToken'] }, { type: 'smtp', unreadableSecrets: ['password'] }] },
+      { ...base, id: 'fine', name: 'Fine', channels: [{ type: 'telegram' }] },
+    ];
+    const skipped = { ruleId: 'one', state: 'Ok' as const, lastValue: 0, evaluatedAt: new Date().toISOString(), skipped: { reason: 'busy' as const, since: new Date().toISOString() } };
+    const lines = (el: HTMLElement) => [...el.querySelectorAll('.rule-error')].map(e => e.textContent!.replace(/\s+/g, ' ').trim());
+
+    const admin = lines(setup({ rules, states: [skipped] }).el);
+    expect(admin).toHaveLength(3);
+    expect(admin[0]).toContain('every search slot of the server is busy');
+    expect(admin[1]).toBe('Nothing is sent to the rule\'s channel, Telegram: its secret cannot be read. It was encrypted with another master key, '
+      + 'or is damaged. Start the server with the old key, or enter it again. Edit to fix');
+    expect(admin[2]).toContain('Nothing is sent to the rule\'s channels, Telegram and Email: their secrets cannot be read.');
+    TestBed.resetTestingModule();
+
+    const viewer = lines(setup({ rules, role: 'viewer' }).el);
+    expect(viewer).toHaveLength(2);
+    expect(viewer[0]).not.toContain('Edit to fix');
+  });
+
   it('says what the server refused instead of doing nothing', () => {
     const { fixture, el, button } = setup({
       states: [firing([payments])],

@@ -933,7 +933,8 @@ export class RuleEditorComponent implements MayLeave {
     if (!d.channels.length) { this.testStatus.set('Add a channel first'); return; }
     this.testStatus.set('Sending…');
     this.api.testAlert(draftToRequest(d)).subscribe({
-      next: r => this.testStatus.set(`Test sent to ${r.sent} channel(s) — check they arrived`),
+      next: r => this.testStatus.set(`Test sent to ${r.sent} channel(s) — check they arrived`
+        + (r.unreadable ? `. Nothing was sent to ${r.unreadable}: a secret cannot be read` : '')),
       error: (e: unknown) => this.testStatus.set(serverSentence(e) ?? 'Test failed'),
     });
   }

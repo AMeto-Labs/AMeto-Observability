@@ -17,6 +17,10 @@
   input { height: var(--ctl-h); padding: 0 8px; background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius);
           color: var(--text-primary); font-size: var(--fs-sm); outline: none; box-sizing: border-box; &:focus { border-color: var(--accent); } } }
 .ch-card-hdr { display: flex; align-items: center; justify-content: space-between; }
+// As a rule that is not checked says it in the list: the channel is mute, and says why.
+.ch-unreadable { display: flex; align-items: flex-start; gap: 6px; margin: 0; font-size: var(--fs-xs); line-height: var(--lh-ui); color: var(--error);
+  lucide-icon { flex-shrink: 0; margin-top: 2px; }
+  > span { min-width: 0; overflow-wrap: anywhere; } }
 .ch-type { font-size: var(--fs-xs); font-weight: var(--fw-semibold); text-transform: uppercase; color: var(--accent); }
 
 .ch-routing { display: flex; align-items: center; gap: var(--gap); flex-wrap: wrap; }

@@ -1173,6 +1173,10 @@ Rule writes are admin-only because a rule owns its channels, and a channel holds
 
 Each channel in a response carries `ref`, its place in the stored rule. Send it back with the channel (and `-1` for a channel added since): a masked secret is then kept from that stored channel, so removing a channel before it does not hand it another channel's secret. A channel sent without `ref` is matched with the stored channel at the same position, as before. A mask with nothing stored to keep it from — a webhook header or an HTTP-flow secret under a new name, or any masked secret whose stored channel is not of its kind or holds none — is refused (`400`, `field: "channels"`) rather than saved as `********`; type the value again.
 
+**A secret the server cannot read.** Channel secrets are stored encrypted with the master key ([CONFIGURATION.md](CONFIGURATION.md#alert-options-ametoalerts)). Under another master key, or when the stored value is damaged, such a secret stays in the rule as it is stored. In a response it is `********` like any other, and the channel carries `unreadableSecrets`, the names of those it has: the field (`botToken`, `webhookUrl`, `routingKey`, `password`), a webhook's header, or an HTTP flow's secret. The field is absent from a channel that has none. A rule sent back with the `********` keeps the stored value, so the old key reads it again; a value typed anew replaces it. Nothing is sent to such a channel, and the server log says so for each notification; the rule's other channels are sent to. An email channel without a `username` needs no password and is sent to whatever became of it.
+
+**`POST …/test`** sends a test notification to every channel of the rule in the body and answers `{ "sent": 2, "unreadable": 1 }`: the channels it was handed to, and those that were sent nothing for a secret that cannot be read. When that is all of them, it answers `400`.
+
 ### Log rules: filter, measure, groups
 
 A log rule is set by the same filter as the Logs page. Beside it, two optional fields say what to compute, and a third splits the rule into one incident per group:

@@ -4,7 +4,7 @@ import { LUCIDE_ICONS, LucideIconProvider, icons } from 'lucide-angular';
 import { describe, it, expect, afterEach } from 'vitest';
 
 import { RuleChannelsComponent } from './rule-channels';
-import { ChannelDraft, SECRET_MASK, newChannel } from '../rule-draft';
+import { ChannelDraft, SECRET_MASK, newChannel, unreadableIn } from '../rule-draft';
 
 @Component({
   imports: [RuleChannelsComponent],
@@ -53,6 +53,43 @@ describe('the rule\'s channels', () => {
     el.querySelector<HTMLButtonElement>('[aria-label="Remove channel"]')!.click();
     fixture.detectChanges();
     expect(host.channels().map(c => [c.type, c.ref])).toEqual([['telegram', 1], ['webhook', null]]);
+  });
+
+  it('says of each channel which secrets cannot be read, until they are typed again or taken out', async () => {
+    const { fixture, el } = setup([
+      stored('telegram', 0, { botToken: SECRET_MASK, chatId: '42', unreadable: ['botToken'] }),
+      stored('webhook', 1, { headers: [{ key: 'Authorization', value: SECRET_MASK }, { key: 'X-Team', value: SECRET_MASK }, { key: 'X-Fine', value: SECRET_MASK }], unreadable: ['Authorization', 'X-Team'] }),
+      stored('slack', 2, { webhookUrl: SECRET_MASK }),
+    ]);
+    await fixture.whenStable();
+    const said = () => [...el.querySelectorAll('.ch-card')].map(c => c.querySelector('.ch-unreadable')?.textContent?.replace(/\s+/g, ' ').trim() ?? null);
+    expect(said()).toEqual([
+      'Nothing is sent to this channel: the bot token cannot be read. It was encrypted with another master key, or is damaged. Start the server with the old key, or type it again here.',
+      'Nothing is sent to this channel: the header Authorization and the header X-Team cannot be read. They were encrypted with another master key, or are damaged. Start the server with the old key, or type them again here.',
+      null,
+    ]);
+
+    edit(el.querySelector<HTMLInputElement>('[aria-label="Bot token"]')!, 'typed');
+    el.querySelectorAll<HTMLButtonElement>('[aria-label="Remove header"]')[0].click();
+    fixture.detectChanges();
+    expect(said()).toEqual([null, expect.stringContaining('channel: the header X-Team cannot be read.'), null]);
+
+    edit(el.querySelectorAll<HTMLInputElement>('[aria-label="Header value"]')[0], 'typed');
+    fixture.detectChanges();
+    expect(said()).toEqual([null, null, null]);
+  });
+
+  it('names the secret of every kind of channel that cannot be read', () => {
+    const kinds: [ChannelDraft['type'], Partial<ChannelDraft>][] = [
+      ['slack', { webhookUrl: SECRET_MASK, unreadable: ['webhookUrl'] }], ['discord', { webhookUrl: SECRET_MASK, unreadable: ['webhookUrl'] }],
+      ['teams', { webhookUrl: SECRET_MASK, unreadable: ['webhookUrl'] }], ['pagerduty', { routingKey: SECRET_MASK, unreadable: ['routingKey'] }],
+      ['httpflow', { secrets: [{ name: 'TOKEN', value: SECRET_MASK }, { name: 'TYPED', value: 'typed' }], unreadable: ['TOKEN', 'TYPED'] }],
+      ['smtp', { username: 'u', password: SECRET_MASK, unreadable: ['password'] }],
+    ];
+    expect(kinds.map(([type, patch], i) => unreadableIn(stored(type, i, patch)))).toEqual(
+      [['the webhook URL'], ['the webhook URL'], ['the webhook URL'], ['the routing key'], ['the secret TOKEN'], ['the password']]);
+    // A mail server that is given no user name is not given the password.
+    expect(unreadableIn(stored('smtp', 0, { password: SECRET_MASK, unreadable: ['password'] }))).toEqual([]);
   });
 
   it('clears a hidden header value when the header is renamed, and keeps it while the name stays', async () => {
