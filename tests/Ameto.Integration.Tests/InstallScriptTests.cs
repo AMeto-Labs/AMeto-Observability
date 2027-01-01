@@ -19,7 +19,7 @@ namespace Ameto.Integration.Tests;
 /// <para>On Windows both scripts run, the first in the bash of Git, which GitHub's runners have and a
 /// clone of this repository needs; elsewhere <c>install.sh</c> alone.</para>
 /// </summary>
-public sealed class InstallScriptTests : IDisposable
+public sealed partial class InstallScriptTests : IDisposable
 {
     private const string Shell = "install.sh", PowerShell = "install.ps1";
 
@@ -28,9 +28,12 @@ public sealed class InstallScriptTests : IDisposable
     private string Bundle  => Path.Combine(_root, "bundle");
     private string Program => Path.Combine(_root, "program");
     private string Config  => Path.Combine(Program, "config.yml");
-    private string Service => Path.Combine(_root, "units", "ameto.service");   // there while the service is registered
+    private string Service => ServiceFile(_name);                             // there while the service is registered
     private string Calls   => Path.Combine(_root, "calls.txt");                // what was asked of the service
-    private string Rights  => Path.Combine(_root, "rights.txt");               // what install.sh asked of chmod
+    private string Rights  => Path.Combine(_root, "rights.txt");               // what install.sh asked of chown and chmod
+
+    private string _name = "ameto";
+    private string ServiceFile(string name) => Path.Combine(_root, "units", name + ".service");
 
     public static TheoryData<string> Scripts => OperatingSystem.IsWindows() ? new() { Shell, PowerShell } : new() { Shell };
 
@@ -155,7 +158,7 @@ public sealed class InstallScriptTests : IDisposable
 
         Assert.True(run.Exit == 0, run.Output);
         string[] asked = File.ReadAllLines(Rights);
-        Assert.Contains(asked, a => a.StartsWith("-R o-rwx ", StringComparison.Ordinal) && Names(a, data));
+        Assert.Contains(asked, a => a.StartsWith("close ", StringComparison.Ordinal) && Names(a, data));
         Assert.Contains(asked, a => a.StartsWith("g+r,o-rwx ", StringComparison.Ordinal) && Names(a, Config));
         Assert.Contains("UMask=0027", File.ReadAllLines(Service));   // what the server writes from then on
 
@@ -169,28 +172,30 @@ public sealed class InstallScriptTests : IDisposable
     {
         MakeBundle(Shell);
         string data = MakeEarlierInstall(Shell);
+        File.WriteAllText(Service, File.ReadAllText(Service).Replace("User=ameto", "User=" + Environment.UserName));   // whose the files are here
         if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(data, (UnixFileMode)0b111_101_101);
 
         var run = await Run(Shell, shared: data);
 
         Assert.True(run.Exit == 0, run.Output);
-        Assert.DoesNotContain(File.ReadAllLines(Rights), a => Names(a, data));
+        Assert.DoesNotContain(File.ReadAllLines(Rights), a => a.StartsWith("own ", StringComparison.Ordinal) && Names(a, data));
         if (OperatingSystem.IsWindows()) return;
         Assert.Equal((UnixFileMode)0b111_101_101, File.GetUnixFileMode(data));
         Assert.Equal(UnixFileMode.None, File.GetUnixFileMode(Path.Combine(data, "Ameto.db")) & Others);   // the service's own in it
     }
 
-    /// <summary>As of a config.yml that is a link to a file on a read-only mount.</summary>
+    /// <summary>As of data on a network share that gives its files to nobody, and of a config.yml that is a link to a read-only mount.</summary>
     [Fact]
-    public async Task On_Linux_a_config_whose_rights_cannot_be_set_does_not_leave_the_service_stopped()
+    public async Task On_Linux_files_that_change_no_owner_do_not_leave_the_service_stopped()
     {
         MakeBundle(Shell);
-        MakeEarlierInstall(Shell);
+        string data = MakeEarlierInstall(Shell);
 
-        var run = await Run(Shell, lockedConfig: true);
+        var run = await Run(Shell, locked: true);
 
         Assert.True(run.Exit == 0, run.Output);
-        Assert.Contains("could not be set", run.Output, StringComparison.Ordinal);
+        Assert.Contains($"Not all of {ForScript(Shell, data)}", run.Output, StringComparison.Ordinal);
+        Assert.Contains("config.yml could not be set", run.Output, StringComparison.Ordinal);
         Assert.Contains("start ameto", File.ReadAllLines(Calls));
     }
 
@@ -210,6 +215,7 @@ public sealed class InstallScriptTests : IDisposable
     /// <summary>A release as it is unpacked: the script beside the binary and the config.yml it ships with.</summary>
     private void MakeBundle(string script)
     {
+        if (script == PowerShell) _name = "AmetoInstallScriptTests";   // not one that may be on this machine
         Directory.CreateDirectory(Bundle);
         Directory.CreateDirectory(Path.GetDirectoryName(Service)!);
         Directory.CreateDirectory(Path.Combine(_root, "system"));
@@ -220,6 +226,8 @@ public sealed class InstallScriptTests : IDisposable
         if (script == Shell)
         {
             text = text.Replace("\r", "");   // git may have checked it out with the line ends of Windows
+            text = Replaced(text, "/opt/ameto", "$TEST_DEFAULT");
+            text = Replaced(text, "/var/lib/$SERVICE_NAME", "$TEST_SYSTEM/$SERVICE_NAME");
         }
         else
         {
@@ -227,6 +235,7 @@ public sealed class InstallScriptTests : IDisposable
             text = Replaced(text, "#Requires -RunAsAdministrator", "");
             text = Replaced(text, "[Environment]::SystemDirectory", "$env:TEST_SYSTEM");
             text = Replaced(text, "[Console]::IsInputRedirected", "($env:TEST_TERMINAL -ne '1')");
+            text = Replaced(text, @"C:\Program Files\Ameto", "$env:TEST_DEFAULT");
         }
         File.WriteAllText(Path.Combine(Bundle, script), text);
         File.WriteAllText(Path.Combine(_root, "run-" + script), script == Shell ? ShellStandIns : PowerShellStandIns);
@@ -300,9 +309,14 @@ public sealed class InstallScriptTests : IDisposable
     private static string ForScript(string script, string path) =>
         OperatingSystem.IsWindows() && script == Shell ? $"/{char.ToLowerInvariant(path[0])}{path[2..].Replace('\\', '/')}" : path;
 
+    /// <param name="service">Another service than the usual one of these tests.</param>
+    /// <param name="where">The install directory: the usual one where it is null, and none given to the script where it is empty.</param>
+    /// <param name="shared">A directory that holds more than Ameto, as /var/lib does.</param>
+    /// <param name="locked">No file changes its owner.</param>
+    /// <param name="fails">"copy": the server's own file, as on a full disk; "move": that file into its place; "config": a new config.yml into its.</param>
     private async Task<(int Exit, string Output)> Run(
         string script, int? port = null, string? data = null, bool uninstall = false, string? answer = null, string? shared = null,
-        bool lockedConfig = false)
+        bool locked = false, string? fails = null, string? service = null, string? where = null)
     {
         bool shell = script == Shell;
         var start = new ProcessStartInfo(shell ? Bash() : "pwsh")
@@ -315,8 +329,8 @@ public sealed class InstallScriptTests : IDisposable
         foreach (string arg in shell ? new[] { ForScript(script, runner) } : new[] { "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", runner })
             start.ArgumentList.Add(arg);
 
-        Option("--install-dir", "-InstallDir", ForScript(script, Program));
-        if (!shell) Option("", "-ServiceName", "AmetoInstallScriptTests");   // not one that may be on this machine
+        if (where != "") Option("--install-dir", "-InstallDir", ForScript(script, where ?? Program));
+        if (!shell || service is not null) Option("--service", "-ServiceName", service ?? _name);
         if (port is not null) Option("--port", "-HttpPort", port.Value.ToString());
         if (data is not null) Option("--data", "-DataDirectory", ForScript(script, data));
         if (uninstall) start.ArgumentList.Add(shell ? "--uninstall" : "-Uninstall");
@@ -326,11 +340,17 @@ public sealed class InstallScriptTests : IDisposable
         start.Environment["TEST_CALLS"]    = ForScript(script, Calls);
         start.Environment["TEST_RIGHTS"]   = ForScript(script, Rights);
         start.Environment["TEST_SHARED"]   = shared is null ? "" : ForScript(script, shared);
-        start.Environment["TEST_LOCKED"]   = lockedConfig ? "1" : "0";
-        start.Environment["TEST_SYSTEM"]   = WorkingDirectory(script);
+        start.Environment["TEST_LOCKED"]   = locked ? "1" : "0";
+        start.Environment["TEST_FAILS"]    = fails ?? "";
+        start.Environment["TEST_DEFAULT"]  = ForScript(script, Program);
+        start.Environment["TEST_SYSTEM"]   = ForScript(script, Path.Combine(_root, "system"));
+        if (!shell) start.Environment["ProgramData"] = shared ?? Path.Combine(_root, "system");
         start.Environment["TEST_TERMINAL"] = answer is null ? "0" : "1";
         start.Environment["TEST_ANSWER"]   = answer ?? "yes";   // without a terminal nobody may take it
 
+        // On Windows a file that is open so is replaced by nobody.
+        using var held = fails is "move" or "config" && !shell
+            ? File.Open(fails == "config" ? Config : Path.Combine(Program, Binary(script)), FileMode.Open, FileAccess.Read, FileShare.Read) : null;
         using var process = Process.Start(start)!;
         await process.StandardInput.WriteAsync((answer ?? "yes") + "\n");
         process.StandardInput.Close();
@@ -366,48 +386,107 @@ public sealed class InstallScriptTests : IDisposable
         return bash;
     }
 
-    /// <summary>In place of root, the users of the host and systemd, whose answers come from the unit file.</summary>
+    /// <summary>
+    /// In place of root, the users of the host and systemd. The answers of systemctl come from the unit files and their
+    /// drop-ins, and are written as systemd 249 to 255 write them.
+    /// </summary>
     private const string ShellStandIns = """
         source "$TEST_SCRIPT"
         UNIT_DIR="$(dirname "$TEST_SERVICE")"
         require_root() { :; }
         has_terminal() { [[ "$TEST_TERMINAL" == 1 ]]; }
-        chmod() { echo "$*" >> "$TEST_RIGHTS"; command chmod "$@"; }
         if [[ -n "$TEST_SHARED" ]]; then
             SERVICE_USER="$(command id -un)"   # the files are of who runs the tests
             shared_directory() { [[ "$1" -ef "$TEST_SHARED" ]]; }
         fi
-        sleep() { :; }; id() { :; }; useradd() { :; }; userdel() { :; }
-        chown() { [[ "$1" != :* || "$TEST_LOCKED" != 1 ]]; }   # :group is asked for config.yml alone
+        sleep() { :; }; id() { :; }; useradd() { :; }
+        userdel() { echo "userdel $*" >> "$TEST_CALLS"; }
+        chmod() { echo "$*" >> "$TEST_RIGHTS"; command chmod "$@"; }
+        chown() { echo "own $*" >> "$TEST_RIGHTS"; [[ "$TEST_LOCKED" != 1 ]]; }
+        # It gives its files to a program, and no function here is one.
+        find() {
+            case " $* " in
+                *" -exec chown "*) echo "own ${*: -3:1} $1" >> "$TEST_RIGHTS"; [[ "$TEST_LOCKED" != 1 ]]; return ;;
+                *" -exec chmod "*) echo "close $1" >> "$TEST_RIGHTS" ;;
+            esac
+            command find "$@"
+        }
+        cp() {
+            if [[ "$TEST_FAILS" == copy && "$*" == *Ameto.Server* ]]; then echo "cp: No space left on device" >&2; return 1; fi
+            command cp "$@"
+        }
+        mv() {
+            case "$TEST_FAILS $*" in move*Ameto.Server*|config*config.yml*) echo "mv: cannot move" >&2; return 1 ;; esac
+            command mv "$@"
+        }
         journalctl() { echo "Listening on: http://localhost"; }
         systemctl() {
             if [[ "$1" != show ]]; then echo "$*" >> "$TEST_CALLS"; return 0; fi
-            [[ -f "$TEST_SERVICE" ]] || return 0
+            local unit="$UNIT_DIR/$2.service" value="" path file line whole=""
+            if [[ "$4" == Id ]]; then echo "$2.service"; return; fi
+            [[ -f "$unit" ]] || return 0
+            for file in "$unit" "$unit".d/*.conf; do
+                [[ -f "$file" ]] || continue
+                while IFS= read -r line || [[ -n "$line" ]]; do
+                    whole+="$line"
+                    if [[ "$line" == *\\ ]]; then whole="${whole%\\} "; continue; fi
+                    [[ "$whole" != "${4%s}="* ]] || value+="${value:+$'\n'}${whole#*=}"
+                    whole=""
+                done < "$file"
+            done
             case "$4" in
-                FragmentPath)     echo "$TEST_SERVICE" ;;
-                WorkingDirectory) sed -n 's/^WorkingDirectory=//p' "$TEST_SERVICE" ;;
-                ExecStart)        sed -nE 's/^ExecStart="?([^"]*)"?$/{ path=\1 ; argv[]=\1 ; ignore_errors=no }/p' "$TEST_SERVICE" ;;
+                FragmentPath)     echo "$unit" ;;
+                ActiveState)      echo active ;;
+                Environment)      echo "${value//$'\n'/ }" ;;
+                EnvironmentFiles) while read -r path; do [[ -z "$path" ]] || echo "${path#-} (ignore_errors=no)"; done <<< "$value" ;;
+                ExecStart)
+                    value="${value##*$'\n'}"
+                    if [[ "$value" == \"* ]]; then value="${value#\"}"; path="${value%%\"*}"; else path="${value%% *}"; fi
+                    value="${value#"$path"}"; value="${value//\"/}"
+                    echo "{ path=$path ; argv[]=$path$value ; ignore_errors=no ; pid=0 }" ;;
+                *)                echo "${value##*$'\n'}" ;;
             esac
         }
         main "$@"
 
         """;
 
-    /// <summary>In place of an administrator and the service manager: the service is a file with its command line.</summary>
+    /// <summary>
+    /// In place of an administrator and the service manager: a service is a file with its command line, and with the
+    /// variables of its own in the lines after it.
+    /// </summary>
     private const string PowerShellStandIns = """
-        function global:Get-Service {
-            if (Test-Path -LiteralPath $env:TEST_SERVICE) {
+        $global:units = Split-Path $env:TEST_SERVICE
+        function global:Get-Service { param($Name)
+            if (Test-Path -LiteralPath "$units\$Name.service") {
                 [pscustomobject]@{ Status = 'Running' } | Add-Member -MemberType ScriptMethod -Name WaitForStatus -Value {} -PassThru
             }
         }
-        function global:Get-CimInstance { [pscustomobject]@{ ProcessId = 0; PathName = Get-Content -LiteralPath $env:TEST_SERVICE } }
-        function global:Invoke-CimMethod { [pscustomobject]@{ ReturnValue = 0 } }
-        function global:New-Service { param($Name, $BinaryPathName, $DisplayName, $Description, $StartupType) Set-Content -LiteralPath $env:TEST_SERVICE $BinaryPathName }
-        function global:sc.exe { Remove-Item -LiteralPath $env:TEST_SERVICE }
+        function global:Get-CimInstance { param($ClassName, $Filter)
+            foreach ($file in Get-ChildItem "$units\*.service") {
+                if (-not $Filter -or $Filter -eq "Name = '$($file.BaseName)'") {
+                    [pscustomobject]@{ Name = $file.BaseName; ProcessId = 0; PathName = @(Get-Content $file)[0] }
+                }
+            }
+        }
+        function global:Get-ItemProperty { param($Path)
+            [pscustomobject]@{ Environment = @(Get-Content "$units\$(Split-Path $Path -Leaf).service" -ErrorAction SilentlyContinue | Select-Object -Skip 1) }
+        }
+        function global:Invoke-CimMethod { param([Parameter(ValueFromPipeline)] $Service, $MethodName, $Arguments)
+            $file = "$units\$($Service.Name).service"
+            Set-Content -LiteralPath $file (@($Arguments.PathName) + @(Get-Content -LiteralPath $file | Select-Object -Skip 1))
+            [pscustomobject]@{ ReturnValue = 0 }
+        }
+        function global:New-Service { param($Name, $BinaryPathName, $DisplayName, $Description, $StartupType) Set-Content -LiteralPath "$units\$Name.service" $BinaryPathName }
+        function global:sc.exe { Remove-Item -LiteralPath "$units\$($args[1]).service" }
         function global:Set-Service   { Add-Content -LiteralPath $env:TEST_CALLS "set" }
         function global:Start-Service { Add-Content -LiteralPath $env:TEST_CALLS "start" }
         function global:Stop-Service  { Add-Content -LiteralPath $env:TEST_CALLS "stop" }
         function global:Start-Sleep { }
+        function global:Copy-Item {
+            if ($env:TEST_FAILS -eq 'copy' -and "$args" -like '*Ameto.Server.exe*') { throw 'There is not enough space on the disk.' }
+            Microsoft.PowerShell.Management\Copy-Item @args
+        }
         function global:Get-Acl { [pscustomobject]@{} | Add-Member -MemberType ScriptMethod -Name SetAccessRule -Value {} -PassThru }
         function global:Set-Acl { }
         function global:Read-Host { param($Prompt) Write-Host $Prompt; if ($Prompt -like '*Update existing*') { 'y' } else { $env:TEST_ANSWER } }

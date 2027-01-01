@@ -55,7 +55,36 @@ function Stop-WithError([string[]]$msg) {
 }
 
 # ── What the server reads ─────────────────────────────────────────────────────
-# config.yml, and over it Ameto__<key> in the environment, as in Program.cs.
+# config.yml, over it Ameto__<key> in the environment, and over both the arguments of the service
+# (--Ameto:<key>=), as in Program.cs.
+
+# The first line that this script does not read, and nothing where it reads them all. `Ameto:` has to stand
+# once, on a line of its own, with its keys indented under it: in another form its keys would be passed over,
+# and the server would go on with an empty directory.
+function Get-UnreadLine([string]$Path) {
+    $inside = $false; $level = 0; $seen = $false; $found = $false; $number = 0
+    foreach ($line in [System.IO.File]::ReadAllLines($Path)) {
+        $number++
+        if ($line -match '^\s*(#|$)|^%') { continue }
+        if ($line -match '^(---|\.\.\.)') {
+            if ($seen -or $line -notmatch '^(---|\.\.\.)\s*(#.*)?$') { return $number }
+            continue
+        }
+        if ($line -match '^[^ ]') {
+            if ($line -match '^[\t{[&*!?]') { return $number }
+            $seen = $true; $level = 0
+            $inside = ($line -replace '["''\s]', '') -like 'Ameto:*'
+            if ($inside -and ($found -or ($line -split ':', 2)[1] -notmatch '^\s*(#.*)?$')) { return $number }
+            if ($inside) { $found = $true }
+            continue
+        }
+        if (-not $seen) { return $number }
+        if (-not $inside) { continue }
+        $rest = $line.TrimStart(' '); $indent = $line.Length - $rest.Length
+        if (-not $level) { $level = $indent; if ($rest -match '^[\t{[&*!|>-]') { return $number } }
+        if ($indent -eq $level -and $rest -match '^(<<|\?)') { return $number }
+    }
+}
 
 # The line of a key directly under `Ameto:`, and what stands after its colon.
 function Find-ConfigLine([string[]]$Lines, [string]$Key) {
@@ -75,6 +104,7 @@ function Find-ConfigLine([string[]]$Lines, [string]$Key) {
 # script does not read: better no answer than a wrong directory.
 function Get-ConfigValue([string]$Path, [string]$Key) {
     if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    if ($unread = Get-UnreadLine $Path) { throw "$Path cannot be read at line $unread" }
     $line = Find-ConfigLine ([System.IO.File]::ReadAllLines($Path)) $Key
     if (-not $line -or $line.Index -lt 0) { return $null }
     $value = switch -Regex ($line.Value.Trim()) {
@@ -87,17 +117,21 @@ function Get-ConfigValue([string]$Path, [string]$Key) {
     return $value
 }
 
-# One line of config.yml changes, the rest of the file stays as it is.
+# One line of config.yml changes, the rest of the file stays as it is, and its encoding too.
 function Set-ConfigValue([string]$Path, [string]$Key, [string]$Value) {
-    $text    = [System.IO.File]::ReadAllText($Path)
+    $reader  = [System.IO.StreamReader]::new($Path, [System.Text.UTF8Encoding]::new($false), $true)
+    try { $text = $reader.ReadToEnd(); $encoding = $reader.CurrentEncoding } finally { $reader.Dispose() }
     $newLine = $text.Contains("`r`n") ? "`r`n" : "`n"
     $lines   = [System.Collections.Generic.List[string]]($text -split "`r?`n")
     $line    = Find-ConfigLine $lines $Key
     if (-not $line)               { $lines.InsertRange(0, [string[]]('Ameto:', "  ${Key}: $Value")) }
     elseif ($line.Index -lt 0)    { $lines.Insert($line.Section + 1, "  ${Key}: $Value") }
     else                          { $lines[$line.Index] = (' ' * $line.Indent) + "${Key}: $Value" }
-    [System.IO.File]::WriteAllText("$Path.new", ($lines -join $newLine))
-    Move-Item -LiteralPath "$Path.new" -Destination $Path -Force
+    try {
+        [System.IO.File]::WriteAllText("$Path.new", ($lines -join $newLine), $encoding)
+        Move-Item -LiteralPath "$Path.new" -Destination $Path -Force
+    }
+    finally { Remove-Item -LiteralPath "$Path.new" -Force -ErrorAction SilentlyContinue }
 }
 
 # A path as it can stand in config.yml.
@@ -106,24 +140,63 @@ function ConvertTo-YamlPath([string]$Path) {
     if ($word -match '^[A-Za-z]:[A-Za-z0-9/._-]*$') { $word } else { "'$($word -replace "'", "''")'" }
 }
 
-# Ameto__<key> of the service, else of the machine.
-function Get-EnvironmentValue([string]$Key) {
-    $own = (Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\$ServiceName" -ErrorAction SilentlyContinue).Environment |
-        Where-Object { $_ -like "Ameto__$Key=*" } | Select-Object -Last 1
-    if ($own) { return ($own -split '=', 2)[1] }
+# The service as Windows has it: where it runs from, what stands after the program in its command line, and the
+# variables of its own. $null where there is none that runs Ameto.Server.exe.
+function Read-AmetoService($Registered) {
+    if ("$($Registered.PathName)" -notmatch '^\s*(?:"([^"]+\\Ameto\.Server\.exe)"|(.+?\\Ameto\.Server\.exe))(.*)$') { return $null }
+    return @{
+        Name        = $Registered.Name
+        Directory   = Split-Path ($Matches[1] ? $Matches[1] : $Matches[2])
+        Arguments   = $Matches[3].TrimEnd()
+        Environment = @((Get-ItemProperty "HKLM:\SYSTEM\CurrentControlSet\Services\$($Registered.Name)" -ErrorAction SilentlyContinue).Environment)
+    }
+}
+
+# What the service gives the server over config.yml: its arguments, its own variables, else those of the machine.
+function Get-ServiceValue($Service, [string]$Key) {
+    $value = $null
+    if ($Service) {
+        $words = @([regex]::Matches($Service.Arguments, '(?:[^\s"]|"[^"]*")+') | ForEach-Object { $_.Value -replace '"', '' })
+        for ($i = 0; $i -lt $words.Count; $i++) {
+            if ($words[$i] -match "^(?:--|/)?Ameto:$Key=(.*)$") { $value = $Matches[1] }
+            elseif ($words[$i] -match "^(?:--|/)Ameto:$Key$" -and $i + 1 -lt $words.Count) { $value = $words[$i + 1] }
+        }
+        if ($value) { return $value }
+        $own = $Service.Environment | Where-Object { $_ -like "Ameto__$Key=*" } | Select-Object -Last 1
+        if ($own) { return ($own -split '=', 2)[1] }
+    }
     return [Environment]::GetEnvironmentVariable("Ameto__$Key", 'Machine')
 }
 
-function Get-Setting([string]$Path, [string]$Key) {
-    $value = Get-EnvironmentValue $Key
+function Get-Setting($Service, [string]$Path, [string]$Key) {
+    $value = Get-ServiceValue $Service $Key
     if ($value) { $value } else { Get-ConfigValue $Path $Key }
 }
 
-# The data directory as the server resolves it. Windows starts a service in system32, and a relative
+# A data directory as the server resolves it. Windows starts a service in system32, and a relative
 # directory counts from there.
-function Get-DataDirectory([string]$Path) {
-    $value = Get-Setting $Path 'DataDirectory'
-    return [System.IO.Path]::TrimEndingDirectorySeparator([System.IO.Path]::GetFullPath(($value ? $value : 'data'), [Environment]::SystemDirectory))
+function Resolve-DataDirectory([string]$Value) {
+    return [System.IO.Path]::TrimEndingDirectorySeparator([System.IO.Path]::GetFullPath(($Value ? $Value : 'data'), [Environment]::SystemDirectory))
+}
+function Get-DataDirectory($Service, [string]$Path) { Resolve-DataDirectory (Get-Setting $Service $Path 'DataDirectory') }
+
+# The other services that run Ameto.Server.exe, each with its data directory: $null where it cannot be read.
+function Get-OtherServices {
+    foreach ($registered in Get-CimInstance Win32_Service | Where-Object { $_.Name -ne $ServiceName }) {
+        $other = Read-AmetoService $registered
+        if (-not $other) { continue }
+        $other.Data = try { Get-DataDirectory $other (Join-Path $other.Directory 'config.yml') } catch { $null }
+        $other
+    }
+}
+
+# The name of another service that runs from a directory or has its data there, or below it.
+function Get-UserOf([string]$Path) {
+    foreach ($other in $others) {
+        foreach ($used in $other.Directory, $other.Data) {
+            if ($used -and "$used\".StartsWith("$Path\", [StringComparison]::OrdinalIgnoreCase)) { return $other.Name }
+        }
+    }
 }
 
 function Test-HasFiles([string]$Path) {
@@ -153,21 +226,53 @@ Write-Host "  Ameto  ·  Windows Service Installer" -ForegroundColor Cyan
 Write-Host "═══════════════════════════════════════════" -ForegroundColor Cyan
 Write-Host ""
 
+# Whatever ends an upgrade half way, the server that ran before runs again.
+$work    = $null      # the directory of this run in the program's own
+$stopped = $false
+trap {
+    Write-Host "  ERROR: $_" -ForegroundColor Red
+    if ($work) { Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue }
+    if ($stopped) {
+        Write-Warn "The upgrade did not come to its end. The service '$ServiceName' is started again."
+        Start-Service -Name $ServiceName -ErrorAction SilentlyContinue
+    }
+    elseif ($work -and $existingSvc) { Write-Warn "The server was not stopped, and its files are as they were." }
+    exit 1
+}
+
 # ── What is here ──────────────────────────────────────────────────────────────
 $existingSvc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
+$service     = $null
 $runningFrom = $null
 $processId   = 0
+$others      = @(Get-OtherServices)
 if ($existingSvc) {
     $registered = Get-CimInstance Win32_Service -Filter "Name = '$ServiceName'"
     $processId  = $registered.ProcessId
-    if ($registered.PathName -notmatch '^\s*(?:"([^"]+\\Ameto\.Server\.exe)"|(.+?\\Ameto\.Server\.exe))') {
+    $service    = Read-AmetoService $registered
+    if (-not $service) {
         Stop-WithError "the service '$ServiceName' does not run Ameto.Server.exe.", "Nothing was changed: give another name with -ServiceName."
     }
-    $runningFrom = Split-Path ($Matches[1] ? $Matches[1] : $Matches[2])
+    $runningFrom = $service.Directory
+}
+elseif ($Uninstall -and -not $InstallDir -and $ServiceName -ne 'Ameto') {
+    Stop-WithError "there is no service '$ServiceName'$($others ? " (Ameto runs here as: $($others.Name -join ', '))" : '').",
+        "Nothing was changed: for an install whose service is gone, name its directory with -InstallDir."
 }
 if (-not $InstallDir) { $InstallDir = $runningFrom ? $runningFrom : "C:\Program Files\Ameto" }
 $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
+$InstallDir = [System.IO.Path]::TrimEndingDirectorySeparator($InstallDir)
 if (Test-SharedDirectory $InstallDir) { Stop-WithError "$InstallDir holds more than Ameto: give a directory of its own with -InstallDir." }
+if ($Uninstall -and $runningFrom -and $InstallDir -ne $runningFrom) {
+    Stop-WithError "the service '$ServiceName' runs from $runningFrom, not from $InstallDir.", "Nothing was changed: leave -InstallDir out, or name another service with -ServiceName."
+}
+if ($InstallDir -ne $runningFrom -and ($other = Get-UserOf $InstallDir)) {
+    Stop-WithError "$InstallDir belongs to the service '$other'.", "Nothing was changed: for that one, add -ServiceName '$other'; for one more install, give a directory of its own with -InstallDir."
+}
+
+# What names this install in the commands that are printed, where it is not the usual one.
+$options = ($ServiceName -eq 'Ameto') ? '' : " -ServiceName '$ServiceName'"
+if ($options -or $InstallDir -ne "C:\Program Files\Ameto") { $options += " -InstallDir '$InstallDir'" }
 
 # The config.yml the server has: of the directory it runs from, which may be another one than asked for now.
 $configPath = Join-Path $InstallDir "config.yml"
@@ -178,7 +283,8 @@ if ($DataDirectory) {
     $DataDirectory = [System.IO.Path]::TrimEndingDirectorySeparator($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DataDirectory))
     if (Test-SharedDirectory $DataDirectory) { Stop-WithError "-DataDirectory takes a directory of its own for the data, not $DataDirectory." }
 }
-$current = try { Get-DataDirectory $usedConfig } catch { $null }
+$unread  = (Test-Path -LiteralPath $usedConfig) ? (Get-UnreadLine $usedConfig) : $null
+$current = try { Get-DataDirectory $service $usedConfig } catch { $null }
 
 # ── Uninstall ─────────────────────────────────────────────────────────────────
 if ($Uninstall) {
@@ -188,7 +294,7 @@ if ($Uninstall) {
     elseif (-not $existingSvc -and -not (Test-Path -LiteralPath $usedConfig)) {
         # Neither the service nor its config.yml is here to say: where an install may have left it.
         $current = @($DataDirectory; $current; "$env:ProgramData\$ServiceName\data") |
-            Where-Object { $_ -and (Test-Path -LiteralPath "$_\Ameto.db") } | Select-Object -First 1
+            Where-Object { $_ -and (Test-Path -LiteralPath "$_\Ameto.db") -and -not (Get-UserOf $_) } | Select-Object -First 1
     }
     elseif ($DataDirectory -and $DataDirectory -ne $current) {
         Stop-WithError "the data of this server is in $current, not in $DataDirectory.", "Nothing was changed: leave -DataDirectory out."
@@ -204,6 +310,12 @@ if ($Uninstall) {
         Write-Host ""
         if ((Test-SharedDirectory $current) -or "$InstallDir\".StartsWith("$current\", [StringComparison]::OrdinalIgnoreCase)) {
             Write-Warn "The directory holds more than that, and this script does not delete it."
+        }
+        elseif ($other = Get-UserOf $current) {
+            Write-Warn "The service '$other' has its data there too: this script does not delete it."
+        }
+        elseif ($others | Where-Object { -not $_.Data }) {
+            Write-Warn "Where another Ameto service has its data cannot be read, and it may be there: this script does not delete it."
         }
         elseif ([Console]::IsInputRedirected) {
             Write-Warn "No terminal to answer in: the data stays."
@@ -233,14 +345,37 @@ if ($Uninstall) {
         if ($here) { Write-Warn "Not all of it could be deleted." } else { Write-Ok "Data directory removed." }
     }
 
+    # What named the directory may have gone with the service: config.yml says it from now on, for the next install.
+    if ($here -and $unread) {
+        Write-Warn "$usedConfig cannot be read at line $unread, and nothing else names the data:"
+        Write-Warn "before the next install write it anew, with 'DataDirectory: $(ConvertTo-YamlPath $current)' under 'Ameto:'."
+    }
+    elseif ($here -and (Test-Path -LiteralPath $usedConfig)) {
+        $named = try { Resolve-DataDirectory (Get-ConfigValue $usedConfig 'DataDirectory') } catch { '' }
+        if ($named -ne $current) {
+            try {
+                Set-ConfigValue $usedConfig 'DataDirectory' (ConvertTo-YamlPath $current)
+                Write-Ok "config.yml names the directory of the data from now on."
+            }
+            catch { $options += " -DataDirectory '$current'" }
+        }
+    }
+    elseif ($here -and $DataDirectory) { $options += " -DataDirectory '$current'" }
+
+    $again = '.\install.ps1'
+    if (Test-Path -LiteralPath $InstallDir) {
+        if ($PSScriptRoot -ne $InstallDir) { Copy-Item -LiteralPath $PSCommandPath -Destination "$InstallDir\install.ps1" -Force }
+        $again = "& '$InstallDir\install.ps1'"
+    }
+
     Write-Host ""
     Write-Ok "Uninstall complete. Kept:"
     if ($here) { Write-Host "    Data:     $current" }
     if (Test-Path -LiteralPath $InstallDir) { Write-Host "    Program:  $InstallDir, with config.yml" }
     Write-Host ""
     if ($here) {
-        Write-Host "  To go on with the data:   .\install.ps1"
-        Write-Host "  To delete it:             .\install.ps1 -Uninstall"
+        Write-Host "  To go on with the data:   $again$options"
+        Write-Host "  To delete it:             $again -Uninstall$options"
         Write-Host ""
     }
     exit 0
@@ -272,25 +407,30 @@ Write-Ok "Binary: $BinaryPath"
 $hadConfig = Test-Path -LiteralPath $usedConfig
 if (-not $hadConfig) { $usedConfig = Join-Path $sourceDir "config.yml" }
 if (-not (Test-Path -LiteralPath $usedConfig)) { Stop-WithError "there is no config.yml beside $BinaryPath." }
+if (-not $hadConfig) { $unread = Get-UnreadLine $usedConfig }
+if ($unread) { Stop-WithError "$usedConfig cannot be read at line $unread.", "Nothing was changed: 'Ameto:' has to stand there once, on a line of its own, with its keys indented under it." }
 if (-not $current) { Stop-WithError "DataDirectory in $usedConfig cannot be read, so where the data is cannot be told. Nothing was changed." }
 
 foreach ($given in @(@('DataDirectory', $DataDirectory), @('HttpPort', ($HttpPort ? "$HttpPort" : '')))) {
-    $set = Get-EnvironmentValue $given[0]
+    $set = Get-ServiceValue $service $given[0]
     if ($given[1] -and $set -and $set -ne $given[1]) {
-        Stop-WithError "Ameto__$($given[0])=$set is set in the environment and wins over config.yml.", "Nothing was changed: change it there, or leave -$($given[0]) out."
+        Stop-WithError "$($given[0]) is set to $set in the environment or the arguments of the service, over config.yml.", "Nothing was changed: change it there, or leave -$($given[0]) out."
     }
 }
 
-# Without the service or a config.yml nothing says that system32\data is Ameto's, but its database does.
-$hasData = ($existingSvc -or $hadConfig) ? (Test-HasFiles $current) : (Test-Path -LiteralPath "$current\Ameto.db")
+# Without the service or a config.yml nothing says that system32\data is Ameto's, but its database does. It may
+# be that of another service, and then this is one more install.
+$hasData = ($existingSvc -or $hadConfig) ? (Test-HasFiles $current) : ((Test-Path -LiteralPath "$current\Ameto.db") -and -not (Get-UserOf $current))
 if ($hasData) {
     if ($DataDirectory -and $DataDirectory -ne $current) {
         # An install goes on with the data it has: another directory is an empty one until the data is in it.
-        Stop-WithError "this install has its data in $current, and -DataDirectory names $DataDirectory.",
-            "Nothing was changed. To go on with the data where it is, leave -DataDirectory out.",
-            "To move it, stop the server, move the directory, and run this again:", "",
-            "  Stop-Service $ServiceName",
-            "  robocopy `"$current`" `"$DataDirectory`" /E /MOVE"
+        # Robocopy would write over files of the same name, Ameto.db of another server among them.
+        $move = (Test-HasFiles $DataDirectory) ? @("To move it, name a directory that is empty: there are files in $DataDirectory already.")
+            : @("To move it, stop the server, move the directory, and run this again:", "",
+                "  Stop-Service $ServiceName",
+                "  robocopy `"$current`" `"$DataDirectory`" /E /MOVE")
+        Stop-WithError (@("this install has its data in $current, and -DataDirectory names $DataDirectory.",
+            "Nothing was changed. To go on with the data where it is, leave -DataDirectory out.") + $move)
     }
     $DataDirectory = $current
     if (-not $existingSvc) { Write-Ok "Found the data of an earlier install: $current" }
@@ -309,7 +449,11 @@ else {
     if (Test-HasFiles $DataDirectory) { Write-Ok "Found the data of an earlier install: $DataDirectory" }
 }
 
-$portWas = try { [int](Get-Setting $usedConfig 'HttpPort') } catch { Stop-WithError "HttpPort in $usedConfig cannot be read. Nothing was changed." }
+if (-not $existingSvc -and ($other = Get-UserOf $DataDirectory)) {
+    Stop-WithError "$DataDirectory has the data of the service '$other', and two servers cannot share it.", "Nothing was changed: give another directory with -DataDirectory."
+}
+
+$portWas = try { [int](Get-Setting $service $usedConfig 'HttpPort') } catch { Stop-WithError "HttpPort in $usedConfig cannot be read. Nothing was changed." }
 if (-not $portWas)  { $portWas = 5341 }
 if (-not $HttpPort) { $HttpPort = $portWas }
 
@@ -319,14 +463,14 @@ if ($existingSvc) {
     if ($HttpPort -ne $portWas) { Write-Warn "It listens on port $portWas, and would listen on $HttpPort from now on." }
     $overwrite = Read-Host "  Update existing installation? [y/N]"
     if ($overwrite -ne 'y' -and $overwrite -ne 'Y') { exit 0 }
-
-    Write-Step "Stopping existing service..."
-    Stop-AmetoService $existingSvc $processId
 }
 
-# ── Copy binary to install directory ─────────────────────────────────────────
-Write-Step "Installing to $InstallDir ..."
-New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+# ── Copy the files beside the ones in use ─────────────────────────────────────
+# The server runs until they are all here: on a full disk it goes on as it was.
+Write-Step "Copying the program to $InstallDir ..."
+Remove-Item "$InstallDir\.install-*" -Recurse -Force -ErrorAction SilentlyContinue      # of a run that was killed
+$work = Join-Path $InstallDir ".install-$PID"
+New-Item -ItemType Directory -Path $work -Force | Out-Null
 
 # Everything from the binary's directory (runtime, assets, etc.) but config.yml: the one that is here is the user's.
 if ($sourceDir -ne $InstallDir) {
@@ -336,17 +480,32 @@ if ($sourceDir -ne $InstallDir) {
         # A server that was tried out from the bundle left its data there. Copied, it could overwrite the
         # data of the install.
         if (Test-Path -LiteralPath "$($entry.FullName)\Ameto.db") { Write-Warn "Not copied: $($entry.FullName), the data of a server that ran from there."; continue }
-        Copy-Item -LiteralPath $entry.FullName -Destination $InstallDir -Recurse -Force
+        Copy-Item -LiteralPath $entry.FullName -Destination $work -Recurse -Force
     }
 }
-if ($PSScriptRoot -ne $InstallDir) { Copy-Item -LiteralPath $PSCommandPath -Destination "$InstallDir\install.ps1" -Force }
+if ($PSScriptRoot -ne $InstallDir) { Copy-Item -LiteralPath $PSCommandPath -Destination "$work\install.ps1" -Force }
+
+if ($existingSvc) {
+    Write-Step "Stopping existing service..."
+    $stopped = $existingSvc.Status -ne 'Stopped'
+    Stop-AmetoService $existingSvc $processId
+}
+
+# ── Install files ─────────────────────────────────────────────────────────────
+foreach ($entry in Get-ChildItem -LiteralPath $work -Recurse -Force) {
+    $target = Join-Path $InstallDir ([System.IO.Path]::GetRelativePath($work, $entry.FullName))
+    if ($entry.PSIsContainer) { New-Item -ItemType Directory -Path $target -Force | Out-Null }
+    else { [System.IO.File]::Move($entry.FullName, $target, $true) }
+}
+Remove-Item -LiteralPath $work -Recurse -Force
+$work = $null
 
 if ($hadConfig) { Write-Warn "Kept the config.yml that was here." }
 if ($usedConfig -ne $configPath) { Copy-Item -LiteralPath $usedConfig -Destination $configPath }
 
 # What was settled above, where config.yml does not say it yet.
-if ((Get-DataDirectory $configPath) -ne $DataDirectory) { Set-ConfigValue $configPath 'DataDirectory' (ConvertTo-YamlPath $DataDirectory) }
-if ("$(Get-Setting $configPath 'HttpPort')" -ne "$HttpPort") { Set-ConfigValue $configPath 'HttpPort' $HttpPort }
+if ((Get-DataDirectory $service $configPath) -ne $DataDirectory) { Set-ConfigValue $configPath 'DataDirectory' (ConvertTo-YamlPath $DataDirectory) }
+if ("$(Get-Setting $service $configPath 'HttpPort')" -ne "$HttpPort") { Set-ConfigValue $configPath 'HttpPort' $HttpPort }
 
 # ── Create / ensure data directory ────────────────────────────────────────────
 Write-Step "Data directory: $DataDirectory"
@@ -362,7 +521,7 @@ $exePath = Join-Path $InstallDir "Ameto.Server.exe"
 
 $svcParams = @{
     Name           = $ServiceName
-    BinaryPathName = "`"$exePath`""
+    BinaryPathName = "`"$exePath`"$($service ? $service.Arguments : '')"
     DisplayName    = "Ameto Server"
     Description    = "High-performance structured log server (Ameto)"
     StartupType    = "Automatic"
@@ -392,6 +551,7 @@ Set-Acl -Path $DataDirectory -AclObject $acl
 # ── Start the service ─────────────────────────────────────────────────────────
 Write-Step "Starting service '$ServiceName' ..."
 $startedAt = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss', [cultureinfo]::InvariantCulture)
+$stopped = $false
 Start-Service -Name $ServiceName
 $svc = Get-Service -Name $ServiceName
 $svc.WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
@@ -440,7 +600,7 @@ Write-Host "══════════════════════�
 Write-Host "  Installation complete!" -ForegroundColor Green
 Write-Host "═══════════════════════════════════════════" -ForegroundColor Green
 Write-Host ""
-$scheme = try { (Get-Setting $configPath 'SslCertPath') ? 'https' : 'http' } catch { 'http' }
+$scheme = try { (Get-Setting $service $configPath 'SslCertPath') ? 'https' : 'http' } catch { 'http' }
 Write-Host "  UI:      ${scheme}://localhost:$HttpPort" -ForegroundColor Cyan
 Write-Host "  Login:   $(@($login)[0])" -ForegroundColor Yellow
 @($login) | Select-Object -Skip 1 | ForEach-Object { Write-Host "           $_" -ForegroundColor Yellow }
@@ -450,6 +610,5 @@ Write-Host ""
 Write-Host "  Manage:" -ForegroundColor Gray
 Write-Host "    Start:     Start-Service $ServiceName" -ForegroundColor Gray
 Write-Host "    Stop:      Stop-Service  $ServiceName" -ForegroundColor Gray
-$options = ($ServiceName -eq 'Ameto') ? '' : " -ServiceName '$ServiceName'"
 Write-Host "    Uninstall: & '$InstallDir\install.ps1' -Uninstall$options" -ForegroundColor Gray
 Write-Host ""
