@@ -850,7 +850,8 @@ public static class EndpointMapper
             // so it is compiled once and carried on each request (the executor checks the
             // text matches before trusting it); the deadline's linked source and timer are
             // re-armed per poll instead of rebuilt — a tail polls up to ten times a second.
-            var prepared = KeptForATail(filter);
+            var filters    = new TailFilters(filter);
+            int lastPolled = 0;   // rows the poll before gave
             bool saidRanOut = false;   // once a connection, of a pattern that ran out of time
             using var deadline = guard.StartDeadline(ctx.RequestAborted);
             deadline.Disarm();
@@ -902,8 +903,7 @@ public static class EndpointMapper
                     // PageSize/MinInterval however fast the machine is.
                     int wanted = behind ? Math.Min(pageSize * CatchUpPageFactor, 10_000) : pageSize;
 
-                    // Each poll is a read of its own: what one spent on a slow pattern is not the next one's.
-                    var own = prepared?.ForOneRead() ?? Ameto.Query.Filtering.CompiledFilter.Compile(filter);
+                    var own = filters.ForPollAfter(lastPolled);
 
                     var request = new QueryRequest
                     {
@@ -1024,6 +1024,7 @@ public static class EndpointMapper
                             cursor   = sse.LastRowId;
                             cursorTs = sse.LastRowTimestampTicks;
                         }
+                        lastPolled = newCount;
 
                         if (deadline.TimedOut)
                         {
@@ -1492,14 +1493,31 @@ public static class EndpointMapper
             ctx);
 
     /// <summary>
-    /// A live tail's filter, compiled once for all its polls. Null for one that compares <c>@t</c> to a
-    /// literal: a time without a date is of the day it is read on, so each poll compiles that one. A poll reads by
-    /// <see cref="Ameto.Query.Filtering.CompiledFilter.ForOneRead()"/> of it.
+    /// The filter a live tail reads by, poll after poll. It is compiled once, but for one that compares
+    /// <c>@t</c> to a literal: a time without a date is of the day it is read on, so each poll compiles that one.
+    ///
+    /// <para>A poll counts for itself what it left undecided. The repeats of a pattern that ran out of time it shares
+    /// with the polls before it, back to the last that gave a row: a tail starts after the last row it gave, so until
+    /// it gives another it reads the same events at every poll, and a value the pattern is slow on would be read
+    /// three times at each.</para>
     /// </summary>
-    internal static Ameto.Query.Filtering.CompiledFilter? KeptForATail(string? filter)
+    internal sealed class TailFilters
     {
-        var compiled = Ameto.Query.Filtering.CompiledFilter.Compile(filter);
-        return compiled.ComparesTheTimeToALiteral ? null : compiled;
+        private readonly string? _text;
+        private readonly Ameto.Query.Filtering.CompiledFilter? _kept;
+        private Ameto.Query.Filtering.CompiledFilter? _last;
+
+        public TailFilters(string? text)
+        {
+            _text = text;
+            var compiled = Ameto.Query.Filtering.CompiledFilter.Compile(text);
+            _kept = compiled.ComparesTheTimeToALiteral ? null : compiled;
+        }
+
+        /// <param name="rows">How many rows the poll before this one gave; 0 for the first.</param>
+        public Ameto.Query.Filtering.CompiledFilter ForPollAfter(int rows) =>
+            _kept is null ? Ameto.Query.Filtering.CompiledFilter.Compile(_text)
+                          : _last = rows > 0 || _last is null ? _kept.ForOneRead() : _last.ForPartOfARead();
     }
 
     /// <summary>503 with Retry-After: the server is at its search limit right now.</summary>
