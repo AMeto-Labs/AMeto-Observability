@@ -896,7 +896,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
         ArrayPool<byte>.Shared.Return(_rangeBlocks);
         if (_memo is not null)
         {
-            ArrayPool<byte>.Shared.Return(_memo, clearArray: true);
+            ArrayPool<byte>.Shared.Return(_memo);   // uncleared: a slot counts only by _memoLength, which every builder starts empty
             _memo = null;
         }
         _filters     = [];
