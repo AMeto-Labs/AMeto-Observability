@@ -37,11 +37,12 @@ namespace Ameto.Integration.Tests;
 ///   <item>a uint64 ABOVE <c>long.MaxValue</c>, at the top level of the map: the decode throws, so
 ///   the WHOLE map is reported as <c>{}</c> — not the one key. The same for a non-string key, a
 ///   torn map, and a payload that is not a map at all;</item>
-///   <item>float32 and float64: <c>double.ToString()</c> — shortest round-trip, and IN THE CURRENT
-///   CULTURE (issue #86). That is why every body here is captured twice: under the invariant
-///   culture, and under a synthetic culture whose decimal separator, minus sign, exponent plus
-///   sign, NaN and infinity symbols are all different — built by hand rather than taken from ICU
-///   so the expected bytes cannot move with the ICU data of whichever machine runs this;</item>
+///   <item>float32 and float64: <c>double.ToString()</c> — shortest round-trip, and, as every number
+///   here, IN THE INVARIANT CULTURE: what the page shows of a span is what its menu searches for, and a
+///   query compares the invariant text (issue #86). It was the current culture's until the values of
+///   events could be searched for. That is why every body here is asked for twice: under the invariant
+///   culture, and under a synthetic one whose decimal separator, minus sign, exponent plus
+///   sign, NaN and infinity symbols are all different. It is the same body;</item>
 ///   <item>bool: <c>"True"</c> / <c>"False"</c>; nil, arrays, nested maps, binary and extensions:
 ///   <c>""</c>;</item>
 ///   <item>a key that appears twice: ONE property, at the position of the FIRST copy, holding the
@@ -82,7 +83,7 @@ public sealed class TraceDetailShapeTests : IClassFixture<AmetoWebAppFactory>
         // The request culture is the TEST's: TestServer carries the caller's ExecutionContext —
         // and CultureInfo.CurrentCulture with it — into the handler only when asked. Without it
         // the handler formats under the machine's culture, and these bodies would differ between
-        // this dev box (ru-KZ) and CI (en-US).
+        // this dev box (ru-KZ) and CI (en-US) if a number were written in it.
         //
         // BEFORE CreateClient, not after: the flag is COPIED into the client's handler when the
         // client is made. Set after, the class's FIRST test ran on a client that did not carry the
@@ -422,14 +423,14 @@ public sealed class TraceDetailShapeTests : IClassFixture<AmetoWebAppFactory>
         WriteDetailTrace();
         string path = $"/api/traces/{Id(DetailTrace)}";
 
-        await AssertBodyAsync(path, CultureInfo.InvariantCulture, Joined(DetailInvariant), "hot, invariant");
-        await AssertBodyAsync(path, Odd,                          Joined(DetailOdd),       "hot, odd culture");
+        await AssertBodyAsync(path, CultureInfo.InvariantCulture, Joined(DetailBody), "hot, invariant");
+        await AssertBodyAsync(path, Odd,                          Joined(DetailBody), "hot, odd culture");
 
         _traces.FlushHotTier();
         Assert.True(_traces.ColdSegmentCountForTest > 0, "the flush wrote no segment");
 
-        await AssertBodyAsync(path, CultureInfo.InvariantCulture, Joined(DetailInvariant), "cold, invariant");
-        await AssertBodyAsync(path, Odd,                          Joined(DetailOdd),       "cold, odd culture");
+        await AssertBodyAsync(path, CultureInfo.InvariantCulture, Joined(DetailBody), "cold, invariant");
+        await AssertBodyAsync(path, Odd,                          Joined(DetailBody), "cold, odd culture");
     }
 
     [Fact]
@@ -483,8 +484,8 @@ public sealed class TraceDetailShapeTests : IClassFixture<AmetoWebAppFactory>
 
         async Task Check(string tier)
         {
-            await AssertBodyAsync(both,    CultureInfo.InvariantCulture, Joined(CompareInvariant), $"{tier}, compare, invariant");
-            await AssertBodyAsync(both,    Odd,                          Joined(CompareOdd),       $"{tier}, compare, odd culture");
+            await AssertBodyAsync(both,    CultureInfo.InvariantCulture, Joined(CompareBody), $"{tier}, compare, invariant");
+            await AssertBodyAsync(both,    Odd,                          Joined(CompareBody), $"{tier}, compare, odd culture");
             await AssertBodyAsync(unknown, CultureInfo.InvariantCulture, Joined(CompareUnknown),   $"{tier}, compare with an unknown trace");
         }
 
@@ -556,7 +557,7 @@ public sealed class TraceDetailShapeTests : IClassFixture<AmetoWebAppFactory>
 
     // ── The captured bodies ──────────────────────────────────────────────────
 
-    private const string DetailInvariant = """
+    private const string DetailBody = """
         [{"traceId":"abcdef00123456789abcdef000000001","spanId":"a1a1a1a1a1a1a1a1","parentSpanId":"0000000000000000","startTimeUnixNano":4102444800000000000,"durationNanos":100000000,"name":"GET /orders?id=<1>&x='y'","serviceName":"сервис-α","kind":"Server","status":"Ok","httpStatusCode":200,"attributes":{
         "str":"plain",
         "str.empty":"",
@@ -581,57 +582,6 @@ public sealed class TraceDetailShapeTests : IClassFixture<AmetoWebAppFactory>
         "f64.ninf":"-Infinity",
         "f64.negzero":"-0",
         "f32":"0.10000000149011612",
-        "bool.t":"True",
-        "bool.f":"False",
-        "nil":"",
-        "arr":"",
-        "map":"",
-        "bin":"",
-        "ext":"",
-        "dup":"second",
-        "":"empty-key-value",
-        "ключ<&>":"v",
-        "k�":"badkey",
-        "tail":"after the duplicate"}},
-        {"traceId":"abcdef00123456789abcdef000000001","spanId":"b2b2b2b2b2b2b2b2","parentSpanId":"a1a1a1a1a1a1a1a1","startTimeUnixNano":4102444800001000000,"durationNanos":10000000,"name":"child-bigint","serviceName":"billing","kind":"Client","status":"Error","httpStatusCode":503,"attributes":{}},
-        {"traceId":"abcdef00123456789abcdef000000001","spanId":"c3c3c3c3c3c3c3c3","parentSpanId":"a1a1a1a1a1a1a1a1","startTimeUnixNano":4102444800002000000,"durationNanos":10000000,"name":"child-intkey","serviceName":"billing","kind":"Producer","status":"Unset","httpStatusCode":0,"attributes":{}},
-        {"traceId":"abcdef00123456789abcdef000000001","spanId":"d4d4d4d4d4d4d4d4","parentSpanId":"a1a1a1a1a1a1a1a1","startTimeUnixNano":4102444800003000000,"durationNanos":10000000,"name":"child-torn","serviceName":"billing","kind":"Consumer","status":"Ok","httpStatusCode":0,"attributes":{}},
-        {"traceId":"abcdef00123456789abcdef000000001","spanId":"e5e5e5e5e5e5e5e5","parentSpanId":"a1a1a1a1a1a1a1a1","startTimeUnixNano":4102444800004000000,"durationNanos":10000000,"name":"child-notmap","serviceName":"billing","kind":"Internal","status":"Ok","httpStatusCode":0,"attributes":{}},
-        {"traceId":"abcdef00123456789abcdef000000001","spanId":"f6f6f6f6f6f6f6f6","parentSpanId":"a1a1a1a1a1a1a1a1","startTimeUnixNano":4102444800005000000,"durationNanos":10000000,"name":"child-none","serviceName":"billing","kind":"Unspecified","status":"Ok","httpStatusCode":0,"attributes":{}},
-        {"traceId":"abcdef00123456789abcdef000000001","spanId":"0707070707070707","parentSpanId":"a1a1a1a1a1a1a1a1","startTimeUnixNano":4102444800006000000,"durationNanos":-1,"name":"child-trailing","serviceName":"billing","kind":"9","status":"7","httpStatusCode":-1,"attributes":{
-        "a":"b"}},
-        {"traceId":"abcdef00123456789abcdef000000001","spanId":"1818181818181818","parentSpanId":"a1a1a1a1a1a1a1a1","startTimeUnixNano":4102444800007000000,"durationNanos":0,"name":"child-emptymap","serviceName":"billing","kind":"Internal","status":"Ok","httpStatusCode":0,"attributes":{}},
-        {"traceId":"abcdef00123456789abcdef000000001","spanId":"2929292929292929","parentSpanId":"000000000000dead","startTimeUnixNano":4102444800008000000,"durationNanos":3000000,"name":"orphan \"quoted\" \\ name","serviceName":"ünï","kind":"Server","status":"Error","httpStatusCode":0,"attributes":{
-        "n":"1"}},
-        {"traceId":"abcdef00123456789abcdef000000001","spanId":"0000000000000000","parentSpanId":"a1a1a1a1a1a1a1a1","startTimeUnixNano":4102444800009000000,"durationNanos":1000000,"name":"no-span-id","serviceName":"billing","kind":"Internal","status":"Ok","httpStatusCode":0,"attributes":{
-        "z":"True"}}]
-        """;
-
-    private const string DetailOdd = """
-        [{"traceId":"abcdef00123456789abcdef000000001","spanId":"a1a1a1a1a1a1a1a1","parentSpanId":"0000000000000000","startTimeUnixNano":4102444800000000000,"durationNanos":100000000,"name":"GET /orders?id=<1>&x='y'","serviceName":"сервис-α","kind":"Server","status":"Ok","httpStatusCode":200,"attributes":{
-        "str":"plain",
-        "str.empty":"",
-        "str.escape":"quote\" backslash\\ <tag> & 'apos' +plus `tick` \n\t\u0001 end",
-        "str.unicode":"Ünïcödé кириллица 日本 \uD83D\uDE00",
-        "str.badutf8":"a�b�",
-        "int.fix":"63",
-        "int.u8":"200",
-        "int.u16":"1433",
-        "int.neg":"−5",
-        "int.neg16":"−200",
-        "int.min":"−9223372036854775808",
-        "int.max":"9223372036854775807",
-        "u64.forced":"12345",
-        "f64":"0,375",
-        "f64.neg":"−2,5",
-        "f64.big":"1E⁺20",
-        "f64.tiny":"1,5E−07",
-        "f64.pi":"3,141592653589793",
-        "f64.nan":"не-число",
-        "f64.inf":"∞",
-        "f64.ninf":"−∞",
-        "f64.negzero":"−0",
-        "f32":"0,10000000149011612",
         "bool.t":"True",
         "bool.f":"False",
         "nil":"",
@@ -729,25 +679,12 @@ public sealed class TraceDetailShapeTests : IClassFixture<AmetoWebAppFactory>
         {"spanId":"0000000000000201","name":"sibling at level 2","service":"svc","kind":"Client","status":"Error","totalMs":3.333,"selfMs":3.333,"children":[]}]}
         """;
 
-    private const string CompareInvariant = """
+    private const string CompareBody = """
         {"traceA":[{"traceId":"c0c0a0000000000100000000000000a1","spanId":"000000000000aa01","parentSpanId":"0000000000000000","startTimeUnixNano":4102444920000000000,"durationNanos":40000000,"name":"compare root","serviceName":"сервис","kind":"Server","status":"Ok","httpStatusCode":200,"attributes":{
         "s":"x <&> ü",
         "i":"-5",
         "d":"0.375",
         "big":"1E+20",
-        "b":"True",
-        "n":"",
-        "dup":"2"}},
-        {"traceId":"c0c0a0000000000100000000000000a1","spanId":"000000000000aa02","parentSpanId":"000000000000aa01","startTimeUnixNano":4102444920001000000,"durationNanos":10000000,"name":"compare child","serviceName":"db","kind":"Client","status":"Error","httpStatusCode":0,"attributes":{}}],
-        "traceB":[{"traceId":"c0c0b0000000000200000000000000b2","spanId":"000000000000bb01","parentSpanId":"0000000000000000","startTimeUnixNano":4102444920002000000,"durationNanos":5000000,"name":"other root","serviceName":"x","kind":"Server","status":"Unset","httpStatusCode":0,"attributes":{}}]}
-        """;
-
-    private const string CompareOdd = """
-        {"traceA":[{"traceId":"c0c0a0000000000100000000000000a1","spanId":"000000000000aa01","parentSpanId":"0000000000000000","startTimeUnixNano":4102444920000000000,"durationNanos":40000000,"name":"compare root","serviceName":"сервис","kind":"Server","status":"Ok","httpStatusCode":200,"attributes":{
-        "s":"x <&> ü",
-        "i":"−5",
-        "d":"0,375",
-        "big":"1E⁺20",
         "b":"True",
         "n":"",
         "dup":"2"}},

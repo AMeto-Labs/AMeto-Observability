@@ -4,12 +4,26 @@
   }
 </ng-template>
 
+<!-- Those of an event have a menu. They stay text all the same, which wraps and can be selected: in a button it does neither. -->
+<ng-template #asked let-pairs>
+  @for (pair of pairs; track pair.key) {
+    <span class="pair asks" [class.open]="asking() === pair" role="button" tabindex="0" title="Filter / copy"
+          (click)="askPair($event, pair)" (keydown.enter)="askPair($event, pair)" (keydown.space)="askPair($event, pair)"
+      ><b>{{ pair.key }}:</b> {{ pair.value }}</span>&ngsp;
+  }
+</ng-template>
+
 @switch (tab()) {
   @case ('exception') {
     @for (thrown of exceptions(); track $index) {
       <div class="exc-frame">
         <div class="exc-head">
           <span class="exc-says">
+            @if (thrown.type || thrown.message) {
+              <button type="button" class="tag-menu-btn" [class.open]="asking() === thrown" (click)="askThrown($event, thrown)" title="Filter / copy">
+                <lucide-icon name="list-filter" [size]="12" />
+              </button>
+            }
             @if (thrown.type || !thrown.message) { <span class="exc-type">{{ thrown.type || 'exception' }}</span> }
             @if (thrown.message) { <span class="exc-msg">{{ thrown.type ? ': ' : '' }}{{ thrown.message }}</span> }
           </span>
@@ -35,7 +49,8 @@
               <td class="ev-name"><span>{{ event.name }}</span></td>
               <td class="ev-more">
                 @if (event.text) { <span class="pair">{{ event.text }}</span>&ngsp; }
-                <ng-container [ngTemplateOutlet]="attributes" [ngTemplateOutletContext]="{ $implicit: event.pairs }" />
+                <!-- The row of an exception leads to its tab, wherever it is clicked. -->
+                <ng-container [ngTemplateOutlet]="event.thrown ? attributes : asked" [ngTemplateOutletContext]="{ $implicit: event.pairs }" />
               </td>
             </tr>
           }

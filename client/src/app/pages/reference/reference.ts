@@ -156,6 +156,9 @@ export class ReferenceComponent {
     { name: 'kind · span.kind', desc: 'server / client / producer / consumer / internal / unspecified (= and != only).', ex: `{ kind = server }` },
     { name: '.http.status_code', desc: 'Promoted HTTP status, from http.status_code or http.response.status_code (fast path; = != < <= > >=) — with its dot: without one it is only the attribute of that name. =~ and !~ read the attribute under that key as it was sent.', ex: `{ .http.status_code >= 500 }` },
     { name: 'nestedSetParent', desc: 'The root test: < 0 is a root span, one with no parent; >= 0 any other. Any other comparison is an error. A trace has one root, so a count of roots is a count of traces.', ex: `{ nestedSetParent < 0 }` },
+    { name: 'statusMessage', desc: 'The text of the span\'s status: what it says about its error (= != < <= > >= =~ !~).', ex: `{ statusMessage =~ '.*timed out.*' }` },
+    { name: 'event:name · event.name', desc: 'The name of any of the span\'s events. A recorded exception is an event named exception.', ex: `{ event:name = 'exception' }` },
+    { name: 'event.any.attribute', desc: 'An attribute of any of the span\'s events: event. and its key. An exception has exception.type, exception.message and exception.stacktrace.', ex: `{ event.exception.type =~ '.*Timeout.*' }` },
     { name: '.any.attribute', desc: 'Any span attribute — leading dot required.', ex: `{ .db.system = 'mssql' }` },
   ];
 
@@ -168,6 +171,8 @@ export class ReferenceComponent {
     `{ .http.status_code != nil && .http.status_code >= 500 }`,
     `{ nestedSetParent < 0 && name =~ 'GET /api/.*' }`,
     `{ .db.system = 'postgresql' && .db.statement !~ 'select .*' }`,
+    `{ service = 'payments' && event.exception.type = 'System.TimeoutException' }`,
+    `{ event:name = 'exception' && status != error }`,
   ];
 
   // ── Metrics (mirror of Ameto.Metrics) ──────────────────────────────────────

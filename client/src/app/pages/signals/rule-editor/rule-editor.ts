@@ -21,7 +21,7 @@ import { FilterFieldComponent } from '../../../shared/components/filter-field/fi
 import { SuggestInputDirective } from '../../../shared/suggest/suggest-input.directive';
 import { serverSentence, unavailableMessage } from '../../../shared/utils/unavailable';
 import {
-  ROOT_CONDITION, TRACEQL_KEYS, TRACEQL_TOKENS, asTheListReads, durationCondition, tqlString, windowForMinimum,
+  ROOT_CONDITION, TRACEQL_KEYS, TRACEQL_TOKENS, TRACEQL_WORD, asTheListReads, durationCondition, tqlString, windowForMinimum,
 } from '../../../shared/utils/traceql';
 import { groupByParam, metricFiltersText, parseMetricFilters, unparsedMetricFilters } from '../../../shared/utils/metric-filters';
 import { BUILTIN_SUGGESTIONS } from '../../events/store/events-filter.util';
@@ -148,6 +148,7 @@ export class RuleEditorComponent implements MayLeave {
   readonly traceExamples = ['{ status = error }', '{ duration > 500ms }', '{ .http.status_code >= 500 }'];
   /** What the TraceQL field suggests: the Traces page's own vocabulary. */
   readonly traceqlTokens = TRACEQL_TOKENS as string[];
+  readonly traceqlWord = TRACEQL_WORD;
   readonly ranges: PreviewRange[] = ['1h', '6h', '24h', '7d'];
   readonly maxGroupsLimit = MAX_GROUPS_LIMIT;
   // Documented literally (interpolation emits the {{…}} as text) — not evaluated as template expressions.

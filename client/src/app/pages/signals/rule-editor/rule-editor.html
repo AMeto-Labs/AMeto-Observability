@@ -158,7 +158,7 @@
             <div class="lbl-row"><span>Filter</span><span class="hint">TraceQL, as on the Traces page · the same suggestions · empty: every span</span></div>
             <div class="filter-frame" [class.bad]="filterError()">
               <lucide-icon name="braces" [size]="13" class="filter-icon" />
-              <input #tqlInput class="frame-input code" [ngModel]="draft().filter" (ngModelChange)="patch({ filter: $event })" [appSuggestInput]="traceqlTokens"
+              <input #tqlInput class="frame-input code" [ngModel]="draft().filter" (ngModelChange)="patch({ filter: $event })" [appSuggestInput]="traceqlTokens" [suggestPrefixRe]="traceqlWord"
                      (suggestSubmit)="runPreview()" placeholder='{ status = error && .http.route = "/pay" }' aria-label="TraceQL filter"
                      [attr.aria-invalid]="filterError() ? 'true' : null" spellcheck="false" autocomplete="off" />
               <span class="kbd-hint">Ctrl+Space</span>

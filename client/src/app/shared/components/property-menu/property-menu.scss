@@ -21,7 +21,11 @@
 .prop-menu.floating {
   position: fixed;
   z-index: 1000;
+  animation: pm-opens 0.3s step-end;
 }
+// It opens where the pointer is, and the second click of a double click is not for it: that one goes through to the text beneath,
+// where it picks a word and closes the menu.
+@keyframes pm-opens { from { pointer-events: none; } }
 
 .pm-header {
   padding: 4px 8px;

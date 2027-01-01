@@ -19,6 +19,8 @@
 
 .exc-says { flex: 1; min-width: 0; word-break: break-word; }
 
+.tag-menu-btn { @include menu-button; }
+
 .exc-msg { color: var(--txt); font-weight: var(--fw-regular); }
 .exc-at  { color: var(--text-muted); font-weight: var(--fw-regular); white-space: nowrap; }
 
@@ -72,6 +74,16 @@
   margin-right: 4px;
 
   b { font-weight: var(--fw-regular); font-style: italic; color: var(--msg-key); }
+
+  // One that has a menu.
+  &.asks {
+    border-radius: 3px;
+    text-decoration: underline dotted color-mix(in srgb, var(--text-muted) 60%, transparent);
+    text-underline-offset: 3px;
+    cursor: pointer;
+
+    &.open { background: var(--bg-main); outline: 1px solid var(--border); text-decoration: none; }
+  }
 }
 
 .ev-foot { padding: 6px; color: var(--text-muted); font-size: var(--fs-xs); }
@@ -118,4 +130,9 @@ button.link-id { cursor: pointer; }
 @media (max-width: 639px), (pointer: coarse) {
   .exc-copy { padding: 6px; margin: -6px 0 -6px -6px; }   // to the edge and not over it: the tab would scroll sideways
   .link-id  { padding: 4px 0; }
+}
+
+@media (pointer: coarse) {
+  .tag-menu-btn { @include menu-button-coarse; }
+  .pair.asks    { padding: 4px 0; }
 }

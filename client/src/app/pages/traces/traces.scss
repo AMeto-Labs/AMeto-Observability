@@ -1162,25 +1162,7 @@
 
 // ── Span-attribute context menu ──────────────────────────────────────────────
 
-// Always visible, matching the Events detail property button (.d-menu-btn).
-.tag-menu-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  margin-right: 5px;
-  padding: 0;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--text-muted);
-  cursor: pointer;
-  vertical-align: middle;
-  transition: color 0.12s, background 0.12s, border-color 0.12s;
-
-  &:hover, &.open { background: var(--bg-main); color: var(--text-primary); border-color: var(--border); }
-}
+.tag-menu-btn { @include menu-button; }
 
 // The span-attribute context menu now lives in the shared PropertyMenuComponent.
 
