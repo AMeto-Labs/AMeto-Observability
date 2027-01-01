@@ -82,18 +82,39 @@ public sealed class InPlaceUpdateTests : IDisposable
     }
 
     [Fact]
-    public void What_an_earlier_try_left_is_gone_whether_this_one_ends_well_or_not()
+    public void What_an_earlier_try_left_makes_room_for_this_one_and_is_gone_after_it()
     {
         Install();
-        var before = Files();
         Put("Ameto.Server.new", "a part");                   // as 1.1.0 left it
         Put("wwwroot/index.html.new", "a part");
         Put(".update/new/Ameto.Server", "a part");           // as a kill in the middle leaves it
-        Put("config.yml.new", "mine");
 
-        Assert.Throws<IOException>(() => InPlaceUpdate.Apply(Release(), _dir, _ => 0));
+        // The two large ones are gone when the room is looked at.
+        Assert.Throws<IOException>(() => InPlaceUpdate.Apply(Release(), _dir, _ =>
+        {
+            Assert.False(File.Exists(At("Ameto.Server.new")));
+            Assert.False(Directory.Exists(At(".update")));
+            return 0;
+        }));
+        InPlaceUpdate.Apply(Release(), _dir, _ => Plenty);
 
-        Assert.Equal(before.Append("config.yml.new = mine").Order(StringComparer.Ordinal), Files());
+        Assert.DoesNotContain(Files(), f => f.Contains("a part", StringComparison.Ordinal));
+    }
+
+    /// <summary>A name that ends in .new is anybody's: a certificate or an environment file that waits to take its place.</summary>
+    [Fact]
+    public void A_new_file_of_the_owner_beside_the_old_one_stays_over_a_start_and_over_an_update()
+    {
+        Install();
+        string[] theirs = ["ameto.env", "ameto.env.new", "site.pfx", "site.pfx.new", "config.yml.new", "certs/site.pfx.new", "wwwroot/mine.css.new", "Mine.new"];
+        foreach (string name in theirs) Put(name, "mine");
+        var before = Files();
+
+        InPlaceUpdate.Recover(_dir);
+        Assert.Equal(before, Files());
+
+        InPlaceUpdate.Apply(Release(), _dir, _ => Plenty);
+        Assert.Equal(theirs.Select(name => name + " = mine").Order(StringComparer.Ordinal), Files().Where(f => theirs.Contains(f.Split(' ')[0])));
     }
 
     /// <summary>
@@ -126,6 +147,54 @@ public sealed class InPlaceUpdateTests : IDisposable
         Put(".update/old/wwwroot/index.html", "old page");
 
         Assert.False(InPlaceUpdate.Recover(_dir));
+        Assert.Equal(before, Files());
+    }
+
+    /// <summary>A kill while the directory of an undone update was being deleted: the old files are all back in their places.</summary>
+    [Fact]
+    public void An_undone_update_whose_directory_is_half_deleted_is_in_nobodys_way()
+    {
+        Install();
+        var before = Files();
+        Put(".update/new/Ameto.Server", "new server");
+        Put(".update/added.txt", "wwwroot/app.js\nwwwroot/fonts/inter.woff2\nwwwroot/fonts\n");
+
+        InPlaceUpdate.Recover(_dir);
+        Assert.Equal(before, Files());
+
+        Put(".update/new/Ameto.Server", "new server");
+        Put(".update/added.txt", "wwwroot/app.js\n");
+        InPlaceUpdate.Apply(Release(), _dir, _ => Plenty);
+        Assert.Contains("Ameto.Server = new server", Files());
+    }
+
+    /// <summary>So that no kill leaves the list without the files: here it cannot be deleted, and they stay with it.</summary>
+    [Fact]
+    public void The_list_of_an_undone_update_is_deleted_before_the_files_it_speaks_of()
+    {
+        if (!OperatingSystem.IsWindows() && Environment.IsPrivilegedProcess) return;   // root deletes it all the same
+        Install();
+        var before = Files();
+        Put(".update/new/Ameto.Server", "new server");
+        Put(".update/added.txt", "");
+        Put(".update/old/wwwroot/index.html", "old page");
+        Put("wwwroot/index.html", "new page");
+
+        if (OperatingSystem.IsWindows())
+        {
+            using var held = File.Open(At(".update/added.txt"), FileMode.Open, FileAccess.Read, FileShare.Read);
+            Assert.ThrowsAny<Exception>(() => InPlaceUpdate.Recover(_dir));
+        }
+        else
+        {
+            File.SetUnixFileMode(At(".update"), UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            try { Assert.ThrowsAny<Exception>(() => InPlaceUpdate.Recover(_dir)); }
+            finally { File.SetUnixFileMode(At(".update"), UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
+        }
+        Assert.True(File.Exists(At(".update/new/Ameto.Server")));
+        Assert.True(Directory.Exists(At(".update/old")));
+
+        InPlaceUpdate.Recover(_dir);
         Assert.Equal(before, Files());
     }
 

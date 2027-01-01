@@ -50,22 +50,23 @@ internal static class InPlaceUpdate
             if (!File.Exists(Path.Combine(work.New, Program)))
                 throw new InvalidDataException($"The archive does not contain {Program}.");
 
+            foreach (string name in FilesInOrder(work.New)) DeletePart(target, name);
             Swap(work, target);
         }
         catch (Exception ex)
         {
             if (Undo(work, target) is { Count: > 0 } lost)
                 throw new IOException($"{ex.Message} These files of the version that runs could not be put back: {string.Join(", ", lost)}. They are in {work.Old}.", ex);
-            TryDelete(work.Root);
+            try { Clear(work); }
+            catch (Exception) { /* the next start undoes it once more, with nothing left to put back */ }
             throw new IOException($"{ex.Message} Nothing was changed: the server goes on with the version it has.", ex);
         }
-        File.Delete(work.Added);
-        TryDelete(work.Root);
+        Clear(work);
     }
 
     /// <summary>
     /// Clears what an earlier update left: of one that was cut off by a kill it puts the old files back, and of a
-    /// failed one of the releases up to 1.1.0 it removes a part of a file, "&lt;name&gt;.new" beside the file.
+    /// failed one of the releases up to 1.1.0 it removes the part of the server, which is the large one.
     /// </summary>
     /// <returns>Whether files were put back.</returns>
     public static bool Recover(string target)
@@ -74,21 +75,19 @@ internal static class InPlaceUpdate
         bool cut  = File.Exists(work.Added) && File.Exists(Path.Combine(work.New, Program));
         if (cut && Undo(work, target) is { Count: > 0 } lost)
             throw new IOException($"An update was cut off, and these files could not be put back: {string.Join(", ", lost)}. They are in {work.Old}.");
-        TryDelete(work.Root);
-
-        RemoveParts(target, SearchOption.TopDirectoryOnly);
-        string pages = Path.Combine(target, "wwwroot");
-        if (Directory.Exists(pages)) RemoveParts(pages, SearchOption.AllDirectories);
+        Clear(work);
+        DeletePart(target, Program);
         return cut;
+    }
 
-        static void RemoveParts(string directory, SearchOption depth)
-        {
-            foreach (string part in Directory.GetFiles(directory, "*.new", depth))
-            {
-                string file = part[..^4];
-                if (Path.GetFileName(file) != UserConfig && File.Exists(file)) File.Delete(part);
-            }
-        }
+    /// <summary>
+    /// A failed update of the releases up to 1.1.0 left a part of a file as "&lt;name&gt;.new" beside it. Only for a
+    /// name that a release has: any other file with such an ending is the user's.
+    /// </summary>
+    private static void DeletePart(string target, string name)
+    {
+        string part = Path.Combine(target, name) + ".new";
+        if (File.Exists(part)) File.Delete(part);
     }
 
     /// <summary>Throws, naming the folder and what is missing, where <paramref name="needed"/> bytes do not fit.</summary>
@@ -161,7 +160,8 @@ internal static class InPlaceUpdate
         var lost = new List<string>();
         if (!File.Exists(work.Added)) return lost;   // no file was touched yet
 
-        foreach (string old in Directory.GetFiles(work.Old, "*", SearchOption.AllDirectories))
+        // No directory of old files: they were all put back, and a kill cut off the clearing after it.
+        foreach (string old in Directory.Exists(work.Old) ? Directory.GetFiles(work.Old, "*", SearchOption.AllDirectories) : [])
         {
             string name = Path.GetRelativePath(work.Old, old);
             try { File.Move(old, Path.Combine(target, name), overwrite: true); }
@@ -177,9 +177,14 @@ internal static class InPlaceUpdate
         return lost;
     }
 
-    private static void TryDelete(string directory)
+    /// <summary>
+    /// Removes the directory of an update that is whole or undone, its list first: without the list the rest says
+    /// nothing and is only to be deleted, and with it alone an update would seem cut off.
+    /// </summary>
+    private static void Clear(Work work)
     {
-        try { if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true); }
+        if (File.Exists(work.Added)) File.Delete(work.Added);
+        try { if (Directory.Exists(work.Root)) Directory.Delete(work.Root, recursive: true); }
         catch (Exception) { /* the next start or update removes it */ }
     }
 
