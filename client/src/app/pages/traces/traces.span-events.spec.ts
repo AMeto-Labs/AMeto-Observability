@@ -11,7 +11,8 @@ import { StreamFrame } from '../../core/models/stream.model';
 
 /**
  * WHAT A SPAN SAYS BESIDES ITS ATTRIBUTES, ON THE PAGE: a failed span opens at its exception and says why it failed, a tab is there
- * only for what the span has, its bar shows where its events were, and a link leads to its trace.
+ * only for what the span has, its bar shows where its events were, and a link leads to its trace. From a value of an event, and from why
+ * the span failed, a menu leads to all the traces with the same.
  */
 class NoopResizeObserver {
   observe(): void { /* no layout in jsdom */ }
@@ -91,6 +92,20 @@ describe('what a span says besides its attributes, on the page', () => {
       read:  async (more: SpanMoreDto) => { const s = wholes.at(-1)![1]; s.next(more); s.complete(); await settle(); },
       fail:  async () => { wholes.at(-1)![1].error(new Error('503')); await settle(); },
       click: async (what: string) => { root.querySelector<HTMLElement>(what)!.click(); await settle(); },
+      /** What the open menu is of, its groups, and the value it has; null when none is open. */
+      menu: () => {
+        const of = root.querySelector('app-property-menu .pm-header');
+        return of && { key: text(of), of: of.getAttribute('title'), groups: [...root.querySelectorAll('app-property-menu .pm-section')].map(text) };
+      },
+      /** A row of its Find group, `=` or `≠`. */
+      find:  async (row: string, neq = false) => {
+        const found = [...root.querySelectorAll('app-property-menu .pm-row')].find(r => text(r.querySelector('.pm-label')) === row)!;
+        found.querySelectorAll<HTMLElement>('.pm-op')[neq ? 1 : 0].click();
+        await settle();
+        return (fixture.componentInstance as any).traceqlInput as string;
+      },
+      query: () => (fixture.componentInstance as any).traceqlInput as string,
+      settle,
       tab:   async (name: string) => { tabs().find(t => text(t)!.startsWith(name))!.click(); await settle(); },
       tabs:  () => tabs().map(text),
       at:    () => text(root.querySelector('.stab.active')),
@@ -167,6 +182,89 @@ describe('what a span says besides its attributes, on the page', () => {
     expect(page.status()).toEqual(['Error', 'The bank did not answer in 280 ms']);
     await page.open('handled');
     expect(page.status()).toEqual([]);
+  });
+
+  it('leads from an exception to the traces with the same', async () => {
+    const page = await boot();
+    await page.open('charge');
+    await page.click('app-span-more .tag-menu-btn');
+    expect(page.menu()).toEqual({ key: 'event.exception.type', of: 'event.exception.type = TimeoutException', groups: ['Copy', 'Find'] });
+    expect(page.root.querySelectorAll('app-span-more .open').length).toBe(1);
+    expect(await page.find('Search by key')).toBe('{ event.exception.type = "TimeoutException" }');
+    expect([page.menu(), page.root.querySelectorAll('app-span-more .open').length]).toEqual([null, 0]);
+    expect(page.root.querySelector<HTMLInputElement>('.tql-input')!.value).toBe('{ event.exception.type = "TimeoutException" }');
+
+    await page.click('app-span-more .tag-menu-btn');
+    await page.click('app-span-more');                     // anywhere else closes it
+    expect(page.menu()).toBeNull();
+  });
+
+  it('leads from a value of an event to the traces with the same, a number as a number', async () => {
+    const page = await boot();
+    await page.open('charge');
+    await page.read(whole({ events: [{ name: 'retry.scheduled', at: MS, attributes: { attempt: '2', 'retry-after': '5s', name: 'x', 'two words': 'x', batch: '' } }] }));
+    await page.tab('Events');
+    const pair = async (key: string) => {
+      [...page.root.querySelectorAll<HTMLElement>('.pair.asks')].find(p => page.text(p)!.startsWith(key + ':'))!.click();
+      await page.settle();
+    };
+    await pair('attempt');
+    expect(await page.find('Search by key', true)).toBe('{ event.attempt != 2 }');
+    await pair('retry-after');
+    expect(await page.find('And expression')).toBe('{ (event.attempt != 2) && event.retry-after = "5s" }');
+
+    // What no query can ask for is there to be copied: `event.name` is the event's own name, a key with a space is no name in TraceQL,
+    // and an empty text may be a list that the server does not write out.
+    for (const [key, called] of [['name', 'name'], ['two words', 'two words'], ['batch', 'event.batch']]) {
+      await pair(key);
+      expect(page.menu()).toMatchObject({ key: called, groups: ['Copy'] });
+    }
+  });
+
+  it('leads from why a span failed to the traces that say the same, once all of it is here', async () => {
+    const page = await boot();
+    await page.open('root');
+    await page.click('.sd-field--status .tag-menu-btn');
+    expect(page.menu()).toEqual({ key: 'Status', of: 'Status = Error', groups: ['Copy'] });   // it does not say why
+
+    await page.open('charge');
+    for (const end of [async () => { /* being read */ }, page.fail]) {
+      await end();
+      await page.click('.sd-field--status .tag-menu-btn');
+      expect(page.menu()).toEqual({ key: 'statusMessage', of: 'statusMessage = The bank did not an…', groups: ['Copy'] });
+    }
+    await page.click('app-span-more .read-again');
+    await page.read(whole({ statusMessage: '504' }));
+    await page.click('.sd-field--status .tag-menu-btn');
+    expect(await page.find('Search by key')).toBe('{ statusMessage = "504" }');   // a text that looks like a number
+  });
+
+  // It goes in the address of the request, of which a server reads 8 KB.
+  it('does not search for a value too long to be asked for', async () => {
+    const failed = (id: string) => span(id, 1, 2, { status: 'Error', statusMessage: 'ы…' });
+    const page = await boot([ROOT, failed('a'), failed('b')]);
+    const groupsOf = async (name: string, statusMessage: string) => {
+      await page.open(name);
+      await page.read(whole({ statusMessage }));
+      await page.click('.sd-field--status .tag-menu-btn');
+      return page.menu()!.groups;
+    };
+    expect(await groupsOf('a', 'ы'.repeat(900))).toEqual(['Copy', 'Find']);
+    expect(await groupsOf('b', 'ы'.repeat(1_100))).toEqual(['Copy']);
+  });
+
+  it('opens a menu under what was pressed on the keyboard, and where a mouse was', async () => {
+    const page = await boot();
+    await page.open('charge');
+    const button = page.root.querySelector<HTMLElement>('app-span-more .tag-menu-btn')!;
+    button.getBoundingClientRect = () => ({ left: 300, bottom: 200 }) as DOMRect;
+    const at = async (detail: number) => {
+      button.dispatchEvent(new MouseEvent('click', { bubbles: true, clientX: 310, clientY: 190, detail }));
+      await page.settle();
+      const menu = page.root.querySelector<HTMLElement>('.prop-menu')!;
+      return [menu.style.left, menu.style.top];
+    };
+    expect([await at(1), await at(0)]).toEqual([['310px', '190px'], ['300px', '200px']]);
   });
 
   it('marks on the bar of a span where its events were, one for those at one place', async () => {

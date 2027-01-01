@@ -5,25 +5,32 @@
  */
 
 /**
- * The TraceQL vocabulary the Ctrl+Space autocomplete offers: intrinsics and the root test, common
- * OTel span attributes (dotted), status/kind enum values, and the comparison/boolean operators —
- * the regular-expression pair among them. The popup completes the word under the caret and shows
- * the first 40 candidates; an operator is no word, so it is offered only with nothing typed, as
- * one of the first 40 — keep the list within them.
+ * The TraceQL vocabulary the Ctrl+Space autocomplete offers: intrinsics and the root test, what a
+ * span says besides its attributes, common OTel span attributes (dotted), status/kind enum values,
+ * and the comparison/boolean operators — the regular-expression pair among them. The popup completes
+ * the word under the caret ({@link TRACEQL_WORD}) and shows the first 40 candidates; an operator is no
+ * word, so it is offered only with nothing typed, as one of the first 40. What stands behind the
+ * operators is offered to whoever begins to type it.
  */
 export const TRACEQL_TOKENS: readonly string[] = [
   // intrinsics; `nestedSetParent < 0` is the root test
   'status', 'duration', 'name', 'service', 'kind', 'nestedSetParent',
+  // the span's events, a recorded exception among them, and the text of its status
+  'event:name', 'event.exception.type', 'event.exception.message', 'statusMessage',
   // common span / resource attributes
-  '.http.status_code', '.http.request.method', '.http.route', '.http.target', '.http.url',
-  '.http.response.status_code', '.rpc.method', '.rpc.service', '.db.system', '.db.statement',
-  '.db.name', '.net.peer.name', '.messaging.system', '.error',
+  '.http.status_code', '.http.request.method', '.http.route', '.http.response.status_code',
+  '.rpc.method', '.rpc.service', '.db.system', '.db.statement', '.messaging.system', '.error',
   // enum values
   'error', 'ok', 'unset',
   'server', 'client', 'producer', 'consumer', 'internal',
   // operators / duration units
   '&&', '||', '=', '!=', '=~', '!~', '>', '>=', '<', '<=', 'ms', 's',
+  // less common attributes, past the first 40
+  '.http.target', '.http.url', '.db.name', '.net.peer.name',
 ];
+
+/** The word of a query under the caret, which a suggestion replaces: a name has dots and hyphens in it, and `event:name` a colon. */
+export const TRACEQL_WORD = /[.A-Za-z_][A-Za-z0-9_.:-]*$/;
 
 /**
  * What a trace rule may split by, as TraceQL names it: the span's fields, then the common
@@ -32,6 +39,14 @@ export const TRACEQL_TOKENS: readonly string[] = [
 export const TRACEQL_KEYS: readonly string[] = [
   'service', 'name', 'kind', 'status', ...TRACEQL_TOKENS.filter(t => t.startsWith('.')),
 ];
+
+/**
+ * An attribute of a span's event as a query names it: `event.` and its key. Null for one that no query can ask for: a key with a
+ * sign that no name has in TraceQL, and `name`, for `event.name` is how the event itself is called.
+ */
+export function eventAttribute(key: string): string | null {
+  return /^[\p{L}\p{Nd}_-][\p{L}\p{Nd}_.-]*$/u.test(key) && key.toLowerCase() !== 'name' ? `event.${key}` : null;
+}
 
 /**
  * A text as a TraceQL string: in double quotes, what they cannot hold as it is escaped by Go's

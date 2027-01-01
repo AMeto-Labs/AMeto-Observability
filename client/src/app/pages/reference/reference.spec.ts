@@ -87,6 +87,22 @@ describe('the handbook on TraceQL', () => {
     expect(TRACEQL_TOKENS).not.toContain('http.status_code');
   });
 
+  it('lists what a span says besides its attributes: its events and the text of its status', () => {
+    const section = tracesSection();
+    const rows = [...section.querySelectorAll('tbody tr')].map(r => [...r.querySelectorAll('td')].map(words));
+    const names = rows.map(r => r[0]);
+    expect(names.slice(names.indexOf('nestedSetParent'))).toEqual(
+      ['nestedSetParent', 'statusMessage', 'event:name · event.name', 'event.any.attribute', '.any.attribute']);
+    expect(rows.find(r => r[0] === 'event.any.attribute')?.[2]).toBe("{ event.exception.type =~ '.*Timeout.*' }");
+    const items = [...section.querySelectorAll('li')].map(words);
+    expect(items.find(text => text.startsWith('Events:'))).toBe('Events: one is enough. != and !~ hold when no event of the span has the value, '
+      + 'event:name = nil when the span has no events. Two conditions may be met by two different events.');
+    expect(items.find(text => text.startsWith('Presence:'))).toContain('Of the intrinsics only statusMessage and those of an event can be missing; '
+      + 'the others are on every span, so nil does not apply to them.');
+    expect([...section.querySelectorAll('code.ex.block')].map(words)).toEqual(expect.arrayContaining(
+      ["{ service = 'payments' && event.exception.type = 'System.TimeoutException' }", "{ event:name = 'exception' && status != error }"]));
+  });
+
   // Strings are read as Tempo reads them, a backslash in quotes beginning an escape (#214); and a
   // query's matches are bounded all together, as each one is.
   it('says what a backslash is in quotes and in backticks, and that a query\'s matches have 5 s in all', () => {

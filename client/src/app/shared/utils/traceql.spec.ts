@@ -4,18 +4,19 @@ import { describe, it, expect, afterEach } from 'vitest';
 
 import { SuggestInputDirective } from '../suggest/suggest-input.directive';
 import {
-  TRACEQL_KEYS, TRACEQL_TOKENS, TraceFilterFields, boundNanos, listRefuses, nameCondition, ruleNameFromFilters, tqlPatternString,
-  tqlString, traceqlFromFilters, windowForMinimum,
+  TRACEQL_KEYS, TRACEQL_TOKENS, TRACEQL_WORD, TraceFilterFields, boundNanos, eventAttribute, listRefuses, nameCondition, ruleNameFromFilters,
+  tqlPatternString, tqlString, traceqlFromFilters, windowForMinimum,
 } from './traceql';
 import spellings from './traceql-filter-spellings.json';
 
 /** A TraceQL field with the Ctrl+Space popup, as the Traces page and a trace rule's editor have it. */
 @Component({
   imports: [SuggestInputDirective],
-  template: `<input [appSuggestInput]="tokens" />`,
+  template: `<input [appSuggestInput]="tokens" [suggestPrefixRe]="word" />`,
 })
 class TraceqlField {
   readonly tokens = TRACEQL_TOKENS as string[];
+  readonly word = TRACEQL_WORD;
 }
 
 const none: TraceFilterFields = { service: '', name: '', status: '', minMs: null, maxMs: null, http: '' };
@@ -231,6 +232,10 @@ describe('the TraceQL vocabulary in the Ctrl+Space popup', () => {
 
   /** The candidates the popup shows with the caret at the end of `text`. */
   async function offered(text: string): Promise<string[]> {
+    return (await typed(text)).shown;
+  }
+
+  async function typed(text: string) {
     TestBed.configureTestingModule({ providers: [provideZonelessChangeDetection()] });
     const fixture = TestBed.createComponent(TraceqlField);
     fixture.detectChanges();
@@ -240,7 +245,7 @@ describe('the TraceQL vocabulary in the Ctrl+Space popup', () => {
     input.dispatchEvent(new KeyboardEvent('keydown', { ctrlKey: true, code: 'Space' }));
     await fixture.whenStable();
     fixture.detectChanges();
-    return [...(fixture.nativeElement as HTMLElement).querySelectorAll('.suggest-item')].map(i => i.textContent!.trim());
+    return { input, shown: [...(fixture.nativeElement as HTMLElement).querySelectorAll('.suggest-item')].map(i => i.textContent!.trim()) };
   }
 
   it('offers every operator with nothing typed, =~ and !~ among them', async () => {
@@ -251,5 +256,38 @@ describe('the TraceQL vocabulary in the Ctrl+Space popup', () => {
 
   it('completes the root test from its first letters', async () => {
     expect(await offered('{ nes')).toEqual(['nestedSetParent']);
+  });
+
+  it('offers what a span says besides its attributes with nothing typed, and the less common attributes once they are begun', async () => {
+    const shown = await offered('{ ');
+    expect(shown.length).toBe(40);
+    expect(shown.slice(6, 10)).toEqual(['event:name', 'event.exception.type', 'event.exception.message', 'statusMessage']);
+    expect(shown).not.toContain('.http.target');
+    TestBed.resetTestingModule();
+    expect(await offered('{ .http.t')).toEqual(['.http.target']);
+  });
+
+  // The colon is in the name: behind `event:` there would be a second one otherwise.
+  it('completes event:name from either side of its colon', async () => {
+    for (const begun of ['{ event:na', '{ event:', '{ status = error && EVENT:N']) {
+      const { input, shown } = await typed(begun);
+      expect([begun, shown]).toEqual([begun, ['event:name']]);
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+      expect(input.value).toBe(begun.replace(/event:\w*$/i, 'event:name'));
+      TestBed.resetTestingModule();
+    }
+  });
+});
+
+/** As the server's lexer reads what stands behind `event.`: letters, digits, underscores, hyphens and dots. */
+describe('an attribute of an event as TraceQL', () => {
+  it('is named by its key, as its sender writes it', () => {
+    for (const key of ['exception.type', 'retry-after', 'attempt', 'Names', 'messaging.batch_id', '2nd', '_x', '-x', 'сумма', 'a..b'])
+      expect(eventAttribute(key)).toBe('event.' + key);
+  });
+
+  it('cannot be asked for under a key that is no name, nor under the one of the event itself', () => {
+    for (const key of ['', 'two words', 'a/b', '.hidden', 'a:b', 'a"b', 'name', 'Name'])
+      expect([key, eventAttribute(key)]).toEqual([key, null]);
   });
 });

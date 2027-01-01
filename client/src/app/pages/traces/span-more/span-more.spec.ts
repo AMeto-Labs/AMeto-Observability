@@ -1,7 +1,7 @@
 import { TestBed } from '@angular/core/testing';
 import { LUCIDE_ICONS, LucideIconProvider, icons } from 'lucide-angular';
 import { SpanDto, SpanEventDto, SpanLinkDto, SpanMoreDto } from '../../../core/models/span.model';
-import { SpanMoreComponent, SpanMoreTab, offsetLabel } from './span-more';
+import { EventValueAsked, SpanMoreComponent, SpanMoreTab, offsetLabel } from './span-more';
 import { WholeSpan } from './whole-span';
 
 const MS = 1_000_000;
@@ -43,10 +43,17 @@ describe('what a span says besides its attributes', () => {
     fixture.componentInstance.exceptionAsked.subscribe(() => asked.push('exception'));
     fixture.componentInstance.linkAsked.subscribe(link => asked.push(link));
     fixture.componentInstance.readAgain.subscribe(() => asked.push('again'));
+    const values: EventValueAsked[] = [];
+    fixture.componentInstance.valueAsked.subscribe(value => values.push(value));
     const root = fixture.nativeElement as HTMLElement;
     const text = (el: Element | null) => el?.textContent?.replace(/\s+/g, ' ').trim() ?? null;
     return {
       asked, root, text,
+      /** The values whose menu was asked for. */
+      values: () => values.map(v => [v.key, v.value, v.isWhole]),
+      /** The menu of the value asked for last is open, or none is. */
+      openMenu: (open: boolean) => { fixture.componentRef.setInput('asking', open ? values.at(-1)!.of : null); fixture.detectChanges(); },
+      give: (more: WholeSpan) => { fixture.componentRef.setInput('whole', more); fixture.detectChanges(); },
       exceptions: () => [...root.querySelectorAll('.exc-frame')].map(f =>
         [text(f.querySelector('.exc-says')), text(f.querySelector('.exc-at')), f.querySelector('.exc-stack')?.textContent ?? null]),
       rows:  () => [...root.querySelectorAll('tbody tr')].map(r => [...r.children].map(text)),
@@ -84,6 +91,34 @@ describe('what a span says besides its attributes', () => {
     it('say what there is of them', () => {
       const page = show('exception', whole({ events: [thrown('', 'only words', '', null), thrown('OnlyType', '', '', 0), { name: 'exception', at: 0, attributes: {} }] }));
       expect(page.exceptions()).toEqual([['only words', null, null], ['OnlyType', '+0 ns', null], ['exception', '+0 ns', null]]);
+    });
+
+    it('have a menu each, of the type, and of the words where there is no type', () => {
+      const page = show('exception', whole({ events: [TIMEOUT, thrown('', 'only words', '', 0), { name: 'exception', at: 0, attributes: {} }] }));
+      expect([...page.root.querySelectorAll('.exc-frame')].map(f => !!f.querySelector('.tag-menu-btn'))).toEqual([true, true, false]);
+      page.click('.tag-menu-btn', 0);
+      page.click('.tag-menu-btn', 1);
+      expect(page.values()).toEqual([['exception.type', 'TimeoutException', true], ['exception.message', 'only words', true]]);
+
+      const open = () => [...page.root.querySelectorAll('.tag-menu-btn')].map(b => b.classList.contains('open'));
+      expect(open()).toEqual([false, false]);
+      page.openMenu(true);
+      expect(open()).toEqual([false, true]);
+      page.openMenu(false);
+      expect(open()).toEqual([false, false]);
+    });
+
+    // The brief has the beginning of a long text, and no span has the beginning for its value.
+    it('say of a text that goes on that it is not all of it, until the whole is read', () => {
+      const long = 'T'.repeat(400), page = show('exception', 'reading', { ...SPAN, exception: { type: 'T'.repeat(300) + '…', message: 'm' } });
+      page.click('.tag-menu-btn');
+      page.give('unread');
+      page.click('.tag-menu-btn');
+      page.give(whole({ events: [thrown(long, 'm', '', 0), thrown('Elided…', 'm', '', 0)] }));
+      page.click('.tag-menu-btn', 0);
+      page.click('.tag-menu-btn', 1);
+      expect(page.values().map(v => [v[1] === long ? 'long' : v[1].toString().slice(-7), v[2]])).toEqual(
+        [['TTTTTT…', false], ['TTTTTT…', false], ['long', true], ['Elided…', true]]);
     });
 
     it('are copied when their stacks are here, or are not going to come', () => {
@@ -144,6 +179,37 @@ describe('what a span says besides its attributes', () => {
       expect(page.asked).toEqual(['exception']);
     });
 
+    it('have a menu at each value: by a click, by Enter and by the space bar', () => {
+      const page = show('events', whole({ events: [RETRY, { ...RETRY, attributes: { attempt: '1' } }] }));
+      const pairs = [...page.root.querySelectorAll<HTMLElement>('.pair.asks')];
+      expect(pairs.map(p => [page.text(p), p.getAttribute('role'), p.tabIndex])).toEqual(
+        [['attempt: 1', 'button', 0], ['reason: connection reset', 'button', 0], ['attempt: 1', 'button', 0]]);
+      const press = (key: string) => { const ev = new KeyboardEvent('keydown', { key, cancelable: true }); pairs[1].dispatchEvent(ev); return ev.defaultPrevented; };
+      page.click('.pair.asks', 1);
+      expect([press('Enter'), press(' '), press('a')]).toEqual([true, true, false]);   // the space bar does not scroll
+      expect(page.values()).toEqual(Array(3).fill(['reason', 'connection reset', true]));
+
+      // The same value stands in another row: its menu is not open.
+      page.click('.pair.asks', 2);
+      page.openMenu(true);
+      expect(pairs.map(p => p.classList.contains('open'))).toEqual([false, false, true]);
+    });
+
+    it('have none while their text is being selected', () => {
+      const page = show('events', whole({ events: [RETRY] }));
+      const selection = vi.spyOn(globalThis, 'getSelection').mockReturnValue({ isCollapsed: false } as Selection);
+      onTestFinished(() => selection.mockRestore());
+      page.click('.pair.asks');
+      expect(page.values()).toEqual([]);
+    });
+
+    it('have none in the row of an exception, which leads to its stack wherever it is clicked', () => {
+      const page = show('events', whole({ events: [TIMEOUT] }));
+      expect(page.root.querySelectorAll('.pair.asks, [role=button]').length).toBe(0);
+      page.click('.pair', 1);
+      expect([page.asked, page.values()]).toEqual([['exception'], []]);
+    });
+
     it('say how many more there were', () => {
       expect(show('events', whole({ events: [RETRY], droppedEvents: 12, leftOutEvents: 1, droppedLinks: 5 })).notes())
         .toEqual(['12 more events were left out by the sender', '1 more event was left out']);
@@ -167,6 +233,7 @@ describe('what a span says besides its attributes', () => {
       expect(page.notes()).toEqual(['1 more link was left out by the sender', '2 more links were left out']);
       page.click('button.link-id', 1);
       expect(page.asked).toEqual([LINKS[1]]);
+      expect(page.root.querySelector('.asks')).toBeNull();   // no query asks about a link
     });
 
     it('say how many there were when none of them is here', () => {

@@ -96,6 +96,18 @@ describe('the rule editor, for trace and metric rules', () => {
     + 'error on any of their spans. This rule counts spans, each of which meets every condition on its own.';
   const ROOT_FIELDS = '{ nestedSetParent < 0 && name =~ ".*pay.*" && duration >= 200ms && .http.status_code >= 500 && .http.status_code < 600 }';
 
+  it('completes a condition on an event in the filter, as the Traces page does', async () => {
+    const { fixture, ed, el } = setup({}, { from: 'traces', q: '{ status = error }' });
+    await fixture.whenStable();
+    fixture.detectChanges();
+    const input = tqlInput(el)!;
+    type(input, '{ event:na');
+    input.dispatchEvent(new KeyboardEvent('keydown', { ctrlKey: true, code: 'Space' }));
+    await fixture.whenStable();
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    expect([input.value, ed.draft().filter]).toEqual(['{ event:name', '{ event:name']);
+  });
+
   it('takes the Traces page\'s search as typed, counts its spans and reads them at once', async () => {
     const q = '{ service = "checkout" && name =~ ".*GET /pay.*" }';
     const { fixture, ed, el } = setup({}, {

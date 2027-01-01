@@ -23,8 +23,8 @@ import { ServiceGraphComponent } from './service-graph/service-graph';
 import { FlamegraphComponent } from './flame-graph/flame-graph';
 import { LatencyComponent } from './latency/latency';
 import { CompareTraceComponent } from './compare-trace/compare-trace';
-import { SpanMoreComponent, SpanMoreTab, isException, offsetLabel } from './span-more/span-more';
-import { WholeSpanStore } from './span-more/whole-span';
+import { EventValueAsked, SpanMoreComponent, SpanMoreTab, isException, offsetLabel } from './span-more/span-more';
+import { WholeSpanStore, goesOn } from './span-more/whole-span';
 import { SuggestInputDirective } from '../../shared/suggest/suggest-input.directive';
 import { ModalComponent } from '../../shared/components/ui';
 import { EventDetailComponent } from '../events/components/event-detail/event-detail';
@@ -34,7 +34,8 @@ import { SearchHistoryComponent } from '../../shared/components/search-history/s
 import { SearchHistoryService } from '../../core/services/search-history.service';
 import { AuthService } from '../../core/services/auth.service';
 import {
-  TRACEQL_TOKENS, TraceFilterFields, asTheListReads, listRefuses, ruleNameFromFilters, tqlString, traceqlFromFilters, windowForMinimum,
+  TRACEQL_TOKENS, TRACEQL_WORD, TraceFilterFields, asTheListReads, eventAttribute, listRefuses, ruleNameFromFilters, tqlString, traceqlFromFilters,
+  windowForMinimum,
 } from '../../shared/utils/traceql';
 
 /**
@@ -296,6 +297,7 @@ export class TracesComponent implements OnInit, OnDestroy {
   traceqlError   = signal('');
   /** Candidates for the TraceQL Ctrl+Space autocomplete. */
   readonly traceqlSuggestions = TRACEQL_TOKENS as string[];
+  readonly traceqlWord = TRACEQL_WORD;
 
   /** Right-hand search-history panel — mounted under @if so opening reloads. */
   historyOpen = signal(false);
@@ -1925,7 +1927,7 @@ export class TracesComponent implements OnInit, OnDestroy {
   }
 
 
-  // ── Span property context menu (Tags table + the left-column fields) ───────
+  // ── Span property context menu (Tags table, the left-column fields, the values of its events) ───────
 
   readonly attrMenu = signal<{
     key: string;
@@ -1936,6 +1938,8 @@ export class TracesComponent implements OnInit, OnDestroy {
     logKey: string | null;
     /** Epoch ms when the value is a date/timestamp — enables the Seek section. */
     seekMs: number | null;
+    /** What it was asked of on the tab of an exception or of the events. */
+    of?: object;
     x: number;
     y: number;
   } | null>(null);
@@ -1954,11 +1958,28 @@ export class TracesComponent implements OnInit, OnDestroy {
     this.openMenuAt(ev, { key, value: String(value), tqlKey, logKey, seekMs });
   }
 
-  private openMenuAt(ev: MouseEvent, m: { key: string; value: string; tqlKey: string | null; logKey: string | null; seekMs: number | null }): void {
+  /** Menu for a value of one of the span's events: the spans with an event that has it as well. */
+  openEventMenu({ ev, key, value, isWhole, of }: EventValueAsked): void {
+    const asked = eventAttribute(key);
+    // A list and a map come as an empty text, which neither of them is.
+    this.openMenuAt(ev, { key: asked ?? key, value, tqlKey: isWhole && value ? asked : null, logKey: null, seekMs: parseDateMs(value), of });
+  }
+
+  /** Menu for why a span failed, in the words of its sender; only to copy for one that does not say. */
+  openStatusMenu(ev: MouseEvent, span: SpanDto): void {
+    const text = this.statusText(span), read = this.wholeSpan.of(span);
+    const isBeginning = (read === 'reading' || read === 'unread') && goesOn(text);
+    this.openFieldMenu(ev, text ? 'statusMessage' : 'Status', text || span.status, text && !isBeginning ? 'statusMessage' : null, null);
+  }
+
+  private openMenuAt(ev: Event, m: { key: string; value: string; tqlKey: string | null; logKey: string | null; seekMs: number | null; of?: object }): void {
     ev.stopPropagation();
-    const x = Math.min(ev.clientX, window.innerWidth - 240);
-    const y = Math.min(ev.clientY, window.innerHeight - 290);
-    this.attrMenu.set({ ...m, x, y });
+    // The click of a keyboard is at no point of the screen: under what has the focus.
+    const at = ev instanceof MouseEvent && ev.detail > 0 ? { x: ev.clientX, y: ev.clientY } : under(ev.currentTarget);
+    const x = Math.min(at.x, window.innerWidth - 240);
+    const y = Math.min(at.y, window.innerHeight - 290);
+    const asked = m.tqlKey ? new URLSearchParams({ ql: this.tqlPredicate(m.tqlKey, m.value, true) }).toString().length : 0;
+    this.attrMenu.set({ ...m, tqlKey: asked <= LONGEST_ASKED ? m.tqlKey : null, x, y });
   }
 
   /** Seek the time range to the field's timestamp ± N seconds. */
@@ -2030,10 +2051,13 @@ export class TracesComponent implements OnInit, OnDestroy {
     void this.router.navigate(['/events'], { queryParams: { filter } });
   }
 
-  /** `tqlKey` is the already-formatted TraceQL LHS (intrinsic without a dot, attribute with). */
+  /**
+   * `tqlKey` is the already-formatted TraceQL LHS (intrinsic without a dot, attribute with). An attribute may be a number or a
+   * boolean, and looks like one; an intrinsic that is asked here is a text, whatever it looks like.
+   */
   private tqlPredicate(tqlKey: string, value: string, neq: boolean): string {
     const op = neq ? '!=' : '=';
-    const v  = /^-?\d+(\.\d+)?$/.test(value) || value === 'true' || value === 'false'
+    const v  = /^(\.|event\.)/.test(tqlKey) && (/^-?\d+(\.\d+)?$/.test(value) || value === 'true' || value === 'false')
       ? value
       : tqlString(value);
     return `${tqlKey} ${op} ${v}`;
@@ -2423,6 +2447,15 @@ function localToIso(local: string): string {
   if (!local) return '';
   const d = new Date(local);
   return isNaN(d.getTime()) ? '' : d.toISOString();
+}
+
+/** A query goes in the address of its request, and no more than 8 KB of one are read: a longer value is only copied. */
+const LONGEST_ASKED = 6_000;
+
+/** The place under an element, for what is opened there. */
+function under(target: EventTarget | null): { x: number; y: number } {
+  const rect = target instanceof Element ? target.getBoundingClientRect() : null;
+  return { x: rect?.left ?? 0, y: rect?.bottom ?? 0 };
 }
 
 /** Recognises an ISO-8601-ish date string and returns its epoch ms, else null. */
