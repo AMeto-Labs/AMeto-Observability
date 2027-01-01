@@ -14,6 +14,7 @@ const OVERVIEW: McpOverview = {
   path: '/mcp',
   enabled: true,
   signals: ['logs', 'traces'],
+  secretReadable: true,
   secretCreatedAt: '2026-11-10T08:00:00Z',
   limits: { responseBudgetTokens: 8000, maxWindowMinutes: 10080, maxEvents: 500, callsPerMinute: 60, maxConcurrent: 2 },
   detectors: [
@@ -117,6 +118,29 @@ describe('Settings → AI / MCP — the store', () => {
     http.expectOne('/api/mcp/profiles').flush({ error: 'The store is busy.' }, BUSY);
     expect(http.expectOne('/api/mcp/tools').cancelled).toBe(true);
   }
+
+  // ── The secret of the tokens ────────────────────────────────────────────────
+
+  it('a new secret can be read, whatever became of the one before it — and a refused one changes nothing', async () => {
+    expect(store.secretUnreadable()).toBe(false);
+    const saving = store.updateSettings({ enabled: true });
+    await turn();
+    http.expectOne({ method: 'PUT', url: '/api/mcp/settings' }).flush({ ...OVERVIEW, secretReadable: false });
+    await saving;
+    expect(store.secretUnreadable()).toBe(true);
+
+    const refused = store.rotateSecret();
+    http.expectOne({ method: 'POST', url: '/api/mcp/secret/rotate' }).flush({ error: 'The store is busy.' }, BUSY);
+    await expect(refused).rejects.toBeInstanceOf(HttpErrorResponse);
+    expect(store.secretUnreadable()).toBe(true);
+    expect(store.overview()?.secretCreatedAt).toBe(OVERVIEW.secretCreatedAt);
+
+    const rotated = store.rotateSecret();
+    http.expectOne({ method: 'POST', url: '/api/mcp/secret/rotate' }).flush({ secretCreatedAt: '2027-01-01T09:00:00Z' });
+    await rotated;
+    expect(store.secretUnreadable()).toBe(false);
+    expect(store.overview()?.secretCreatedAt).toBe('2027-01-01T09:00:00Z');
+  });
 
   // ── The switches ────────────────────────────────────────────────────────────
 

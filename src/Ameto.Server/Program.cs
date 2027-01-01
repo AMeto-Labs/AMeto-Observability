@@ -436,7 +436,8 @@ async Task EntryDocumentOrNextAsync(HttpContext ctx, RequestDelegate next)
 }
 app.UseStaticFiles();
 
-// /mcp answers 503 while the section is switched off in Settings. Frame-free unless it refuses.
+// /mcp answers 503 while the section is switched off in Settings, or the secret of its tokens
+// cannot be read. Frame-free unless it refuses.
 if (enableMcp) app.UseAmetoMcpSwitch();
 
 // ── Endpoints ─────────────────────────────────────────────────────────────────

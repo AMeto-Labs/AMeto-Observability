@@ -89,6 +89,9 @@ export class ConnectionTabComponent {
 
   readonly enabled = computed(() => this.store.overview()?.enabled ?? false);
 
+  /** What is said beside the switch: switched on, the endpoint is closed all the same while the tokens' secret cannot be read. */
+  readonly state = computed(() => (!this.enabled() ? 'Disabled' : this.store.secretUnreadable() ? 'Closed' : 'Enabled'));
+
   /** How many search slots AI calls may hold at once, as saved — "How access works" quotes it. */
   readonly savedConcurrent = computed(() => this.store.overview()?.limits.maxConcurrent ?? 2);
 

@@ -280,6 +280,7 @@ internal static class McpAdminEndpointMapper
         mcp.MapPost("/tools/test", async (HttpContext ctx, McpToolTestRequest body, McpStore store, McpToolHost host) =>
         {
             var snapshot = store.Current;
+            if (!snapshot.SecretReadable) return NoTokens();
             if (body.Tool is null) return Invalid("tool is required.", "tool");
             if (string.IsNullOrEmpty(body.ProfileId) || snapshot.FindProfile(body.ProfileId) is not { } profile)
                 return Invalid("Choose the profile to run the tool as.", "profileId");
@@ -379,6 +380,7 @@ internal static class McpAdminEndpointMapper
             HttpContext ctx, McpPreviewRequest body, McpStore store, IQueryExecutor executor, ISearchGate gate) =>
         {
             var snapshot = store.Current;
+            if (!snapshot.SecretReadable) return NoTokens();
             var signal   = McpSignals.Logs;
             if (body.Signal is not null && (!McpSignalNames.TryParse(body.Signal, out signal) || signal == McpSignals.Metrics))
                 return Invalid("signal is logs or traces.", "signal");
@@ -614,11 +616,15 @@ internal static class McpAdminEndpointMapper
 
     private static object Describe(McpStore store, McpSignals kept)
     {
-        var settings = store.Current.Settings;
+        var snapshot = store.Current;
+        var settings = snapshot.Settings;
         return new
         {
             path            = McpAuth.Path,
             enabled         = settings.Enabled,
+            // False: the endpoint is closed, switched on or not, until the old master key is back or
+            // the secret is made anew (POST /secret/rotate).
+            secretReadable  = snapshot.SecretReadable,
             // The signals this server keeps: a tool of another one is offered to no profile.
             signals         = McpSignalNames.List(kept),
             secretCreatedAt = store.SecretCreatedAt.ToString("O"),
@@ -729,6 +735,13 @@ internal static class McpAdminEndpointMapper
             ? Invalid(refusal, "filter")
             : null;
     }
+
+    /// <summary>
+    /// The 503 of what shows an answer as the AI would be given it — the preview, a tool's test run —
+    /// while the secret of its tokens cannot be read: the AI is given none, and there is none to show.
+    /// </summary>
+    private static IResult NoTokens() =>
+        Results.Json(new { error = McpStore.UnreadableSecret }, statusCode: StatusCodes.Status503ServiceUnavailable);
 
     /// <summary>What an answer hid, by what hid it: the three groups, each by field path or detector id.</summary>
     private static object MaskedByDto(MaskStats stats) => new

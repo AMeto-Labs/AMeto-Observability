@@ -166,6 +166,8 @@ export const McpSectionStore = signalStore(
     /** Detector id → the name Settings lists it under. */
     detectorNames: computed<Record<string, string>>(() =>
       Object.fromEntries((store.overview()?.detectors ?? []).map(d => [d.id, d.name]))),
+    /** True while the server cannot read the secret of the tokens: the endpoint is closed, switched on or not. */
+    secretUnreadable: computed(() => store.overview()?.secretReadable === false),
     /**
      * True when the section holds something a reload would lose: input that has not been saved,
      * or a key — on its way, or on screen and not yet acknowledged.
@@ -366,10 +368,11 @@ export const McpSectionStore = signalStore(
         }));
       },
 
+      /** Makes a new secret. One the server has made is one it can read, whatever became of the one before it. */
       async rotateSecret(): Promise<void> {
         const { secretCreatedAt } = await firstValueFrom(api.rotateSecret());
         const overview = store.overview();
-        if (overview) patchState(store, { overview: { ...overview, secretCreatedAt } });
+        if (overview) patchState(store, { overview: { ...overview, secretCreatedAt, secretReadable: true } });
       },
 
       // ── Profiles ──────────────────────────────────────────────────────────

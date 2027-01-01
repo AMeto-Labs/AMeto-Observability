@@ -27,6 +27,13 @@
       <button type="button" class="btn" (click)="store.refreshLists()">Read again</button>
     </div>
   }
+  @if (store.secretUnreadable()) {
+    <!-- Over every tab: whatever is set on them, no client is answered until this is put right. -->
+    <div class="m-closed" role="status">
+      <span>The AI endpoint is closed: the secret of the masking tokens was made with another master key, or is damaged, and cannot be read.
+        Start the server with the old key, or make a new secret with “Rotate secret” on the Masking tab: every token changes with it.</span>
+    </div>
+  }
   <!-- A tab is created the first time it is opened and kept from then on, so what was typed
        into one survives a look at another. -->
   @if (visited().has('connection')) {

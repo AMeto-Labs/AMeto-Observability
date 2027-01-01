@@ -58,6 +58,11 @@ export interface McpOverview {
   enabled: boolean;
   /** The signals this server keeps: `logs`, and `traces` and `metrics` unless they are switched off. */
   signals: McpSignal[];
+  /**
+   * False while the server cannot read the secret the tokens are made with: it was made with
+   * another master key, or is damaged. The endpoint is then closed, whatever `enabled` says.
+   */
+  secretReadable: boolean;
   secretCreatedAt: string;
   limits: McpLimits;
   detectors: McpDetector[];
