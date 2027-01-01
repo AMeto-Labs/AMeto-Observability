@@ -766,6 +766,8 @@ export class TracesComponent implements OnInit, OnDestroy {
       if (!id || !this.rootless()) return;
       if (this.traces().find(t => t.traceId === id)?.hasRoot) untracked(() => this.readLateRoot(id));
     });
+    // The scope of logs may be taken away while a tab of them is open.
+    effect(() => { if (!this.canReadLogs()) untracked(() => this.leaveLogs()); });
   }
 
   /** Services offered in the filter — backend list ∪ services seen in loaded traces. */
@@ -1876,6 +1878,7 @@ export class TracesComponent implements OnInit, OnDestroy {
         const all = spansAfterReading(spans, gap, before);
         if (all === before) {   // nothing new
           this.readGraphAgain();
+          if (gap) this.bringLogsUpToDate();   // the trace is there, and its logs may have come
           return;
         }
         this.traceSpans.set(all);
@@ -1884,8 +1887,7 @@ export class TracesComponent implements OnInit, OnDestroy {
           this.selectedSpan.set(all.find(s => s.spanId === selected) ?? null);
           this.traceReads.update(n => n + 1);
         }
-        // Its logs are read over the time its spans cover: for the tab that waits for them, and again if they have been.
-        if (this.activeTraceTab === 'logs' || this.logsOutcome() || this.logsReading()) this.readLogs();
+        this.bringLogsUpToDate();
       },
       error: () => {
         this.traceLoading.set(false);
@@ -2091,8 +2093,12 @@ export class TracesComponent implements OnInit, OnDestroy {
     const same = this.selectedSpan()?.spanId === span.spanId;
     this.selectedSpan.set(same ? null : span);
     if (same) return;
-    this.activeSpanTab = span.status === 'Error' && span.exception ? 'exception' : 'tags';
+    this.openFirstSpanTab(span);
     this.wholeSpan.open(span);
+  }
+
+  private openFirstSpanTab(span: SpanDto | null): void {
+    this.activeSpanTab = span?.status === 'Error' && span.exception ? 'exception' : 'tags';
   }
 
   /** Why a span failed, in the words of its sender. */
@@ -2185,6 +2191,14 @@ export class TracesComponent implements OnInit, OnDestroy {
     this.onlyThisSpan.set(false);
   }
 
+  /** The logs go with their tabs, which give way to the first ones. */
+  private leaveLogs(): void {
+    this.resetLogs();
+    this.logModalEvent.set(null);
+    if (this.activeTraceTab === 'logs') this.setTraceTab('timeline');
+    if (this.activeSpanTab === 'logs') this.openFirstSpanTab(this.selectedSpan());
+  }
+
   /** Opens the span's Logs tab. */
   openSpanLogs() {
     this.activeSpanTab = 'logs';
@@ -2202,14 +2216,19 @@ export class TracesComponent implements OnInit, OnDestroy {
   }
 
   /**
-   * From a log to the span that wrote it: on the timeline, open as by a click on it there, and in sight.
+   * From a log to the span that wrote it: on the timeline, open as by a click on it there, and in sight. The button that led
+   * here went with its tab, so the focus is given to the row: the next Tab is then in the details of the span.
    */
   showOnTimeline(span: SpanDto): void {
     this.setTraceTab('timeline');
     if (this.selectedSpan()?.spanId !== span.spanId) this.selectSpan(span);
-    afterNextRender(
-      () => this.host.nativeElement.querySelector('.wf-row.selected-span')?.scrollIntoView?.({ block: 'nearest' }),
-      { injector: this.injector });
+    afterNextRender(() => {
+      const row = this.host.nativeElement.querySelector<HTMLElement>('.wf-row.selected-span');
+      if (!row) return;
+      row.scrollIntoView?.({ block: 'nearest' });
+      row.tabIndex = -1;
+      row.focus({ preventScroll: true });
+    }, { injector: this.injector });
   }
 
   /**
@@ -2239,6 +2258,11 @@ export class TracesComponent implements OnInit, OnDestroy {
       ? { filter: `@tr = '${id}'`, preset: 'custom', from: fmtDateInput(window.from), to: fmtDateInput(window.to) }
       : null;
   });
+
+  /** After an answer about the spans, whose time the logs are looked for in: for the tab that waits for them, and again if they have been read. */
+  private bringLogsUpToDate(): void {
+    if (this.activeTraceTab === 'logs' || this.logsOutcome() || this.logsReading()) this.readLogs();
+  }
 
   /** Reads the open trace's logs. Those on screen stay until the new ones come, as its spans do. */
   private readLogs(): void {

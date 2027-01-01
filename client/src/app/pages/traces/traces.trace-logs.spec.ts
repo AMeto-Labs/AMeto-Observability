@@ -10,7 +10,7 @@ import { AuthService } from '../../core/services/auth.service';
 import { ViewportService } from '../../core/services/viewport.service';
 import { ViewPermission } from '../../core/models/auth.model';
 import { EventDto } from '../../core/models/event.model';
-import { SpanDto } from '../../core/models/span.model';
+import { SpanDto, TraceGap } from '../../core/models/span.model';
 
 /**
  * THE LOGS TAB OF AN OPEN TRACE: all its logs, with no span chosen first.
@@ -42,12 +42,13 @@ describe('the logs of an open trace', () => {
 
   async function boot({ scopes = 15, address = {} as Record<string, string>, phone = false } = {}) {
     const spans: Subject<SpanDto[]>[] = [], logs: Subject<EventDto[]>[] = [], asked: unknown[][] = [];
+    let gap: TraceGap | null = null;
     const next = <T>(list: Subject<T>[]) => { const s = new Subject<T>(); list.push(s); return s; };
     const api: Partial<ApiService> = {
       streamTraceList:  () => NEVER as any,
       getTraceStats:    () => NEVER as any,
       getServiceNames:  () => of([]) as any,
-      getTrace:         () => next(spans).pipe(map(s => ({ spans: s, gap: null }))),
+      getTrace:         () => next(spans).pipe(map(s => ({ spans: s, gap }))),
       getTraceLogs:     (...args: unknown[]) => { asked.push(args); return next(logs); },
       getFlamegraph:    () => NEVER as any,
     };
@@ -75,12 +76,14 @@ describe('the logs of an open trace', () => {
     const named = (selector: string, name: string) => all(selector).find(t => text(t)!.startsWith(name));
     return {
       c, root, all, asked, logs, navigate, text, click, settle,
+      /** The role or the scopes of the user are changed, and the page has heard of it. */
+      nowMay: async (mask: number) => { perms.set(mask); await settle(); },
       open: async (id = 't', read: SpanDto[] | null = [ROOT, A, B]) => {
         c.openTrace(id);
         await settle();
         if (read) { spans.at(-1)!.next(read); await settle(); }
       },
-      spansCome: async (read: SpanDto[]) => { spans.at(-1)!.next(read); await settle(); },
+      spansCome: async (read: SpanDto[], lacks: TraceGap | null = null) => { gap = lacks; spans.at(-1)!.next(read); await settle(); },
       come: async (...list: EventDto[]) => { logs.at(-1)!.next(list); logs.at(-1)!.complete(); await settle(); },
       fail: async () => { logs.at(-1)!.error(new Error('no')); await settle(); },
       tab:     (name: string) => click(named('.detail-tabs .tab-btn', name)),
@@ -130,6 +133,18 @@ describe('the logs of an open trace', () => {
     expect([page.asked.length, page.rows()]).toEqual([1, []]);
     await page.spansCome([ROOT]);
     expect([page.asked.map(a => a[0]), page.says(), page.tabs().at(-1)]).toEqual([['t', 'u'], 'Loading logs…', 'Logs']);
+  });
+
+  it('are brought up to date by a trace clicked again, also when it lacks some spans and none are new', async () => {
+    const page = await boot();
+    await page.open('t', [ROOT, A]);
+    await page.tab('Logs');
+    await page.come(log('a', 'one'));
+    await page.open('t', null);
+    await page.spansCome([ROOT, A], 'retry');
+    expect([page.asked.length, page.rows().length]).toEqual([2, 1]);
+    await page.come(log('a', 'one'), log('a', 'two'));
+    expect(page.rows().length).toBe(2);
   });
 
   it('are on screen after a reload of the address that has the tab', async () => {
@@ -271,6 +286,22 @@ describe('the logs of an open trace', () => {
       }
     });
 
+    it('whose row has the focus: the button that led there is gone', async () => {
+      const page = await boot();
+      document.body.append(page.root);
+      try {
+        await page.open();
+        await page.tab('Logs');
+        await page.come(log('b', 'two'));
+        const button = page.root.querySelector<HTMLElement>('button.log-span')!;
+        button.focus();
+        await page.click(button);
+        expect([button.isConnected, document.activeElement?.querySelector('.wf-op')?.textContent]).toEqual([false, 'op b']);
+      } finally {
+        page.root.remove();
+      }
+    });
+
     it('brought into sight', async () => {
       const seen: [string | null, unknown][] = [];
       (HTMLElement.prototype as any).scrollIntoView = function (this: HTMLElement, how: unknown) { seen.push([this.querySelector('.wf-op')?.textContent ?? null, how]); };
@@ -360,6 +391,40 @@ describe('the logs of an open trace', () => {
       await page.open();
       page.c.readLogsAgain();
       expect(page.asked).toEqual([]);
+    });
+
+    it('give way to the timeline, and the next trace has none either, when the scope is taken away with the tab open', async () => {
+      const page = await boot();
+      await page.open();
+      await page.tab('Logs');
+      await page.come(log('a', 'one'));
+      await page.nowMay(scopes);
+      expect([page.tabs().length, page.active(), page.dtab(), page.all('.wf-row').length, page.all('app-trace-logs').length]).toEqual([3, 'Timeline', null, 3, 0]);
+      await page.open('u');
+      expect([page.active(), page.asked.length]).toEqual(['Timeline', 1]);
+      // Given back, they are read anew.
+      await page.nowMay(15);
+      await page.tab('Logs');
+      expect([page.says(), page.asked.length]).toEqual(['Loading logs…', 2]);
+    });
+
+    for (const [first, failed] of [['Tags (0)', {}], ['Exception', { status: 'Error', exception: { type: 'E', message: 'm' } }]] as [string, Partial<SpanDto>][])
+      it(`give way to the first tab of a span, which is ${first}`, async () => {
+        const page = await boot();
+        await page.open('t', [ROOT, { ...A, ...failed }]);
+        await page.select(1);
+        await page.spanTab('Logs');
+        await page.come(log('a', 'one'));
+        await page.nowMay(scopes);
+        expect([page.text(page.root.querySelector('.stab.active')), page.all('app-trace-logs').length]).toEqual([first, 0]);
+      });
+
+    it('have no window of a log left open', async () => {
+      const page = await boot();
+      await page.open();
+      page.c.logModalEvent.set(log('a', 'one'));
+      await page.nowMay(scopes);
+      expect(page.c.logModalEvent()).toBeNull();
     });
 
     it('are not asked for by an address that has the tab: it opens on the timeline', async () => {

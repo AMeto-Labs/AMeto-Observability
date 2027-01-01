@@ -251,7 +251,7 @@
   </div>
 
   <!-- ── Correlation drawer (heatmap cell → traces) ─────────────────────── -->
-  @if (corrOpen()) {
+  @if (corrOpen() && canReadTraces()) {
     <div class="corr-backdrop" (click)="closeCorr()"></div>
     <aside class="corr-drawer">
       <div class="corr-hdr">

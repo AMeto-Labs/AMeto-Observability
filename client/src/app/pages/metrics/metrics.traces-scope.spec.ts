@@ -24,14 +24,16 @@ describe('Metrics — the ways to traces', () => {
   const heatmap = { bounds: [5, 10], columns: [{ ts: 1_000, counts: [1, 2, 3] }, { ts: 2_000, counts: [3, 2, 1] }] } as unknown as HeatmapDto;
   const searchTraces = vi.fn(() => of([]));
   let fixture: ComponentFixture<MetricsComponent>;
+  const has = signal(0);
 
   /** The chart on the page, once it is drawn. */
   async function chart(view: 'lines' | 'heatmap', scopes: number): Promise<Chart> {
+    has.set(scopes);
     TestBed.configureTestingModule({
       imports: [MetricsComponent],
       providers: [
         provideRouter([]),
-        { provide: AuthService, useValue: { isAdmin: signal(false), can: (p: number) => (scopes & p) === p } },
+        { provide: AuthService, useValue: { isAdmin: signal(false), can: (p: number) => (has() & p) === p } },
         { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider(icons) },
         { provide: ApiService, useValue: {
           getMetricCatalog:   () => of([histogram]),
@@ -86,6 +88,10 @@ describe('Metrics — the ways to traces', () => {
   it('are a cell of the heatmap', async () => {
     expect(press(await chart('heatmap', METRICS | ViewPermission.Traces))).toBe('pointer');
     expect([searchTraces.mock.calls.length, fixture.componentInstance.corrOpen()]).toEqual([1, true]);
+    const list = async () => { fixture.changeDetectorRef.markForCheck(); await fixture.whenStable(); return fixture.nativeElement.querySelectorAll('.corr-drawer').length; };
+    expect(await list()).toBe(1);
+    has.set(METRICS);   // taken away with the list open
+    expect(await list()).toBe(0);
   });
 
   it('are not a cell for whoever may not read traces', async () => {

@@ -333,7 +333,7 @@ export class EventDetailComponent {
         this.messageModalOpen.set(false);
         this.valueModalOpen.set(false);
         this.valueModal.set(null);
-        this.detailTab.set(this.hasException() ? 'exception' : 'overview');
+        this.openFirstTab();
         this.lastFetchedTid.set('');
         this.traceSpans.set([]);
         this.traceGap.set(null);
@@ -343,6 +343,12 @@ export class EventDetailComponent {
         this.metricSeries.set([]);
         this.metricsLoading.set(false);
       });
+    });
+
+    // A scope may be taken away while its tab is open.
+    effect(() => {
+      const tab = this.detailTab();
+      if (tab === 'trace' && !this.canReadTraces() || tab === 'metrics' && !this.canReadMetrics()) untracked(() => this.openFirstTab());
     });
 
     // Fetch trace spans lazily when the Trace tab is first opened.
@@ -460,6 +466,10 @@ export class EventDetailComponent {
         }
       });
     });
+  }
+
+  private openFirstTab(): void {
+    this.detailTab.set(this.hasException() ? 'exception' : 'overview');
   }
 
   private readTrace(tid: string): void {

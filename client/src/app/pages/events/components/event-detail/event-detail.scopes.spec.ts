@@ -1,3 +1,4 @@
+import { signal } from '@angular/core';
 import { ComponentFixture, TestBed } from '@angular/core/testing';
 import { LUCIDE_ICONS, LucideIconProvider, icons } from 'lucide-angular';
 import { of } from 'rxjs';
@@ -12,17 +13,19 @@ import { EventDetailComponent } from './event-detail';
 /** The ways from a log to its trace, to others and to the metrics around it: for those who may read them. Whoever may not has the rest of the details. */
 describe('Event detail — the ways to traces and metrics', () => {
   let fixture: ComponentFixture<EventDetailComponent>;
+  const has = signal(0);
 
   const EVENT = { '@t': '2026-10-01T09:00:00.0000000Z', '@mt': 'x', '@l': 'Information', '@tr': 'ab'.repeat(16), '@sp': 'cd'.repeat(8), id: '1',
                   props: { Region: 'north', Order: { Id: 5 }, Body: '<Reply><Code>13</Code></Reply>' } } as unknown as EventDto;
 
   const ALL = ViewPermission.Logs | ViewPermission.Traces | ViewPermission.Metrics;
   const boot = async (scopes: number, touch: boolean, phone = false) => {
+    has.set(scopes);
     TestBed.configureTestingModule({
       providers: [
         { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider(icons) },
-        { provide: AuthService, useValue: { can: (p: number) => (scopes & p) === p } },
-        { provide: ApiService, useValue: new Proxy({}, { get: () => () => of([]) }) },
+        { provide: AuthService, useValue: { can: (p: number) => (has() & p) === p } },
+        { provide: ApiService, useValue: new Proxy({}, { get: (_, name) => () => of(name === 'getTrace' ? { spans: [], gap: null } : []) }) },
       ],
     });
     fixture = TestBed.createComponent(EventDetailComponent);
@@ -109,6 +112,17 @@ describe('Event detail — the ways to traces and metrics', () => {
     await boot(ViewPermission.Logs | ViewPermission.Traces, false);
     expect((await ways())[0]).toEqual(['Overview', 'JSON', 'Trace']);
   });
+
+  for (const [name, left] of [['Trace', ViewPermission.Logs | ViewPermission.Metrics], ['Metrics', ViewPermission.Logs | ViewPermission.Traces]] as const)
+    it(`give way to the overview when the scope is taken away with the tab open: ${name}`, async () => {
+      await boot(ALL, false);
+      all('.ev-tabs button').find(b => b.textContent!.trim() === name)!.click();
+      await fixture.whenStable();
+      expect([words(all('.ev-tabs .active')), all('.ev-card--single').length]).toEqual([[name], 1]);
+      has.set(left);
+      await fixture.whenStable();
+      expect([words(all('.ev-tabs .active')), all('.ev-card--single').length]).toEqual([['Overview'], 0]);
+    });
 
   it('are the TraceId itself on a phone, which is a text for whoever may not read traces', async () => {
     const id = () => all('.d-id').map(e => [e.tagName, e.textContent!.trim()])[0];
