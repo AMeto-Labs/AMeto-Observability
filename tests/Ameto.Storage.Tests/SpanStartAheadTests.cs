@@ -108,11 +108,9 @@ public sealed class SpanStartAheadTests
     [InlineData(-3 * Hour, Took)]
     [InlineData(-3 * Hour, 9 * Hour)]
     [InlineData(Second, 5 * Hour)]
+    [InlineData(Hour, 0)]
     [InlineData(Hour, Took)]
     [InlineData(Hour, 5 * Hour)]
-    [InlineData(Hour + 1, Took)]                       // a clock an hour ahead, and a little off
-    [InlineData(Hour + Minute - Took, Took)]
-    [InlineData(Hour + Minute, 0)]
     public void A_start_within_an_hour_of_the_clock_is_kept_as_it_was_sent(long ahead, long took)
     {
         using var intake = new Intake();
@@ -126,14 +124,19 @@ public sealed class SpanStartAheadTests
         Assert.Empty(intake.Log.Lines);
     }
 
-    /// <summary>It is moved by as much as its end is ahead, up to the next whole five minutes; a minute above them is nothing.</summary>
+    /// <summary>
+    /// The first span of such a clock is stored as one that ended when it came; where that makes the clock ahead by whole quarters of an hour, give or take a minute, it is moved by those.
+    /// </summary>
     [Theory]
-    [InlineData(Hour + Minute - Took + 1, 65, "2027-03-04T06:07:07.088999996Z")]
-    [InlineData(Hour + 6 * Minute - Took, 65, "2027-03-04T06:12:07.088999995Z")]
-    [InlineData(Hour + 6 * Minute - Took + 1, 70, "2027-03-04T06:12:07.088999996Z")]
-    [InlineData(2 * Hour + 123_456_789, 120, "2027-03-04T07:06:07.212456789Z")]
-    [InlineData(400 * 24 * Hour, 400 * 24 * 60, "2028-04-07T05:06:07.089000000Z")]
-    public void A_start_further_ahead_is_moved_back_until_the_span_ends_when_it_came(long ahead, long minutes, string sent)
+    [InlineData(Hour + 1, Hour, "2027-03-04T06:06:07.089000001Z")]
+    [InlineData(Hour + Minute - Took, Hour, "2027-03-04T06:07:07.088999995Z")]
+    [InlineData(Hour + Minute - Took + 1, Hour + Minute + 1, "2027-03-04T06:07:07.088999996Z")]
+    [InlineData(Hour + 7 * Minute + 30 * Second, Hour + 7 * Minute + 30 * Second + Took, "2027-03-04T06:13:37.089000000Z")]
+    [InlineData(Hour + 14 * Minute - Took - 1, Hour + 14 * Minute - 1, "2027-03-04T06:20:07.088999994Z")]
+    [InlineData(Hour + 14 * Minute - Took, Hour + 15 * Minute, "2027-03-04T06:20:07.088999995Z")]
+    [InlineData(2 * Hour + 123_456_789, 2 * Hour, "2027-03-04T07:06:07.212456789Z")]
+    [InlineData(400 * 24 * Hour, 400 * 24 * Hour, "2028-04-07T05:06:07.089000000Z")]
+    public void A_start_further_ahead_is_moved_back_by_as_much_as_the_clock_is_ahead(long ahead, long by, string sent)
     {
         using var intake = new Intake();
         byte[] more = [0x91, 0xa1, (byte)'t'];
@@ -141,8 +144,7 @@ public sealed class SpanStartAheadTests
         intake.EndRequest();
 
         var (fields, name, service, attributes, besides) = Assert.Single(intake.Take());
-        Assert.Equal(CameAt + ahead - minutes * Minute, fields.StartTimeUnixNano);
-        Assert.InRange(CameAt - (fields.StartTimeUnixNano + Took), -Minute, 4 * Minute - 1);
+        Assert.Equal(CameAt + ahead - by, fields.StartTimeUnixNano);
         Assert.Equal(["k0=0", "k1=1", "k2=2", "ameto.start_clamped=" + sent], Pairs(attributes));
         // And the rest of it is what came.
         Assert.Equal((new TraceId(1, 2), new SpanId(3), new SpanId(4), Took, SpanKind.Server, SpanStatusCode.Ok, (short)200),
@@ -152,9 +154,9 @@ public sealed class SpanStartAheadTests
     }
 
     /// <summary>
-    /// A SENDER THAT GIVES ITS LOCAL TIME FOR UTC, each of its spans less than four minutes on its way, or said to have ended up to a minute after it came, as its clock is a little off as
-    /// well: it is stored under the time it was at, whatever it took and whichever request it came with. So a trace across such services is the trace it was. Only the span of a job that took
-    /// nearly as long as the zone is ahead, or longer, says by its start that it is none of them: that one is known by the others of its request, if there are any before it.
+    /// A SENDER THAT GIVES ITS LOCAL TIME FOR UTC: its spans are stored under the time they were at, whatever they took, whichever request they came with, up to ten minutes on their way, and up to
+    /// a minute before they say they ended, as its clock is a little off as well. So a trace across such services is the trace it was. Each of them that starts far enough ahead and was no more than
+    /// a minute on its way shows it by itself, too.
     /// </summary>
     [Theory]
     [InlineData(5 * 60)]
@@ -167,19 +169,64 @@ public sealed class SpanStartAheadTests
         (long Age, long Took)[] spans =
         [
             (1, 0), (3 * Second, Second), (59 * Second, 5 * Second), (40 * Minute, 40 * Minute - 1), (90 * Minute, 90 * Minute - Second), (7 * Hour, 7 * Hour - 2 * Second),
-            (24 * Hour, 24 * Hour), (2 * Second, 2 * Second), (4 * Minute, 1), (10 * Minute, 6 * Minute + 1), (-20_000_000, 10_000_000), (Took - Minute, Took), (0, Minute),
+            (24 * Hour, 24 * Hour), (2 * Second, 2 * Second), (4 * Minute, 1), (10 * Minute, 0), (-20_000_000, 10_000_000), (Took - Minute, Took), (0, Minute),
         ];
-        using var intake = new Intake();
-        foreach (var (age, took) in spans) Assert.True(intake.Send(CameAt - age + zone, took: took));
-        intake.EndRequest();
-        Assert.Equal(spans.Select(s => (CameAt - s.Age, s.Took)), intake.Take().Select(s => (s.Fields.StartTimeUnixNano, s.Fields.DurationNanos)));
-
-        foreach (var (age, took) in spans)
+        foreach (bool together in new[] { true, false })
         {
+            using var intake = new Intake();
+            foreach (var (age, took) in spans)
+            {
+                Assert.True(intake.Send(CameAt - age + zone, took: took));
+                if (!together) intake.EndRequest();
+            }
+            intake.EndRequest();
+            Assert.Equal(spans.Select(s => (CameAt - s.Age, s.Took)), intake.Take().Select(s => (s.Fields.StartTimeUnixNano, s.Fields.DurationNanos)));
+        }
+
+        foreach (var (age, took) in spans.Where(s => zone - s.Age > Hour && s.Age - s.Took <= Minute))
+        {
+            using var intake = new Intake();
             Assert.True(intake.Send(CameAt - age + zone, took: took));
             intake.EndRequest();
+            Assert.Equal(CameAt - age, Assert.Single(intake.Take()).Fields.StartTimeUnixNano);
         }
-        Assert.Equal(spans.Select(s => CameAt - s.Age + (zone - s.Age > Hour ? 0 : zone)), intake.Take().Select(s => s.Fields.StartTimeUnixNano));
+    }
+
+    /// <summary>
+    /// ANY OTHER CLOCK is ahead by what its first span shows, for every request from then on, and for the one that had begun before: whoever sends the spans of a trace, they lie to each
+    /// other as they were sent. Between them another clock is measured, and this one anew behind it.
+    /// </summary>
+    [Fact]
+    public void A_clock_that_is_ahead_is_known_to_every_request()
+    {
+        const long Ahead = 5 * Hour + 7 * Minute + 3 * Second;
+        using var intake = new Intake();
+        Assert.True(intake.Send(CameAt - Second));
+        ElsewhereAt(Ahead - 4 * Second);                                              // four seconds on its way
+        Assert.True(intake.Send(CameAt + Ahead - Took, service: Billing));
+        intake.EndRequest();
+        intake.Clock.Now += TimeSpan.FromMinutes(3);
+        ElsewhereAt(Ahead + 3 * Minute - Second);
+        ElsewhereAt(Ahead + 2 * Minute);
+        ElsewhereAt(2 * Hour + 3 * Minute);
+        ElsewhereAt(Ahead + 3 * Minute - 9 * Second);
+        ElsewhereAt(Ahead + 3 * Minute);
+
+        Assert.Equal(
+            [CameAt - Second + Took, CameAt, CameAt + 4 * Second, CameAt + 3 * Minute + 3 * Second, CameAt + 2 * Minute + 4 * Second, CameAt + 3 * Minute, CameAt + 3 * Minute, CameAt + 3 * Minute + 9 * Second],
+            intake.Take().Select(static s => s.Fields.StartTimeUnixNano + Took));
+
+        // A request of its own on another thread, with one span that ends then.
+        void ElsewhereAt(long end)
+        {
+            var thread = new Thread(() =>
+            {
+                intake.Send(CameAt + end - Took);
+                intake.EndRequest();
+            });
+            thread.Start();
+            thread.Join();
+        }
     }
 
     /// <summary>The span of a long job may have begun before all others, and ended from ten minutes before the time they give to a minute after it.</summary>
@@ -193,30 +240,24 @@ public sealed class SpanStartAheadTests
         using var intake = new Intake();
         Assert.True(intake.Send(CameAt + Hour, took: took));
         Assert.True(intake.Send(CameAt + 2 * Hour - Took));
+        intake.EndRequest();
         Assert.True(intake.Send(CameAt + Hour, took: took));
         intake.EndRequest();
         Assert.Equal([CameAt + Hour, CameAt - Took, moved ? CameAt - Hour : CameAt + Hour], intake.Take().Select(static s => s.Fields.StartTimeUnixNano));
     }
 
-    /// <summary>A zone that is an hour ahead is believed, and a clock that is a little off as well does not change that: of one trace all spans stay, and not some.</summary>
+    /// <summary>A zone that is an hour ahead is believed. Only a clock that is a little off as well shows by one of its spans that it is ahead by more, and then it is ahead for all that follow.</summary>
     [Fact]
-    public void A_clock_an_hour_ahead_is_left_as_it_is()
+    public void A_clock_an_hour_ahead_is_believed_until_a_span_starts_later_still()
     {
-        long[] ages = [0, 1, 3 * Second, -1, -20_000_000, -30 * Second, Took - Minute];
+        long[] ages = [0, 1, 3 * Second], all = [..ages, -1, -20_000_000, -30 * Second, Took - Minute, ..ages];
         using var intake = new Intake();
-        foreach (bool together in new[] { true, false })
+        foreach (long age in all)
         {
-            foreach (long age in ages)
-            {
-                Assert.True(intake.Send(CameAt - age + Hour));
-                if (!together) intake.EndRequest();
-            }
+            Assert.True(intake.Send(CameAt - age + Hour));
             intake.EndRequest();
-            var spans = intake.Take();
-            Assert.Equal(ages.Select(static age => CameAt - age + Hour), spans.Select(static s => s.Fields.StartTimeUnixNano));
-            Assert.All(spans, static s => Assert.Empty(s.Attributes));
         }
-        Assert.Empty(intake.Log.Lines);
+        Assert.Equal(all.Select((age, i) => CameAt - age + (i < ages.Length ? Hour : 0)), intake.Take().Select(static s => s.Fields.StartTimeUnixNano));
     }
 
     /// <summary>What says it took longer than a day says nothing about when it ended.</summary>
@@ -304,20 +345,21 @@ public sealed class SpanStartAheadTests
         Assert.True(intake.Send(CameAt + 9 * Hour - Took, Map(2)));
         Assert.True(intake.Send(CameAt + 5, Map(1)));
         intake.EndRequest();
-        Assert.True(intake.Send(CameAt + 9 * Hour - Took, Map(1)));
+        Assert.True(intake.Send(CameAt + 10 * Minute + Hour, Map(1)));
+        Assert.True(intake.Send(CameAt + 10 * Minute + 4 * Hour - Took, Map(1)));
         intake.EndRequest();
 
         var spans = intake.Take();
-        Assert.Equal([CameAt - 5, CameAt - Took, CameAt - Took, CameAt + 5, CameAt + 10 * Minute - Took], spans.Select(s => s.Fields.StartTimeUnixNano));
-        Assert.Equal([1, 2, 3, 1, 2], spans.Select(s => Pairs(s.Attributes).Count));
+        Assert.Equal([CameAt - 5, CameAt - Took, CameAt - Took, CameAt + 5, CameAt + 10 * Minute + Hour, CameAt + 10 * Minute - Took], spans.Select(s => s.Fields.StartTimeUnixNano));
+        Assert.Equal([1, 2, 3, 1, 1, 2], spans.Select(s => Pairs(s.Attributes).Count));
     }
 
     /// <summary>
     /// The first of the spans of a clock says by how much they are moved, and the others lie to it as they were sent, before it and after it. That holds where a span that has just been
-    /// sent may have ended: ten minutes before, and, as the clocks are a little off, a minute after. One that ended anywhere else is of another clock, and begins anew.
+    /// sent may have ended: ten minutes before, and, as the clocks are a little off, a minute after. One that ended anywhere else is of another clock, and is the first of it.
     /// </summary>
     [Fact]
-    public void The_spans_of_a_request_lie_to_each_other_as_they_were_sent()
+    public void The_spans_of_a_clock_lie_to_each_other_as_they_were_sent()
     {
         (long Ahead, long Lies)[] ends =
         [
@@ -326,14 +368,14 @@ public sealed class SpanStartAheadTests
             (5 * Hour + 40_000_000,       40_000_000),
             (5 * Hour + Minute,           Minute),                 // the last that is taken for one of them
             (5 * Hour - 10 * Minute,      -10 * Minute),           // and the first
-            (5 * Hour - 10 * Minute - 1,  -1),                     // ten minutes less, and a nanosecond: another clock
-            (5 * Hour - 9 * Minute,       Minute),
-            (5 * Hour - 9 * Minute + 1,   1 - 4 * Minute),
+            (5 * Hour - 10 * Minute - 1,  0),                      // ten minutes less, and a nanosecond: another clock
+            (5 * Hour - 9 * Minute - 1,   Minute),
+            (5 * Hour - 9 * Minute,       0),
             (48 * Hour,                   0),
             (48 * Hour - 7,               -7),
-            (Hour + Minute + 1,           1 - 4 * Minute),
-            (Hour,                        -5 * Minute),            // no more than an hour, but of that clock
-            (55 * Minute,                 -10 * Minute),
+            (Hour + Minute + 1,           0),
+            (Hour,                        -Minute - 1),            // no more than an hour, but of that clock
+            (51 * Minute + 1,             -10 * Minute),
             (2 * Hour,                    0),
         ];
         using var intake = new Intake();
@@ -356,7 +398,6 @@ public sealed class SpanStartAheadTests
         [
             (CameAt - Second, Took), (CameAt, Took), (CameAt + Hour, Took), (CameAt - 2 * Hour, 2 * Hour), (0, Took), (-1, Took), (long.MinValue, Took), (long.MinValue, long.MaxValue),
             (CameAt + Hour, 50 * Minute - 1), (CameAt + Hour, 61 * Minute + 1),          // ten minutes less and a minute more than the others are ahead, and a nanosecond
-            (CameAt + Hour + Minute - Took, Took),                                       // a clock an hour ahead, and a little off
             (CameAt - 23 * Hour, 25 * Hour),                                             // what took longer than a day says nothing by its end
         ];
         using var intake = new Intake();
@@ -370,7 +411,7 @@ public sealed class SpanStartAheadTests
         var others = intake.Take().Where(s => s.Service == "orders").ToList();
         Assert.Equal(sent, others.Select(s => (s.Fields.StartTimeUnixNano, s.Fields.DurationNanos)));
         Assert.All(others, s => Assert.Empty(s.Attributes));
-        Assert.Contains("Warning 12 span(s) ", Assert.Single(intake.Log.Lines));
+        Assert.Contains("Warning 11 span(s) ", Assert.Single(intake.Log.Lines));
         Assert.Contains(" those of billing by 02:00:00: ", intake.Log.Lines[0]);
     }
 
@@ -413,6 +454,15 @@ public sealed class SpanStartAheadTests
         Assert.StartsWith("Warning 4 span(s) since the last such warning came with a time more than an hour ahead, those of billing by 1.07:00:00: ", Assert.Single(intake.Log.Lines));
     }
 
+    [Fact]
+    public void The_log_says_by_how_many_seconds_a_clock_is_ahead()
+    {
+        using var intake = new Intake();
+        Assert.True(intake.Send(CameAt + 5 * Hour + 7 * Minute + 4 * Second - 1, took: 0));
+        intake.EndRequest();
+        Assert.Contains(" those of orders by 05:07:03: ", Assert.Single(intake.Log.Lines));
+    }
+
     /// <summary>A name may be as long as its sender likes: the line has its beginning.</summary>
     [Theory]
     [InlineData(200)]
@@ -453,8 +503,7 @@ public sealed class SpanStartAheadTests
         Assert.True(intake.Send(CameAt, Map(1)));
         intake.EndRequest();
         var spans = intake.Take();
-        Assert.Equal(CameAt, spans[0].Fields.StartTimeUnixNano);
-        Assert.InRange(SpanIngestionEndpoint.WrittenAt * 1_000_000_000 - (spans[1].Fields.StartTimeUnixNano + Took), -Minute, 4 * Minute - 1);
+        Assert.Equal([CameAt, SpanIngestionEndpoint.WrittenAt * 1_000_000_000 - Took], spans.Select(static s => s.Fields.StartTimeUnixNano));
         Assert.Equal([1, 2], spans.Select(s => Pairs(s.Attributes).Count));
     }
 
