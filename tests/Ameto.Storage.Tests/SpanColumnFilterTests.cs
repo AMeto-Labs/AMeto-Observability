@@ -705,6 +705,7 @@ public sealed class SpanColumnFilterTests(ITestOutputHelper log)
         table.Begin();
         table.IntChunk(ChunkKind.TableColumn, SpanPageIndex.About, [SpanPageIndex.Version + 1, unchecked((long)CaseFold.Fingerprint)], tryDelta: false);
         table.OpaqueChunk(ChunkKind.TableColumn, SpanPageIndex.Filter, 8, new byte[8]);
+        table.IntChunk(ChunkKind.TableColumn, SpanPageIndex.More, [SpanPageIndex.MoreVersion], tryDelta: false);
         table.Finish(1, 0, 0, bytes);
         using var page  = new OnePage(Span(1, One("a", "x")));
         using var index = new SpanPageIndex();
@@ -714,6 +715,7 @@ public sealed class SpanColumnFilterTests(ITestOutputHelper log)
         Assert.False(filter.May(in page.Entry, page.Index));
         Assert.True(index.Disowns(SpanTerms.Unread) && index.Disowns(SpanTerms.Unfiled(5)));
         Assert.False(page.Index.Disowns(SpanTerms.Unread) || page.Index.Disowns(SpanTerms.Unfiled(5)));
+        Assert.False(index.KnowsMore);                                                         // whatever that is in the other version
     }
 
     // ── What an index has of the events ─────────────────────────────────────
@@ -762,6 +764,18 @@ public sealed class SpanColumnFilterTests(ITestOutputHelper log)
             Assert.True(filter.May(in page.Entry, page.Index));
             AssertAnswers(page, Ql(none), none);
         }
+    }
+
+    [Theory]
+    [InlineData(0, true)]
+    [InlineData(1, false)]
+    public void A_text_of_an_event_is_filed_up_to_a_kilobyte(int longer, bool filed)
+    {
+        string text = new('x', SpanPageIndex.LongestFiled + longer);
+        using var page = new OnePage(Span(1, One("a", "x"), more: More(null, new SpanMoreSample.Event(1, "exception", ("exception.stacktrace", text)))));
+        Assert.Equal(filed, RulesOut(page, Ql("event.exception.stacktrace = other")));
+        Assert.False(RulesOut(page, Ql($"event.exception.stacktrace = {text}")));
+        AssertAnswers(page, Ql($"event.exception.stacktrace = {text}"), "the text itself");
     }
 
     /// <summary>A page whose spans have none of it is not read for it, and one whose index was made before it was filed always is.</summary>

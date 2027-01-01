@@ -605,7 +605,7 @@ internal sealed class SpanColumnFilter : IDisposable
     private sealed class Mores : Node
     {
         private readonly SpanMorePredicate _asked;
-        private readonly Question          _question;      // of a value that gives the span the answer
+        private readonly Question?         _question;      // of a value that gives the span the answer; none when any does, as to a test for nil
         private readonly ulong             _bucket;
         private readonly bool              _wanted, _ofNone;
 
@@ -623,7 +623,7 @@ internal sealed class SpanColumnFilter : IDisposable
             _question = asked.Asked switch
             {
                 AttributePredicate a         => Compared.WithAttribute(_bucket, a.Op, a.Value, wanted),
-                AttributePresencePredicate a => new Present(a.Present == wanted),
+                AttributePresencePredicate   => null,
                 RegexPredicate regex         => new Matched(regex, wanted),
                 _                            => throw new ArgumentException($"A {asked.Asked.GetType().Name} is not asked of one value.", nameof(asked)),
             };
@@ -633,7 +633,7 @@ internal sealed class SpanColumnFilter : IDisposable
 
         public override bool May(in PageEntry page, SpanPageIndex? index) =>
             _ofNone || index is not { KnowsMore: true }
-            || (index.MayHold(_bucket) && (_question.May(index) || index.Disowns(SpanTerms.Unfiled(_bucket))));
+            || (index.MayHold(_bucket) && (_question is null || _question.May(index) || index.Disowns(SpanTerms.Unfiled(_bucket))));
 
         public override void Narrow(SpanColumnFilter of, SpanPage page, Span<ulong> rows)
         {

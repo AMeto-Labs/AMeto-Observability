@@ -452,17 +452,17 @@ internal sealed class SpanPage : ColumnPage
 
     /// <summary>
     /// Fills <paramref name="draft"/> in as the span in <paramref name="row"/>, its map in <paramref name="map"/>:
-    /// for a question only a span can be asked. Both are the caller's, for one row after another.
+    /// for a question only a span can be asked. Both are the caller's, for one row after another. It does not say what the span has
+    /// besides its attributes (<see cref="SpanRecord.MoreBytes"/>): a filter asks that of the page (<see cref="RowsWithMore"/>).
     /// </summary>
-    /// <param name="more">Whether it is to say what the span has besides its attributes (<see cref="SpanRecord.MoreBytes"/>), which is unpacked then.</param>
-    public void Redraft(SpanRecord draft, int row, int trace, PooledBytes map, SpanStringPools? pools, NarrowMaps? maps, bool more = false)
+    public void Redraft(SpanRecord draft, int row, int trace, PooledBytes map, SpanStringPools? pools, NarrowMaps? maps)
     {
         map.Clear();
         if (maps is null) WriteAttributes(row, map);
         else maps.Write(row, map);
         draft.Redraft(TraceIds[trace], new SpanId(Ids[row]), new SpanId(ParentIds[row]), Starts[row], Durations[row],
                       NameAt(SlotsOf(NameText)[row], pools), ServiceAt(SlotsOf(ServiceText)[row], pools),
-                      (SpanKind)Kinds[row], (SpanStatusCode)Statuses[row], (short)HttpStatuses[row], map.WrittenMemory, more ? MoreMemory(row) : default);
+                      (SpanKind)Kinds[row], (SpanStatusCode)Statuses[row], (short)HttpStatuses[row], map.WrittenMemory, more: default);
     }
 
     private static void BigEndian(ReadOnlySpan<byte> bytes, Span<ulong> into)

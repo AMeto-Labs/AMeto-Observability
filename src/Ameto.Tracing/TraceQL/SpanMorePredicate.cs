@@ -90,7 +90,7 @@ public sealed class SpanMorePredicate : SpanPredicate
         foreach (ref readonly var e in reader.Events)
         {
             bool? one = Field == SpanMoreField.EventName ? AskText(e.Name.In(more))
-                      : SpanAttributeBlob.TryFind(e.Attributes.In(more), _keyUtf8, out var value) ? AskOne(in value) : _ofNone;
+                      : SpanAttributeBlob.TryFind(e.Attributes.In(more), _keyUtf8, out var value) ? AskOne(in value) : null;
             if (one == _decides) return one;
             answer ??= one;
         }
@@ -103,10 +103,11 @@ public sealed class SpanMorePredicate : SpanPredicate
         return AskOne(in value);
     }
 
+    /// <summary>The answer of one value; null when it has none, as a list has none to a test for nil.</summary>
     private bool? AskOne(in SpanAttrValue value) => Asked switch
     {
         AttributePredicate compared => AttributePredicate.CompareAttr(in value, compared.Op, in compared.Value),
         RegexPredicate pattern      => pattern.Match(in value),
-        _                           => value.Kind is SpanAttrKind.Null or SpanAttrKind.Other ? _ofNone : _decides,
+        _                           => value.Kind is SpanAttrKind.Null or SpanAttrKind.Other ? null : _decides,
     };
 }

@@ -26,6 +26,8 @@ public sealed class SpanMoreFilterTests
     [InlineData("event.name.first = x",                        SpanMoreField.EventAttribute, "name.first")]
     [InlineData("event.0 = 1",                                 SpanMoreField.EventAttribute, "0")]
     [InlineData("event._ = 1",                                 SpanMoreField.EventAttribute, "_")]
+    [InlineData("event._retry-after = 1",                      SpanMoreField.EventAttribute, "_retry-after")]
+    [InlineData("event.-x = 1",                                SpanMoreField.EventAttribute, "-x")]
     public void It_names_what_it_asks_about(string condition, SpanMoreField field, string key)
     {
         var asked = Assert.IsType<SpanMorePredicate>(TraceQLParser.Parse($"{{ {condition} }}"));

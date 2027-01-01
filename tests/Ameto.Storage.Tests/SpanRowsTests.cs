@@ -184,6 +184,20 @@ public sealed class SpanRowsTests(ITestOutputHelper output)
         return at == map.Length ? pairs : null;
     }
 
+    /// <summary>The length that is kept says so, and not the bytes: those of the attributes may end as those of a span that has more.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(3)]
+    [InlineData(7)]
+    public void A_span_may_have_attributes_alone(int length)
+    {
+        byte[] bytes = [1, 2, 3, 1, 0, 0, 0];
+        Assert.Equal(length, SpanTail.LengthOf(length, more: 0));
+        Assert.Equal(bytes[..length], SpanTail.Attributes(bytes.AsSpan(0, length), length).ToArray());
+        Assert.True(SpanTail.More(bytes.AsSpan(0, length), length).IsEmpty);
+        Assert.True(SpanTail.More(bytes.AsMemory(0, length), length).IsEmpty);
+    }
+
     /// <summary>Of a name that is there twice both come, for the last is the one that counts; and of more than fifteen pairs the header is a longer one.</summary>
     [Fact]
     public void A_few_attributes_are_a_map_as_any_other()
