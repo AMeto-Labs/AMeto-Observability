@@ -45,6 +45,9 @@ public sealed class WindowAtTheEdgeOfTheCalendarTests(AmetoWebAppFactory factory
     [InlineData("@l = 'Error'", true)]
     [InlineData("@l = 'Error' and @t > '10:00'", false)]
     [InlineData("not (@t < '2026-12-31')", false)]
-    public void A_tail_keeps_its_filter_unless_it_compares_the_time(string? filter, bool kept) =>
-        Assert.Equal(kept, EndpointMapper.KeptForATail(filter) is not null);
+    public void A_tail_keeps_its_filter_unless_it_compares_the_time(string? filter, bool kept)
+    {
+        var filters = new EndpointMapper.TailFilters(filter);
+        Assert.Equal(kept, ReferenceEquals(filters.ForPollAfter(0), filters.ForPollAfter(0)));
+    }
 }

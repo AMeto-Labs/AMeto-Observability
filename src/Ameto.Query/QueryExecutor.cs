@@ -1442,6 +1442,8 @@ public sealed class QueryExecutor : IColumnScan
             var events = plan is not null && borrowed is not null
                 ? reader.ReadGroupsAsync(plan, taken?.Filter, taken, from, to, reversed, ct)
                 : reader.ReadEventsAsync(taken?.Filter, taken, from, to, reversed, ct);
+            // An event the veil hides is not one the filter could leave undecided (CompiledFilter.PartialReason).
+            bool veilFirst = veil is not null && filter.MayRunOutOfTime;
             await foreach (var ev in events)
             {
                 // The reader asks this itself where there is a filter to put to the pages.
@@ -1450,8 +1452,9 @@ public sealed class QueryExecutor : IColumnScan
                 if (!InWindow(ev, from, to)) continue;
                 if (!AfterCursor(ev, afterTs, afterId, !reversed)) continue;
                 if (levels != null && !levels.Contains(ev.Level)) continue;
+                if (veilFirst && veil!.Hides(ev)) continue;
                 if (!filter.Matches(ev)) continue;
-                if (veil is not null && veil.Hides(ev)) continue;
+                if (!veilFirst && veil is not null && veil.Hides(ev)) continue;
                 yield return ev;
             }
         }

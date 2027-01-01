@@ -35,7 +35,7 @@ function board(): ServiceTermsStatus {
                             storedEvents: 48_200_000, oldestEvent: at(2026, 9, 14) }),
       row('gateway', { verboseDays: 1, debugDays: 1, informationDays: 7, warningDays: 30,
                        storedEvents: 212_600_000, oldestEvent: at(2026, 12, 6) }),
-      row('kiosk-operator', { debugDays: 1, informationDays: 14, storedEvents: 31_000_000, oldestEvent: at(2026, 11, 29) }),
+      row('booth-operator', { debugDays: 1, informationDays: 14, storedEvents: 31_000_000, oldestEvent: at(2026, 11, 29) }),
       row('ameto-mcp', { informationDays: 365, warningDays: 365, errorDays: 365, fatalDays: 365,
                          storedEvents: 412, oldestEvent: at(2026, 11, 18) }),
     ],
@@ -120,7 +120,7 @@ describe('Settings → Retention: the terms by service card', () => {
       'A service listed here keeps its log events for its own number of days. An empty cell uses the term above.');
     expect([...el().querySelectorAll('.terms .head > span')].map(h => clean(h.textContent)))
       .toEqual(['Service', 'VRB', 'DBG', 'INF', 'WRN', 'ERR', 'FTL', 'Stored events', 'Oldest event', '']);
-    expect(services()).toEqual(['payments-api', 'gateway', 'kiosk-operator', 'ameto-mcp']);
+    expect(services()).toEqual(['payments-api', 'gateway', 'booth-operator', 'ameto-mcp']);
     expect(cells(0).map(c => c.value)).toEqual(['', '', '365', '365', '365', '365']);
     expect(cells(1).map(c => c.value)).toEqual(['1', '1', '7', '30', '', '']);
     expect(cells(2).map(c => c.value)).toEqual(['', '1', '14', '', '', '']);
@@ -158,7 +158,7 @@ describe('Settings → Retention: the terms by service card', () => {
       'gateway: Warning, days', 'gateway: Error, days', 'gateway: Fatal, days',
     ]);
     expect([...el().querySelectorAll('.remove')].map(b => b.getAttribute('aria-label')))
-      .toEqual(['Remove payments-api', 'Remove gateway', 'Remove kiosk-operator', 'Remove ameto-mcp']);
+      .toEqual(['Remove payments-api', 'Remove gateway', 'Remove booth-operator', 'Remove ameto-mcp']);
     expect([...el().querySelectorAll('.head .lvl')].map(h => h.getAttribute('aria-label')))
       .toEqual(['Verbose', 'Debug', 'Information', 'Warning', 'Error', 'Fatal']);
     expect(el().querySelector('label[for="st-service"]')!.textContent).toBe('Service name');
@@ -231,7 +231,7 @@ describe('Settings → Retention: the terms by service card', () => {
 
     await add('  billing  ');
 
-    expect(services()).toEqual(['payments-api', 'gateway', 'kiosk-operator', 'ameto-mcp', 'billing']);
+    expect(services()).toEqual(['payments-api', 'gateway', 'booth-operator', 'ameto-mcp', 'billing']);
     expect(cells(4).map(c => c.value)).toEqual(['', '', '', '', '', '']);
     expect(clean(lines()[4].querySelector('.num')?.textContent)).toBe('—');
     expect(clean(lines()[4].querySelector('.muted')?.textContent)).toBe('—');
@@ -242,7 +242,7 @@ describe('Settings → Retention: the terms by service card', () => {
     await click(saveButton());
     const req = sent();
     expect(req.request.body.services.map((s: { service: string }) => s.service))
-      .toEqual(['payments-api', 'gateway', 'kiosk-operator', 'ameto-mcp', 'billing']);
+      .toEqual(['payments-api', 'gateway', 'booth-operator', 'ameto-mcp', 'billing']);
     req.flush(board());
     await fixture.whenStable();
   });
@@ -264,7 +264,7 @@ describe('Settings → Retention: the terms by service card', () => {
 
     await add('gateway');
 
-    expect(services()).toEqual(['payments-api', 'gateway', 'kiosk-operator', 'ameto-mcp']);
+    expect(services()).toEqual(['payments-api', 'gateway', 'booth-operator', 'ameto-mcp']);
     expect(text('.save-error')).toBe('gateway is already in the table.');
     expect(fixture.componentInstance.dirty()).toBe(false);
 
@@ -309,7 +309,7 @@ describe('Settings → Retention: the terms by service card', () => {
     await mount();
 
     await click(el().querySelectorAll<HTMLElement>('.remove')[1]);
-    expect(services()).toEqual(['payments-api', 'kiosk-operator', 'ameto-mcp']);
+    expect(services()).toEqual(['payments-api', 'booth-operator', 'ameto-mcp']);
     expect(cells(1).map(c => c.value)).toEqual(['', '1', '14', '', '', '']);
     expect(fixture.componentInstance.dirty()).toBe(true);
 
@@ -317,7 +317,7 @@ describe('Settings → Retention: the terms by service card', () => {
     await add('billing');
     expect(fixture.componentInstance.dirty()).toBe(true);
     await click(el().querySelectorAll<HTMLElement>('.remove')[4]);
-    expect(services()).toEqual(['payments-api', 'gateway', 'kiosk-operator', 'ameto-mcp']);
+    expect(services()).toEqual(['payments-api', 'gateway', 'booth-operator', 'ameto-mcp']);
     expect(fixture.componentInstance.dirty()).toBe(false);
   });
 
@@ -371,7 +371,7 @@ describe('Settings → Retention: the terms by service card', () => {
       services: [
         { service: 'payments-api', verboseDays: null, debugDays: null, informationDays: 365, warningDays: 365, errorDays: 365, fatalDays: null },
         { service: 'gateway', verboseDays: 1, debugDays: 1, informationDays: 14, warningDays: 30, errorDays: null, fatalDays: null },
-        { service: 'kiosk-operator', verboseDays: null, debugDays: 1, informationDays: 14, warningDays: null, errorDays: null, fatalDays: null },
+        { service: 'booth-operator', verboseDays: null, debugDays: 1, informationDays: 14, warningDays: null, errorDays: null, fatalDays: null },
         { service: 'ameto-mcp', verboseDays: null, debugDays: null, informationDays: 365, warningDays: 365, errorDays: 365, fatalDays: 365 },
         { service: 'billing', verboseDays: null, debugDays: 2, informationDays: null, warningDays: null, errorDays: null, fatalDays: null },
       ],
@@ -401,7 +401,7 @@ describe('Settings → Retention: the terms by service card', () => {
       await click(saveButton());
 
       http.expectNone(r => r.method === 'PUT');
-      expect(text('.save-error')).toBe('kiosk-operator: Warning takes 1–36 500 days, or nothing to use the term above.');
+      expect(text('.save-error')).toBe('booth-operator: Warning takes 1–36 500 days, or nothing to use the term above.');
       expect(el().querySelector('.save-error')!.getAttribute('role')).toBe('alert');
       expect([...el().querySelectorAll('input[aria-invalid="true"]')]).toEqual([cells(2)[3]]);
 
@@ -531,7 +531,7 @@ describe('Settings → Retention: the terms by service card', () => {
     admin.set(false);
     await mount();
 
-    expect(services()).toEqual(['payments-api', 'gateway', 'kiosk-operator', 'ameto-mcp']);
+    expect(services()).toEqual(['payments-api', 'gateway', 'booth-operator', 'ameto-mcp']);
     expect(cells(1).map(c => c.value)).toEqual(['1', '1', '7', '30', '', '']);
     expect(lines().flatMap((_, i) => cells(i)).every(c => c.disabled)).toBe(true);
     expect(el().querySelector('.remove')).toBeNull();

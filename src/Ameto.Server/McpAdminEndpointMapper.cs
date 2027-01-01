@@ -432,6 +432,7 @@ internal static class McpAdminEndpointMapper
                 var  from       = DateTimeOffset.UtcNow.AddDays(-1);
                 long? afterTicks = null;
                 Ameto.Core.EventId? afterId = null;
+                var  compiled   = CompiledFilter.Compile(filter);
                 while (found is null)
                 {
                     int read = 0;
@@ -439,6 +440,7 @@ internal static class McpAdminEndpointMapper
                     await foreach (var ev in executor.ExecuteAsync(new QueryRequest
                     {
                         Filter              = filter,
+                        Prepared            = compiled,
                         FromUtc             = from,
                         Count               = PreviewPage,
                         Direction           = QueryDirection.Backward,
@@ -457,6 +459,8 @@ internal static class McpAdminEndpointMapper
                     afterTicks = last.Timestamp.UtcTicks;
                     afterId    = last.Id;
                 }
+                // An event the filter's pattern ran out of time on may be the one.
+                if (found is null && compiled.PartialReason is not null) partial = true;
             }
             catch (OperationCanceledException) when (!ctx.RequestAborted.IsCancellationRequested) { partial = true; }
             // The log store's executor ends a read whose token is cancelled without a word, so a
