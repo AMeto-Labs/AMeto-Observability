@@ -436,7 +436,7 @@ internal sealed class SpanColumnFilter : IDisposable
 
             // Texts equal but for their case have as many UTF-16 units, and a unit is three bytes at the most. A number may have any
             // number of zeros before it.
-            MayBeLong  = !_asksEntry || number || value.StringVal?.Length > SpanPageIndex.LongestFiled / 3;
+            MayBeLong  = number || value.StringVal?.Length > SpanPageIndex.LongestFiled / 3;
             if (number) _entry = SpanTerms.Number(bucket, _number);
             else if (_asksEntry)
             {

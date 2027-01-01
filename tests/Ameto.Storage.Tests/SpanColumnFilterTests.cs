@@ -781,7 +781,8 @@ public sealed class SpanColumnFilterTests(ITestOutputHelper log)
             Assert.Equal(filed, RulesOut(page, Ql($"!({name} != {other})")));
             Assert.Equal(filed, RulesOut(page, Ql($"{name} = 5")));
             Assert.Equal(filed, RulesOut(page, Ql($"{name} = \"5\"")));
-            Assert.True(RulesOut(page, Ql($"{name} = other")));                                // a short one is equal to no long one
+            Assert.Equal(filed, RulesOut(page, Ql($"{name} = {other[..(SpanPageIndex.LongestFiled / 3 + 1)]}")));
+            Assert.True(RulesOut(page, Ql($"{name} = {other[..(SpanPageIndex.LongestFiled / 3)]}")));      // that is too short to be a long one in another case
             foreach (string there in new[] { $"{name} = {text}", $"{name} != other", $"{name} !~ \"y.*\"", $"{name} > other" })
             {
                 Assert.False(RulesOut(page, Ql(there)), there);
