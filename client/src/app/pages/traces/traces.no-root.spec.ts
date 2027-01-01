@@ -75,7 +75,7 @@ describe('a trace without its root span', () => {
     TestBed.configureTestingModule({
       imports: [TracesComponent],
       providers: [
-        { provide: AuthService, useValue: { isAdmin: signal(false) } },
+        { provide: AuthService, useValue: { isAdmin: signal(false), can: () => true } },
         provideRouter([]),
         { provide: ApiService, useValue: api },
         { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider({ ...icons, AlertCircle }) },

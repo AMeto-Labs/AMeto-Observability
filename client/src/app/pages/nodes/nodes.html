@@ -1,21 +1,39 @@
 <div class="page">
   <app-page-header icon="network" title="Cluster Nodes"></app-page-header>
 
-  @if (loading()) {
-    <p class="loading-text">Loading…</p>
-  }
-
-  @for (node of nodes(); track node.id) {
-    <div class="node-card">
-      <div class="status-dot" [class.healthy]="node.healthy" [class.unhealthy]="!node.healthy"></div>
-      <div class="node-info">
-        <div class="node-addr">{{ node.address }}</div>
-        <div class="node-meta">{{ node.role }} · last seen {{ node.lastSeenUtc }}</div>
+  @switch (state()) {
+    @case ('loading') {
+      <p class="loading-text">Loading…</p>
+    }
+    @case ('failed') {
+      <div class="load-error" role="alert">
+        <span>The list of nodes could not be read.</span>
+        <button type="button" class="btn" (click)="load()">Try again</button>
       </div>
-    </div>
-  }
+    }
+    @case ('read') {
+      @for (node of nodes(); track node.id) {
+        <div class="node-card">
+          <div class="status-dot" [class.healthy]="node.healthy" [class.unhealthy]="!node.healthy"></div>
+          <div class="node-info">
+            <div class="node-addr">{{ node.address || 'Address not set' }}</div>
+            <div class="node-meta">
+              Node {{ node.id }} ·
+              @if (node.local) {
+                this server
+              } @else {
+                {{ node.healthy ? 'healthy' : 'not answering' }} · last seen {{ node.lastSeenUtc | date: 'yyyy-MM-dd HH:mm:ss' }}
+              }
+            </div>
+          </div>
+        </div>
+      }
 
-  @if (!loading() && nodes().length === 0) {
-    <app-empty-state text="No cluster nodes found."></app-empty-state>
+      @if (noCluster()) {
+        <app-empty-state text="This server runs without a cluster: replication is off in its configuration."></app-empty-state>
+      } @else if (alone()) {
+        <app-empty-state text="No other node has been heard from: this server is on its own."></app-empty-state>
+      }
+    }
   }
 </div>

@@ -6,7 +6,8 @@ import { firstPageOf } from './perm.guard';
 /**
  * Route guard for the pages of a role (docs/ROLES.md). Lets the role and those above it through;
  * anybody else goes to `otherwise`, or to the first page they can see. The page behind it is not
- * loaded then, so it asks the server for nothing.
+ * opened then, so it asks the server for nothing. Its code is no secret: IdlePreloadStrategy fetches
+ * it ahead for everybody.
  */
 export function roleGuard(role: 'manager' | 'admin', otherwise?: string): CanActivateFn {
   return () => {

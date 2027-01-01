@@ -231,10 +231,42 @@ systemctl enable "$SERVICE_NAME"
 
 # ── Start service ─────────────────────────────────────────────────────────────
 step "Starting $SERVICE_NAME ..."
+STARTED_AT="$(date +%s)"
 systemctl start "$SERVICE_NAME"
 sleep 1
 systemctl is-active --quiet "$SERVICE_NAME" && ok "Service is running." || \
     { warn "Service did not start cleanly. Check: journalctl -u $SERVICE_NAME -n 50"; }
+
+# ── What to sign in with ──────────────────────────────────────────────────────
+# The server makes admin's password only where it has no accounts yet, and this run may be over an
+# install that has them. Its log says which it was, before the line that it is listening.
+STARTED_LOG=""
+for _ in $(seq 1 20); do
+    STARTED_LOG="$(journalctl -u "$SERVICE_NAME" --since "@$STARTED_AT" -o cat --no-pager 2>/dev/null || true)"
+    [[ "$STARTED_LOG" == *"Listening on:"* ]] && break
+    sleep 1
+done
+FIND_PASSWORD="sudo journalctl -u $SERVICE_NAME | grep 'RANDOM password' | tail -n 1"
+case "$STARTED_LOG" in
+    *"RANDOM password"*)
+        LOGIN=("admin, with a password made for this install. It is in the log:"
+               "  $FIND_PASSWORD"
+               "Change it under Settings → Users.") ;;
+    *"from Ameto:Auth:AdminPassword"*)
+        LOGIN=("admin, with the password set in Ameto:Auth:AdminPassword.") ;;
+    *"default password (123123)"*)
+        LOGIN=("as before. admin still has the old default password, 123123:"
+               "change it now, under Settings → Users.") ;;
+    *"Listening on:"*)
+        LOGIN=("as before: the accounts and passwords of this install are kept."
+               "Never signed in yet? The password made at its first start is in the log, while it keeps that day:"
+               "  $FIND_PASSWORD") ;;
+    *)
+        LOGIN=("the log does not show the server's start yet. A new install makes a password for"
+               "admin as it starts, and writes it to the log:"
+               "  $FIND_PASSWORD"
+               "An install that was here before keeps its accounts and passwords.") ;;
+esac
 
 echo ""
 echo -e "${GREEN}═══════════════════════════════════════════${NC}"
@@ -242,7 +274,8 @@ echo -e "${GREEN}  Installation complete!${NC}"
 echo -e "${GREEN}═══════════════════════════════════════════${NC}"
 echo ""
 echo -e "${CYAN}  UI:      http://localhost:${HTTP_PORT}${NC}"
-echo -e "${YELLOW}  Login:   admin / 123123  (change immediately!)${NC}"
+echo -e "${YELLOW}  Login:   ${LOGIN[0]}${NC}"
+for line in "${LOGIN[@]:1}"; do echo -e "${YELLOW}           ${line}${NC}"; done
 echo -e "${CYAN}  Config:  ${CONFIG_PATH}${NC}"
 echo -e "${CYAN}  Data:    ${DATA_DIR}${NC}"
 echo ""

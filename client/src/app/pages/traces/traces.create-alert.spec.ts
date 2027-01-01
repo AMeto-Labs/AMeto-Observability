@@ -36,7 +36,7 @@ describe('the Traces page\'s Alert button', () => {
     TestBed.configureTestingModule({
       imports: [TracesComponent],
       providers: [
-        { provide: AuthService, useValue: { isAdmin: signal(admin) } },
+        { provide: AuthService, useValue: { isAdmin: signal(admin), can: () => true } },
         provideRouter([]),
         { provide: ApiService, useValue: api },
         { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider({ ...icons, AlertCircle }) },

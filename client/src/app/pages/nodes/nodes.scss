@@ -5,6 +5,14 @@
   overflow: hidden;
 }
 
+.load-error {
+  display: flex;
+  align-items: center;
+  gap: var(--gap);
+  color: var(--error);
+  font-size: var(--fs-sm);
+}
+
 .node-card {
   background: var(--bg-secondary);
   border: 1px solid var(--border);
