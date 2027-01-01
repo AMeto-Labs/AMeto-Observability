@@ -61,6 +61,8 @@ cd install\windows
 Installs the **`Ameto`** Windows service to `C:\Program Files\Ameto`, data under
 `C:\ProgramData\Ameto`, config at `C:\Program Files\Ameto\config.yml`.
 The uninstaller names the data folder and deletes it only on a Yes; a silent uninstall keeps it.
+Where the `Ameto` service already runs from another folder, as after `install.ps1 -InstallDir`, setup offers that one,
+and an update from **Settings → Updates** goes there. `config.yml` and the data stay as they are.
 `-SkipClient` reuses an already-built `wwwroot` (faster when only the backend changed).
 
 ### Option B — script (register a published binary as a service)
@@ -123,7 +125,8 @@ Move it with them and run the script again.
 keeps it, and so does a run without a terminal. The data stays where it is, `config.yml` stays with it, the script
 prints both, and a later install goes on with them.
 
-**Which directory that is** stands in `DataDirectory` of `config.yml`. A relative one counts from `/opt/ameto` on
+**Which directory that is** stands in `DataDirectory` of `config.yml`, or in `Ameto__DataDirectory` in the environment of
+the service, which goes before it. A relative one counts from `/opt/ameto` on
 Linux, and from `C:\Windows\System32` for a Windows service.
 
 ### Installed with an older script
@@ -147,8 +150,8 @@ If you changed `config.yml` since, what it says holds. So:
 **`setup.exe`** uses the port and the folder chosen in it on a first install, and always did. Two things were wrong in
 1.1.0 and earlier. Installed again after its own uninstall, it went on with the port and the folder in the `config.yml`
 that was left, whatever the wizard was told. And where that file named another folder than the wizard, the uninstaller
-offered to delete the wrong one. Since 1.1.1 the wizard shows what `config.yml` has, and the uninstaller names the
-folder the server uses.
+offered to delete the wrong one. Since 1.1.1 the wizard shows the port and the folder the server uses, and the
+uninstaller names that folder: from the environment of the service, else from `config.yml`.
 
 ---
 
