@@ -178,9 +178,9 @@
         <code>\G</code> are an error, and so is a pattern longer than 1 024 characters. A match that runs
         longer than 250 ms on one value, or a query's matches longer than 5 s all together, ends the query
         with an error naming the pattern.</li>
-        <li>Events: one is enough. <code>!=</code> and <code>!~</code> hold when <b>no</b> event of the span has the
-        value, <code>event:name = nil</code> when the span has no events. Two conditions may be met by two different
-        events.</li>
+        <li>Events: one is enough. <code>!=</code> and <code>!~</code> hold when some event has the attribute and
+        <b>none</b> has the value, <code>event:name = nil</code> when the span has no events. Two conditions may be met
+        by two different events.</li>
         <li>Presence: <code>.attr != nil</code> has the attribute · <code>.attr = nil</code> does not.
         The only way to ask about a missing one — comparisons never match it. Of the intrinsics only
         <code>statusMessage</code> and those of an event can be missing; the others are on every span, so

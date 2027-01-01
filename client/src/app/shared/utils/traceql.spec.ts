@@ -277,6 +277,10 @@ describe('the TraceQL vocabulary in the Ctrl+Space popup', () => {
       TestBed.resetTestingModule();
     }
   });
+
+  it('offers nothing for what stands behind a hyphen in a name: it is no word of its own', async () => {
+    expect(await offered('{ event.retry-name')).toEqual([]);
+  });
 });
 
 /** As the server's lexer reads what stands behind `event.`: letters, digits, underscores, hyphens and dots. */

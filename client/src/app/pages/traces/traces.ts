@@ -2057,7 +2057,7 @@ export class TracesComponent implements OnInit, OnDestroy {
    */
   private tqlPredicate(tqlKey: string, value: string, neq: boolean): string {
     const op = neq ? '!=' : '=';
-    const v  = /^(\.|event\.)/.test(tqlKey) && (/^-?\d+(\.\d+)?$/.test(value) || value === 'true' || value === 'false')
+    const v  = /^(\.|event\.)/.test(tqlKey) && (isNumberAsWritten(value) || value === 'true' || value === 'false')
       ? value
       : tqlString(value);
     return `${tqlKey} ${op} ${v}`;
@@ -2451,6 +2451,15 @@ function localToIso(local: string): string {
 
 /** A query goes in the address of its request, and no more than 8 KB of one are read: a longer value is only copied. */
 const LONGEST_ASKED = 6_000;
+
+/**
+ * Not `1.10`, `007` or a whole number too long for the 53 bits a comparison of numbers has: as a number each of them is others too.
+ * In quotes it is itself alone, a number being compared with a text by how it is written.
+ */
+function isNumberAsWritten(value: string): boolean {
+  const number = Number(value);
+  return /^-?\d+(\.\d+)?$/.test(value) && String(number) === value && Math.abs(number) <= Number.MAX_SAFE_INTEGER;
+}
 
 /** The place under an element, for what is opened there. */
 function under(target: EventTarget | null): { x: number; y: number } {

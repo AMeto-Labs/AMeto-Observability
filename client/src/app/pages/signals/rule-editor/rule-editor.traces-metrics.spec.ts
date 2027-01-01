@@ -101,7 +101,7 @@ describe('the rule editor, for trace and metric rules', () => {
     await fixture.whenStable();
     fixture.detectChanges();
     const input = tqlInput(el)!;
-    type(input, '{ event:na');
+    type(input, '{ event:');                               // with the colon no part of the word, any name would do behind it
     input.dispatchEvent(new KeyboardEvent('keydown', { ctrlKey: true, code: 'Space' }));
     await fixture.whenStable();
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));

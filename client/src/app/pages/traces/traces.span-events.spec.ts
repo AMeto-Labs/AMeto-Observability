@@ -199,6 +199,16 @@ describe('what a span says besides its attributes, on the page', () => {
     expect(page.menu()).toBeNull();
   });
 
+  it('does not search for the beginning of an exception, whose rest is not here', async () => {
+    const page = await boot([ROOT, span('cut', 1, 2, { status: 'Error', eventCount: 1, events: [{ name: 'exception', at: MS }], exception: { type: '', message: 'The bank did n…' } })]);
+    await page.open('cut');
+    await page.click('app-span-more .tag-menu-btn');
+    expect(page.menu()).toEqual({ key: 'event.exception.message', of: 'event.exception.message = The bank did n…', groups: ['Copy'] });
+    await page.read(whole({ events: [{ name: 'exception', at: MS, attributes: { 'exception.message': 'The bank did not answer' } }] }));
+    await page.click('app-span-more .tag-menu-btn');
+    expect(await page.find('Search by key')).toBe('{ event.exception.message = "The bank did not answer" }');
+  });
+
   it('leads from a value of an event to the traces with the same, a number as a number', async () => {
     const page = await boot();
     await page.open('charge');
@@ -221,11 +231,33 @@ describe('what a span says besides its attributes, on the page', () => {
     }
   });
 
+  // A query reads 1.10 as 1.1, and 9007199254740993 as the number before it: in quotes each is itself alone.
+  it('asks for a number as one only where that is the one it is', async () => {
+    const values = { status: '504', share: '0.375', below: '-3', version: '1.10', code: '007', id: '1234567890123456789', even: '9007199254740992', huge: '9'.repeat(310), tiny: '1e-7', comma: '0,375' };
+    const page = await boot([ROOT, span('tagged', 1, 2, { attributes: values })]);
+    await page.open('tagged');
+    const asked: string[] = [];
+    for (const key of Object.keys(values)) {
+      [...page.root.querySelectorAll('.tags-table tr')].find(r => page.text(r.querySelector('.tag-key')) === key)!.querySelector<HTMLElement>('.tag-menu-btn')!.click();
+      await page.settle();
+      asked.push(await page.find('Search by key'));
+    }
+    expect(asked).toEqual(['{ .status = 504 }', '{ .share = 0.375 }', '{ .below = -3 }', '{ .version = "1.10" }', '{ .code = "007" }',
+                           '{ .id = "1234567890123456789" }', '{ .even = "9007199254740992" }', `{ .huge = "${values.huge}" }`, '{ .tiny = "1e-7" }', '{ .comma = "0,375" }']);
+  });
+
   it('leads from why a span failed to the traces that say the same, once all of it is here', async () => {
-    const page = await boot();
+    const page = await boot([ROOT, CHARGE, span('brief', 1, 2, { status: 'Error', statusMessage: 'no route', eventCount: 1 })]);
+    const button = () => page.root.querySelector<HTMLElement>('.sd-field--status .tag-menu-btn')!;
     await page.open('root');
     await page.click('.sd-field--status .tag-menu-btn');
     expect(page.menu()).toEqual({ key: 'Status', of: 'Status = Error', groups: ['Copy'] });   // it does not say why
+    expect(button().title).toBe('Copy');
+
+    await page.open('brief');
+    await page.click('.sd-field--status .tag-menu-btn');
+    expect(page.menu()!.groups).toEqual(['Copy', 'Find']);                                     // still being read, and all of this is here
+    expect(button().title).toBe('Filter / copy');
 
     await page.open('charge');
     for (const end of [async () => { /* being read */ }, page.fail]) {
@@ -237,6 +269,31 @@ describe('what a span says besides its attributes, on the page', () => {
     await page.read(whole({ statusMessage: '504' }));
     await page.click('.sd-field--status .tag-menu-btn');
     expect(await page.find('Search by key')).toBe('{ statusMessage = "504" }');   // a text that looks like a number
+
+    await page.open('brief');
+    await page.read(whole({ statusMessage: 'and so on…' }));
+    await page.click('.sd-field--status .tag-menu-btn');
+    expect(await page.find('Search by key')).toBe('{ statusMessage = "and so on…" }');   // its sender's own mark
+  });
+
+  it('begins a query about an event with an example, and completes its words', async () => {
+    const page = await boot();
+    const input = () => page.root.querySelector<HTMLInputElement>('.tql-input')!;
+    await page.open('charge');
+    await page.click('app-span-more .tag-menu-btn');
+    await page.find('Search by key');
+    [...page.root.querySelectorAll<HTMLElement>('.tql-hint-chip')].find(chip => page.text(chip) === '{ event:name = "exception" }')!.click();
+    await page.settle();
+    expect(input().value).toBe("{ event:name = 'exception' }");
+
+    input().value = '{ event:';
+    input().dispatchEvent(new Event('input'));
+    input().setSelectionRange(8, 8);
+    input().dispatchEvent(new KeyboardEvent('keydown', { ctrlKey: true, code: 'Space' }));
+    await page.settle();
+    input().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    await page.settle();
+    expect([input().value, page.query()]).toEqual(['{ event:name', '{ event:name']);
   });
 
   // It goes in the address of the request, of which a server reads 8 KB.

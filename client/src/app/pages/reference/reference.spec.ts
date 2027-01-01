@@ -95,7 +95,7 @@ describe('the handbook on TraceQL', () => {
       ['nestedSetParent', 'statusMessage', 'event:name · event.name', 'event.any.attribute', '.any.attribute']);
     expect(rows.find(r => r[0] === 'event.any.attribute')?.[2]).toBe("{ event.exception.type =~ '.*Timeout.*' }");
     const items = [...section.querySelectorAll('li')].map(words);
-    expect(items.find(text => text.startsWith('Events:'))).toBe('Events: one is enough. != and !~ hold when no event of the span has the value, '
+    expect(items.find(text => text.startsWith('Events:'))).toBe('Events: one is enough. != and !~ hold when some event has the attribute and none has the value, '
       + 'event:name = nil when the span has no events. Two conditions may be met by two different events.');
     expect(items.find(text => text.startsWith('Presence:'))).toContain('Of the intrinsics only statusMessage and those of an event can be missing; '
       + 'the others are on every span, so nil does not apply to them.');
