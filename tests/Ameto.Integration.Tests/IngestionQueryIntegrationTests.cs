@@ -88,10 +88,8 @@ public sealed class IngestionQueryIntegrationTests
     [Fact]
     public async Task Get_Nodes_WhenClusterDisabled_FallsThroughToSpa()
     {
-        // Replication/clustering is disabled in the test factory, so no node API is
-        // mapped (the real endpoint is /api/replication/nodes, registered only when
-        // Replication.Enabled = true). An unmapped GET path falls through to the SPA
-        // fallback — index.html (text/html) — rather than returning cluster data. The
+        // The nodes are at /api/replication/nodes; this path is none of the server's. An
+        // unmapped GET path falls through to the SPA fallback — index.html (text/html). The
         // factory supplies a stub wwwroot so this asserts ROUTING, not whether someone
         // ran `npm run build` (see AmetoWebAppFactory).
         var response = await _client.GetAsync("/api/nodes");

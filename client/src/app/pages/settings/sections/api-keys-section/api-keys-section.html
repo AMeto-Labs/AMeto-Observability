@@ -53,6 +53,9 @@
         </tbody>
       </table>
     </div>
+    @if (anyWider()) {
+      <span class="sublabel">A key whose buttons are dimmed covers what you may not see yourself. Only an administrator can change or delete it.</span>
+    }
   }
 </app-section>
 
@@ -87,18 +90,18 @@
         <tbody>
           <tr>
             <td class="perm-signal">Logs</td>
-            <td><input type="checkbox" [checked]="ingestLogs()" [disabled]="!within(rights.ingestLogs)" (change)="ingestLogs.set($any($event.target).checked)" /></td>
-            <td><input type="checkbox" [checked]="readLogs()" [disabled]="!within(rights.readLogs)" (change)="readLogs.set($any($event.target).checked)" /></td>
+            <td><input type="checkbox" [checked]="gives(rights.ingestLogs)" [disabled]="!within(rights.ingestLogs)" (change)="ingestLogs.set($any($event.target).checked)" /></td>
+            <td><input type="checkbox" [checked]="gives(rights.readLogs)" [disabled]="!within(rights.readLogs)" (change)="readLogs.set($any($event.target).checked)" /></td>
           </tr>
           <tr>
             <td class="perm-signal">Traces</td>
-            <td><input type="checkbox" [checked]="ingestTraces()" [disabled]="!within(rights.ingestTraces)" (change)="ingestTraces.set($any($event.target).checked)" /></td>
-            <td><input type="checkbox" [checked]="readTraces()" [disabled]="!within(rights.readTraces)" (change)="readTraces.set($any($event.target).checked)" /></td>
+            <td><input type="checkbox" [checked]="gives(rights.ingestTraces)" [disabled]="!within(rights.ingestTraces)" (change)="ingestTraces.set($any($event.target).checked)" /></td>
+            <td><input type="checkbox" [checked]="gives(rights.readTraces)" [disabled]="!within(rights.readTraces)" (change)="readTraces.set($any($event.target).checked)" /></td>
           </tr>
           <tr>
             <td class="perm-signal">Metrics</td>
-            <td><input type="checkbox" [checked]="ingestMetrics()" [disabled]="!within(rights.ingestMetrics)" (change)="ingestMetrics.set($any($event.target).checked)" /></td>
-            <td><input type="checkbox" [checked]="readMetrics()" [disabled]="!within(rights.readMetrics)" (change)="readMetrics.set($any($event.target).checked)" /></td>
+            <td><input type="checkbox" [checked]="gives(rights.ingestMetrics)" [disabled]="!within(rights.ingestMetrics)" (change)="ingestMetrics.set($any($event.target).checked)" /></td>
+            <td><input type="checkbox" [checked]="gives(rights.readMetrics)" [disabled]="!within(rights.readMetrics)" (change)="readMetrics.set($any($event.target).checked)" /></td>
           </tr>
         </tbody>
       </table>

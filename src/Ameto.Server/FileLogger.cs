@@ -106,7 +106,8 @@ public sealed class FileLoggerProvider : ILoggerProvider
     private void Roll(DateOnly day)
     {
         try { _writer?.Dispose(); } catch { }
-        var path = Path.Combine(_dir, $"ameto-{day:yyyyMMdd}.log");
+        // Never in the culture of the system: its year may be 2570, and Prune reads the name back.
+        var path = Path.Combine(_dir, string.Create(CultureInfo.InvariantCulture, $"ameto-{day:yyyyMMdd}.log"));
         _writer  = new StreamWriter(
             new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.ReadWrite),
             Encoding.UTF8) { AutoFlush = true };
@@ -190,7 +191,8 @@ public sealed class FileLoggerProvider : ILoggerProvider
             if (!owner.IsEnabled(level)) return;
 
             var sb = new StringBuilder(160);
-            sb.Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff"))
+            // Invariant: some cultures write 10.05.07, and the installers compare this time with theirs.
+            sb.Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture))
               .Append(" [").Append(Short(level)).Append("] ")
               .Append(category).Append(": ")
               .Append(formatter(state, ex));

@@ -57,7 +57,7 @@
       <form class="inline-form" (ngSubmit)="addUser()">
         <input class="field-input" type="text" placeholder="Username" autocomplete="off" [ngModel]="newUsername()" (ngModelChange)="newUsername.set($event)" name="uname" />
         <input class="field-input" type="password" placeholder="Password" autocomplete="new-password" [ngModel]="newPassword()" (ngModelChange)="newPassword.set($event)" name="pwd" />
-        <select class="field-select" [ngModel]="newRole()" (ngModelChange)="newRole.set($event)" name="role" aria-describedby="role-hint">
+        <select class="field-select" [ngModel]="newRole()" (ngModelChange)="newRole.set($event)" name="role" aria-label="Role" aria-describedby="role-hint">
           <option value="viewer">viewer</option>
           <option value="manager">manager</option>
           <option value="admin">admin</option>
@@ -75,11 +75,11 @@
       <form class="inline-form" (ngSubmit)="addOAuthUser()">
         <input class="field-input" type="email" placeholder="Email" autocomplete="off" [ngModel]="newOAuthEmail()" (ngModelChange)="newOAuthEmail.set($event)" name="oemail" />
         <input class="field-input" type="text" placeholder="Display name (optional)" autocomplete="off" [ngModel]="newOAuthDisplay()" (ngModelChange)="newOAuthDisplay.set($event)" name="odname" />
-        <select class="field-select" [ngModel]="newOAuthProvider()" (ngModelChange)="newOAuthProvider.set($event)" name="oprov">
+        <select class="field-select" [ngModel]="newOAuthProvider()" (ngModelChange)="newOAuthProvider.set($event)" name="oprov" aria-label="Provider">
           <option value="google">Google</option>
           <option value="microsoft">Microsoft</option>
         </select>
-        <select class="field-select" [ngModel]="newOAuthRole()" (ngModelChange)="newOAuthRole.set($event)" name="orole" aria-describedby="role-hint">
+        <select class="field-select" [ngModel]="newOAuthRole()" (ngModelChange)="newOAuthRole.set($event)" name="orole" aria-label="Role" aria-describedby="role-hint">
           <option value="viewer">viewer</option>
           <option value="manager">manager</option>
           <option value="admin">admin</option>
@@ -106,11 +106,11 @@
     @if (addUserTab() === 'oauth-domain') {
       <form class="inline-form" (ngSubmit)="addDomain()">
         <input class="field-input" type="text" placeholder="ameto.com" autocomplete="off" [ngModel]="newDomain()" (ngModelChange)="newDomain.set($event)" name="domain" />
-        <select class="field-select" [ngModel]="newDomainProvider()" (ngModelChange)="newDomainProvider.set($event)" name="dprov">
+        <select class="field-select" [ngModel]="newDomainProvider()" (ngModelChange)="newDomainProvider.set($event)" name="dprov" aria-label="Provider">
           <option value="google">Google</option>
           <option value="microsoft">Microsoft</option>
         </select>
-        <select class="field-select" [ngModel]="newDomainRole()" (ngModelChange)="newDomainRole.set($event)" name="drole" aria-describedby="role-hint">
+        <select class="field-select" [ngModel]="newDomainRole()" (ngModelChange)="newDomainRole.set($event)" name="drole" aria-label="Default role" aria-describedby="role-hint">
           <option value="viewer">viewer</option>
           <option value="manager">manager</option>
           <option value="admin">admin</option>
@@ -154,7 +154,7 @@
                   <td class="mono-sm">@{{ d.domain }}</td>
                   <td><span class="provider-badge" [attr.data-provider]="d.provider">{{ d.provider }}</span></td>
                   <td>
-                    <select class="field-select sm" [ngModel]="d.role" (ngModelChange)="changeDomainRole(d, $event)">
+                    <select class="field-select sm" [attr.aria-label]="'Default role of ' + d.domain" [ngModel]="d.role" (ngModelChange)="changeDomainRole(d, $event)">
                       <option value="viewer">viewer</option>
                       <option value="manager">manager</option>
                       <option value="admin">admin</option>

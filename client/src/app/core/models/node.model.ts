@@ -1,7 +1,10 @@
+/** A node of the cluster, as `GET /api/replication/nodes` lists it. */
 export interface NodeDto {
-  id: string;
+  id: number;
+  /** Where its peers reach it. Empty when the node has no `LocalAddress` in its configuration. */
   address: string;
-  role: string;
   lastSeenUtc: string;
   healthy: boolean;
+  /** The node that answered. */
+  local: boolean;
 }
