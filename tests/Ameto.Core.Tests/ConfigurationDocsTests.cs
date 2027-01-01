@@ -88,8 +88,9 @@ public sealed class ConfigurationDocsTests
     }
 
     /// <summary>
-    /// The limits are for an install as a service, and there <c>config.yml</c> is the one an installer
-    /// wrote: a key missing from it is a setting its owner never hears of.
+    /// The limits are for an install as a service, and there <c>config.yml</c> is the shipped one, which
+    /// the scripts copy, or the one <c>setup.exe</c> wrote: a key missing from it is a setting its owner
+    /// never hears of.
     /// </summary>
     [Fact]
     public void Every_config_an_install_starts_from_carries_the_limits_block()
@@ -97,8 +98,6 @@ public sealed class ConfigurationDocsTests
         foreach (string file in new[]
                  {
                      Read("src", "Ameto.Server", "config.yml"),
-                     Read("install", "linux", "install.sh"),
-                     Read("install", "windows", "install.ps1"),
                      Read("install", "windows", "ameto.iss"),
                  })
             foreach (string key in new[] { "  Limits:", "    CpuCores: 0", "    MemoryMB: 0" })
