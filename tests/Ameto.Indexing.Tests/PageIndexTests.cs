@@ -30,6 +30,24 @@ public sealed class PageIndexTests
 
     private static byte[] Props(params (string Key, object? Value)[] fields) => ExceptionShapes.MapBytes(fields);
 
+    [Fact]
+    public void Indexing_a_short_template_does_not_allocate_a_large_memo_per_builder()
+    {
+        static void Index()
+        {
+            using var builder = new PageIndexBuilder();
+            var ev = new SegmentEventRef(1, 1000, LogLevel.Information, 0, 0, 0,
+                                         "request handled", null, EmptyMap, default);
+            builder.Add(0, in ev);
+            builder.EndPage();
+        }
+
+        Index(); // Warm the shared pools before measuring a new builder.
+        const int budget = 64 * 1024; // The old memo alone used 96 KiB.
+        var bytes = AllocationWindows.Measure(budget, static _ => Index());
+        Assert.True(bytes.Fewest < budget, $"Unexpected allocation for a short page: {bytes}.");
+    }
+
     private static byte[] Build(Row[][] pages, PageIndexOptions? options = null, int depth = IndexingOptions.DefaultMaxPropertyFlattenDepth)
     {
         using var builder = new PageIndexBuilder(depth, options);
