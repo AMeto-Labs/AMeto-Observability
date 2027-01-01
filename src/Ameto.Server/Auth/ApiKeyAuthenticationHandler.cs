@@ -41,7 +41,7 @@ internal sealed class ApiKeyAuthenticationHandler : AuthenticationHandler<Authen
         if (granted is null)
             return Task.FromResult(AuthenticateResult.NoResult()); // unknown key — not our failure to report
 
-        var view = ToViewPermissions(granted.Value);
+        var view = ApiKeyScopes.Opens(granted.Value);
 
         var identity = new ClaimsIdentity(SchemeName);
         identity.AddClaim(new Claim(ClaimTypes.Name, "apikey"));
@@ -51,15 +51,5 @@ internal sealed class ApiKeyAuthenticationHandler : AuthenticationHandler<Authen
         var principal = new ClaimsPrincipal(identity);
         return Task.FromResult(AuthenticateResult.Success(
             new AuthenticationTicket(principal, SchemeName)));
-    }
-
-    /// <summary>Maps read scopes to the equivalent view scopes (ReadLogs also grants Stats — stats are log-derived).</summary>
-    private static ViewPermissions ToViewPermissions(ApiKeyPermissions p)
-    {
-        var v = ViewPermissions.None;
-        if (p.HasFlag(ApiKeyPermissions.ReadLogs))    v |= ViewPermissions.Logs | ViewPermissions.Stats;
-        if (p.HasFlag(ApiKeyPermissions.ReadMetrics)) v |= ViewPermissions.Metrics;
-        if (p.HasFlag(ApiKeyPermissions.ReadTraces))  v |= ViewPermissions.Traces;
-        return v;
     }
 }

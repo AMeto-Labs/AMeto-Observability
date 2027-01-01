@@ -2,7 +2,6 @@ import {
   ChangeDetectionStrategy,
   Component,
   computed,
-  effect,
   inject,
   signal,
   viewChild,
@@ -115,8 +114,8 @@ export class RetentionSectionComponent implements OnInit {
   constructor() {
     // One flag for the tab, whichever of its cards has an edit: each card marking the tab for
     // itself would have the last one to speak clear what another had set.
-    effect(() => this.dirtyService.mark(
-      'retention', this.dirty() || !!this.limitCard()?.dirty() || !!this.termsCard()?.dirty()));
+    this.dirtyService.track(
+      'retention', () => this.dirty() || !!this.limitCard()?.dirty() || !!this.termsCard()?.dirty());
   }
 
   ngOnInit(): void {

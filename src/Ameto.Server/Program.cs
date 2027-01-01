@@ -397,11 +397,14 @@ app.UseWhen(static ctx => !IngestRoutes.IsIngestRequest(ctx), static branch =>
     branch.UseAuthentication();
     // An event stream outlives a revoked session by hours unless something cuts it: a live tail
     // authenticates once, at connect. Registered here, after authentication has named its session,
-    // and aborted by AuthRevocations when that session ends or its user is blocked.
+    // and aborted by AuthRevocations when that session ends, its user is blocked or a right the
+    // token carries is taken from them. The tail by its address as well: it streams whatever the
+    // client says it accepts, and it is the one that has no end of its own.
     branch.Use(static async (ctx, next) =>
     {
         if (ctx.User.Identity?.IsAuthenticated != true
-            || !ctx.Request.Headers.Accept.ToString().Contains("text/event-stream", StringComparison.OrdinalIgnoreCase))
+            || (!ctx.Request.Headers.Accept.ToString().Contains("text/event-stream", StringComparison.OrdinalIgnoreCase)
+                && !ctx.Request.Path.Equals("/api/events/live", StringComparison.OrdinalIgnoreCase)))
         {
             await next(ctx);
             return;
