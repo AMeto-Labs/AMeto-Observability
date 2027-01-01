@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { EventDto } from '../../../../core/models/event.model';
 import { ApiService } from '../../../../core/services/api.service';
+import { AuthService } from '../../../../core/services/auth.service';
 import { LARGE_DOCUMENT } from '../../../../shared/utils/document-tree';
 import { EventDetailComponent } from './event-detail';
 
@@ -43,6 +44,7 @@ describe('Event detail — a document in a property', () => {
       providers: [
         provideZonelessChangeDetection(),
         { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider(icons) },
+        { provide: AuthService, useValue: { can: () => true } },
         { provide: ApiService, useValue: new Proxy({}, { get: () => () => of([]) }) },
       ],
     });

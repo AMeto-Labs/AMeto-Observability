@@ -16,6 +16,8 @@ import { BottomSheetComponent } from '../../../../shared/components/bottom-sheet
 import { MetricSeriesDto } from '../../../../core/models/metric.model';
 import { UserPreferencesService } from '../../../../core/services/user-preferences.service';
 import { ApiService } from '../../../../core/services/api.service';
+import { AuthService } from '../../../../core/services/auth.service';
+import { ViewPermission } from '../../../../core/models/auth.model';
 import { renderMessageHtml } from '../../../../shared/utils/clef-renderer';
 import { serviceColor } from '../../../../shared/utils/service-color';
 import { copyToClipboard } from '../../../../shared/utils/clipboard';
@@ -226,7 +228,8 @@ export class EventDetailComponent {
   /** Header close button — the parent hides the drawer. */
   closed = output<void>();
 
-  private api = inject(ApiService);
+  private api  = inject(ApiService);
+  private auth = inject(AuthService);
 
   // ── Local state ───────────────────────────────────────────────────────
   detailTab  = signal<'overview' | 'message' | 'json' | 'exception' | 'trace' | 'metrics'>('overview');
@@ -905,6 +908,15 @@ export class EventDetailComponent {
     if (this.touch()) this.topValues.set(null);
     this.filterSelected.emit(filter);
   }
+
+  /**
+   * Whether traces may be looked for by it: not by an object or a node of a document, which no condition over spans
+   * reaches, and only by those who may open the Traces page.
+   */
+  propInTraces = computed(() => {
+    const entry = this.propMenu()?.entry;
+    return !!entry && !entry.isStructured && entry.node === undefined && this.auth.can(ViewPermission.Traces);
+  });
 
   /** Cross-signal jump: open the Traces page filtered by this attribute. */
   propFindInTraces(): void {

@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventDto } from '../../../../core/models/event.model';
 import { SpanDto, TraceGap, TraceRead } from '../../../../core/models/span.model';
 import { ApiService } from '../../../../core/services/api.service';
+import { AuthService } from '../../../../core/services/auth.service';
 import { EventDetailComponent } from './event-detail';
 
 const RETRY = 'Some spans may be missing: a storage file did not open this time';
@@ -60,6 +61,7 @@ describe('Event detail — a trace that was not read whole', () => {
     TestBed.configureTestingModule({
       providers: [
         { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider({ ...icons, AlertCircle }) },
+        { provide: AuthService, useValue: { can: () => true } },
         { provide: ApiService, useValue: new Proxy({}, { get: (_, name) => name === 'getTrace' ? getTrace : () => of([]) }) },
       ],
     });

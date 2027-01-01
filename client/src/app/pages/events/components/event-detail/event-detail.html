@@ -673,7 +673,7 @@
           <lucide-icon name="maximize-2" [size]="16" />
           <span class="bs-act-t"><span class="bs-act-a">View full value</span></span>
         </button>
-        @if (!m.entry.isStructured && m.entry.node === undefined) {
+        @if (propInTraces()) {
           <button type="button" class="bs-act" (click)="propFindInTraces()">
             <lucide-icon name="activity" [size]="16" />
             <span class="bs-act-t"><span class="bs-act-a">Find in traces</span></span>
@@ -727,7 +727,7 @@
     [traceable]="propTraceable()"
     [queryable]="!!propCondition()"
     [keyLabel]="m.entry.node === undefined ? 'Key' : 'Path'"
-    [crossLabel]="m.entry.isStructured || m.entry.node !== undefined ? null : 'Find in traces'"
+    [crossLabel]="propInTraces() ? 'Find in traces' : null"
     (wholeTraces)="propWholeTraces()"
     (anyElement)="propAnyElement($event)"
     (viewValue)="propViewValue()"
