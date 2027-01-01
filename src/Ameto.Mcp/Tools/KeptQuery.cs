@@ -78,20 +78,53 @@ internal static class KeptQuery
         try
         {
             if (Written(terms with { LeavesTokens = true }) is not { } asked) return NotExact;
-            if (asked.Length + Tokens(asked) * (TokenVault.MaxValueLength - MaskToken.Length) > MaxChars)
-                return Refused(
-                    $"The query is too long to be kept: with the services of this profile written in, and each token counted as the {TokenVault.MaxValueLength} characters its value may have, " +
-                    $"it may have at most {MaxChars} characters.", RefusalKind.Input);
+            if (TooLong(asked) is { } tooLong) return tooLong;
             return Written(terms) is { } kept ? new Kept(kept, asked, runs.Reads) { Narrowed = narrowed } : NotExact;
         }
         catch (RefusedException refused)                                          { return Refused(refused.Message, refused.Kind); }
         catch (Exception e) when (e is FormatException or InvalidOperationException) { return NotExact; }
     }
 
-    private static Kept Refused(string why, RefusalKind kind) => new(null, null, 0, why, kind);
+    /// <summary>
+    /// The filter of a rule over events, as <see cref="Keep"/> has a query: judged as one that runs, its tokens made the values
+    /// they stand for, and by itself of nothing its profile does not see (<see cref="ServiceScope.ConfineRule"/>).
+    /// </summary>
+    public static Kept KeepFilter(string? filter, MaskingPolicy logs, MaskingPolicy? traces, TokenVault vault, McpProfile profile)
+    {
+        bool narrowed = false;
+        var  terms    = QueryGuard.TermsOf(QuerySource.Events, logs, logs, traces, vault, profile, (condition, _) => ServiceScope.Confine(condition, profile));
 
-    private static readonly Kept NotExact =
-        Refused("The query holds something this server cannot keep exactly as it was asked. Write it more simply.", RefusalKind.Input);
+        string Written(FilterGuard.Terms by)
+        {
+            int words    = 0;
+            var prepared = FilterGuard.Prepare(filter, QuerySource.Events, by, ref words);
+            if (prepared.Error is not null) throw new RefusedException(prepared.Error, prepared.Kind);
+            if (ServiceScope.FirstUnseen(prepared.Node, profile) is { } service)
+                throw new RefusedException(ServiceScope.Refusal(profile, service, "filter"), RefusalKind.Scope);
+            var node = ServiceScope.ConfineRule(prepared.Node, profile);
+            narrowed = profile.Services.Count > 0 && !ReferenceEquals(node, prepared.Node);
+            return prepared.Node is not null && FilterGuard.Describe(FilterGuard.Read(filter!, QuerySource.Events)) == FilterGuard.Describe(node)
+                ? filter!.Trim() : FilterGuard.Write(node);
+        }
+
+        try
+        {
+            string asked = Written(terms with { LeavesTokens = true });
+            return TooLong(asked) ?? new Kept(Written(terms), asked, QuerySource.Events) { Narrowed = narrowed };
+        }
+        catch (RefusedException refused)                                          { return Refused(refused.Message, refused.Kind); }
+        catch (Exception e) when (e is FormatException or InvalidOperationException) { return NotExact; }
+    }
+
+    internal static Kept Refused(string why, RefusalKind kind) => new(null, null, 0, why, kind);
+
+    internal static readonly Kept NotExact =
+        Refused("It holds something this server cannot keep exactly as it was asked. Write it more simply.", RefusalKind.Input);
+
+    internal static Kept? TooLong(string asked) =>
+        asked.Length + Tokens(asked) * (TokenVault.MaxValueLength - MaskToken.Length) <= MaxChars ? null : Refused(
+            $"It is too long to be kept: with the services of this profile written in, and each token counted as the {TokenVault.MaxValueLength} characters its value may have, " +
+            $"it may have at most {MaxChars} characters.", RefusalKind.Input);
 
     private static int Tokens(string text)
     {

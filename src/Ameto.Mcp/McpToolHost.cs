@@ -23,7 +23,7 @@ namespace Ameto.Mcp;
 /// The list says how long it may be cached and that it is this caller's own.</para>
 /// </summary>
 internal sealed class McpToolHost(
-    McpStore store, LogTools tools, TraceTools traces, SavedQueryTools queries, McpAudit audit, McpCallLimiter limiter, ISearchGate gate,
+    McpStore store, LogTools tools, TraceTools traces, MetricTools metrics, SavedQueryTools queries, AlertTools alerts, McpAudit audit, McpCallLimiter limiter, ISearchGate gate,
     StorageEngine storage, [FromKeyedServices(McpToolHost.ClockKey)] TimeProvider clock, ILogger<McpToolHost> logger)
 {
     /// <summary>
@@ -38,9 +38,13 @@ internal sealed class McpToolHost(
 
     /// <summary>
     /// The signals this server keeps, and so the ones a built-in tool may be offered for: logs
-    /// always, traces unless tracing is switched off (<c>Ameto:Tracing:Enabled</c>).
+    /// always, traces and metrics unless they are switched off (<c>Ameto:Tracing:Enabled</c>,
+    /// <c>Ameto:Metrics:Enabled</c>) — and the alerts, unless they are.
     /// </summary>
-    public McpSignals Kept => McpSignals.Logs | (traces.Enabled ? McpSignals.Traces : McpSignals.None);
+    public McpSignals Kept => McpSignals.Logs
+        | (traces.Enabled  ? McpSignals.Traces  : McpSignals.None)
+        | (metrics.Enabled ? McpSignals.Metrics : McpSignals.None)
+        | (alerts.Enabled  ? McpSignals.Alerts  : McpSignals.None);
 
     /// <summary>
     /// The server's instructions for a profile: the part of each signal it is offered a tool of.
@@ -51,14 +55,16 @@ internal sealed class McpToolHost(
     {
         var  offered      = McpSignals.None;
         bool spanQueries  = false;
-        bool savesQueries = false;
+        bool savesQueries = false, hasAlerts = false, proposes = false;
         foreach (var tool in Offered(profile, snapshot, Kept))
         {
             if (ReadsASignal(tool)) offered |= tool.Signal;
             spanQueries  |= ReferenceEquals(tool, BuiltInTools.QueryOfSpans);
             savesQueries |= ReferenceEquals(tool, SavesQueries);
+            hasAlerts    |= tool.Signal == McpSignals.Alerts;
+            proposes     |= tool.Name == BuiltInTools.AlertsCreate;
         }
-        return BuiltInTools.InstructionsFor(offered == McpSignals.None ? McpSignals.Logs : offered, spanQueries, savesQueries);
+        return BuiltInTools.InstructionsFor(offered, spanQueries, savesQueries, hasAlerts, proposes);
     }
 
     /// <summary>How long a client may keep a tool list before asking again.</summary>
@@ -127,7 +133,7 @@ internal sealed class McpToolHost(
     private static readonly ToolDefinition SavesQueries = BuiltInTools.Find(BuiltInTools.QueriesSave)!;
 
     /// <summary>Whether a tool reads what services sent, and not what is kept here for people.</summary>
-    private static bool ReadsASignal(ToolDefinition tool) => tool.Group == McpSignalNames.Of(tool.Signal);
+    private static bool ReadsASignal(ToolDefinition tool) => tool.Signal != McpSignals.Alerts && tool.Group == McpSignalNames.Of(tool.Signal);
 
     /// <summary>
     /// True when the profile is offered a built-in tool that reads the logs. A query over events is saved by such a profile
@@ -136,6 +142,11 @@ internal sealed class McpToolHost(
     internal static bool ReadsLogs(McpProfile profile, McpSnapshot snapshot, McpSignals kept) =>
         BuiltInTools.All.Any(tool => tool.Signal == McpSignals.Logs && ReadsASignal(tool)
             && OffersBuiltIn(profile, tool, snapshot.Settings, kept) && PublishedUnder(tool.Name, profile, snapshot) is null);
+
+    /// <summary>True when the profile is offered the tool that reads metrics: what an alert rule over them is read and proposed by.</summary>
+    internal static bool ReadsMetrics(McpProfile profile, McpSnapshot snapshot, McpSignals kept) =>
+        OffersBuiltIn(profile, BuiltInTools.Find(BuiltInTools.MetricsCatalog)!, snapshot.Settings, kept)
+        && PublishedUnder(BuiltInTools.MetricsCatalog, profile, snapshot) is null;
 
     /// <summary>
     /// The published tool <paramref name="profile"/> was granted under <paramref name="name"/>, if
@@ -230,8 +241,7 @@ internal sealed class McpToolHost(
             // an argument past the record's reach to put the real question in.
             result = ToolResult.Refused(RefusalKind.Input,
                 $"The arguments are {argumentsLength} characters of JSON; one call may carry at most {McpAudit.MaxArgumentChars}.");
-        else if (signal == McpSignals.Traces ? traces.Availability == QueryAvailability.Closed
-                                             : storage.Availability == QueryAvailability.Closed)
+        else if (IsClosed(signal))
             result = ToolResult.Refused(RefusalKind.Unavailable, ClosedStore(signal));
         else
             result = await RunAsync(name, published, profile, snapshot, arguments, now, ct).ConfigureAwait(false);
@@ -281,9 +291,20 @@ internal sealed class McpToolHost(
         RunAsync(tool.Name, tool, profile, store.Current, arguments, clock.GetUtcNow(), ct);
 
     /// <summary>What a call is told when the store of its signal has shut down.</summary>
-    internal static string ClosedStore(McpSignals signal) => signal == McpSignals.Traces
-        ? "The trace store has shut down. Traces are available again once the server has restarted."
-        : "The log store has shut down. Logs are available again once the server has restarted.";
+    internal static string ClosedStore(McpSignals signal) => signal switch
+    {
+        McpSignals.Traces  => "The trace store has shut down. Traces are available again once the server has restarted.",
+        McpSignals.Metrics => "The metric store has shut down. Metrics are available again once the server has restarted.",
+        _                  => "The log store has shut down. Logs are available again once the server has restarted.",
+    };
+
+    /// <summary>Whether the store of a signal has shut down. That of the logs is the last to, and nothing is read of a server past it.</summary>
+    private bool IsClosed(McpSignals signal) => QueryAvailability.Closed == signal switch
+    {
+        McpSignals.Traces  => traces.Availability,
+        McpSignals.Metrics => metrics.Availability,
+        _                  => storage.Availability,
+    };
 
     private async Task<ToolResult> RunAsync(
         string name, McpPublishedTool? published, McpProfile profile, McpSnapshot snapshot,
@@ -291,7 +312,8 @@ internal sealed class McpToolHost(
     {
         // A published tool is a saved log filter; a built-in one says which signal it reads, or that it is about what is kept.
         var  builtIn     = published is null ? BuiltInTools.Find(name) : null;
-        bool readsTraces = builtIn?.Signal == McpSignals.Traces;
+        var  signal      = builtIn?.Signal ?? McpSignals.Logs;
+        bool readsTraces = signal == McpSignals.Traces;
         bool readsStore  = builtIn is null || ReadsASignal(builtIn);
 
         if (!await limiter.TryEnterAsync(snapshot.Settings.MaxConcurrent, PlaceWait, ct).ConfigureAwait(false))
@@ -301,8 +323,8 @@ internal sealed class McpToolHost(
             // The log store's searches share its slots with the Logs page. The trace engine has
             // none — the Traces page takes none either — so a trace call holds its AI place
             // only, and runs under the same time budget as every AI call. Nor does a tool take one
-            // that reads no store.
-            bool takesSlot = readsStore && !readsTraces;
+            // that reads no store, and a rule that is tried out takes its own (AlertSearchSlot).
+            bool takesSlot = readsStore && signal == McpSignals.Logs;
             using var slot = takesSlot ? await gate.TryEnterAsync(ct).ConfigureAwait(false) : null;
             if (takesSlot && slot is null)
                 return ToolResult.Refused(RefusalKind.Limit, "Too many searches are running on the server. Try again in a moment.");
@@ -322,8 +344,11 @@ internal sealed class McpToolHost(
                     TimedOut = TimedOut,
                     MayQuerySpans = MayQuerySpans(profile, snapshot, Kept),
                     ReadsLogs     = ReadsLogs(profile, snapshot, Kept),
+                    ReadsMetrics  = ReadsMetrics(profile, snapshot, Kept),
                 };
                 if (published is not null) return await tools.RunPublishedAsync(published, call, deadline.Token).ConfigureAwait(false);
+                if (signal == McpSignals.Alerts)  return await alerts.RunAsync(name, call, deadline.Token).ConfigureAwait(false);
+                if (signal == McpSignals.Metrics) return await metrics.RunAsync(call, deadline.Token).ConfigureAwait(false);
                 if (!readsStore) return queries.Run(name, call);
                 if (!readsTraces) return await tools.RunAsync(name, call, deadline.Token).ConfigureAwait(false);
 
@@ -344,10 +369,9 @@ internal sealed class McpToolHost(
                     Status  = ToolResult.TimedOut,
                 };
             }
-            catch (ObjectDisposedException) when (readsTraces ? traces.Availability == QueryAvailability.Closed
-                                                              : storage.Availability == QueryAvailability.Closed)
+            catch (ObjectDisposedException) when (IsClosed(signal))
             {
-                return ToolResult.Refused(RefusalKind.Unavailable, ClosedStore(readsTraces ? McpSignals.Traces : McpSignals.Logs));
+                return ToolResult.Refused(RefusalKind.Unavailable, ClosedStore(signal));
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)

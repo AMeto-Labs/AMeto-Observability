@@ -52,6 +52,7 @@ public static class AlertEndpointMapper
     ///   POST /api/alerts/preview     (with `range`: the history check)
     ///   POST /api/alerts/validate    (the editor's check while typing)
     ///   POST /api/alerts/draft       (a rule from what the Logs page shows)
+    ///   GET  /api/alerts/drafts, POST …/{id}/approve, DELETE …/{id}   (the rules an AI assistant proposes)
     ///
     /// Three privilege tiers rather than one:
     ///   read   (any signed-in user) — state, history, and the redacted rule list.
@@ -347,6 +348,37 @@ public static class AlertEndpointMapper
             });
         });
 
+        // ── Drafts: the rules AI assistants propose (alerts_create over MCP) ─────
+        // Nothing in the list is a rule: it is checked by nobody and sent nowhere. An admin opens one
+        // in the editor, picks its channels and approves what the editor then shows — the body is the
+        // whole rule, so what goes into force is what was looked at, also when the assistant has
+        // written the draft anew in the meantime — or rejects it.
+        manage.MapGet("/drafts", (HttpContext ctx, AlertDraftStore drafts) =>
+        {
+            var profiles = ctx.RequestServices.GetService<Ameto.Mcp.McpStore>()?.Current;
+            return Results.Ok(drafts.List().Select(draft => new
+            {
+                id      = draft.Id,
+                profile = profiles?.FindProfile(draft.ProfileId)?.Name ?? draft.ProfileName,
+                why     = draft.Why,
+                savedAt = draft.SavedAt,
+                rule    = Redact(draft.Rule),
+            }));
+        });
+
+        manage.MapPost("/drafts/{id}/approve", (string id, HttpContext ctx, AlertRuleUpsertRequest req, AlertDraftStore drafts, AlertRuleStore store) =>
+        {
+            if (drafts.Get(id) is null) return DraftGone();
+            if (!TryBuildRule(id, req, null, validateAll: true, out var rule, out var error, out var field))
+                return Results.BadRequest(new { error, field });
+            if (!drafts.Delete(id)) return DraftGone();   // approved or rejected on another page a moment ago
+            store.Upsert(rule);
+            return Results.Created(ctx.AppUrl($"/api/alerts/{rule.Id}"), Redact(rule));
+        });
+
+        manage.MapDelete("/drafts/{id}", (string id, AlertDraftStore drafts) =>
+            drafts.Delete(id) ? Results.NoContent() : DraftGone());
+
         // ── Test: send a one-off notification through the rule's channels ────────
         manage.MapPost("/test", async (AlertRuleUpsertRequest req, AlertRuleStore store, AlertEvaluator ev, CancellationToken ct) =>
         {
@@ -417,6 +449,9 @@ public static class AlertEndpointMapper
         manage.MapDelete("/{id}", (string id, AlertRuleStore store) =>
             store.Delete(id) ? Results.NoContent() : Results.NotFound());
     }
+
+    private static IResult DraftGone() =>
+        Results.NotFound(new { error = "There is no such draft any more: it has been approved or rejected." });
 
     // ── Mapping ─────────────────────────────────────────────────────────────────
 

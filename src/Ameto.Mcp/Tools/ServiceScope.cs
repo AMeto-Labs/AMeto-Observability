@@ -42,6 +42,17 @@ internal static class ServiceScope
         return condition is null ? Clause(profile) : new AndNode(condition, Clause(profile));
     }
 
+    /// <summary>
+    /// The condition of a rule, which its profile reads the value of for as long as it is there: of what the profile sees, and,
+    /// for one that sees every service, not of the record of the AI's own calls, which no answer is made of.
+    /// </summary>
+    public static FilterNode ConfineRule(FilterNode? condition, McpProfile profile)
+    {
+        if (profile.Services.Count > 0) return Confine(condition, profile)!;
+        if (condition is null) return FilterGuard.ScopeOf(profile);
+        return IsConfined(condition, profile) ? condition : new AndNode(condition, FilterGuard.ScopeOf(profile));
+    }
+
     /// <summary>The services of a limited profile, as a condition.</summary>
     public static FilterNode Clause(McpProfile profile) => profile.Services.Count == 1
         ? FilterGuard.Equal("@service", profile.Services[0])
@@ -50,7 +61,7 @@ internal static class ServiceScope
     /// <summary>The first service the condition asks for that the profile does not see, in a subquery too; null where there is none.</summary>
     public static string? FirstUnseen(FilterNode? condition, McpProfile profile)
     {
-        if (condition is null || profile.Services.Count == 0) return null;
+        if (condition is null) return null;
         switch (condition)
         {
             case AndNode or OrNode:
@@ -69,10 +80,31 @@ internal static class ServiceScope
         }
     }
 
+    /// <summary>
+    /// Whether the condition names, in any way, a service a limited profile does not see: <c>@service != 'x'</c> lets nothing of x
+    /// through, and says that there is an x.
+    /// </summary>
+    public static bool MentionsUnseen(FilterNode condition, McpProfile profile) => profile.Services.Count > 0 && condition switch
+    {
+        AndNode or OrNode     => FilterGuard.Members(condition).Exists(member => MentionsUnseen(member, profile)),
+        NotNode not           => MentionsUnseen(not.Operand, profile),
+        InSubqueryNode one    => MentionsUnseen(one.Where, profile),
+        CompareNode one       => IsService(one.Property) && one.RightProperty is null && !Sees(profile, one.Value),
+        InNode list           => IsService(list.Property) && !Array.TrueForAll(list.Values, value => Sees(profile, value)),
+        LikeNode one          => IsService(one.Property),
+        StartsWithNode one    => IsService(one.Property),
+        ContainsNode one      => IsService(one.Property),
+        EndsWithNode one      => IsService(one.Property),
+        RegexMatchNode one    => IsService(one.Property),
+        _                     => false,
+    };
+
     /// <summary>What a profile is told whose <paramref name="what"/> asks for a service it does not see.</summary>
-    public static string Refusal(McpProfile profile, string service, string what) =>
-        $"This profile reads {Names(profile)}, and the {what} asks for @service = {FilterGuard.Quote(service)}. " +
-        (profile.Services.Count == 1 ? "Ask for that one, or leave @service out." : "Ask for one of those, or leave @service out.");
+    /// <param name="field">What the service is called there.</param>
+    public static string Refusal(McpProfile profile, string service, string what, string field = "@service") => profile.Services.Count == 0
+        ? $"{FilterGuard.AuditService} is the record of the calls of AI profiles, which is for the people who watch them: no {what} here reads it."
+        : $"This profile reads {Names(profile)}, and the {what} asks for {field} = {FilterGuard.Quote(service)}. " +
+          (profile.Services.Count == 1 ? $"Ask for that one, or leave {field} out." : $"Ask for one of those, or leave {field} out.");
 
     /// <summary>The services of a limited profile in a sentence.</summary>
     public static string Names(McpProfile profile)
@@ -89,5 +121,5 @@ internal static class ServiceScope
 
     private static bool IsService(string path) => BuiltinFields.TryResolve(path, out var field) && field == BuiltinField.ServiceName;
 
-    private static bool Sees(McpProfile profile, object? service) => service is string name && profile.SeesService(name);
+    private static bool Sees(McpProfile profile, object? service) => service is string name && FilterGuard.MaySee(profile, name);
 }

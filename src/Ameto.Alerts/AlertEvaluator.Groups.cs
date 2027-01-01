@@ -93,14 +93,21 @@ public sealed partial class AlertEvaluator
     /// — under the rule's budget. Values come back worst first.
     /// </summary>
     private async Task<AlertReading> LogAggregationAsync(
-        AlertRule rule, DateTimeOffset from, DateTimeOffset to, CancellationToken ct, bool preview, CompiledFilter? filter)
+        AlertRule rule, DateTimeOffset from, DateTimeOffset to, CancellationToken ct, bool preview, CompiledFilter? filter,
+        Func<object, bool>? admits)
     {
         var built = LogQueryOf(rule);
-        if (built.Query is null) return AlertReading.Failed(built.Error ?? "The rule's query could not be built.");
+        if (built.Query is not { } query) return AlertReading.Failed(built.Error ?? "The rule's query could not be built.");
+        if (admits is not null)
+            query = new AggregationQuery
+            {
+                Aggregates = query.Aggregates, Keys = query.Keys, FilterText = query.FilterText, Limit = query.Limit,
+                Admits     = (_, value) => admits(value),
+            };
 
         using var budget = StartRuleBudget(ct);
         var result = await new AggregationExecutor(_logQuery, LogScanBudget, headerScan: _storage)
-            .ExecuteAsync(built.Query, filter, from, to, budget.Token).ConfigureAwait(false);
+            .ExecuteAsync(query, filter, from, to, budget.Token).ConfigureAwait(false);
 
         var values = new List<AlertGroupValue>(result.Rows.Count);
         foreach (var row in result.Rows)
@@ -1538,7 +1545,9 @@ public sealed partial class AlertEvaluator
     /// for all of it. Windows are read newest first, so a budget that runs out leaves the most
     /// recent part covered, and says how much.</para>
     /// </summary>
-    public async Task<AlertBacktest> BacktestAsync(AlertRule rule, TimeSpan range, CancellationToken ct = default)
+    /// <param name="admits">See <see cref="PreviewReadingAsync"/>.</param>
+    public async Task<AlertBacktest> BacktestAsync(
+        AlertRule rule, TimeSpan range, CancellationToken ct = default, Func<object, bool>? admits = null)
     {
         using var slot     = new AlertSearchSlot(_gate);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -1558,7 +1567,7 @@ public sealed partial class AlertEvaluator
             if (deadline.IsCancellationRequested) { stopped = BudgetRanOut; break; }
             var at = now - step * i;
             AlertReading r;
-            try { r = await ReadAsync(rule, at - rule.Window, at, slot, deadline.Token, preview: true, readAt: now, filter).ConfigureAwait(false); }
+            try { r = await ReadAsync(rule, at - rule.Window, at, slot, deadline.Token, preview: true, readAt: now, filter, admits).ConfigureAwait(false); }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested) { stopped = BudgetRanOut; break; }
 
             if (r.Error is not null)

@@ -527,9 +527,10 @@ internal static class McpAdminEndpointMapper
         {
             if (!TryInstant(from, out var fromUtc) || !TryInstant(to, out var toUtc))
                 return Results.BadRequest(new { error = "'from' and 'to' are ISO-8601 timestamps." });
-            var onlySignal = McpSignals.None;
-            if (!string.IsNullOrEmpty(signal) && !McpSignalNames.TryParse(signal, out onlySignal))
-                return Results.BadRequest(new { error = "'signal' is logs, traces or metrics." });
+            // The tools about alerts are recorded under a name of their own, which is no signal a rule could be for.
+            var onlySignal = string.Equals(signal, McpSignalNames.Alerts, StringComparison.OrdinalIgnoreCase) ? McpSignals.Alerts : McpSignals.None;
+            if (!string.IsNullOrEmpty(signal) && onlySignal == McpSignals.None && !McpSignalNames.TryParse(signal, out onlySignal))
+                return Results.BadRequest(new { error = "'signal' is logs, traces, metrics or alerts." });
 
             string filter = "@service = " + FilterGuard.Quote(FilterGuard.AuditService);
             if (!string.IsNullOrEmpty(profile)) filter += $" and {McpAudit.Fields.ProfileId} = {FilterGuard.Quote(profile)}";

@@ -31,6 +31,10 @@ public sealed class McpSnapshot
     public required MaskingPolicy                TracesStandard { get; init; }
     public required MaskingPolicy                TracesStrict   { get; init; }
 
+    /// <summary>The policies for the labels of metrics, made of the rules for metrics.</summary>
+    public required MaskingPolicy                MetricsStandard { get; init; }
+    public required MaskingPolicy                MetricsStrict   { get; init; }
+
     /// <summary>The published tools, drafts included, in name order.</summary>
     public IReadOnlyList<McpPublishedTool> Tools { get; init; } = [];
 
@@ -45,9 +49,10 @@ public sealed class McpSnapshot
 
     public MaskingPolicy Policy(McpMaskingMode mode, McpSignals signal) => signal switch
     {
-        McpSignals.Logs   => mode == McpMaskingMode.Strict ? Strict : Standard,
-        McpSignals.Traces => mode == McpMaskingMode.Strict ? TracesStrict : TracesStandard,
-        _                 => throw new ArgumentOutOfRangeException(nameof(signal), signal, "No tools read this signal yet."),
+        McpSignals.Logs    => mode == McpMaskingMode.Strict ? Strict : Standard,
+        McpSignals.Traces  => mode == McpMaskingMode.Strict ? TracesStrict : TracesStandard,
+        McpSignals.Metrics => mode == McpMaskingMode.Strict ? MetricsStrict : MetricsStandard,
+        _                  => throw new ArgumentOutOfRangeException(nameof(signal), signal, "There are no rules for this."),
     };
 
     public McpProfile? FindProfile(string id) => ById.GetValueOrDefault(id);
@@ -657,6 +662,8 @@ public sealed class McpStore
             Strict         = new MaskingPolicy(McpMaskingMode.Strict,   rules, settings.Detectors, _secret, Vault),
             TracesStandard = new MaskingPolicy(McpMaskingMode.Standard, rules, settings.Detectors, _secret, Vault, McpSignals.Traces),
             TracesStrict   = new MaskingPolicy(McpMaskingMode.Strict,   rules, settings.Detectors, _secret, Vault, McpSignals.Traces),
+            MetricsStandard = new MaskingPolicy(McpMaskingMode.Standard, rules, settings.Detectors, _secret, Vault, McpSignals.Metrics),
+            MetricsStrict   = new MaskingPolicy(McpMaskingMode.Strict,   rules, settings.Detectors, _secret, Vault, McpSignals.Metrics),
             ByKeyHash      = profiles.ToFrozenDictionary(static p => p.KeyHash, StringComparer.Ordinal),
             ById           = profiles.ToFrozenDictionary(static p => p.Id, StringComparer.Ordinal),
         };

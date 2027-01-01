@@ -21,7 +21,7 @@ internal sealed class SavedQueryTools(McpStore store, AiQueryStore queries)
     private ToolResult Save(ToolCall call)
     {
         string? query = call.Str("query");
-        if (ReadName(call.Str("name"), "query", AiQueryStore.MaxNameLength, out string name) is { } bad) return ToolResult.Refused(RefusalKind.Input, bad, query);
+        if (ReadName(call.Str("name"), "name", "query", AiQueryStore.MaxNameLength, out string name) is { } bad) return ToolResult.Refused(RefusalKind.Input, bad, query);
 
         var kept = KeptQuery.Keep(query, call.Policy, TracesOf(call), store.Vault, call.Profile);
         if (kept.Text is not { } text) return ToolResult.Refused(kept.Kind, kept.Error!, query);
@@ -74,15 +74,15 @@ internal sealed class SavedQueryTools(McpStore store, AiQueryStore queries)
     private static MaskingPolicy? TracesOf(ToolCall call) => call.MayQuerySpans ? call.TracesPolicy : null;
 
     /// <summary>
-    /// The name of something kept for people, or what is wrong with it. It is one line of text that shows all it holds: a mark
-    /// that turns the direction of the writing would have a list read as it is not.
+    /// The name of something kept for people, or another word about it, or what is wrong with it. It is one line of text that
+    /// shows all it holds: a mark that turns the direction of the writing would have a list read as it is not.
     /// </summary>
-    internal static string? ReadName(string? given, string what, int most, out string name)
+    internal static string? ReadName(string? given, string argument, string what, int most, out string text)
     {
-        name = given ?? "";
-        return name.Length == 0    ? $"'name' is empty: say in a few words what the {what} is for."
-             : name.Length > most  ? $"'name' is {name.Length} characters long; it may have at most {most}."
-             : HoldsUnseen(name)   ? "'name' holds a line break or a character that does not show. Give it as one line of plain text."
+        text = given ?? "";
+        return text.Length == 0    ? $"'{argument}' is empty: say in a few words what the {what} is for."
+             : text.Length > most  ? $"'{argument}' is {text.Length} characters long; it may have at most {most}."
+             : HoldsUnseen(text)   ? $"'{argument}' holds a line break or a character that does not show. Give it as one line of plain text."
              : null;
     }
 
