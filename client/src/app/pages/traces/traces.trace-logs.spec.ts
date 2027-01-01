@@ -322,6 +322,33 @@ describe('the logs of an open trace', () => {
     expect([page.active(), page.c.selectedSpan().spanId]).toEqual(['Timeline', 'b']);
   });
 
+  describe('are found by a value of a span', () => {
+    /** The items of the menu of a tag and of the service, and the group over the last ones. */
+    const menus = async (page: Awaited<ReturnType<typeof boot>>) => {
+      await page.open('t', [ROOT, { ...A, attributes: { region: 'north' } }]);
+      await page.select(1);
+      const items = [];
+      for (const button of ['.tags-table .tag-menu-btn', '.tag-menu-btn']) {
+        await page.click(page.root.querySelector<HTMLElement>(button));
+        items.push([page.all('app-property-menu .pm-section').map(page.text).includes('Open'), page.all('app-property-menu .pm-item').map(page.text).includes('Find in logs')]);
+      }
+      return items;
+    };
+
+    it('from its menu, on the Logs page', async () => {
+      const page = await boot();
+      expect(await menus(page)).toEqual([[true, true], [true, true]]);
+      await page.click(page.all('app-property-menu .pm-item').find(i => page.text(i) === 'Find in logs'));
+      expect(page.navigate.mock.calls.at(-1)).toEqual([['/events'], { queryParams: { filter: "['service.name'] = 'svc a'" } }]);
+    });
+
+    it('only by those who may read them: for anyone else the menu has the rest', async () => {
+      const page = await boot({ scopes: ViewPermission.Traces });
+      expect(await menus(page)).toEqual([[false, false], [false, false]]);
+      expect(page.all('app-property-menu .pm-section').length).toBeGreaterThan(0);
+    });
+  });
+
   describe('for whoever may not read logs', () => {
     const scopes = ViewPermission.Traces | ViewPermission.Metrics;
 

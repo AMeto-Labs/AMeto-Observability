@@ -934,7 +934,7 @@
     [x]="m.x" [y]="m.y" [propKey]="m.key" [propValue]="m.value"
     [findable]="!!m.tqlKey"
     [seekable]="m.seekMs != null"
-    [crossLabel]="m.logKey ? 'Find in logs' : null"
+    [crossLabel]="m.logKey && canReadLogs() ? 'Find in logs' : null"
     (copyValue)="attrCopy('value')"
     (copyKey)="attrCopy('key')"
     (copyCondition)="attrCopyCondition($event)"

@@ -205,7 +205,7 @@ export class TracesComponent implements OnInit, OnDestroy {
   private history = inject(SearchHistoryService).forScope('traces');
   /** Rules are an admin's to write: the Alert button is theirs. */
   readonly canCreateAlert = this.auth.isAdmin;
-  /** Logs are for those who may open the Logs page: for anyone else there is no tab of them here, and no request. */
+  /** Logs are for those who may open the Logs page: for anyone else there is no tab of them here, no request, and no way to that page. */
   readonly canReadLogs = computed(() => this.auth.can(ViewPermission.Logs));
   /** What the open span says besides its attributes; its trace brought only a brief of that. */
   readonly wholeSpan = inject(WholeSpanStore);
@@ -1948,7 +1948,7 @@ export class TracesComponent implements OnInit, OnDestroy {
     value: string;
     /** TraceQL left-hand side (e.g. '.env', 'service.name', 'name'); null = copy-only. */
     tqlKey: string | null;
-    /** CLEF key for the "Find in logs" cross; null hides the cross item. */
+    /** CLEF key for the "Find in logs" cross; null hides the cross item, which only those who may read logs have. */
     logKey: string | null;
     /** Epoch ms when the value is a date/timestamp — enables the Seek section. */
     seekMs: number | null;
