@@ -194,6 +194,32 @@ public sealed class MetricAggregatorGoldenTests
     /// group with no finite latest point is NaN, which the evaluator treats as "no value".
     /// </summary>
     [Fact]
+    public async Task Last_resolves_ties_before_grouping_and_preserves_empty_series()
+    {
+        var a = L("svc", "x", "pod", "1");
+        var b = L("svc", "x", "pod", "2");
+        var empty = L("svc", "empty");
+        var agg = new MetricAggregator(new Fragments(
+        [
+            F("m", MetricKind.Gauge, a, null, P(T0 + 3 * S, 5), P(T0, 8)),
+            F("m", MetricKind.Gauge, b, null, P(T0 + S, 1)),
+            F("m", MetricKind.Gauge, a, null, P(T0 + 3 * S, double.NaN), P(T0 + S, 42)),
+            F("m", MetricKind.Gauge, b, null, P(T0 + S, 2), P(T0 + S, 3), P(T0, 9)),
+            F("m", MetricKind.Gauge, empty, null),
+            F("m", MetricKind.Gauge, empty, null),
+        ]));
+        var got = await agg.QueryAsync(new MetricQueryRequest
+        {
+            Metric = "m", Aggregation = MetricAggregation.Last, GroupBy = ["svc"],
+        });
+        Assert.Equal(2, got.Count);
+        var x = Assert.Single(got[0].Points);
+        Assert.Equal((T0 + 3 * S, 3.0), (x.TimestampUnixNano, x.Value));
+        var none = Assert.Single(got[1].Points);
+        Assert.Equal((0L, 0.0), (none.TimestampUnixNano, none.Value));
+    }
+
+    [Fact]
     public async Task Last_reads_the_latest_point_and_never_a_stale_one()
     {
         var agg = new MetricAggregator(new Fragments(

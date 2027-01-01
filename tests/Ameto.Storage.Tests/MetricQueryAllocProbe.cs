@@ -111,6 +111,45 @@ public sealed class MetricQueryAllocProbe
     private readonly record struct Cost(long Bytes, double Ms, int Series, long Points);
 
     [Fact]
+    public async Task Last_over_three_cold_segments_per_series()
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "ameto-last-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dir);
+        try
+        {
+            var from = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.AddHours(-3).ToUnixTimeSeconds());
+            long start = from.ToUnixTimeSeconds() * S;
+            for (int part = 0; part < 3; part++)
+                WriteCorpus(dir, start + part * PointsPerSeries * 15 * S);
+
+            await using var engine = new MetricStorageEngine(dir, NullLogger<MetricStorageEngine>.Instance);
+            await engine.ColdLoadCompleted;
+            var agg = new MetricAggregator(engine);
+            var request = new MetricQueryRequest
+            {
+                Metric = Metric, From = from.AddSeconds(-1), To = from.AddHours(1),
+                Aggregation = MetricAggregation.Last, GroupBy = ["service.name"],
+            };
+            var result = await agg.QueryAsync(request);
+            Assert.Equal(10, result.Count);
+            foreach (var series in result)
+            {
+                var point = Assert.Single(series.Points);
+                Assert.Equal(start + (3 * PointsPerSeries - 1) * 15 * S, point.TimestampUnixNano);
+                Assert.True(double.IsFinite(point.Value));
+            }
+
+            var cost = Measure(() => Sync(agg.QueryAsync(request)));
+            const long stored = 3L * SeriesCount * PointsPerSeries;
+            Print("Last across three files", cost, stored);
+            // Allow for the decoded input but not a second list of all points per series.
+            Assert.True(cost.Bytes < 64 * stored,
+                $"Last allocated {cost.Bytes:N0} B over {stored:N0} stored points.");
+        }
+        finally { Ameto.Testing.TestDataDirectory.Delete(dir); }
+    }
+
+    [Fact]
     public async Task Probe_cold_query_cost_per_stored_series()
     {
         string dir = Path.Combine(Path.GetTempPath(), "ameto-mqprobe-" + Guid.NewGuid().ToString("N"));
