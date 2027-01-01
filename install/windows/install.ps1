@@ -210,7 +210,13 @@ $svcParams = @{
 }
 
 if ($existingSvc) {
+    # Set-Service cannot change the path, and the install directory may be another one this time.
+    $pathName = $svcParams.BinaryPathName
+    $svcParams.Remove('BinaryPathName')
     Set-Service @svcParams
+    $change = Get-CimInstance Win32_Service -Filter "Name = '$ServiceName'" |
+        Invoke-CimMethod -MethodName Change -Arguments @{ PathName = $pathName }
+    if ($change.ReturnValue -ne 0) { throw "Could not point the service '$ServiceName' at $exePath (Win32_Service.Change answered $($change.ReturnValue))." }
 }
 else {
     New-Service @svcParams | Out-Null
@@ -269,7 +275,7 @@ $login = switch -Regex ($said) {
         break
     }
     default {
-        "the server has not finished starting. A new install makes a password for",
+        "the log does not show the server's start yet. A new install makes a password for",
         "admin as it starts, and writes it to the log:", $findPassword,
         "An install that was here before keeps its accounts and passwords."
     }

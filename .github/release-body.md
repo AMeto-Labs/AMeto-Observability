@@ -50,7 +50,8 @@ Self-contained binaries — **no runtime to install**. The server listens on
 **http://localhost:5341** and, on the first start of a new install, creates the account **`admin`** with a random
 password. It is in the log of that start, in a line with `RANDOM password`:
 
-- Windows: `Select-String 'RANDOM password' 'C:\ProgramData\Ameto\data\logs\ameto-*.log'`
+- Windows, `setup.exe`: `Select-String 'RANDOM password' 'C:\ProgramData\Ameto\data\logs\ameto-*.log'`
+- Windows, `install.ps1` from the zip: the script prints the command as it ends
 - Linux: `sudo journalctl -u ameto | grep 'RANDOM password' | tail -n 1`
 - Docker: `docker logs ameto 2>&1 | grep 'RANDOM password'`
 - run by hand: in the console

@@ -359,7 +359,23 @@ end;
   may run over an install that has them. Its log says which it was, before the
   line that it is listening. Since: when the service was started, as the log
   writes a time. }
-function ReadLoginNote(const DataDir, Since: String): String;
+{ config.yml says where the server writes its log: it may have been there before this run, with a
+  folder the wizard does not know of. A relative one counts from the system folder, where Windows
+  starts a service. }
+function LogFolder(const ConfigPath, DataDir: String): String;
+var
+  Folder: String;
+begin
+  if TryReadYamlValue(ConfigPath, 'DataDirectory', Folder) then
+    Folder := RemoveQuotes(Folder)
+  else
+    Folder := DataDir;
+  StringChangeEx(Folder, '/', '\', True);
+  if ExtractFileDrive(Folder) = '' then Folder := AddBackslash(ExpandConstant('{sys}')) + Folder;
+  Result := AddBackslash(Folder) + 'logs\';
+end;
+
+function ReadLoginNote(const LogDir, Since: String): String;
 var
   Lines: TArrayOfString;
   LogFile, L: String;
@@ -369,7 +385,7 @@ begin
   Made := False;  Chosen := False;  OldDefault := False;  Listening := False;
   for Attempt := 1 to 20 do
   begin
-    LogFile := AddBackslash(DataDir) + 'logs\ameto-' + GetDateTimeString('yyyymmdd', #0, #0) + '.log';
+    LogFile := LogDir + 'ameto-' + GetDateTimeString('yyyymmdd', #0, #0) + '.log';
     { The server holds the file open. }
     if LoadStringsFromLockedFile(LogFile, Lines) then
       for I := 0 to GetArrayLength(Lines) - 1 do
@@ -395,8 +411,8 @@ begin
   else if Listening then
     Result := 'Sign in as before: the accounts and passwords are kept.'
   else
-    Result := 'The server has not finished starting. A new installation makes a password for admin as it ' +
-              'starts, and writes it to the log, in a line with "RANDOM password":' + NL + LogFile;
+    Result := 'The log does not show the start of the server yet. A new installation makes a password for ' +
+              'admin as it starts, and writes it to the log, in a line with "RANDOM password":' + NL + LogFile;
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
@@ -490,7 +506,7 @@ begin
   StartedAt := GetDateTimeString('yyyy-mm-dd hh:nn:ss', '-', ':');
   RunHidden(ExpandConstant('{sys}\net.exe'), 'start {#ServiceName}');
 
-  if not WizardSilent then LoginNote := ReadLoginNote(DataDir, StartedAt);
+  if not WizardSilent then LoginNote := ReadLoginNote(LogFolder(ConfigPath, DataDir), StartedAt);
 end;
 
 { Resolve the (possibly custom) data dir up-front, before any uninstall step. }

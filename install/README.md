@@ -172,7 +172,9 @@ Sign in and change the password under **Settings → Users**. To choose it yours
 `Ameto:Auth:AdminPassword` (in the environment `Ameto__Auth__AdminPassword`) before the first
 start; later it changes nothing.
 
-**Installing over an existing install** creates no account and no password: sign in as before.
+**Installing over an existing install** creates no account and no password: sign in as before. Only
+where no local account is left, as when everybody signs in through OAuth and `admin` was deleted, does
+the next start of the server make `admin` again, with a new random password in the log.
 Installs of early versions may still have `admin` / `123123`. The server warns of it in its log at
 every start: change that password now.
 

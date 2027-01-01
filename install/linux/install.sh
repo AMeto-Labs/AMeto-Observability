@@ -262,7 +262,7 @@ case "$STARTED_LOG" in
                "Never signed in yet? The password made at its first start is in the log, while it keeps that day:"
                "  $FIND_PASSWORD") ;;
     *)
-        LOGIN=("the server has not finished starting. A new install makes a password for"
+        LOGIN=("the log does not show the server's start yet. A new install makes a password for"
                "admin as it starts, and writes it to the log:"
                "  $FIND_PASSWORD"
                "An install that was here before keeps its accounts and passwords.") ;;
