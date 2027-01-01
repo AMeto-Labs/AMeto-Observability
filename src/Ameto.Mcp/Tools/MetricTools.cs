@@ -31,6 +31,16 @@ internal sealed class MetricTools(IServiceProvider services)
             ? _catalog.GetLabelKeys(metric).Count > 0 || _catalog.GetCatalog(metric).Any(one => one.Name.Equals(metric, StringComparison.OrdinalIgnoreCase))
             : _catalog.GetLabelValues(metric, RuleView.ServiceLabel).Any(profile.SeesService));
 
+    /// <summary>
+    /// A service as the series of a metric spell it. A profile's services are the same in any case, and labels are compared
+    /// letter for letter: a rule in the profile's letters would read nothing. One the metric has no series of stays as it is given.
+    /// </summary>
+    public IEnumerable<string> SpellingsOf(string service, string metric)
+    {
+        var stored = _catalog!.GetLabelValues(metric, RuleView.ServiceLabel).Where(one => one.Equals(service, StringComparison.OrdinalIgnoreCase)).ToList();
+        return stored.Count > 0 ? stored : [service];
+    }
+
     public Task<ToolResult> RunAsync(ToolCall call, CancellationToken ct) =>
         call.Str("metric") is { } metric ? OneAsync(metric, call, ct) : Task.FromResult(List(call));
 

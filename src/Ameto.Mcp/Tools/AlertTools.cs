@@ -123,12 +123,16 @@ internal sealed class AlertTools(IServiceProvider services, McpStore store, Metr
 
     private static bool IsFiring(AlertRule rule, AlertStateSnapshot? state) => rule.Enabled && state?.State == AlertState.Firing;
 
+    /// <summary>When a firing rule was last sent, as the rule it is now: one that goes on firing when it is changed was sent before as the rule it was.</summary>
+    private DateTimeOffset? LastSent(AlertStateSnapshot state) =>
+        state is { State: AlertState.Firing, LastFiredAt: { } fired } && fired >= _rules!.SavedAt(state.RuleId) ? fired : null;
+
     private static void Define(StringBuilder sb, RuleView view) =>
-        sb.Append("  ").Append(EventTable.OneLine(view.Reads, FilterGuard.MaxFilterChars)).Append('\n')
+        sb.Append("  ").Append(EventTable.OneLine(view.Reads, KeptQuery.MaxChars + 100)).Append('\n')
           .Append("  ").Append(view.Measure).Append('\n')
           .Append("  fires when: ").Append(view.Condition).Append('\n');
 
-    private static void Describe(
+    private void Describe(
         StringBuilder sb, RuleView view, AlertStateSnapshot? state, IEnumerable<AlertSilence> silences, ToolCall call, MaskStats stats, int groups)
     {
         var rule = view.Rule;
@@ -144,7 +148,7 @@ internal sealed class AlertTools(IServiceProvider services, McpStore store, Metr
         {
             sb.Append("  now: ");
             sb.Append(view.Number(state.LastValue)).Append(" at ").Append(At(state.EvaluatedAt));
-            if (state.State == AlertState.Firing && state.LastFiredAt is { } fired) sb.Append(" · last sent ").Append(At(fired));
+            if (LastSent(state) is { } sent) sb.Append(" · last sent ").Append(At(sent));
             if (state.AckedAt is not null) sb.Append(" · acknowledged");
             // The words of a fault tell of a value it met, and those of the server of the server.
             if (state.Skipped is { } skip) sb.Append(" · the checks have passed it by since ").Append(At(skip.Since)).Append(" (").Append(skip.Reason).Append(')');
@@ -231,7 +235,7 @@ internal sealed class AlertTools(IServiceProvider services, McpStore store, Metr
 
     private async Task<ToolResult> PreviewAsync(ToolCall call, CancellationToken ct)
     {
-        if (KeptRule.Read(call, store.Vault, "preview", "preview", metric => metrics.Sees(call.Profile, metric), out var refusal) is not { } kept) return refusal!;
+        if (KeptRule.Read(call, store.Vault, "preview", "preview", metrics, out var refusal) is not { } kept) return refusal!;
         TimeSpan? range = null;
         if (call.Str("range") is { } asked)
         {
@@ -277,12 +281,14 @@ internal sealed class AlertTools(IServiceProvider services, McpStore store, Metr
         int  values = 1 + (rule.ReadsGroups ? Math.Min(reading.Values.Count, AlertRule.DefaultMaxGroups) : 0);
         if (range is { } back)
         {
-            var past = await _evaluator.BacktestAsync(rule, back, ct, kept.Admits).ConfigureAwait(false);
+            // The time of the call is the history's too, and is half gone: what was read by its end is answered.
+            var past = await _evaluator.BacktestAsync(rule, back, call.Gone, kept.Admits, budget: ct).ConfigureAwait(false);
             sb.Append("\nover the last ").Append(RuleView.Span(back)).Append(": ");
             if (past.Error is not null || past.Busy || past.Availability != QueryAvailability.Available || past.Points.Count == 0)
             {
                 whole = false;
-                sb.Append("could not be read").Append(past.Busy ? ": the server is busy, try again in a moment" : past.Error is { } why ? ": " + FilterMask.Text(why, call.Policy, stats) : "").Append(".\n");
+                sb.Append("could not be read").Append(past.Busy ? ": the server is busy, try again in a moment"
+                    : (past.Error ?? past.PartialReason) is { } why ? ": " + FilterMask.Text(why, call.Policy, stats) : "").Append(".\n");
             }
             else
             {
@@ -324,7 +330,7 @@ internal sealed class AlertTools(IServiceProvider services, McpStore store, Metr
 
         string? replaces = call.Str("draft");
         string  id       = replaces ?? Guid.NewGuid().ToString("N")[..8];
-        if (KeptRule.Read(call, store.Vault, id, name, metric => metrics.Sees(call.Profile, metric), out var refusal) is not { } kept)
+        if (KeptRule.Read(call, store.Vault, id, name, metrics, out var refusal) is not { } kept)
             return refusal!;
 
         switch (_drafts!.Save(call.Profile.Id, call.Profile.Name, kept.Rule, kept.Asked, why, replaces is not null, call.Now))

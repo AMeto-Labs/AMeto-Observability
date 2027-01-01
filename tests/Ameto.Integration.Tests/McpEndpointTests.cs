@@ -800,6 +800,19 @@ public sealed class McpEndpointTests : IClassFixture<McpEndpointTests.Host>
 
     // ── A profile's tools, from the profile's side ────────────────────────────
 
+    /// <summary>logs_query is described in other words to a profile that reads spans too, and is the built-in tool all the same.</summary>
+    [Theory]
+    [InlineData("logs_query")]
+    [InlineData("logs_query", "traces_search")]
+    public async Task TheBuiltInTools_AreCalledSo_InEveryVariant(params string[] tools)
+    {
+        var admin = await _host.AdminAsync();
+        var (id, _) = await McpTesting.CreateProfileAsync(admin, new { name = "variants " + Guid.NewGuid().ToString("N")[..8], tools });
+        var offered = (await admin.GetFromJsonAsync<JsonElement>($"/api/mcp/profiles/{id}/tools")).GetProperty("tools").EnumerateArray().ToList();
+        Assert.Contains("logs_query", offered.Select(static tool => tool.GetProperty("name").GetString()));
+        Assert.All(offered, static tool => Assert.True(tool.GetProperty("builtIn").GetBoolean(), tool.GetProperty("name").GetString()));
+    }
+
     [Fact]
     public async Task AProfilesPublishedTools_AreSetAsOneList_AndItsToolListIsTheOneItsKeyGets()
     {

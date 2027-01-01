@@ -347,6 +347,7 @@ internal sealed class McpToolHost(
                     Args     = arguments,
                     Now      = now,
                     TimedOut = TimedOut,
+                    Gone     = ct,
                     MayQuerySpans = MayQuerySpans(profile, snapshot, Kept),
                     ReadsLogs     = ReadsLogs(profile, snapshot, Kept),
                     ReadsMetrics  = ReadsMetrics(profile, snapshot, Kept),

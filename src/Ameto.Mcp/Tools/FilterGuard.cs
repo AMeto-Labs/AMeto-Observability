@@ -153,10 +153,26 @@ internal static class FilterGuard
         // and groups it stands in, which the text alone does not say.
         if (WrittenDepth(ready) > MaxNesting)
             return Prepared.Unreadable($"The filter nests more than {MaxNesting} levels deep: each parenthesis and each 'not' is a level. Simplify the grouping.");
+        return Writable(judged, ready, source);
+    }
 
-        // Written out once here, so that a filter called ready is one that can be run: a value
-        // the language has no spelling for is found now, and said to the caller, rather than
-        // when the answer is being put together.
+    /// <summary>
+    /// The same of a filter that is kept and has been read, as <see cref="TraceGuard.PrepareParsed"/>: how long it may be and how
+    /// deep is asked of what a call carries, and a rule has the services of its profile written into it besides.
+    /// </summary>
+    internal static Prepared PrepareParsed(FilterNode root, MaskingPolicy policy, TokenVault vault, IReadOnlyList<string>? services)
+    {
+        if (root is MatchAllNode) return Prepared.Nothing;
+        var judged = Judged(root, policy, vault, services);
+        return judged.Node is { } ready ? Writable(judged, ready, QuerySource.Events) : judged;
+    }
+
+    /// <summary>
+    /// Written out once here, so that a filter called ready is one that can be run: a value the language has no spelling for is
+    /// found now, and said to the caller, rather than when the answer is being put together.
+    /// </summary>
+    private static Prepared Writable(Prepared judged, FilterNode ready, QuerySource source)
+    {
         try { Write(ready, source); }
         catch (InvalidOperationException)
         {

@@ -40,13 +40,12 @@ internal sealed class KeptRule
 
     private static RefusedException Wrong(string why, RefusalKind kind = RefusalKind.Input) => new(why, kind);
 
-    /// <param name="knowsMetric">Whether there is a metric of that name the profile sees.</param>
-    public static KeptRule? Read(ToolCall call, TokenVault vault, string id, string name, Func<string, bool> knowsMetric, out ToolResult? refusal)
+    public static KeptRule? Read(ToolCall call, TokenVault vault, string id, string name, MetricTools metrics, out ToolResult? refusal)
     {
         try
         {
             refusal = null;
-            return Read(call, vault, id, name, knowsMetric);
+            return Read(call, vault, id, name, metrics);
         }
         catch (RefusedException refused)
         {
@@ -55,7 +54,7 @@ internal sealed class KeptRule
         }
     }
 
-    private static KeptRule Read(ToolCall call, TokenVault vault, string id, string name, Func<string, bool> knowsMetric)
+    private static KeptRule Read(ToolCall call, TokenVault vault, string id, string name, MetricTools metrics)
     {
         var    profile = call.Profile;
         string? signal = call.Str("signal")?.ToLowerInvariant();
@@ -197,7 +196,7 @@ internal sealed class KeptRule
         {
             None("filter", "measure", "property", "trace_search");
             if (call.Str("metric") is not { } metric) throw Wrong($"metric: name the metric, as {BuiltInTools.MetricsCatalog} lists it.");
-            if (!knowsMetric(metric))
+            if (!metrics.Sees(profile, metric))
                 throw Wrong($"metric: there is no metric '{Clip(metric)}'{(profile.Services.Count > 0 ? " from the services this profile reads" : "")}. {BuiltInTools.MetricsCatalog} lists them.");
 
             var  policy   = call.MetricsPolicy;
@@ -207,14 +206,18 @@ internal sealed class KeptRule
             {
                 if (named.Split('|').FirstOrDefault(one => !FilterGuard.MaySee(profile, one)) is { } unseen)
                     throw Wrong("labels: " + ServiceScope.Refusal(profile, unseen, "rule", RuleView.ServiceLabel), RefusalKind.Scope);
+                if (profile.Services.Count > 0) asked[RuleView.ServiceLabel] = AsStored(named.Split('|'));
             }
             else if (narrowed)
                 asked[RuleView.ServiceLabel] = profile.Services.FirstOrDefault(static one => one.Contains('|')) is { } odd
                     ? throw Wrong($"labels: a rule cannot be held to the service {FilterGuard.Quote(odd)}: in a label '|' stands between two values.", RefusalKind.Scope)
-                    : string.Join('|', profile.Services);
+                    : AsStored(profile.Services);
 
             var values = asked.ToDictionary(static one => one.Key, one => string.Join('|', one.Value.Split('|').Select(part => ValueOf(one.Key, part))));
             return new KeptRule { Asked = Validated(Request(labels: asked)), Rule = WithValues(Request(labels: values)), Narrowed = narrowed };
+
+            string AsStored(IEnumerable<string> services) =>
+                string.Join('|', services.SelectMany(service => metrics.SpellingsOf(service, metric)).Distinct(StringComparer.Ordinal));
 
             string ValueOf(string label, string text)
             {
