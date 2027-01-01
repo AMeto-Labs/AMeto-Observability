@@ -74,6 +74,9 @@ internal sealed class ToolCall
     /// <summary>True once the call's time budget has run out: what it has found so far is a part.</summary>
     public required Func<bool> TimedOut { get; init; }
 
+    /// <summary>The client has gone away: nobody reads the answer. The token a tool is run with is cancelled then too, and when the time budget runs out.</summary>
+    public CancellationToken Gone { get; init; }
+
     /// <summary>Whether <see cref="BuiltInTools.Query"/> may read spans in this call (<see cref="McpToolHost.MayQuerySpans"/>).</summary>
     public bool MayQuerySpans { get; init; }
 

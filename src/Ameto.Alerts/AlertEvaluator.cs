@@ -1873,9 +1873,11 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
 
         // The executor ENDS its stream when its token is cancelled — it does not throw — so a
         // budget that ran out is seen here, not only in the catch above: what was counted is a floor.
-        if (budget.IsCancellationRequested && !ct.IsCancellationRequested)
+        // Whoever's budget it was: the CALLER's — a history's, a call's — cut the window short as well, and
+        // the count so far, often a 0, passed for the whole window's.
+        if (budget.IsCancellationRequested)
         {
-            if (!preview) WarnPartialCount(rule, count, expired);
+            if (!preview && !ct.IsCancellationRequested) WarnPartialCount(rule, count, expired);
             return (count, expired);
         }
 

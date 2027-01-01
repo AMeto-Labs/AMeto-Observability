@@ -152,7 +152,7 @@ internal sealed class RuleView
         if (!ServiceScope.IsConfinedThroughout(node, profile) || ServiceScope.FirstUnseen(node, profile) is not null) return null;
         if (!isOwn && ServiceScope.WatchesTheCalls(rule, node, profile)) return null;
 
-        bool   asks   = isOwn || node is null || FilterGuard.Prepare(rule.Filter, policy, vault, profile.Services).Error is null;
+        bool   asks   = isOwn || node is null || FilterGuard.PrepareParsed(node, policy, vault, profile.Services).Error is null;
         string filter = node is null ? "(every event)" : asks && !ServiceScope.MentionsUnseen(node, profile) ? Shown() : NotAskable;
 
         string Shown()
@@ -202,7 +202,7 @@ internal sealed class RuleView
         if (profile.Services.Count > 0 && !TraceGuard.IsConfined(filter, profile) || TraceGuard.FirstUnseen(filter, profile) is not null) return null;
 
         // What is refused for the profile's scope tells of other services: whether a span has a parent, for one.
-        var judged = isOwn ? null : TraceGuard.Prepare(rule.Filter, policy, vault, profile, null);
+        var judged = isOwn ? null : TraceGuard.PrepareParsed(filter, policy, vault, profile, null);
         if (judged is { Kind: RefusalKind.Scope }) return null;
         bool   asks = judged?.Error is null;
         string text = filter is TruePredicate ? "(every span)" : asks && !TraceGuard.MentionsUnseen(filter, profile) ? Shown() : NotAskable;

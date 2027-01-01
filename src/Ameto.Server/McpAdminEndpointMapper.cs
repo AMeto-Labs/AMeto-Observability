@@ -196,7 +196,7 @@ internal static class McpAdminEndpointMapper
                     description = t.Description,
                     // By the definition offered, not by its name: a published tool saved under a
                     // name a built-in tool took later is offered in the built-in one's place.
-                    builtIn     = ReferenceEquals(t, BuiltInTools.Find(t.Name)),
+                    builtIn     = BuiltInTools.Holds(t),
                     inputSchema = t.InputSchema,
                 }),
             });

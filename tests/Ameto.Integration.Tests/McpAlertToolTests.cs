@@ -2,10 +2,12 @@ using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
 using Ameto.Alerts;
+using Ameto.Core;
 using Ameto.Metrics;
 using Ameto.Metrics.Storage;
 using Ameto.Server.Auth;
 using Ameto.Tracing;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using ModelContextProtocol.Client;
 using static Ameto.Integration.Tests.McpTraceTesting;
@@ -214,6 +216,30 @@ public sealed class McpAlertToolTests(McpEndpointTests.Host host) : IClassFixtur
         Assert.Equal(HttpStatusCode.NotFound, (await admin.GetAsync($"/api/alerts/{id}")).StatusCode);
     }
 
+    /// <summary>Two admins approve one draft in the same moment: it becomes one rule, and the second is told that it was decided.</summary>
+    [Fact]
+    public async Task ADraftApprovedTwiceAtOnce_BecomesARuleOnce()
+    {
+        await using var assistant = await AssistantAsync();
+        string id = await DraftAsync(assistant, "Too many errors", ("signal", "logs"), ("filter", "@l = 'Error'"), ("threshold", 10));
+        var admin = await host.AdminAsync();
+
+        // While the database is held for writing both find the draft there, and wait to take it away.
+        Task<HttpResponseMessage>[] approvals;
+        using (var db = new SqliteConnection($"Data Source={Path.Combine(host.Services.GetRequiredService<ServerOptions>().DataDirectory, "Ameto.db")}"))
+        {
+            db.Open();
+            using var held = db.BeginTransaction(deferred: false);
+            approvals = [.. ((int[])[10, 20]).Select(threshold => admin.PostAsJsonAsync($"{Drafts}/{id}/approve", LogRule("Too many errors", "@l = 'Error'", threshold: threshold)))];
+            await Task.Delay(500);
+            Assert.All(approvals, static one => Assert.False(one.IsCompleted));
+        }
+        var answers = await Task.WhenAll(approvals);
+        Assert.Equal([HttpStatusCode.Created, HttpStatusCode.NotFound], answers.Select(static one => one.StatusCode).Order());
+        int approved = Array.FindIndex(answers, static one => one.StatusCode == HttpStatusCode.Created);
+        Assert.Equal(10 * (approved + 1), (await admin.GetFromJsonAsync<JsonElement>($"/api/alerts/{id}")).GetProperty("threshold").GetInt32());
+    }
+
     [Fact]
     public async Task AProfileWritesItsOwnDraftsAnew_AndNoOthers()
     {
@@ -379,6 +405,43 @@ public sealed class McpAlertToolTests(McpEndpointTests.Host host) : IClassFixtur
         Assert.All((string[])[seen[0], .. unseen[..4]], id => Assert.Contains($"[{id}]", all));
     }
 
+    /// <summary>A rule over a metric is of the services its label filter names, and of every service where it names none.</summary>
+    [Fact]
+    public async Task ALimitedProfile_IsToldOfTheMetricRulesOverItsServices_AndOfNoOthers()
+    {
+        string mine = McpTesting.NewService(), other = McpTesting.NewService(), metric = "queue." + Guid.NewGuid().ToString("N")[..8];
+        await GaugeAsync(metric, (mine, "/pay", "900101300111", 7), (other, "/ship", "900101300222", 70));
+        Task<string> OverAsync(string name, object? labels) =>
+            RuleAsync(new { name, source = "Metric", metric, aggregation = "max", labels, threshold = 1, comparator = "GreaterOrEqual", windowSeconds = 300 });
+        string seen = await OverAsync("mine", new Dictionary<string, string> { ["service.name"] = mine, ["route"] = "/pay" });
+        string[] unseen =
+        [
+            await OverAsync("all", null),
+            await OverAsync("a route of all", new Dictionary<string, string> { ["route"] = "/pay" }),
+            await OverAsync("theirs", new Dictionary<string, string> { ["service.name"] = other }),
+            await OverAsync("both", new Dictionary<string, string> { ["service.name"] = $"{mine}|{other}" }),
+        ];
+        await CheckAsync();
+
+        await using var limited = await AssistantAsync(services: [mine]);
+        string list = await limited.Ok("alerts_list"), history = await limited.Ok("alerts_history");
+        Assert.Contains($"[{seen}] mine", list);
+        Assert.Contains("now: 7 at", list);
+        Assert.Contains($"[{seen}]", history);
+        Assert.All(unseen, id => { Assert.DoesNotContain(id, list); Assert.DoesNotContain(id, history); });
+        Assert.DoesNotContain(other, list + history);
+        foreach (string id in unseen)
+            Assert.Contains("There is no rule with the id", await limited.Refused("alerts_list", ("rule", id)));
+
+        // And a profile with no tool over the metrics is told of none of them.
+        await using var logs = await AssistantAsync(tools: ["logs_search", .. Alerts]);
+        list = await logs.Ok("alerts_list");
+        Assert.All((string[])[seen, .. unseen], id => Assert.DoesNotContain(id, list));
+        Assert.Contains("rules over traces and metrics are not listed", list);
+        Assert.Contains("There is no rule with the id", await logs.Refused("alerts_list", ("rule", seen)));
+        Assert.DoesNotContain(metric, await logs.Ok("alerts_history"));
+    }
+
     [Fact]
     public async Task ARuleOverTheRecordOfCalls_IsNotTheAssistantsToKnowOf()
     {
@@ -459,6 +522,37 @@ public sealed class McpAlertToolTests(McpEndpointTests.Host host) : IClassFixtur
         string amounts = await assistant.Ok("alerts_list", ("rule", plain));
         Assert.Contains("fires when: >= 250 over 1h", amounts);
         Assert.Contains("now: 300 at", amounts);
+    }
+
+    /// <summary>A filter is kept with the services of its profile in it, and may be longer so than one that a call carries. The rule is still the profile's to read.</summary>
+    [Theory]
+    [InlineData("logs")]
+    [InlineData("traces")]
+    public async Task ARuleLongerThanACallsFilter_IsShownWhole(string signal)
+    {
+        await ReadyAsync(host);
+        string mine = McpTesting.NewService();
+        string[] services = [mine, .. Enumerable.Range(0, 60).Select(i => $"{mine}-warehouse-of-the-north-{i:000}")];
+        string filter = signal == "logs" ? $"Note != '{new string('a', 3_000)}' and Last = 'end'" : $"{{ .note != \"{new string('a', 3_000)}\" && .last = \"end\" }}";
+        await using var assistant = await AssistantAsync(services: services);
+        string id = await DraftAsync(assistant, "Long", ("signal", signal), ("filter", filter), ("threshold", 0));
+        string shown = services[^1];
+        string draft = await assistant.Ok("alerts_list", ("rule", id));
+        Assert.Contains(shown, draft);
+
+        var rule = (await DraftsOf(assistant)).Single().GetProperty("rule");
+        Assert.InRange(rule.GetProperty("filter").GetString()!.Length, 4_001, 8_000);
+        using var approved = await (await host.AdminAsync()).PostAsJsonAsync($"{Drafts}/{id}/approve", new
+        {
+            name = "Long", source = signal == "logs" ? "Log" : "Trace", filter = rule.GetProperty("filter").GetString(), stringEscapes = true,
+            measure = signal == "logs" ? null : new { kind = "count" }, threshold = 0, comparator = "GreaterOrEqual", windowSeconds = 300,
+        });
+        Assert.True(approved.IsSuccessStatusCode, await approved.Content.ReadAsStringAsync());
+        await CheckAsync();
+        string text = await assistant.Ok("alerts_list", ("rule", id));
+        Assert.Contains(shown, text);
+        Assert.Contains("now: 0 at", text);
+        Assert.DoesNotContain("not shown", text);
     }
 
     [Fact]
@@ -561,6 +655,24 @@ public sealed class McpAlertToolTests(McpEndpointTests.Host host) : IClassFixtur
         Assert.DoesNotContain("… #", text);
     }
 
+    /// <summary>A rule in force is checked over every value, and no answer adds up identifiers: a number that may be a sum of some is hidden.</summary>
+    [Fact]
+    public async Task ASumThatMayBeOfIdentifiers_IsHiddenInARuleInForce()
+    {
+        string service = McpTesting.NewService();
+        await McpTesting.IngestAsync(await host.AdminAsync(),
+            new(service, "x") { Properties = { ["Paid"] = 1_500_000_000L, ["Parcels"] = 400 } }, new(service, "x") { Properties = { ["Paid"] = 1_000_000_001L, ["Parcels"] = 300 } });
+        string great = await RuleAsync(LogRule("Great", $"@service = '{service}'", new { kind = "sum", property = "Paid" }));
+        string small = await RuleAsync(LogRule("Small", $"@service = '{service}'", new { kind = "sum", property = "Parcels" }));
+        await CheckAsync();
+        await using var assistant = await AssistantAsync();
+        string text = await assistant.Ok("alerts_list", ("rule", great)) + await assistant.Ok("alerts_history", ("rule", great));
+        Assert.Contains("now: (hidden) at", text);
+        Assert.Contains("Great  (hidden), threshold 1", text);
+        Assert.DoesNotContain("2500000001", text);
+        Assert.Contains("now: 700 at", await assistant.Ok("alerts_list", ("rule", small)));
+    }
+
     [Fact]
     public async Task ASilence_IsShownWithItsReasonMasked()
     {
@@ -617,6 +729,30 @@ public sealed class McpAlertToolTests(McpEndpointTests.Host host) : IClassFixtur
         Assert.Contains("now: 300 at", text);
     }
 
+    /// <summary>A rule goes on firing when it is changed, and was last sent as the rule it was: of another service here.</summary>
+    [Fact]
+    public async Task WhenARuleWasSentBeforeItWasChanged_IsNotShown()
+    {
+        var (mine, other) = await ShopAsync();
+        string id = await RuleAsync(LogRule("Changes", $"@service = '{other}'"));
+        await CheckAsync();
+        await using var whole = await AssistantAsync();
+        Assert.Contains(" · last sent ", await whole.Ok("alerts_list", ("rule", id)));
+
+        await Task.Delay(20);
+        (await (await host.AdminAsync()).PutAsJsonAsync($"/api/alerts/{id}", LogRule("Changes", $"@service = '{mine}'"))).EnsureSuccessStatusCode();
+        await Task.Delay(20);
+        await CheckAsync();
+        await using var limited = await AssistantAsync(services: [mine]);
+        foreach (var assistant in (Assistant[])[limited, whole])
+        {
+            string text = await assistant.Ok("alerts_list", ("rule", id));
+            Assert.Contains("Changes · warning · FIRING", text);
+            Assert.Contains("now: 2 at", text);
+            Assert.DoesNotContain("last sent", text);
+        }
+    }
+
     // ── Trying a rule out ─────────────────────────────────────────────────────
 
     [Fact]
@@ -647,7 +783,17 @@ public sealed class McpAlertToolTests(McpEndpointTests.Host host) : IClassFixtur
         Assert.DoesNotContain("4111111111111111", answer);
         string text = await assistant.Ok("alerts_preview", ("signal", "logs"), ("measure", "max"), ("property", "Reading"), ("threshold", 1), ("window", "10m"), ("range", "1h"));
         Assert.Contains("now: 5 — past the threshold", text);
+        Assert.Contains("peak 5\n", text);   // and so is every value of its history
         Assert.DoesNotContain("4111111111111111", text);
+    }
+
+    /// <summary>A profile reads so much at once, and the history of a rule is a read as any.</summary>
+    [Fact]
+    public async Task ATryOut_GoesNoFurtherBackThanTheProfileReads()
+    {
+        await using var assistant = await AssistantAsync(more: new { maxWindowMinutes = 120 });
+        Assert.Contains("over the last 2h: ", await assistant.Ok("alerts_preview", ("signal", "logs"), ("threshold", 1), ("window", "1h"), ("range", "2h")));
+        Assert.Equal("range: this profile reads at most 2h at once.", await assistant.Refused("alerts_preview", ("signal", "logs"), ("threshold", 1), ("window", "1h"), ("range", "3h")));
     }
 
     /// <summary>What a profile tries out is shown as a table shows it: a sum of money is a great number, and no identifier.</summary>
@@ -740,6 +886,36 @@ public sealed class McpAlertToolTests(McpEndpointTests.Host host) : IClassFixtur
     }
 
     // ── Metrics ───────────────────────────────────────────────────────────────
+
+    /// <summary>A service is the same in any case, and the labels of a metric are compared letter for letter: a rule has the letters they are stored with.</summary>
+    [Fact]
+    public async Task ARuleOfAServiceSpelledInAnotherCase_ReadsWhatIsStored()
+    {
+        await ReadyAsync(host);
+        string stored = McpTesting.NewService(), metric = "queue." + Guid.NewGuid().ToString("N")[..8], silent = McpTesting.NewService();
+        string spelled = stored.ToUpperInvariant(), title = "Svc" + stored[3..];
+        await GaugeAsync(metric, (stored, "/pay", "900101300111", 5), (title, "/pay", "900101300111", 9), ("else-" + stored, "/pay", "900101300111", 70));
+        await McpTesting.IngestAsync(await host.AdminAsync(), new McpTesting.Event(stored, "x"));
+        Write(host, new Span(NewTraceId(), NewSpanId(), stored, "POST /pay", Ago(TimeSpan.FromMinutes(1))) { Duration = 100 * Ms });
+
+        await using var assistant = await AssistantAsync(services: [spelled, silent]);
+        (string, object?)[] over = [("signal", "metrics"), ("metric", metric), ("aggregation", "max"), ("threshold", 1)];
+        Assert.Contains("now: 9 ", await assistant.Ok("alerts_preview", over));
+        Assert.Contains("now: 9 ", await assistant.Ok("alerts_preview", [.. over, ("labels", new Dictionary<string, string> { ["service.name"] = spelled })]));
+        Assert.Contains("now: 1 ", await assistant.Ok("alerts_preview", ("signal", "logs"), ("threshold", 1)));
+        Assert.Contains("now: 1 ", await assistant.Ok("alerts_preview", ("signal", "traces"), ("threshold", 1)));
+        Assert.Contains("now: 1 ", await assistant.Ok("alerts_preview", ("signal", "traces"), ("measure", "traces"), ("trace_search", new { service = spelled }), ("threshold", 1)));
+
+        // A service the metric has nothing of yet stays as the profile has it.
+        string id = await DraftAsync(assistant, "In their letters", over);
+        var rule = (await DraftsOf(assistant)).Single().GetProperty("rule");
+        Assert.Equal($"{title}|{stored}|{silent}", rule.GetProperty("labels").GetProperty("service.name").GetString());
+        Assert.Contains($"service.name={title}|{stored}|{silent}", await assistant.Ok("alerts_list", ("rule", id)));
+
+        // One that reads every service asks for the label as it writes it, as the page does.
+        await using var whole = await AssistantAsync();
+        Assert.Contains("now: 5 ", await whole.Ok("alerts_preview", [.. over, ("labels", new Dictionary<string, string> { ["service.name"] = stored })]));
+    }
 
     [Fact]
     public async Task TheCatalog_IsOfTheProfilesServices_AndItsLabelsAreMasked()

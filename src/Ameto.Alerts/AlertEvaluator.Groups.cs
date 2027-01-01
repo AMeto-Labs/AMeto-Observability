@@ -1541,16 +1541,20 @@ public sealed partial class AlertEvaluator
     /// machine over them: "would have fired N times" is what the live rule would have done had its
     /// checks fallen on those points.
     ///
-    /// <para>One search slot for the whole replay and one budget — the server's search budget —
-    /// for all of it. Windows are read newest first, so a budget that runs out leaves the most
+    /// <para>One search slot at a time, given back every few windows for others to take
+    /// (<see cref="AlertSearchSlot.LetOthersInAsync"/>), and one budget — the server's search budget —
+    /// for the whole replay. Windows are read newest first, so a budget that runs out leaves the most
     /// recent part covered, and says how much.</para>
     /// </summary>
+    /// <param name="ct">The caller has gone: nobody is answered.</param>
     /// <param name="admits">See <see cref="PreviewReadingAsync"/>.</param>
+    /// <param name="budget">The caller's own budget, which it began before this: once it is cancelled the
+    /// replay stops as where its own runs out, and answers with what it has read.</param>
     public async Task<AlertBacktest> BacktestAsync(
-        AlertRule rule, TimeSpan range, CancellationToken ct = default, Func<object, bool>? admits = null)
+        AlertRule rule, TimeSpan range, CancellationToken ct = default, Func<object, bool>? admits = null, CancellationToken budget = default)
     {
         using var slot     = new AlertSearchSlot(_gate);
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, budget);
         if (slot.Budget > TimeSpan.Zero) deadline.CancelAfter(slot.Budget);
 
         var now  = DateTimeOffset.UtcNow;
@@ -1567,7 +1571,11 @@ public sealed partial class AlertEvaluator
             if (deadline.IsCancellationRequested) { stopped = BudgetRanOut; break; }
             var at = now - step * i;
             AlertReading r;
-            try { r = await ReadAsync(rule, at - rule.Window, at, slot, deadline.Token, preview: true, readAt: now, filter, admits).ConfigureAwait(false); }
+            try
+            {
+                await slot.LetOthersInAsync(deadline.Token).ConfigureAwait(false);
+                r = await ReadAsync(rule, at - rule.Window, at, slot, deadline.Token, preview: true, readAt: now, filter, admits).ConfigureAwait(false);
+            }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested) { stopped = BudgetRanOut; break; }
 
             if (r.Error is not null)

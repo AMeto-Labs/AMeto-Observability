@@ -339,11 +339,13 @@ not read, in the place of a value: a draft written anew with it would watch for 
 the same words; a hidden field can be counted and grouped by, and not summed or put against a threshold of its own;
 a token becomes its value where a search would compare it — in a filter, or as the value of a label whose
 values are hidden from every service the profile reads — and nowhere else. The services of a limited profile are written into the rule,
-since it goes on working where no profile is asked: into the filter, or as the label `service.name` of a metric.
+since it goes on working where no profile is asked: into the filter, or as the label `service.name` of a metric — there as the metric's own
+series spell them, since labels are compared letter for letter.
 Such a profile may count the traces of one of its services, and by nothing but the service: the other fields of a
 `trace_search` are asked of the whole trace, the spans of other services in it. A preview leaves out of a `sum`, a
 `min`, a `max` and an `avg` the values an [aggregate](#aggregates) leaves out, and says how many; a rule in force
-counts them in.
+counts them in. One whose `range` takes longer to read than a call has answers with the value now and the most recent
+part of the history, and says how much of it was read.
 
 **What a profile is told of the rules**, whoever wrote them, is what it could have asked itself:
 
@@ -360,7 +362,8 @@ counts them in.
   any other would say how the hidden ones compare. So do the values of a label in `metrics_catalog`. A rule keeps of a
   key longer than 256 characters its beginning alone, and such a key is shown as `(a text too long to show)`, but for a template
   and the like and a field a `keep` rule shows: of a card number cut in two no detector knows the half.
-- Of a rule saved since its last check the state is not shown: it is that of the rule as it was.
+- Of a rule saved since its last check the state is not shown: it is that of the rule as it was. Nor is the time a rule
+  that goes on firing was last sent, where that was before it was last changed.
 - A limited profile gets no entry of a rule's history from before the rule was last changed: it may have been of other
   services then. Any other is told that there was one, without the numbers.
 - What is wrong with a rule that cannot be checked or sent is on the Alerts page, and not in an answer: the words
@@ -742,7 +745,8 @@ one. A filter that asks for a service the profile does not see (`{ service = "ot
 nothing, and is answered so at once, as for a service that does not exist.
 
 With tracing switched off on the server (`Ameto:Tracing:Enabled: false`) no trace tool is offered
-to any profile, whatever its list says; `GET /api/mcp` marks them `available: false`.
+to any profile, whatever its list says; `GET /api/mcp` marks them `available: false`. Nor is an alert tool:
+the alerts need the traces and the metrics, and are off where either is.
 
 ## Published tools
 

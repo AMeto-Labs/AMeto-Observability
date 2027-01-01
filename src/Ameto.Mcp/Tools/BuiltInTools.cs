@@ -457,6 +457,9 @@ public static class BuiltInTools
         return string.Join("\n\n", parts);
     }
 
+    /// <summary>Whether a tool a profile is offered is built in, in either wording, and not a published one that stands in the place of a built-in by its name.</summary>
+    public static bool Holds(ToolDefinition tool) => ReferenceEquals(tool, QueryOfSpans) || ReferenceEquals(tool, Find(tool.Name));
+
     public static ToolDefinition? Find(string name)
     {
         foreach (var tool in All)

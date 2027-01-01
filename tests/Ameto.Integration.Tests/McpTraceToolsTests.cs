@@ -841,9 +841,10 @@ public sealed class McpWithoutTracingTests(McpWithoutTracingTests.Host host) : I
     {
         var admin = host.CreateClient();
         var overview = await admin.GetFromJsonAsync<JsonElement>("/api/mcp");
-        Assert.Equal(["logs"], overview.GetProperty("signals").EnumerateArray().Select(static s => s.GetString()));
+        Assert.Equal(["logs", "metrics"], overview.GetProperty("signals").EnumerateArray().Select(static s => s.GetString()));
+        // The alerts are switched off with the tracing: their rules read all three signals.
         foreach (var tool in overview.GetProperty("tools").EnumerateArray())
-            Assert.Equal(tool.GetProperty("signal").GetString() == "logs", tool.GetProperty("available").GetBoolean());
+            Assert.Equal(tool.GetProperty("signal").GetString() is "logs" or "metrics", tool.GetProperty("available").GetBoolean());
 
         var (id, key) = await McpTraceTesting.ProfileAsync(admin, "no tracing", []);
         var listed = await admin.GetFromJsonAsync<JsonElement>($"/api/mcp/profiles/{id}/tools");
