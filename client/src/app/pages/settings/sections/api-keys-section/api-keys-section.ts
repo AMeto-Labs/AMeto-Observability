@@ -42,6 +42,8 @@ export class ApiKeysSectionComponent implements OnInit {
   readonly mayGiveAll = computed(() => this.mayGive() === (INGEST_ALL | READ_ALL));
 
   readonly apiKeys = signal<ApiKeyDto[]>([]);
+  /** Whether the list has a key that is not the user's to change. */
+  readonly anyWider = computed(() => this.apiKeys().some(k => !this.within(k.permissions)));
   readonly loading = signal(false);
   readonly keyError = signal<string | null>(null);
   /** Why a key was not deleted, above the table it is still in. */
@@ -65,14 +67,17 @@ export class ApiKeysSectionComponent implements OnInit {
   readonly readTraces = signal(false);
   readonly readMetrics = signal(false);
 
-  /** Combined permission bit-set sent to the server; ≥ 1 scope required. */
-  readonly newPermissions = computed(() =>
+  /**
+   * Combined permission bit-set sent to the server; ≥ 1 scope required. Of what is ticked, only what
+   * the user may give: their scopes can be narrowed while the form is open.
+   */
+  readonly newPermissions = computed(() => this.mayGive() & (
     (this.ingestLogs()    ? ApiKeyPermission.Logs        : 0) |
     (this.ingestTraces()  ? ApiKeyPermission.Traces      : 0) |
     (this.ingestMetrics() ? ApiKeyPermission.Metrics     : 0) |
     (this.readLogs()      ? ApiKeyPermission.ReadLogs    : 0) |
     (this.readTraces()    ? ApiKeyPermission.ReadTraces  : 0) |
-    (this.readMetrics()   ? ApiKeyPermission.ReadMetrics : 0));
+    (this.readMetrics()   ? ApiKeyPermission.ReadMetrics : 0)));
 
   /** Dirty while the create form has input (edit mode is never a persisted-draft dirty). */
   readonly dirty = computed(() => !this.editing() && (
@@ -97,6 +102,11 @@ export class ApiKeysSectionComponent implements OnInit {
   /** Whether a key with these rights is the user's to give, to change and to delete. */
   within(permissions: number): boolean {
     return (permissions & ~this.mayGive()) === 0;
+  }
+
+  /** Whether the key in the form is given this right: what its box in the grid shows. */
+  gives(right: number): boolean {
+    return (this.newPermissions() & right) !== 0;
   }
 
   openCreateModal(): void {

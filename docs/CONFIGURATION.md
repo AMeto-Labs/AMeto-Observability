@@ -461,7 +461,7 @@ Symmetric replication: each node replicates its own flushed cold segments to all
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `Enabled` | bool | `false` | When `false` the node runs standalone (all replication endpoints/services skipped). |
+| `Enabled` | bool | `false` | When `false` the node runs standalone: no replication services, and no endpoints for peers. The `config.yml` that ships sets `true`. |
 | `SeedNodes` | string[] | `[]` | Peer base URLs to probe on startup. Further peers are discovered via ping exchange. |
 | `LocalAddress` | string | `"http://localhost:5341"` | This node's publicly reachable base URL, used by peers to push segments/pings back. Set to the real hostname when clustering. |
 | `ProbeInterval` | TimeSpan | `"00:00:10"` | How often to ping known peers. |

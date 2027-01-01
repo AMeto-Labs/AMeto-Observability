@@ -91,10 +91,10 @@ export class UserDetailComponent implements OnInit {
     return on.length ? on.join(', ') : 'None';
   }
 
+  /** One's own page: the server refuses to block or to delete the account that asks, by its username in any case. */
   readonly isSelf = computed(() => {
-    // The JWT Name claim holds the username; AuthService exposes the raw token.
-    // Self-protection is enforced server-side, so this is only for UX hints.
-    return false;
+    const me = this.authService.userName();
+    return me !== null && this.user()?.username.toLowerCase() === me.toLowerCase();
   });
 
   ngOnInit(): void {

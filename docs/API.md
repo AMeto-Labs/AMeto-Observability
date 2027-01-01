@@ -185,6 +185,8 @@ The full key is returned **only here** — store it now.
 
 **Response `403 Forbidden`:** the key would cover more than the caller sees; `error` names the view scopes it takes.
 
+**Response `409 Conflict`:** the value given as `key` is in use by another key.
+
 ### `PATCH /api/auth/keys/{id}`
 
 Change a key's `name`, `description` or `permissions`. What is left out stays as it is.
@@ -1406,11 +1408,11 @@ Per-user **view permissions** (Logs / Metrics / Traces / Stats) are set on the u
 
 ## Replication
 
-All replication endpoints are registered only when `Ameto.Replication.Enabled = true`.
+The endpoints of the peers, `ping` and `segments`, are registered only when `Ameto.Replication.Enabled = true`.
 
 ### `GET /api/replication/nodes`
 
-List all known peer nodes and their health status.
+List this node and the peers it has heard from, by `id`, with their health. Without a cluster (`Enabled = false`) the list is empty.
 
 **Auth:** `manager`.
 
@@ -1421,10 +1423,13 @@ List all known peer nodes and their health status.
     "id": 1,
     "address": "http://node1:5341",
     "lastSeenUtc": "2026-05-20T10:05:00Z",
-    "healthy": true
+    "healthy": true,
+    "local": false
   }
 ]
 ```
+
+`local` marks the node that answers: it is always `healthy`, and its `lastSeenUtc` is the time of the answer. A peer is `healthy` while its last ping is at most 30 s old. A seed node that has never answered is not listed.
 
 ### `POST /api/replication/ping`
 

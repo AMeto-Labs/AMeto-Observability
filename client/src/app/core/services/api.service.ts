@@ -512,8 +512,9 @@ export class ApiService {
     return this.http.delete<void>(`/api/search-history?query=${encodeURIComponent(query)}&scope=${scope}`);
   }
 
+  /** The nodes of the cluster, the one that answers among them. Empty: the server runs without a cluster. */
   getNodes(): Observable<NodeDto[]> {
-    return this.http.get<NodeDto[]>('/api/nodes');
+    return this.http.get<NodeDto[]>('/api/replication/nodes');
   }
 
   getRetention(): Observable<RetentionDto> {
