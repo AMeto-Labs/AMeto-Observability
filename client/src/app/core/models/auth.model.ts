@@ -1,6 +1,13 @@
 export type UserRole = 'admin' | 'manager' | 'viewer';
 export type UserProvider = 'local' | 'google' | 'microsoft';
 
+/** What a role can do, in the one line shown where it is chosen. The whole table: docs/ROLES.md. */
+export const ROLE_HINTS: Readonly<Record<UserRole, string>> = {
+  viewer:  'Sees the signals they are allowed, and the alerts. No Settings.',
+  manager: 'Also acknowledges and silences alerts, sees the server\'s state, and gives API keys within their own scopes.',
+  admin:   'Everything: alert rules, retention, users, AI access and updates, with every scope.',
+};
+
 /** Per-user read scopes (mirror of the server's ViewPermissions bit flags). */
 export const enum ViewPermission {
   Logs    = 1,
@@ -50,6 +57,19 @@ export const enum ApiKeyPermission {
   ReadLogs    = 8,
   ReadTraces  = 16,
   ReadMetrics = 32,
+}
+
+/**
+ * The rights a user with these view scopes may give an API key: signal by signal, those of what
+ * they may see themselves. Reading the logs takes Stats as well, because such a key opens it.
+ * Mirrors the server's ApiKeyScopes, which refuses anything wider.
+ */
+export function keyRightsWithin(scopes: number): number {
+  const sees = (scope: number) => (scopes & scope) === scope;
+  return (sees(ViewPermission.Logs)    ? ApiKeyPermission.Logs : 0)
+       | (sees(ViewPermission.Traces)  ? ApiKeyPermission.Traces  | ApiKeyPermission.ReadTraces  : 0)
+       | (sees(ViewPermission.Metrics) ? ApiKeyPermission.Metrics | ApiKeyPermission.ReadMetrics : 0)
+       | (sees(ViewPermission.Logs | ViewPermission.Stats) ? ApiKeyPermission.ReadLogs : 0);
 }
 
 export interface ApiKeyDto {

@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.RegularExpressions;
 using Ameto.Core;
 
@@ -86,14 +87,87 @@ public sealed class ProcessLimitsTests
 
     // ── What the pressure reading is made of ──────────────────────────────────
 
-    /// <summary><c>size resident shared text lib data dt</c>: a mapped segment is resident AND shared.</summary>
+    /// <summary>What <c>/proc/self/status</c> has above the lines that are read, and some of those after them.</summary>
+    private const string StatusHead = "Name:\tAmeto.Server\nUmask:\t0022\nGroups:\t4 20 1000 \nVmHWM:\t  311296 kB\nVmRSS:\t  306176 kB\n";
+    private const string StatusTail = "VmData:\t  734003 kB\nVmSwap:\t       0 kB\nThreads:\t31\n";
+
+    /// <summary>
+    /// The pages of a mapped file are the kernel's to drop. Those of shared memory are not, and the code
+    /// the JIT makes is among them: left out, a server of 271 MB took itself for one of 147.
+    /// </summary>
+    [Theory]
+    [InlineData("RssAnon:\t  150528 kB\nRssFile:\t   28672 kB\nRssShmem:\t  126976 kB\n", 150528 + 126976)]
+    [InlineData("RssAnon:\t  150528 kB\nRssFile:\t   28672 kB\nRssShmem:\t       0 kB\n", 150528)]
+    [InlineData("RssAnon:\t       0 kB\nRssFile:\t   28672 kB\nRssShmem:\t  126976 kB\n", 126976)]
+    public void Resident_private_memory_is_the_anonymous_and_the_shared_pages_without_those_of_files(string rss, long kilobytes)
+        => Assert.Equal(kilobytes * 1024, ProcessMemoryInfo.ParseStatusResidentPrivateBytes(Encoding.ASCII.GetBytes(StatusHead + rss + StatusTail)));
+
+    /// <summary>
+    /// Half of the sum is not taken for the sum, and a figure that the end of the buffer may have cut is
+    /// not taken for a figure.
+    /// </summary>
+    [Theory]
+    [InlineData("")]
+    [InlineData("VmData:\t  734003 kB\n")]
+    [InlineData("RssAnon:\t  150528 kB\nRssFile:\t   28672 kB\n")]
+    [InlineData("RssFile:\t   28672 kB\nRssShmem:\t  126976 kB\n")]
+    [InlineData("RssAnon:\t  150528 kB\nRssFile:\t   28672 kB\nRssShmem:\t  126")]
+    [InlineData("RssAnon:\t  150528 kB\nRssFile:\t   28672 kB\nRssShmem:\t  126976 kB")]
+    [InlineData("RssAnon:\t  150528 kB\nRssFile:\t   28672 kB\nRssShmem:\n")]
+    [InlineData("RssAnon:\t  150528 kB\nRssFile:\t   28672 kB\nRssShmem:\t      -1 kB\n")]
+    [InlineData("RssAnon:\t  150528 kB\nRssFile:\t   28672 kB\nRssShmem:\t  126976 MB\n")]
+    public void Without_both_lines_whole_status_says_nothing(string rss)
+        => Assert.Equal(0, ProcessMemoryInfo.ParseStatusResidentPrivateBytes(Encoding.ASCII.GetBytes(StatusHead + rss)));
+
+    /// <summary><c>size resident shared text lib data dt</c>, where <c>status</c> does not say.</summary>
     [Theory]
     [InlineData("9000 700 200 10 0 4321 0\n", 500)]
+    [InlineData("9000 700",                   700)]
     [InlineData("9000 200 700 10 0 4321 0\n", 0)]
     [InlineData("9000 x 200 10 0 4321 0\n",   0)]
     [InlineData("",                           0)]
-    public void Resident_private_memory_leaves_out_the_pages_of_mapped_files(string statm, long pages)
-        => Assert.Equal(pages * 4096, ProcessMemoryInfo.ParseStatmResidentPrivateBytes(System.Text.Encoding.ASCII.GetBytes(statm), 4096));
+    public void Of_statm_it_is_the_resident_pages_less_the_shared_ones(string statm, long pages)
+        => Assert.Equal(pages * 4096, ProcessMemoryInfo.ParseStatmResidentPrivateBytes(Encoding.ASCII.GetBytes(statm), 4096));
+
+    /// <summary>
+    /// The two files together, through the buffers they are read into. A kernel before 4.5 has no such
+    /// lines, and the groups of a user who is in hundreds of them push the lines out.
+    /// </summary>
+    [Fact]
+    public void Statm_answers_where_status_does_not()
+    {
+        const string Lines = "RssAnon:\t  150528 kB\nRssFile:\t   28672 kB\nRssShmem:\t  126976 kB\n";
+        const long   Status = (150528 + 126976) * 1024L;
+        long statm = 500L * Environment.SystemPageSize;
+
+        string dir = Directory.CreateTempSubdirectory("ameto-proc-").FullName;
+        try
+        {
+            File.WriteAllText(Path.Combine(dir, "statm"), "9000 700 200 10 0 4321 0\n");
+
+            Assert.Equal(Status, Read(StatusHead + Lines + StatusTail));
+            Assert.Equal(Status, Read(Groups(300) + Lines + StatusTail));
+            Assert.Equal(statm,  Read(Groups(400) + Lines + StatusTail));
+            Assert.Equal(statm,  Read(StatusHead + StatusTail));
+
+            // Cut inside the last figure: 4096 bytes end with "RssShmem:\t  126".
+            string head = StatusHead + "Groups:\t";
+            int    left = 4096 - head.Length - 1 - Lines.IndexOf("976 kB", StringComparison.Ordinal);
+            Assert.Equal(statm,  Read(head + new string('9', left) + "\n" + Lines + StatusTail));
+
+            Assert.Equal(statm, ProcessMemoryInfo.ReadResidentPrivateBytes(Path.Combine(dir, "none"), Path.Combine(dir, "statm")));
+            Assert.Equal(0,     ProcessMemoryInfo.ReadResidentPrivateBytes(Path.Combine(dir, "none"), Path.Combine(dir, "none")));
+        }
+        finally { Directory.Delete(dir, recursive: true); }
+
+        static string Groups(int count) => StatusHead + "Groups:\t" + string.Concat(Enumerable.Repeat("1000000000 ", count)) + "\n";
+
+        long Read(string status)
+        {
+            File.WriteAllText(Path.Combine(dir, "status"), status);
+            return ProcessMemoryInfo.ReadResidentPrivateBytes(Path.Combine(dir, "status"), Path.Combine(dir, "statm"));
+        }
+    }
 
     // ── The rules that make the setting mean anything ─────────────────────────
 

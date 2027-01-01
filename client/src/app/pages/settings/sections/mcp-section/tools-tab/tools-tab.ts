@@ -8,7 +8,7 @@ import { ModalComponent, SectionComponent } from '../../../../../shared/componen
 import { McpApiService, mcpError } from '../../../../../core/services/mcp-api.service';
 import { McpOfferedTool, McpPublishedTool } from '../../../../../core/models/mcp.model';
 import { McpSectionStore } from '../mcp.store';
-import { LATER_NOTE, SIGNALS, fmtCount, signatureOf, toolEntries } from '../mcp-format';
+import { LATER_NOTE, TOOL_GROUPS, WRITES_NOTE, fmtCount, isNotKept, signatureOf, toolEntries } from '../mcp-format';
 
 /** "Payments team", "Payments team and Incident bot", "A, B and C". */
 function namesOf(names: readonly string[]): string {
@@ -16,7 +16,7 @@ function namesOf(names: readonly string[]): string {
 }
 
 /**
- * Tools: the built-in ones by signal, with a switch each for the whole server — those of a later
+ * Tools: the built-in ones by group, with a switch each for the whole server — those of a later
  * update drawn in their places, greyed; the published ones, which are saved queries an assistant
  * calls by name; and, on the right, the list one profile's key is actually offered — asked of
  * the server, not worked out here.
@@ -38,9 +38,11 @@ export class ToolsTabComponent {
   // ── Built-in ────────────────────────────────────────────────────────────────
 
   readonly laterNote = LATER_NOTE;
+  /** What the mark of a tool that writes means; empty while no tool of the server's does. */
+  readonly writesNote = computed(() => this.store.overview()?.tools.some(t => t.writes) ? ` ${WRITES_NOTE}` : '');
 
   /**
-   * The built-in tools by signal. A tool of a signal the server keeps nothing of — traces while
+   * The built-in tools by group. A tool of a signal the server keeps nothing of — traces while
    * tracing is switched off — is greyed out: offered to no profile, whatever its switch says.
    * Calls are a dash until the count of them has been read: not yet known is no zero.
    */
@@ -48,17 +50,19 @@ export class ToolsTabComponent {
     const calls = this.store.builtInCalls();
     const kept = this.store.overview()?.signals;
     const entries = toolEntries(this.store.overview()?.tools ?? []);
-    return SIGNALS.map(s => {
-      const own = entries.filter(e => e.signal === s.id);
+    return TOOL_GROUPS.map(s => {
+      const own = entries.filter(e => e.group === s.id);
       const count = `${own.length} ${own.length === 1 ? 'tool' : 'tools'}`;
       return {
         id: s.id,
         label: s.label,
-        hint: s.id === 'traces' ? `${count} · greyed out while tracing is switched off on this server` : count,
+        hint: s.id === 'traces' ? `${count} · greyed out while tracing is switched off on this server`
+          : s.id === 'queries' ? `${count} · ${s.hint}`
+          : s.id === 'alerts' ? `${count} · of the signals a profile reads` : count,
         rows: own.map(e => ({
           entry: e,
           tool: e.tool,
-          notKept: !!e.tool && (e.tool.available === false || (!!kept && !kept.includes(e.signal))),
+          notKept: !!e.tool && isNotKept(e.tool, kept),
           calls: !e.tool ? 'later' : calls ? fmtCount(calls[e.name] ?? 0) : '—',
         })),
       };
@@ -183,13 +187,13 @@ export class ToolsTabComponent {
       const def = builtIn.find(b => b.name === t.name);
       return {
         tool: t,
-        group: t.builtIn ? def?.signal ?? 'logs' : 'published',
+        group: t.builtIn ? def?.group ?? def?.signal ?? 'logs' : 'published',
         title: t.builtIn ? def?.title ?? t.description : t.description,
         inPlace: !t.builtIn && !!def,
         signature: signatureOf(t.inputSchema, !t.builtIn) || 'no arguments',
       };
     });
-    return [...SIGNALS, { id: 'published', label: 'Published' }]
+    return [...TOOL_GROUPS, { id: 'published', label: 'Published' }]
       .map(g => ({ id: g.id, label: g.label, rows: rows.filter(r => r.group === g.id) }))
       .filter(g => g.rows.length > 0);
   });
@@ -200,8 +204,9 @@ export class ToolsTabComponent {
     if (p.toolsMode === 'publishedOnly') return 'Built-in tools are not offered to this profile.';
     const builtIn = this.store.overview()?.tools ?? [];
     return this.offeredGroups().flatMap(g => g.rows).filter(r => r.inPlace).map(r => {
-      const signal = SIGNALS.find(s => s.id === builtIn.find(b => b.name === r.tool.name)?.signal)?.label ?? 'its signal';
-      return `${p.name} is granted the published ${r.tool.name}, so that is the ${r.tool.name} its list holds; the built-in one is left out of ${signal}. A profile not granted it is offered the built-in one where it has that switched on.`;
+      const own = builtIn.find(b => b.name === r.tool.name);
+      const group = TOOL_GROUPS.find(g => g.id === (own?.group ?? own?.signal))?.label ?? 'its group';
+      return `${p.name} is granted the published ${r.tool.name}, so that is the ${r.tool.name} its list holds; the built-in one is left out of ${group}. A profile not granted it is offered the built-in one where it has that switched on.`;
     }).join(' ');
   });
 

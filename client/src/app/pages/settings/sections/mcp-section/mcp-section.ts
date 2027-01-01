@@ -189,7 +189,7 @@ export class McpSectionComponent {
     this.router.events.pipe(takeUntilDestroyed()).subscribe(e => {
       if (e instanceof NavigationStart) this.traversing = e.navigationTrigger === 'popstate';
     });
-    effect(() => this.dirtyService.mark('ai-mcp', this.store.anyDirty()));
+    this.dirtyService.track('ai-mcp', this.store.anyDirty);
     effect(() => {
       const requested = this.requested();
       untracked(() => this.follow(requested));

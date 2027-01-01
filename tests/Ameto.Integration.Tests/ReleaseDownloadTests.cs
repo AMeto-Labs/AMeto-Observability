@@ -376,6 +376,18 @@ public sealed class ReleaseDownloadTests : IDisposable
         public void Open() => _open.TrySetResult();
     }
 
+    [Fact]
+    public async Task A_file_there_is_no_room_for_is_refused_before_it_is_begun()
+    {
+        var downloads = new ReleaseDownloader(_github, _clock, NullLogger.Instance) { FreeBytes = _ => Body.Length - 1 };
+
+        var refused = await Assert.ThrowsAsync<IOException>(() => downloads.SaveAsync(_file, SavedAt, (_, _) => { }, CancellationToken.None));
+
+        Assert.Contains("1 MB too few", refused.Message, StringComparison.Ordinal);
+        Assert.Equal(1, _github.FileRequests);      // no retry makes room
+        Assert.False(File.Exists(SavedAt));
+    }
+
     private sealed class StubGitHub : HttpMessageHandler
     {
         private int _fileRequests;

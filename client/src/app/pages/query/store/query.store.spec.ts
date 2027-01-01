@@ -31,6 +31,7 @@ describe('the Query page store', () => {
       }),
       fields: vi.fn((source: QuerySourceName): Observable<readonly QueryField[]> => of([{ path: `of ${source}`, type: 'text', share: 1, document: null, samples: null }])),
       saved:  () => of(mine),
+      fromAi: () => of([]),
       create: vi.fn((name: string, query: string) => of(saved('new', name, query))),
       update: vi.fn((id: string, name: string, query: string) => of(saved(id, name, query))),
       delete: vi.fn(() => of(undefined as void)),

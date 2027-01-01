@@ -40,6 +40,8 @@ export interface ChannelDraft {
   webhookUrl: string; routingKey: string;
   escalationOnly: boolean; minSeverity: string;
   steps: StepDraft[]; secrets: SecretKV[];
+  /** The stored secrets the server cannot read, by name (`AlertChannel.unreadableSecrets`). */
+  unreadable: string[];
 }
 
 export interface RuleDraft {
@@ -112,7 +114,7 @@ export function blankDraft(): RuleDraft {
 export function newChannel(type: ChannelType): ChannelDraft {
   return {
     type, ref: null, url: '', headers: [], host: '', port: 587, useSsl: true, username: '', password: '', from: '', to: '',
-    botToken: '', chatId: '', webhookUrl: '', routingKey: '', escalationOnly: false, minSeverity: '', steps: [], secrets: [],
+    botToken: '', chatId: '', webhookUrl: '', routingKey: '', escalationOnly: false, minSeverity: '', steps: [], secrets: [], unreadable: [],
   };
 }
 
@@ -249,6 +251,17 @@ export function previewVerdict(p: AlertPreviewResult): string {
   return p.value == null ? (p.partial || p.outsideAtMost ? 'no verdict' : 'no data') : p.wouldFire ? 'WOULD FIRE' : 'ok';
 }
 
+/** How long ago: "42s ago", "12 min ago", "3h ago". */
+export function fmtAgo(iso?: string | null, suffix = true): string {
+  if (!iso) return '—';
+  const d = Date.now() - new Date(iso).getTime();
+  const text = d < 60_000 ? Math.round(d / 1000) + 's'
+    : d < 3_600_000 ? Math.round(d / 60_000) + ' min'
+    : d < 86_400_000 ? Math.round(d / 3_600_000) + 'h'
+    : Math.round(d / 86_400_000) + 'd';
+  return suffix ? text + ' ago' : text;
+}
+
 /**
  * A value a rule read: whole numbers with separators, others to the precision they need — a
  * measure under 1 keeps its digits (0.0042, not 0).
@@ -318,7 +331,27 @@ function channelToDraft(c: AlertChannel): ChannelDraft {
       extracts: (s.extracts ?? []).map((e: any) => ({ var: e.var ?? '', source: e.source ?? 'json', expr: e.expr ?? '' })),
     })),
     secrets: Object.entries((x['secrets'] as Record<string, string> | undefined) ?? {}).map(([name, value]) => ({ name, value })),
+    unreadable: c.unreadableSecrets ?? [],
   };
+}
+
+/**
+ * The secrets for which the channel gets nothing, in words — "the bot token", "the header Authorization" —
+ * as the card stands: one typed anew, or taken out with its header, is no longer among them.
+ */
+export function unreadableIn(c: ChannelDraft): string[] {
+  const hidden = (name: string): string | null => {
+    switch (c.type) {
+      case 'webhook':   return c.headers.some(h => h.key === name && h.value === SECRET_MASK) ? `the header ${name}` : null;
+      case 'httpflow':  return c.secrets.some(s => s.name === name && s.value === SECRET_MASK) ? `the secret ${name}` : null;
+      case 'telegram':  return c.botToken === SECRET_MASK ? 'the bot token' : null;
+      // A mail server that is given no user name is not given the password either.
+      case 'smtp':      return c.username && c.password === SECRET_MASK ? 'the password' : null;
+      case 'pagerduty': return c.routingKey === SECRET_MASK ? 'the routing key' : null;
+      default:          return c.webhookUrl === SECRET_MASK ? 'the webhook URL' : null;
+    }
+  };
+  return c.unreadable.map(hidden).filter(s => s !== null);
 }
 
 function draftToChannel(c: ChannelDraft): AlertChannel {

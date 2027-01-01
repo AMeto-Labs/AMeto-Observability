@@ -6,16 +6,15 @@ namespace Ameto.Server;
 
 /// <summary>
 /// Maps retention policy endpoints:
-///   GET  /api/retention       — returns current per-level retention settings (any signed-in user)
+///   GET  /api/retention       — returns current per-level retention settings (admin)
 ///   PUT  /api/retention       — updates and persists settings (admin)
 ///   POST /api/retention/run   — immediately runs enforcement and returns result (admin)
-///   GET  /api/retention/services — the terms of services' own, with what each has stored (any signed-in user)
+///   GET  /api/retention/services — the terms of services' own, with what each has stored (admin)
 ///   PUT  /api/retention/services — replaces the whole table (admin)
 ///
-/// The two mutations are admin-only: both delete stored signal data irreversibly —
-/// shortening a window and running enforcement drops every segment past the new
-/// horizon — so they are not something the read-only <c>viewer</c> role may reach. So is the table of
-/// services: a shorter term removes events that are already stored.
+/// All of it is the administrator's. The mutations delete stored signal data irreversibly — shortening
+/// a window and running enforcement drops every segment past the new horizon, and a shorter term in the
+/// table of services removes events that are already stored — and what reads them is the page that sets them.
 /// </summary>
 public static class RetentionEndpointMapper
 {
@@ -23,7 +22,7 @@ public static class RetentionEndpointMapper
     {
         app.MapGet("/api/retention", (RetentionStore store) =>
             Results.Ok(store.Get()))
-            .RequireAuthorization();
+            .RequireAuthorization(AuthServiceExtensions.PolicyAdmin);
 
         app.MapPut("/api/retention", IResult (RetentionDto dto, RetentionStore store) =>
         {
@@ -73,7 +72,7 @@ public static class RetentionEndpointMapper
         {
             try { return Results.Ok(ServiceTermsAnswer(terms.Get(), storage, ct)); }
             catch (OperationCanceledException) { return Results.Empty; }   // client left
-        }).RequireAuthorization();
+        }).RequireAuthorization(AuthServiceExtensions.PolicyAdmin);
 
         app.MapPut("/api/retention/services", IResult (
             ServiceTermsBody body, ServiceTermsStore terms, StorageEngine storage, CancellationToken ct) =>

@@ -71,6 +71,11 @@ export class AuthService {
     return (this.permissions() & scope) === scope;
   }
 
+  /** Whether the user's role is this one or one above it. */
+  atLeast(role: 'manager' | 'admin'): boolean {
+    return role === 'admin' ? this.isAdmin() : this.isManager();
+  }
+
   /** Whether the user may see at least one of these. */
   canAny(...scopes: readonly ViewPermission[]): boolean {
     return scopes.some(s => this.can(s));

@@ -268,8 +268,11 @@ $m-key-least: $m-key-rest + 14px * 1.25;                   // 134.5 px: with one
   font-size: var(--fs-sm);
 }
 
-/* Not an error — the change it speaks of went through — so it is said in the warning's colour. */
-.m-stale {
+/* What is said over the tabs, in the warning's colour. Neither is an error of something done
+   here: a change that went through with the lists unread after it, and an endpoint the server
+   keeps closed. */
+.m-stale,
+.m-closed {
   display: flex;
   align-items: center;
   gap: var(--gap);

@@ -17,7 +17,7 @@ Ameto__DataDirectory=/mnt/logs Ameto__HttpPort=5342 ./Ameto.Server
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `NodeId` | uint | `0` | Node identifier. Must be unique per node in a multi-node setup. |
-| `DataDirectory` | string | `"data"` | Root directory for WAL files, cold segments, the auth/retention SQLite database (`Ameto.db`), and the log counts summaries (`counts.db`, derived from the segments and rebuilt by a background pass if deleted). |
+| `DataDirectory` | string | `"data"` | Root directory for WAL files, cold segments, the auth/retention SQLite database (`Ameto.db`), and the log counts summaries (`counts.db`, derived from the segments and rebuilt by a background pass if deleted). A relative path counts from the working directory: for the systemd unit of `install.sh` that is `/opt/ameto`, for a Windows service `C:\Windows\System32`. |
 | `HttpPort` | int | `5341` | Kestrel listen port (serves the API, SSE, OTLP, and the SPA). |
 | `BasePath` | string | `""` | URL prefix the whole server is served under, e.g. `"/ameto"`, for hosting behind a reverse proxy at `https://host/ameto`. Empty = served at `/`. Applied at runtime, so one build works under any prefix — see [Serving under a URL prefix](#serving-under-a-url-prefix). |
 | `PublicUrl` | string | `""` | The address at which people open this server, with the `BasePath` if there is one: `"https://logs.example.com"`, `"https://host/ameto"`. Notifications that link to a page need it (see [The link of a notification](API.md#the-link-of-a-notification)); empty = they have no links. Nothing else reads it. What is no whole `http` or `https` address — one without the scheme, with a user name, or with a `?` or a `#` — is ignored, and a startup warning says so. |
@@ -173,7 +173,7 @@ Local username/password login is on by default. Google / Microsoft OAuth buttons
 | `Microsoft:TenantId` | string | `""` | **Required** for Microsoft sign-in: your Entra tenant id. Blank or a tenant-agnostic value (`common` / `organizations` / `consumers`) leaves the provider disabled unless `AllowMultiTenant` is set — see below. |
 | `Microsoft:AllowMultiTenant` | bool | `false` | Accept a tenant-agnostic endpoint anyway. |
 
-Who may sign in is controlled in **Settings → Users**: add an OAuth user by exact e-mail, or a per-domain rule ("anyone `@your-company.com` via google gets role X"). Unknown e-mails are rejected. Changing `Auth` settings requires a server restart (auth handlers are registered at startup).
+Who may sign in is controlled in **Settings → Users**: add an OAuth user by exact e-mail, or a per-domain rule ("anyone `@your-company.com` via google gets role X"). Unknown e-mails are rejected. What each role may do: [ROLES.md](ROLES.md). Changing `Auth` settings requires a server restart (auth handlers are registered at startup).
 
 ### Why the tenant id is required
 
@@ -361,6 +361,8 @@ A skipped tick does not count toward a rule's `For`. The evaluator logs one Warn
 
 Evaluating on a degraded store reads the window it failed to load as a quiet one for a log or metric rule: a `<` rule can fire, and a `>` rule can resolve, on data that exists but was not loaded. That is why it is off by default. A trace rule reads such a window in part and says so (above): its count is a floor — a `>` rule can fire on it, and a `<` rule resolve, never the other way round — and its other measures are those of the spans that could be read — but a service a span read found in the window, none of whose spans there the per-service statistics surely counted, has no value, and a rule by its worst group waits for it unless a group with a value is past the threshold (see [Trace rules](API.md#trace-rules-traceql-measure-groups)). Set `EvaluateOnDegradedStore: true` when rules that can misfire suit you better than rules that stay silent while the store is degraded; for a log or metric rule the store's startup Error is then the only word about it, while a trace rule's notification says `part of the window's trace data could not be read`. A loading or closed store is skipped either way.
 
+**The secrets of channels** — bot tokens, webhook addresses and headers, routing keys, SMTP passwords — are stored in `Ameto.db`, encrypted with the master key (`Ameto:MasterKey`, otherwise `secret.key` in the data directory). A server started with a different master key cannot read them, and a damaged value cannot be read either. The rules are then checked as before and fire on the Alerts page, but nothing is sent to a channel whose secret cannot be read. A warning at the start names the rules, the Alerts page says it on each of them, and the log says it for each notification. Two things help: start the server with the old master key, or enter the secret again in the rule. Saving a rule keeps the stored value of every secret that was not entered again, so the old key brings it back.
+
 ---
 
 ## AI endpoint (`Ameto:Mcp`)
@@ -371,7 +373,10 @@ Evaluating on a degraded store reads the window it failed to load as a quiet one
 
 The endpoint answers nobody until an admin creates an AI profile: every request without a profile key is a `401`. Everything else about it — profiles and their keys, the masking rules, the detectors, the limits, a switch that answers `503` without a restart — is set in **Settings → AI / MCP** and kept in `Ameto.db`, not in this file. See [MCP.md](MCP.md).
 
-The secret the masking tokens are made with is generated on first start and stored in `Ameto.db`, encrypted with the master key (`Ameto:MasterKey`). A server started with a different master key cannot read it and refuses to start, rather than minting a new secret and changing every token.
+The secret the masking tokens are made with is generated on first start and stored in `Ameto.db`, encrypted with the master key (`Ameto:MasterKey`, otherwise `secret.key` in the data directory). A server started with a different master key cannot read it, and a damaged value cannot be read either. The server starts all the same and keeps `/mcp` closed: the endpoint answers `503` whether or not it is switched on. A warning at the start and a line in **Settings → AI / MCP** say so. Two things help:
+
+- **Start the server with the old master key.** The secret in `Ameto.db` is kept as it was, so the tokens are the same as before.
+- **Make a new secret**: **Rotate secret** under **Settings → AI / MCP → Masking**, or `POST /api/mcp/secret/rotate`. Every token changes, and the endpoint, if it is switched on, opens at once. The server never does this by itself.
 
 ---
 
@@ -429,7 +434,7 @@ After an upgrade that changed the format of log segments, the files of the older
 
 ## Update check (`Ameto:Updates`)
 
-The server polls the GitHub Releases API and surfaces "new version available" in **Settings → Updates** (admin only). On Windows installs and Linux systemd installs the same tab offers a two-step self-update: **Download** (with progress; SHA-256-verified) and then **Install & restart** on explicit approval. Windows runs the installer silently (the service runs as LocalSystem — no UAC); Linux swaps the binaries in place and exits non-zero so systemd's `Restart=on-failure` starts the new build. One conditional (ETag) request per interval; `304 Not Modified` responses don't count against GitHub's rate limit.
+The server polls the GitHub Releases API and surfaces "new version available" in **Settings → Updates** (admin only). On Windows installs and Linux systemd installs the same tab offers a two-step self-update: **Download** (with progress; SHA-256-verified) and then **Install & restart** on explicit approval. Windows runs the installer silently, into the folder the service runs from (the service runs as LocalSystem — no UAC); Linux replaces the files in the install folder and exits non-zero so systemd's `Restart=on-failure` starts the new build; it needs about 50 MB free in `/tmp` for the archive and 120 MB in the install folder for the new files beside the old. Both are looked at before anything is changed, and the message says where and how much is missing. There an update that fails leaves the version that runs as it was, and one that was killed half way is undone at the next start. On Windows the service is started again when the installer does not come to its end; some files may be of the new version then, so update once more. One conditional (ETag) request per interval; `304 Not Modified` responses don't count against GitHub's rate limit.
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
@@ -461,7 +466,7 @@ Symmetric replication: each node replicates its own flushed cold segments to all
 
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
-| `Enabled` | bool | `false` | When `false` the node runs standalone (all replication endpoints/services skipped). |
+| `Enabled` | bool | `false` | When `false` the node runs standalone: no replication services, and no endpoints for peers. The `config.yml` that ships sets `true`. |
 | `SeedNodes` | string[] | `[]` | Peer base URLs to probe on startup. Further peers are discovered via ping exchange. |
 | `LocalAddress` | string | `"http://localhost:5341"` | This node's publicly reachable base URL, used by peers to push segments/pings back. Set to the real hostname when clustering. |
 | `ProbeInterval` | TimeSpan | `"00:00:10"` | How often to ping known peers. |
@@ -507,6 +512,20 @@ Ameto:
 ```
 
 The certificate is hot-reloaded on every new TLS handshake — replace the `.pfx` on disk and new connections pick it up without restarting.
+
+---
+
+## Master key (`Ameto:MasterKey`)
+
+The secrets in `Ameto.db` are encrypted with this key: those of alert channels, the one the masking tokens of the AI endpoint are made with, and the refresh tokens of Google and Microsoft accounts. Where it is not set, the server generates a key at its first start and keeps it as `secret.key` in the data directory. The key is 32 bytes, as base64 or as 64 hex characters.
+
+For production keep it off the data volume, so that a copy of the volume does not hold both the secrets and their key. On a server that has run already:
+
+1. Set `Ameto__MasterKey` in the environment to the contents of `secret.key`, as they are.
+2. Restart the server. It takes the key from there and does not look at the file.
+3. Keep a copy of the key in a safe place, and delete `secret.key` from the data directory.
+
+Do not set a new key there: the stored secrets cannot be read with it. Nothing is sent to the channels that have one, `/mcp` answers `503`, and people who sign in through Google or Microsoft have to sign in again within a day. On a new server, before its first start, any key will do: `openssl rand -base64 32` makes one.
 
 ---
 

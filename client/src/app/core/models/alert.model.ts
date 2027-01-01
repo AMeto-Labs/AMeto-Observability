@@ -47,7 +47,15 @@ export interface AlertTraceSearch {
 }
 
 // ── Channels ────────────────────────────────────────────────────────────────
-export interface AlertChannel { type: string; }
+export interface AlertChannel {
+  type: string;
+  /**
+   * On a response, the channel's secrets the server cannot read — encrypted with another master key,
+   * or damaged: the name of the field (`botToken`), of a webhook's header or of an HTTP flow's variable.
+   * Nothing is sent to such a channel. Absent when there are none.
+   */
+  unreadableSecrets?: string[];
+}
 export interface WebhookChannel  extends AlertChannel { type: 'webhook';  url: string; headers?: Record<string, string>; }
 export interface SmtpChannel     extends AlertChannel { type: 'smtp'; host: string; port: number; useSsl: boolean; username?: string; password?: string; from: string; to: string; }
 export interface TelegramChannel extends AlertChannel { type: 'telegram'; botToken: string; chatId: string; }
@@ -286,6 +294,17 @@ export interface AlertPreviewResult {
   partial?:       boolean;
   partialReason?: string | null;
   history?:       AlertPreviewHistory;
+}
+
+/** A rule an AI assistant proposes over MCP: nothing checks it or sends anything until an admin approves it. */
+export interface ProposedRule {
+  id:      string;
+  /** The MCP profile that proposes it. */
+  profile: string;
+  /** Why, in the assistant's words. */
+  why:     string;
+  savedAt: string;
+  rule:    AlertRule;
 }
 
 /** What `POST /api/alerts/validate` and a refused save say about a rule. */

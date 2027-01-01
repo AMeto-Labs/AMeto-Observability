@@ -319,8 +319,13 @@ Ameto:
     ProbeInterval: "00:00:10"  # how often to probe peers for liveness
 
   # ── Secrets at rest ──────────────────────────────────────────────────────────
-  # Master key encrypting alert-channel secrets (bot tokens, SMTP passwords). When
-  # unset, a key is generated in the data directory (logged once). For production
-  # set it out of band and keep it OFF the data volume, so a volume leak can't
-  # expose both the ciphertext and its key:
+  # Master key encrypting the stored secrets: of alert channels (bot tokens, SMTP
+  # passwords), of the AI endpoint and of the Google and Microsoft sign-in. When
+  # unset, a key is generated in the data directory, as secret.key (logged once).
+  # For production keep it OFF the data volume, so a volume leak can't expose both
+  # the ciphertext and its key: set here what secret.key holds, start the server with
+  # it, and then take the file away. Keep a copy of the key. Under another one the
+  # secrets cannot be read: nothing is sent to such a channel, the AI endpoint is
+  # closed, and people who sign in through Google or Microsoft sign in again.
+  # Base64 of 32 bytes, or 64 hex characters:
   # MasterKey: ""            # or env AMETO__MasterKey

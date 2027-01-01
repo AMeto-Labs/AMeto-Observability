@@ -1,11 +1,16 @@
 <app-section title="API Keys">
   <div class="row">
     <span class="sublabel">Issue keys for programmatic ingest and/or read access. The full key is shown only once at creation.</span>
-    <button class="btn primary" (click)="openCreateModal()">
+    <button class="btn primary" (click)="openCreateModal()" [disabled]="mayGive() === 0">
       <lucide-icon name="plus" [size]="13" />
       Create API key
     </button>
   </div>
+
+  @if (mayGive() === 0) {
+    <span class="sublabel">You can give a key only what you may see yourself, and you see no logs, traces or metrics.</span>
+  }
+  @if (listError()) { <span class="form-error" role="alert">{{ listError() }}</span> }
 
   @if (loading()) {
     <span class="sublabel">Loading…</span>
@@ -33,11 +38,13 @@
               <td class="mono muted">{{ k.keyPreview }}</td>
               <td class="muted">{{ k.createdBy }}</td>
               <td class="muted">{{ k.createdAt | date: 'yyyy-MM-dd' }}</td>
-              <td class="action-cell">
-                <button class="btn-icon" title="Edit permissions" (click)="openEditModal(k)">
+              <!-- A key that covers more than the user sees is an administrator's: it is listed, and no more. -->
+              @let theirs = within(k.permissions);
+              <td class="action-cell" [title]="theirs ? '' : 'This key covers what you may not see yourself. Only an administrator can change or delete it.'">
+                <button class="btn-icon" [attr.title]="theirs ? 'Edit permissions' : null" aria-label="Edit permissions" [disabled]="!theirs" (click)="openEditModal(k)">
                   <lucide-icon name="pencil" [size]="13" />
                 </button>
-                <button class="btn-icon danger" title="Revoke key" (click)="removeApiKey(k.id)">
+                <button class="btn-icon danger" [attr.title]="theirs ? 'Revoke key' : null" aria-label="Revoke key" [disabled]="!theirs" (click)="removeApiKey(k.id)">
                   <lucide-icon name="trash-2" [size]="13" />
                 </button>
               </td>
@@ -46,6 +53,9 @@
         </tbody>
       </table>
     </div>
+    @if (anyWider()) {
+      <span class="sublabel">A key whose buttons are dimmed covers what you may not see yourself. Only an administrator can change or delete it.</span>
+    }
   }
 </app-section>
 
@@ -80,21 +90,24 @@
         <tbody>
           <tr>
             <td class="perm-signal">Logs</td>
-            <td><input type="checkbox" [checked]="ingestLogs()" (change)="ingestLogs.set($any($event.target).checked)" /></td>
-            <td><input type="checkbox" [checked]="readLogs()" (change)="readLogs.set($any($event.target).checked)" /></td>
+            <td><input type="checkbox" [checked]="gives(rights.ingestLogs)" [disabled]="!within(rights.ingestLogs)" (change)="ingestLogs.set($any($event.target).checked)" /></td>
+            <td><input type="checkbox" [checked]="gives(rights.readLogs)" [disabled]="!within(rights.readLogs)" (change)="readLogs.set($any($event.target).checked)" /></td>
           </tr>
           <tr>
             <td class="perm-signal">Traces</td>
-            <td><input type="checkbox" [checked]="ingestTraces()" (change)="ingestTraces.set($any($event.target).checked)" /></td>
-            <td><input type="checkbox" [checked]="readTraces()" (change)="readTraces.set($any($event.target).checked)" /></td>
+            <td><input type="checkbox" [checked]="gives(rights.ingestTraces)" [disabled]="!within(rights.ingestTraces)" (change)="ingestTraces.set($any($event.target).checked)" /></td>
+            <td><input type="checkbox" [checked]="gives(rights.readTraces)" [disabled]="!within(rights.readTraces)" (change)="readTraces.set($any($event.target).checked)" /></td>
           </tr>
           <tr>
             <td class="perm-signal">Metrics</td>
-            <td><input type="checkbox" [checked]="ingestMetrics()" (change)="ingestMetrics.set($any($event.target).checked)" /></td>
-            <td><input type="checkbox" [checked]="readMetrics()" (change)="readMetrics.set($any($event.target).checked)" /></td>
+            <td><input type="checkbox" [checked]="gives(rights.ingestMetrics)" [disabled]="!within(rights.ingestMetrics)" (change)="ingestMetrics.set($any($event.target).checked)" /></td>
+            <td><input type="checkbox" [checked]="gives(rights.readMetrics)" [disabled]="!within(rights.readMetrics)" (change)="readMetrics.set($any($event.target).checked)" /></td>
           </tr>
         </tbody>
       </table>
+      @if (!mayGiveAll()) {
+        <span class="hint">You can give a key only what you may see yourself. Reading logs takes Stats as well.</span>
+      }
       <span class="hint">Ingest = write to <code>/api/events</code> · <code>/otlp/v1/*</code>. Read = query that signal's data via the API (<code>X-Seq-ApiKey</code> / <code>?apiKey=</code>).</span>
     </div>
     @if (!editing()) {

@@ -63,7 +63,7 @@
             <span class="m-mut" role="cell" [attr.title]="r.day + ' ' + r.time">{{ r.time }}</span>
             <span class="m-el" role="cell">{{ r.call.profile }}</span>
             <span role="cell"><span class="m-sig on">{{ r.signal }}</span></span>
-            <span class="m-cd m-el" role="cell">{{ r.call.tool }}</span>
+            <span class="m-row tight" role="cell"><span class="m-cd m-el">{{ r.call.tool }}</span>@if (r.writes) { <span class="m-sig on">writes</span> }</span>
             <span class="m-row tight" role="cell">
               <span class="m-pill" [class]="r.tone">{{ r.call.status }}</span>
               @if (r.repeats) {
@@ -109,6 +109,7 @@
           <span class="m-dim">Client</span><span>{{ d.call.client || 'not given' }}</span>
           <span class="m-dim">Tool</span><span class="m-row tight"><span class="m-cd">{{ d.call.tool }}</span><span class="m-sig on">{{ d.signal }}</span></span>
           <span class="m-dim">Result</span><span>{{ d.result }}</span>
+          @if (d.call.saved; as saved) { <span class="m-dim">Saved</span><span>{{ saved }}</span> }
         </div>
 
         @if (d.repeats) {

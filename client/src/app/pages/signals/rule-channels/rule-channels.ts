@@ -2,7 +2,7 @@ import { ChangeDetectionStrategy, Component, model } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { LucideAngularModule } from 'lucide-angular';
 
-import { ChannelDraft, ChannelType, HeaderKV, SECRET_MASK, SecretKV, StepDraft, newChannel } from '../rule-draft';
+import { ChannelDraft, ChannelType, HeaderKV, SECRET_MASK, SecretKV, StepDraft, newChannel, unreadableIn } from '../rule-draft';
 
 /**
  * A rule's notification channels: one card per channel, the fields its type needs, the routing
@@ -61,6 +61,16 @@ export class RuleChannelsComponent {
   removeExtract(s: StepDraft, i: number)           { s.extracts = s.extracts.filter((_, idx) => idx !== i); this.bump(); }
   addSecret(c: ChannelDraft)                       { c.secrets = [...c.secrets, { name: '', value: '' }]; this.bump(); }
   removeSecret(c: ChannelDraft, i: number)         { c.secrets = c.secrets.filter((_, idx) => idx !== i); this.bump(); }
+
+  /** Why the channel gets nothing, and what helps; null when it can be sent to, as the card stands now. */
+  unreadable(c: ChannelDraft): string | null {
+    const secrets = unreadableIn(c);
+    if (!secrets.length) return null;
+    const one = secrets.length === 1;
+    return `Nothing is sent to this channel: ${secrets.join(' and ')} cannot be read. `
+      + `${one ? 'It was' : 'They were'} encrypted with another master key, or ${one ? 'is' : 'are'} damaged. `
+      + `Start the server with the old key, or type ${one ? 'it' : 'them'} again here.`;
+  }
 
   labelOf(type: ChannelType): string { return this.types.find(t => t.type === type)?.label ?? type; }
 }

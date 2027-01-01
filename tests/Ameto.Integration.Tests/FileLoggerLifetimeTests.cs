@@ -1,4 +1,6 @@
+using System.Globalization;
 using Ameto.Server;
+using Ameto.Testing;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 
@@ -77,6 +79,41 @@ public sealed class FileLoggerLifetimeTests
         finally
         {
             try { Directory.Delete(dir, recursive: true); } catch { /* best-effort */ }
+        }
+    }
+
+    /// <summary>
+    /// The time of a line and the day in a file's name are the same in every culture: the installers
+    /// compare them with their own, and the pruning reads the name back. Thai counts the years from
+    /// another one, Danish and Finnish write a time with dots.
+    /// </summary>
+    [Theory]
+    [InlineData("th-TH")]
+    [InlineData("da-DK")]
+    [InlineData("fi-FI")]
+    public void The_time_of_a_line_and_the_name_of_a_file_do_not_follow_the_culture_of_the_system(string culture)
+    {
+        string dir = Path.Combine(Path.GetTempPath(), "ameto-filelog-" + Guid.NewGuid().ToString("N"));
+        var before = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(culture);
+            DateTime from = DateTime.Now;
+            using (var provider = new FileLoggerProvider(dir, LogLevel.Information))   // its drain takes the culture over
+            using (var factory = new LoggerFactory([provider]))
+                factory.CreateLogger("Ameto").LogInformation("Listening on: here");
+            DateTime to = DateTime.Now;
+
+            string file = Assert.Single(Directory.GetFiles(dir)), line = Assert.Single(File.ReadAllLines(file));
+            var logged = DateTime.ParseExact(line[..23], "yyyy-MM-dd HH:mm:ss.fff", CultureInfo.InvariantCulture);
+            Assert.InRange(logged, from.AddMilliseconds(-1), to);
+            var day = DateOnly.ParseExact(Path.GetFileName(file), "'ameto-'yyyyMMdd'.log'", CultureInfo.InvariantCulture);
+            Assert.InRange(day, DateOnly.FromDateTime(from), DateOnly.FromDateTime(to));
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = before;
+            TestDataDirectory.Delete(dir);
         }
     }
 }

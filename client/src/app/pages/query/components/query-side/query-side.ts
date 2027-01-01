@@ -1,7 +1,7 @@
 import { ChangeDetectionStrategy, Component, computed, input, output, signal } from '@angular/core';
 import { LucideAngularModule } from 'lucide-angular';
 
-import { QueryField, SavedQueryDto } from '../../../../core/models/query.model';
+import { AiQueryDto, QueryField, SavedQueryDto } from '../../../../core/models/query.model';
 import { shareOf } from '../../util/query-suggest';
 
 /** Fields listed at once; the search finds the rest. */
@@ -9,7 +9,7 @@ const MAX_LISTED = 150;
 /** Of the fields every row has, those that are listed before a search. */
 const LISTED = new Set(['@t', '@tr', '@service', '@l', '@name', '@duration', '@status']);
 
-/** Beside the editor: the queries kept, those run lately, and the fields there are to ask for. */
+/** Beside the editor: the queries kept, those an AI saved, those run lately, and the fields there are to ask for. */
 @Component({
   selector: 'app-query-side',
   imports: [LucideAngularModule],
@@ -20,6 +20,10 @@ const LISTED = new Set(['@t', '@tr', '@service', '@l', '@name', '@duration', '@s
 export class QuerySideComponent {
   readonly saved = input.required<readonly SavedQueryDto[]>();
   readonly openId = input<string | null>(null);
+  readonly fromAi = input<readonly AiQueryDto[]>([]);
+  readonly openAiId = input<string | null>(null);
+  /** Whether the user may take a query out of the AI's list, which is everybody's. */
+  readonly mayRemove = input(false);
   readonly history = input.required<readonly string[]>();
   readonly fields = input.required<{ readonly own: readonly QueryField[]; readonly logged: readonly QueryField[] }>();
   readonly fieldsState = input.required<'loading' | 'ready' | 'failed'>();
@@ -28,6 +32,8 @@ export class QuerySideComponent {
 
   readonly keep = output<void>();
   readonly openSaved = output<SavedQueryDto>();
+  readonly openFromAi = output<AiQueryDto>();
+  readonly removeFromAi = output<AiQueryDto>();
   readonly openText = output<string>();
   readonly forget = output<string>();
   readonly insert = output<string>();

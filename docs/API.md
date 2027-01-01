@@ -31,7 +31,17 @@ Use **JWT Bearer**. Obtain a token via `POST /api/auth/login`, then:
 Authorization: Bearer <token>
 ```
 
-SSE endpoints (`GET /api/events`, `GET /api/events/live`) also take `?ticket=<ticket>` in its place, because browsers cannot set `Authorization` headers on `EventSource`: `POST /api/auth/sse-ticket` (with the bearer token) returns a single-use ticket.
+SSE endpoints (`GET /api/events`, `GET /api/events/live` and the others that stream) also take `?ticket=<ticket>` in its place, because browsers cannot set `Authorization` headers on `EventSource`: `POST /api/auth/sse-ticket` (with the bearer token) returns a single-use ticket.
+
+### Who may call what
+
+A signed-in user has a role, `viewer`, `manager` or `admin`, and view scopes, Logs, Metrics, Traces and Stats. Which role has what is one table: [ROLES.md](ROLES.md). Below, the **Auth** line of an endpoint names
+
+- a **view scope** (*the Logs scope*): a user who has it, whatever the role, or an **API key** with the right to read that signal, sent as for the ingest endpoint. A key that reads the logs opens what takes the Stats scope too. An administrator has every scope;
+- a **role** (*`manager`*): a user of that role or of one above it. No API key;
+- **any signed-in user**: every role, and no API key.
+
+A request without a credential the endpoint takes is answered `401`, and one whose credential is good and not enough `403`.
 
 ---
 
@@ -40,6 +50,8 @@ SSE endpoints (`GET /api/events`, `GET /api/events/live`) also take `?ticket=<ti
 A sign-in has two parts. The **access token** (a JWT, 15 minutes) goes in the `Authorization` header. The **session** lasts 30 days from its last use and lives in an HttpOnly cookie, `rd_session_<8 hex>` (SameSite=Strict, path `/api/auth`). The suffix is per server, so two servers on one host do not sign each other out. `POST /api/auth/refresh` trades the cookie for a new access token.
 
 A session ends on sign-out, when an admin ends the user's sessions or blocks the account, when the account is deleted, and after 30 days unused. For Google and Microsoft sign-ins, it also ends when the provider stops accepting the account (disabled, deleted, sessions revoked); the provider is asked at most once an hour. A token issued under an ended session is refused on its next request, and an open live tail is cut.
+
+A token that carries more than its user has now, a higher role or a view scope taken from them, is refused the same way, but the session goes on: `POST /api/auth/refresh` gives a token with the rights the user has. What an admin adds comes with the next token.
 
 ### `POST /api/auth/login`
 
@@ -89,10 +101,10 @@ Create a user.
 
 **Body:**
 ```json
-{ "username": "bob", "password": "s3cret", "role": "manager" }
+{ "username": "bob", "password": "s3cret", "role": "manager", "permissions": 9 }
 ```
 
-Roles: `admin`, `manager`.
+Roles: `viewer` (the default), `manager`, `admin`: what each may do is in [ROLES.md](ROLES.md). `permissions` is the set of view scopes, as a sum: Logs `1`, Metrics `2`, Traces `4`, Stats `8`; left out, all of them. An administrator has every scope whatever is set.
 
 **Response `200 OK`:** created user object.  
 **Response `409 Conflict`:** username already exists.
@@ -131,6 +143,16 @@ Sign a user out everywhere without blocking them.
 
 ## API Keys
 
+**Auth:** `manager`, within their own view scopes: a manager gives a key no more than they may see themselves, and a key that covers more they see in the list and neither change nor delete. An `admin` is not limited. See [ROLES.md](ROLES.md#api-keys-of-a-manager).
+
+A key's `permissions` are a sum too:
+
+| Signal | writes | reads | takes the view scope |
+|--------|--------|-------|----------------------|
+| Logs | `1` | `8` | Logs; to read, Stats as well |
+| Traces | `2` | `16` | Traces |
+| Metrics | `4` | `32` | Metrics |
+
 ### `GET /api/auth/keys`
 
 List all API keys. The full key is never returned after creation — only an 8-character preview.
@@ -141,17 +163,19 @@ Create an API key.
 
 **Body:**
 ```json
-{ "name": "serilog-prod", "key": null }
+{ "name": "serilog-prod", "description": "Orders, production", "permissions": 1, "key": null }
 ```
 
-Omit `key` (or pass `null`) to auto-generate a `rdl_`-prefixed key. Provide a custom value to use your own.
+Omit `key` (or pass `null`) to have one generated, 48 hexadecimal digits. Provide a custom value to use your own. Without `permissions`, or with `0`, the key writes all three signals (`7`) and reads none.
 
 **Response `200 OK`:**
 ```json
 {
   "id": "abc12345",
   "name": "serilog-prod",
-  "key": "rdl_AAAA...",
+  "description": "Orders, production",
+  "permissions": 1,
+  "key": "3f9c0e…",
   "createdBy": "admin",
   "createdAt": "2026-05-20T10:00:00Z"
 }
@@ -159,11 +183,23 @@ Omit `key` (or pass `null`) to auto-generate a `rdl_`-prefixed key. Provide a cu
 
 The full key is returned **only here** — store it now.
 
+**Response `403 Forbidden`:** the key would cover more than the caller sees; `error` names the view scopes it takes.
+
+**Response `409 Conflict`:** the value given as `key` is in use by another key.
+
+### `PATCH /api/auth/keys/{id}`
+
+Change a key's `name`, `description` or `permissions`. What is left out stays as it is.
+
+**Response `204 No Content`** on success.  
+**Response `403 Forbidden`:** the key covers more than the caller sees, or would.
+
 ### `DELETE /api/auth/keys/{id}`
 
-Delete an API key by ID.
+Delete an API key by ID. Whoever uses it is refused from then on.
 
-**Response `204 No Content`** on success.
+**Response `204 No Content`** on success.  
+**Response `403 Forbidden`:** the key covers more than the caller sees.
 
 ---
 
@@ -312,7 +348,7 @@ before its gzip trailer is `INVALID_ARGUMENT` (3), not a shorter message.
 
 ### `GET /api/events` (SSE stream)
 
-**Auth:** JWT Bearer (or `?access_token=`).
+**Auth:** the Logs scope. In the browser, an SSE ticket.
 
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -350,7 +386,7 @@ Event JSON:
 
 Runs a query of any kind — of the log events, of the spans, or of both — and answers with one table: rows of fields, or groups with what they came to. The language is in `FILTER_EXPRESSIONS.md`, under *Queries*.
 
-**Auth:** JWT Bearer. The caller needs the right to what the query reads, in its subqueries too: the logs for `from events`, the traces for `from spans`.
+**Auth:** the scope of what the query reads, in its subqueries too: Logs for `from events`, Traces for `from spans`.
 
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -383,7 +419,7 @@ Runs a query of any kind — of the log events, of the spans, or of both — and
 
 The fields there are to ask for, taken from the newest 2 000 events of the last day, or with `?source=spans` the attributes of the newest 2 000 spans. The Query page lists and suggests them.
 
-**Auth:** JWT Bearer, with the right to the logs, or to the traces for `source=spans`.
+**Auth:** the Logs scope, or Traces for `source=spans`.
 
 ```json
 {
@@ -403,7 +439,7 @@ The fields there are to ask for, taken from the newest 2 000 events of the last 
 
 The queries a user keeps by name. Every route is held to the caller's own; a query is passed on as a link, `/query?q=…`, which holds its text.
 
-**Auth:** JWT Bearer, with the right to the logs or to the traces.
+**Auth:** a signed-in user with the Logs or the Traces scope.
 
 | Route | Body | Answer |
 |-------|------|--------|
@@ -414,9 +450,20 @@ The queries a user keeps by name. Every route is held to the caller's own; a que
 
 **Errors:** `400` when the name (up to 120 characters) or the query (up to 8 000) is missing or too long; `404` when the caller has no such query; `409` when the caller already has one of that name, in any case, or has 200 of them.
 
+### Queries from AI: `/api/query/ai`
+
+The queries an AI profile saved for people over MCP (`queries_save`, see [MCP.md](MCP.md#saved-queries)). One list for everybody; each sees the queries over what they may read. To keep one of your own, save a copy: `POST /api/query/saved`.
+
+**Auth:** a signed-in user with the Logs or the Traces scope; to remove one, `admin`.
+
+| Route | Answer |
+|-------|--------|
+| `GET /api/query/ai` | `[ { id, name, query, profile, savedAt } ]`, the last saved first. `profile` is the name of the profile that saved it. |
+| `DELETE /api/query/ai/{id}` | `204`; `404` when there is no such query |
+
 ### `GET /api/events/live` (SSE live tail)
 
-**Auth:** JWT Bearer (or `?access_token=`).
+**Auth:** the Logs scope. In the browser, an SSE ticket.
 
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -429,13 +476,13 @@ Streams matching events continuously. Sends `: keepalive` comments every 250 ms 
 
 Returns a sorted array of distinct property names seen in the last 24 h (up to 5 000 events sampled).
 
-**Auth:** JWT Bearer.
+**Auth:** the Logs scope.
 
 ### `GET /api/events/services`
 
 Returns the distinct `@service` values seen, for the services dropdown/filter. (Unchanged shape: a sorted array of strings.)
 
-**Auth:** JWT Bearer.
+**Auth:** the Logs scope.
 
 ### `GET /api/events/counts`
 
@@ -443,7 +490,7 @@ Header-only log-volume aggregation: bucketed `(time, level[, service])` counts o
 
 Header-only is not free where it has to scan: a scan decodes every block it reads, so its cost is the events it reads, not the columns. A segment that lies wholly inside the window is not scanned when `bucket` is a multiple of 900 s (every Statistics preset's is): it is counted from the segment's summary of events per slot, service and level, read from `counts.db` in the data directory at the coarsest resolution the bucket allows (15 minutes, an hour or a day). New segments carry their 15-minute summary in their own file, which is used until `counts.db` has the row. A segment written by an older version gets its row once, ever: from a background pass that summarises every segment without one at a quarter of a core, a minute after the boot catalog scan has finished and then every ten minutes, or from the first counting request that has to scan it. So a wide window decodes only the segments its two edges cut and walks the newest, not-yet-flushed events in memory, after a restart as before one. A segment the backfill has not reached yet is decoded once, by the first such window, which writes its row. Decoded every time: a segment whose summary could not be built (more than 262 144 slot/service/level cells, 4 096 service names, or 64 KB of them), and every older segment without a row while `counts.db` cannot be opened or written. `GET /api/stats` reports how far the backfill has got (`countsSummaries`). The answer is the same either way. `counts.db` is derived data: deleting it costs one backfill pass. Answers are cached for 20 s by bucket grid. A window wider than **7 days** takes a search slot and runs under the search budget, like `GET /api/events/aggregate`: `503` with `Retry-After` when the server is at its search limit, `504` when the budget runs out. A window of 7 days or less never waits for a slot. Of the Statistics page's presets, `1d` and `3d` stay under the threshold; `7d` asks from its bucket grid, so that window is 7 days plus up to one 2-hour step and takes a slot like `14d`, `1m` and `3m`.
 
-**Auth:** JWT Bearer. **Response:** JSON `{ from, to, bucketSeconds, total, buckets[], services[], levels[] }`.
+**Auth:** the Logs scope. **Response:** JSON `{ from, to, bucketSeconds, total, buckets[], services[], levels[] }`.
 
 ### `GET /api/events/counts/stream`
 
@@ -455,7 +502,7 @@ A filter the event headers answer (none, levels, one service, joined by `and`) i
 
 A count the budget stops ends with one more frame carrying `partial` (the reason, as text) and then `done`: its counts are complete from `countedFrom` on and absent before it, so a client can say how far back the chart reaches. A count whose pattern ran out of time on some values ends the same way, with `countedFrom` at the first bucket: the events of those values are not counted. When the budget stopped it as well, `partial` says both, and the buckets from `countedFrom` on may lack such events. A count stopped before its first slice has nothing to show and ends with `event: query-error`, as a search does; so does a count that fails after the stream has opened (a read error, the log store closing). The frames are sent under the same budget as the scan: the time a client takes to accept them is the request's time. A syntax error in `filter`, an aggregation, or an unreadable `from`/`to` is a 400 before the stream opens.
 
-**Auth:** JWT Bearer (an SSE ticket in the browser).
+**Auth:** the Logs scope. In the browser, an SSE ticket.
 
 ### `GET /api/events/groups`
 
@@ -469,7 +516,7 @@ The journal answers for what it has been told since `trackedSince` — the first
 
 The request is a search of the range: it takes a search slot (503 with `Retry-After` when none is free) and the search budget, and reads the range bar by bar from the newest end. One answer keeps apart at most 10 000 templates and 16 MB of their text; events of templates past that are counted in `total` and `otherEvents`, with `partial` saying so. The read stops once 2 000 000 events are counted, or when the budget ends: the answer is then the bars that were read whole, `partial` gives the reason and `countedFrom` the start of the oldest of them — every matching event from there to `to` is counted, none before it. A `partial` that says a pattern ran out of time on some values — alone, or after another reason — is of an answer that lacks their events, wherever in the range they are. A budget that ends before the first bar is a 504, as for a search. A syntax error in `filter`, an aggregation, or an unreadable `from`/`to` is a 400.
 
-**Auth:** JWT Bearer.
+**Auth:** the Logs scope.
 
 ---
 
@@ -521,7 +568,7 @@ entries that come to the same text become one, pinned if either was and as recen
 
 > **Changed in this release — TraceQL literals and stray characters.** A **traces** entry is replayed as the text it holds, so one that holds a negative number now answers the question it spells, and one that holds `1.2.3`, a stray `-`, a negative `duration` or a character TraceQL has no meaning for (a pasted `−`, a lone `|`) now replays to a query error until it is edited — see [Traces](#traces).
 
-All require JWT Bearer.
+**Auth:** any signed-in user, for their own history.
 
 ---
 
@@ -531,7 +578,7 @@ All require JWT Bearer.
 
 The log store's counters: the segment catalogue summed, with the span of time it covers. Answers `503` with a sentence once the log store has shut down (#95), like every other read of it.
 
-**Auth:** JWT Bearer.
+**Auth:** the Stats scope.
 
 **Response `200 OK`:**
 ```json
@@ -560,7 +607,7 @@ The Statistics page draws the other two signals from `GET /api/traces/stats` (th
 
 Server health snapshot.
 
-**Auth:** JWT Bearer.
+**Auth:** `manager`.
 
 **Response `200 OK`:**
 ```json
@@ -667,13 +714,13 @@ The `metrics*` and `traces*` budget fields are the **effective** figures the eng
 
 Returns current per-level retention settings (days).
 
-**Auth:** JWT Bearer.
+**Auth:** `admin`.
 
 ### `PUT /api/retention`
 
 Updates and persists retention settings to SQLite.
 
-**Auth:** JWT Bearer, role `admin` — shortening a window deletes stored data irreversibly.
+**Auth:** `admin` — shortening a window deletes stored data irreversibly.
 
 **Body:**
 ```json
@@ -704,7 +751,7 @@ A window a database or a configuration file already holds outside the bounds is 
 
 Force-runs retention enforcement immediately.
 
-**Auth:** JWT Bearer, role `admin` — this deletes every segment past the current horizon.
+**Auth:** `admin` — this deletes every segment past the current horizon.
 
 **Response `200 OK`:** enforcement result summary.
 
@@ -712,7 +759,7 @@ Force-runs retention enforcement immediately.
 
 Returns the retention terms of services: the services that keep their log events for their own number of days, and what each has stored.
 
-**Auth:** JWT Bearer.
+**Auth:** `admin`.
 
 **Response `200 OK`:**
 ```json
@@ -742,7 +789,7 @@ Returns the retention terms of services: the services that keep their log events
 
 Replaces the whole table of services' terms.
 
-**Auth:** JWT Bearer, role `admin` — a shorter term deletes stored events irreversibly.
+**Auth:** `admin` — a shorter term deletes stored events irreversibly.
 
 **Body:** every listed service, in the order to show them; a cell left out or `null` is empty.
 ```json
@@ -783,7 +830,7 @@ A cell the database already holds outside the bounds is read as the longest term
 
 Returns the storage limit of logs, what the log files and the disk take now, and what the limit has done.
 
-**Auth:** JWT Bearer.
+**Auth:** `admin`.
 
 **Response `200 OK`:**
 ```json
@@ -819,7 +866,7 @@ Returns the storage limit of logs, what the log files and the disk take now, and
 
 Sets the storage limit. While it is on, the server keeps the log files under `maxLogBytes` and the disk's free space above `minFreeBytes` by removing the log files whose newest event is oldest, whatever their level or service. It checks every hour, and within a minute of either being passed. Events past their retention term go first, and no file with an event newer than a day is ever removed for the limit. A change saved while a pass waits for a merge to end is what that pass removes by.
 
-**Auth:** JWT Bearer, role `admin` — a smaller limit deletes stored events irreversibly, within a minute.
+**Auth:** `admin` — a smaller limit deletes stored events irreversibly, within a minute.
 
 **Body:**
 ```json
@@ -839,7 +886,7 @@ Both sizes are in bytes, from 0 to 2^50. With `enabled: true`, `maxLogBytes` is 
 
 Says what a storage limit would remove if it were saved now. Nothing is saved and nothing is removed; the Settings page asks it before it saves a limit that is on, and asks the administrator first when the answer names files the limit in force keeps.
 
-**Auth:** JWT Bearer, role `admin`.
+**Auth:** `admin`.
 
 **Body:** the same as `PUT /api/storage-limit`, with the same bounds.
 
@@ -869,7 +916,7 @@ The count is of the moment it is asked for: events that arrive before the limit 
 
 Removes the log events a filter matches in a time range. It takes two calls: a preview that counts what would go, and a confirmation that repeats the count. A deletion is of what its preview showed — the confirmation carries no filter of its own. Deleted events cannot be restored.
 
-**Auth:** JWT Bearer, role `admin`, for all three endpoints.
+**Auth:** `admin`, for all three endpoints.
 
 #### `POST /api/events/deletions/preview`
 
@@ -973,62 +1020,9 @@ The deletions made, newest first, at most 100.
 
 ---
 
-## Queries
-
-Saved filter expressions. All endpoints require JWT Bearer auth.
-
-A query can be **shared** (visible to all authenticated users) or **private** (visible only to the owner and admins).
-
-### `GET /api/queries`
-
-Returns all shared queries **plus** the caller's own private queries, sorted by name.
-
-### `GET /api/queries/{id}`
-
-Returns a single query if the caller is allowed to see it (shared, owner, or admin role).  
-**`403 Forbidden`** if the query is private and the caller is not the owner/admin.
-
-### `POST /api/queries`
-
-Create a new saved query. `OwnerId` is set automatically from the JWT.
-
-**Body:**
-```json
-{
-  "name":        "All errors today",
-  "filter":      "@l = 'Error'",
-  "description": "Quick-access for production triage",
-  "isShared":    true
-}
-```
-
-| Field | Required | Description |
-|-------|----------|-------------|
-| `name` | yes | Display name. |
-| `filter` | no | Seq Filter Expression. Empty matches everything. |
-| `description` | no | Free-text label shown in the UI. |
-| `isShared` | no (default `false`) | `true` → visible to all users; `false` → private. |
-
-**Response `201 Created`:** created query object.
-
-### `PUT /api/queries/{id}`
-
-Update a saved query. Only the owner or an `admin` may update.
-
-**Body:** same shape as `POST`.  
-**Response `200 OK`:** updated query, **`403`** if not owner/admin, **`404`** if not found.
-
-### `DELETE /api/queries/{id}`
-
-Delete a saved query. Only the owner or an `admin` may delete.
-
-**Response `204 No Content`** on success, **`403`** if not owner/admin, **`404`** if not found.
-
----
-
 ## Traces
 
-Distributed-tracing query surface (spans ingested via OTLP). All require JWT Bearer.
+Distributed-tracing query surface (spans ingested via OTLP). **Auth:** the Traces scope, for all of them.
 
 | Endpoint | Purpose |
 |----------|---------|
@@ -1139,7 +1133,7 @@ Any other escape, an unfinished one, a line break in quotes and bytes that are n
 
 ## Metrics
 
-Metric query surface (points ingested via OTLP). All require JWT Bearer.
+Metric query surface (points ingested via OTLP). **Auth:** the Metrics scope, for all of them.
 
 | Endpoint | Purpose |
 |----------|---------|
@@ -1161,7 +1155,7 @@ Metric query surface (points ingested via OTLP). All require JWT Bearer.
 
 ## Alerts
 
-Threshold rules over logs/metrics with webhook/SMTP dispatch and silences. Mapped under the alerts group; all require JWT Bearer. Key endpoints: rule CRUD (`GET/POST/PUT/DELETE`), `GET …/state` (firing state), `POST …/{id}/ack`, `DELETE …/{id}/groups/{group}`, `POST …/test`, `POST …/preview`, `…/silences`, `…/maintenance`, `…/history`.
+Threshold rules over logs/metrics with webhook/SMTP dispatch and silences. Mapped under the alerts group; all take a signed-in user. Key endpoints: rule CRUD (`GET/POST/PUT/DELETE`), `GET …/state` (firing state), `POST …/{id}/ack`, `DELETE …/{id}/groups/{group}`, `POST …/test`, `POST …/preview`, `…/silences`, `…/maintenance`, `…/history`, and the rules an AI assistant proposes, `…/drafts`.
 
 Three privilege tiers:
 
@@ -1169,7 +1163,7 @@ Three privilege tiers:
 |------|------|-----------|
 | Read | any signed-in user | `GET` rule list/detail, `…/state`, `…/history`, `…/silences`, `…/maintenance` |
 | Ops | `manager`+ | `POST/DELETE …/silences`, `POST/PUT/DELETE …/maintenance`, `POST/DELETE …/{id}/ack`, `DELETE …/{id}/groups/{group}` |
-| Manage | `admin` | `POST/PUT/DELETE` a rule, `POST …/test`, `POST …/preview`, `POST …/validate`, `POST …/draft` |
+| Manage | `admin` | `POST/PUT/DELETE` a rule, `POST …/test`, `POST …/preview`, `POST …/validate`, `POST …/draft`, `GET …/drafts`, `POST …/drafts/{id}/approve`, `DELETE …/drafts/{id}` |
 
 Rule writes are admin-only because a rule owns its channels, and a channel holds a credential and names the host the server dials on dispatch.
 
@@ -1178,6 +1172,10 @@ Rule writes are admin-only because a rule owns its channels, and a channel holds
 **Secrets in channels.** Every response redacts channel secrets to `********`. Sending that sentinel back on an upsert means "unchanged" and the stored value is merged in — but only while the channel's destination is unchanged too (webhook URL, SMTP host/port, Telegram chat id, or the whole HTTP-flow step list). Moving the destination while leaving a secret masked returns `400`; re-send the secret to point a channel somewhere new.
 
 Each channel in a response carries `ref`, its place in the stored rule. Send it back with the channel (and `-1` for a channel added since): a masked secret is then kept from that stored channel, so removing a channel before it does not hand it another channel's secret. A channel sent without `ref` is matched with the stored channel at the same position, as before. A mask with nothing stored to keep it from — a webhook header or an HTTP-flow secret under a new name, or any masked secret whose stored channel is not of its kind or holds none — is refused (`400`, `field: "channels"`) rather than saved as `********`; type the value again.
+
+**A secret the server cannot read.** Channel secrets are stored encrypted with the master key ([CONFIGURATION.md](CONFIGURATION.md#alert-options-ametoalerts)). Under another master key, or when the stored value is damaged, such a secret stays in the rule as it is stored. In a response it is `********` like any other, and the channel carries `unreadableSecrets`, the names of those it has: the field (`botToken`, `webhookUrl`, `routingKey`, `password`), a webhook's header, or an HTTP flow's secret. The field is absent from a channel that has none. A rule sent back with the `********` keeps the stored value, so the old key reads it again; a value typed anew replaces it. Nothing is sent to such a channel, and the server log says so for each notification; the rule's other channels are sent to. An email channel without a `username` needs no password and is sent to whatever became of it.
+
+**`POST …/test`** sends a test notification to every channel of the rule in the body and answers `{ "sent": 2, "unreadable": 1 }`: the channels it was handed to, and those that were sent nothing for a secret that cannot be read. When that is all of them, it answers `400`.
 
 ### Log rules: filter, measure, groups
 
@@ -1228,7 +1226,7 @@ A group is written to the database as it is taken in — whether or not the chec
 
 > **Changed in this release — a group's absence over reads cut short and checks that passed the rule by.** A check whose read was cut short counted toward the time a group of a measure had not been seen, though the group may have been in the part it did not read — and so did a check that passed the rule by (no search slot, a store that did not answer), which read nothing: after a run of such checks, the first whole read could resolve it `no data since …` at once. Neither adds time now: the time since the check before a read cut short is not counted, nor the run of checks that passed the rule by, and what the checks that could see the group counted stays counted. Nor did anything bound what one check added: a check after a pause of the process as long as twice the window resolved every group of a measure not in its window at once, `no data since …`. One check now adds at most its window, or 15 seconds when the window is shorter.
 
-**Cost.** Every read that scans the log store takes a search slot from the server's search limit (`Ameto:Query:MaxConcurrent`), as a search from the Logs page does: one slot per check cycle for all its scanning log rules, given back after the last of them. A plain count that names no level — volume over the window, of one service or all — is read from event headers and takes none. A check cycle waits for a slot as long as one rule may take (10 s) — longer than a search from a page waits (`Ameto:Query:QueueWait`), since it keeps nobody waiting; a preview waits as a page does. When none comes, the cycle's scanning log rules keep their state and nothing is sent, said in the server log once a minute and in each rule's state (`skipped`, below).
+**Cost.** Every read that scans the log store takes a search slot from the server's search limit (`Ameto:Query:MaxConcurrent`), as a search from the Logs page does: one slot per check cycle for all its scanning log rules, given back after the last of them. A plain count that names no level — volume over the window, of one service or all — is read from event headers and takes none. A check cycle waits for a slot as long as one rule may take (10 s) — longer than a search from a page waits (`Ameto:Query:QueueWait`), since it keeps nobody waiting; a preview waits as a page does. When none comes, the cycle's scanning log rules keep their state and nothing is sent, said in the server log once a minute and in each rule's state (`skipped`, below). A history check, which reads up to 144 windows, has a slot for a quarter of a second at a time: between two windows it gives it back, so that a search or a check that waits finds it free, and asks for another.
 
 **A filter that no longer parses** — accepted by an older build — leaves the rule unevaluated: `GET …/state` carries the parser's message in `error`, and the server log says it once.
 
@@ -1348,13 +1346,35 @@ The window is folded per series as it always was: the peak for `>`/`≥`, the tr
 ```
 **Response `400`:** `{ "error", "field": "query" }`.
 
+### `GET /api/alerts/drafts`
+
+**Auth:** `admin`. The rules an AI assistant has proposed over MCP and nobody has decided on, newest first ([MCP.md](MCP.md#alert-tools)). They are not rules yet: nothing checks them, and `GET /api/alerts` does not list them.
+
+**Response `200 OK`:**
+```json
+[ { "id": "e489edae", "profile": "Support assistant", "savedAt": "2027-01-01T13:13:32Z",
+    "why": "Errors of one provider came in bursts three times this week.",
+    "rule": { "name": "Errors of payments by provider", "source": "Log", "…": "as GET /api/alerts gives one" } } ]
+```
+`profile` is the name the profile has now, or the one it had when it is gone. The filter holds stored values where the assistant wrote tokens.
+
+### `POST /api/alerts/drafts/{id}/approve`
+
+**Auth:** `admin`. Body: the whole rule, as for `POST /api/alerts`, channels included. That rule comes into force under the draft's id, whatever the draft says by then, and the draft is gone.
+
+**Response `201 Created`:** the rule. **Response `400`:** `{ "error", "field" }`, as for `POST /api/alerts`; the draft stays. **Response `404`:** `{ "error" }` — there is no such draft any more: it has been approved or rejected.
+
+### `DELETE /api/alerts/drafts/{id}`
+
+**Auth:** `admin`. Rejects the draft: `204 No Content`, or the same `404`.
+
 ### `POST /api/alerts/preview`
 
 **Auth:** `admin`. Body: a rule, and optionally `"range": "1h" | "6h" | "24h" | "7d"`. Reads the rule's window now, exactly as a check reads it, under a search slot of its own.
 
 **Response `200 OK`:** `{ "value", "threshold", "wouldFire" }` as before — `value` is `null` when the window holds no value, and for a rule with groups it is the worst group's. A rule read as a select adds `scanned` (events read) and `query`; one of them with a group-by adds `groups` (up to 20: `id`, `key`, `label`, `value`, `wouldFire`), `groupsFound` and `groupsPast` (how many of all the groups found are past the threshold); a partial read — a select's, or a plain count's scan cut short by its budget or its cap — adds `partial: true` and `partialReason`, and its `value`, and each group's, is what a check acts on: a count's floor where the floor decides (past a `>` threshold, or at or above a `<` one), `null` for anything else — a percentile over part of a window cut short is no group's value and is past nothing. A trace rule's span read that stopped at its limit, or left part of the window's data unread, is the exception (see [Trace rules](#trace-rules-traceql-measure-groups)): its error rate, percentiles, max and mean are values, of the spans read. A trace rule adds `road`, the road this read took: `"stats"` — the window's per-service statistics, for a rule they can answer — or `"spans"`, with `scanned` — the spans its filter was asked about: the window's, of a service it can select, that passed what the read checks first (see Two roads), so under `status = error` the errors alone; a span met twice while a flush or a merge moves it is counted twice — and `spansRead`, the N of "by the newest N spans", when the read stopped at its limit or at its budget of some 200 000 spans, with `spansCoverSeconds` — the time of "its last …", from the point where the read stopped to the window's end — `unreadData: true` on either road when part of the window's data could not be read and the read says so (see [Trace rules](#trace-rules-traceql-measure-groups) for the read that does not), and `spansShorterThanThreshold: true` when the rule is on span durations and its threshold is one no span read can have reached (its `value` short of the threshold is then `null`, see [Trace rules](#trace-rules-traceql-measure-groups)); with keys it adds `groups`, `groupsFound` and `groupsPast` as a select does. So does a metric rule split by labels (`perGroup`). For a rule that [counts traces](#trace-rules-a-count-of-traces) the road is `"traces"`; when its count is not whole, `atLeast` says how many were counted, also where that decides nothing and `value` is `null`.
 
-With `range`, `history` replays the rule: its window is read at points `stepSeconds` apart — the window itself, or wider so that there are at most 144 — newest first, under one search slot and the server's search budget, and the rule's state machine is stepped over them oldest first. It carries `points` (`at`, `value`, and `groups` — values of the up to five `groups` listed beside them), `firings` (how many times the rule, or a group of it, would have fired), `firingSeconds`, `coveredSeconds` (less than the range when the budget ran out: the most recent part is the part read), `partial` and `partialReason` — every reason it is not whole, joined by `; `: why it stopped short, why the first point read in part was, and up to how many spans a point's statistics could not place — `median`, `p95` and `peak` of the value — a point's values are what a check would have compared, so a window read in part has one only where the read decides, as the preview's `value`, and only those make the median, p95 and peak, and `busy` or `error` when it could not run. A spike shorter than the step may fall between points.
+With `range`, `history` replays the rule: its window is read at points `stepSeconds` apart — the window itself, or wider so that there are at most 144 — newest first, under the server's search budget and one search slot at a time (see Cost above), and the rule's state machine is stepped over them oldest first. It carries `points` (`at`, `value`, and `groups` — values of the up to five `groups` listed beside them), `firings` (how many times the rule, or a group of it, would have fired), `firingSeconds`, `coveredSeconds` (less than the range when the budget ran out, or no slot came free again: the most recent part is the part read, and a window whose read was cut is no point of it), `partial` and `partialReason` — every reason it is not whole, joined by `; `: why it stopped short, why the first point read in part was, and up to how many spans a point's statistics could not place — `median`, `p95` and `peak` of the value — a point's values are what a check would have compared, so a window read in part has one only where the read decides, as the preview's `value`, and only those make the median, p95 and peak, and `busy` or `error` when it could not run. A spike shorter than the step may fall between points.
 
 **Response `503`:** the store cannot answer (as before), every search slot is busy (`Retry-After: 5`), or a trace rule's span read ran out of the rule's budget — a check would pass it by.
 
@@ -1405,7 +1425,7 @@ The window is in the address in UTC, to the second (`cfrom=2027-01-01T07:10:30Z`
 **Auth:** `Authorization: Bearer <profile key>`. A profile key is created under Settings → AI / MCP and is accepted on `/mcp` only: it is not an API key and opens no other route. An API key or a user's token is not a profile key.
 
 **Response `401 Unauthorized`:** no profile key, or one that belongs to no profile.  
-**Response `503 Service Unavailable`:** the endpoint is switched off in Settings.
+**Response `503 Service Unavailable`:** the endpoint is switched off in Settings, or the server cannot read the secret its masking tokens are made with ([CONFIGURATION.md](CONFIGURATION.md#ai-endpoint-ametomcp)); `error` says which.
 
 Registered only when `Ameto:Mcp:Enabled` is `true` (the default).
 
@@ -1425,13 +1445,13 @@ Per-user **view permissions** (Logs / Metrics / Traces / Stats) are set on the u
 
 ## Replication
 
-All replication endpoints are registered only when `Ameto.Replication.Enabled = true`.
+The endpoints of the peers, `ping` and `segments`, are registered only when `Ameto.Replication.Enabled = true`.
 
 ### `GET /api/replication/nodes`
 
-List all known peer nodes and their health status.
+List this node and the peers it has heard from, by `id`, with their health. Without a cluster (`Enabled = false`) the list is empty.
 
-**Auth:** JWT Bearer.
+**Auth:** `manager`.
 
 **Response `200 OK`:**
 ```json
@@ -1440,10 +1460,13 @@ List all known peer nodes and their health status.
     "id": 1,
     "address": "http://node1:5341",
     "lastSeenUtc": "2026-05-20T10:05:00Z",
-    "healthy": true
+    "healthy": true,
+    "local": false
   }
 ]
 ```
+
+`local` marks the node that answers: it is always `healthy`, and its `lastSeenUtc` is the time of the answer. A peer is `healthy` while its last ping is at most 30 s old. A seed node that has never answered is not listed.
 
 ### `POST /api/replication/ping`
 

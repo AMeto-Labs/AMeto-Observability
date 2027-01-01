@@ -84,6 +84,24 @@ public sealed class MetricAggregatorGoldenTests
     }
 
     [Fact]
+    public async Task Ordered_slots_after_a_shuffled_group_keep_the_last_value_for_an_older_timestamp()
+    {
+        var a = L("s", "a");
+        var b = L("s", "b");
+        var agg = new MetricAggregator(new Fragments(
+        [
+            F("m", MetricKind.Gauge, a, null, P(T0 + S, 2)),
+            F("m", MetricKind.Gauge, a, null, P(T0, 1)),
+            F("m", MetricKind.Gauge, b, null, P(T0, 3), P(T0 + S, 4)),
+            F("m", MetricKind.Gauge, b, null, P(T0, 5), P(T0 + 2 * S, 6)),
+        ]));
+
+        var got = await agg.QueryAsync(new MetricQueryRequest { Metric = "m" });
+        Assert.Equal(new double[] { 1, 2 }, got[0].Points.Select(p => p.Value));
+        Assert.Equal(new double[] { 5, 4, 6 }, got[1].Points.Select(p => p.Value));
+    }
+
+    [Fact]
     public async Task A_group_sums_its_members_in_member_order()
     {
         // 1e16 + 1 + 1 - 1e16: member order gives 0 (each 1 is absorbed), any other order may not.
@@ -167,6 +185,40 @@ public sealed class MetricAggregatorGoldenTests
         Assert.Equal(new[] { 2, double.NaN, 16 }, Values(expr));
         var top = Assert.Single(await agg.QueryAsync(new MetricQueryRequest { Metric = "g", TopK = 1 }));
         Assert.Equal("2", top.Labels.ValueAt(0));                                 // pod 2: latest 5
+    }
+
+    [Fact]
+    public async Task Last_resolves_ties_before_grouping_and_preserves_empty_series()
+    {
+        var a = L("svc", "x", "pod", "1");
+        var b = L("svc", "x", "pod", "2");
+        var empty = L("svc", "empty");
+        var gapAndEmpty = L("svc", "gap", "pod", "1");
+        var gapAndNaN = L("svc", "gap", "pod", "2");
+        var agg = new MetricAggregator(new Fragments(
+        [
+            F("m", MetricKind.Gauge, a, null, P(T0 + 3 * S, 5), P(T0, 8)),
+            F("m", MetricKind.Gauge, b, null, P(T0 + S, 1)),
+            F("m", MetricKind.Gauge, a, null, P(T0 + 3 * S, double.NaN), P(T0 + S, 42)),
+            F("m", MetricKind.Gauge, b, null, P(T0 + S, 2), P(T0 + S, 3), P(T0, 9)),
+            F("m", MetricKind.Gauge, empty, null),
+            F("m", MetricKind.Gauge, empty, null),
+            F("m", MetricKind.Gauge, gapAndEmpty, null),
+            F("m", MetricKind.Gauge, gapAndEmpty, null),
+            F("m", MetricKind.Gauge, gapAndNaN, null, P(T0 + S, double.NaN)),
+        ]));
+        var got = await agg.QueryAsync(new MetricQueryRequest
+        {
+            Metric = "m", Aggregation = MetricAggregation.Last, GroupBy = ["svc"],
+        });
+        Assert.Equal(3, got.Count);
+        var x = Assert.Single(got[0].Points);
+        Assert.Equal((T0 + 3 * S, 3.0), (x.TimestampUnixNano, x.Value));
+        var none = Assert.Single(got[1].Points);
+        Assert.Equal((0L, 0.0), (none.TimestampUnixNano, none.Value));
+        // A series without a point adds nothing: a point made up for it would add a 0 here.
+        var gap = Assert.Single(got[2].Points);
+        Assert.Equal((T0 + S, double.NaN), (gap.TimestampUnixNano, gap.Value));
     }
 
     /// <summary>

@@ -11,7 +11,7 @@ release: nothing else changes `main`, and nothing else publishes.
 
 | Step | What runs | Workflow |
 |------|-----------|----------|
-| PR of a feature into `release/v*` | the solution is built; the test classes the PR adds or changes; the client with its tests when `client/` is touched | `feature.yml` |
+| PR of a feature into `release/v*` | the solution is built; the test classes the PR adds or changes, and those of the install scripts when it changes one; the client with its tests when `client/` is touched | `feature.yml` |
 | PR of the release into `main` | the full suite, and a check that the version can be released | `tests.yml` |
 | Merge of the release | the full suite on the merge commit (seconds when the PR passed on the same files), then the release | `release.yml` |
 | By hand on a release branch | a demo build, without tests | `demo.yml` |
@@ -49,9 +49,11 @@ Branch from the release branch, and open the pull request **into it**, not into 
 gh pr create --base release/v1.1.0
 ```
 
-A feature is merged after its review and a green `feature` run. That run does not say that the tests the PR left alone
-still pass: run those that stand on the changed code locally. What is missed shows in step 4, where it holds the whole
-release.
+A feature is merged once it has been read, nothing serious is open and its `feature` run is green; the owner is not asked
+for each one. That run does not say that the tests the PR left alone still pass: run those that stand on the changed code
+locally. What is missed shows in the pull request of the release (step 4), where it holds the whole release.
+
+Right after the first feature is merged, open the pull request of the release into `main`, as in step 4.
 
 A pull request moved here from another base (`gh pr edit <number> --base release/v1.1.0`) starts no run by itself:
 push to it, or close and reopen it.
@@ -81,8 +83,13 @@ offered no update either, not even the release it became: move it by hand.
 gh pr create --base main --head release/v1.1.0 --title "Release v1.1.0"
 ```
 
-Open it when the features are in: every push to the branch from then on runs the full suite. When it is green, merge it
-with a **merge commit**; the release notes list the features by their pull requests, and a squash would lose them.
+Open it right after the first feature is merged, not when they are all in: every push to the branch from then on runs the
+full suite there. Before that GitHub opens none, as the two branches are the same commit. That it is open says nothing of
+when the release is made.
+
+**Its merge publishes the version, and takes the owner's word on that very release.** So does closing or deleting a
+`release/*` branch. With that word, and the features in and the run green, merge it with a **merge commit**; the release
+notes list the features by their pull requests, and a squash would lose them.
 
 The release is out in under ten minutes. If a job of it failed, "Re-run failed jobs" on that `Release` run finishes it;
 the version stays.

@@ -59,6 +59,17 @@
   &.has-error { border-color: color-mix(in srgb, var(--error) 45%, var(--border)); }
 }
 .rule-row { display: flex; align-items: center; gap: var(--gap); padding: 9px 12px; }
+
+// What AI assistants propose, above the rules: no state, for nothing checks a draft.
+.drafts { display: flex; flex-direction: column; gap: 6px; margin-bottom: 6px; }
+.drafts-hdr { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 8px; margin-top: 2px;
+  .sub-hdr, .mute-hint { margin: 0; } }
+.rule-card.draft { border-style: dashed;
+  .rule-row { align-items: flex-start; }
+  .btn-secondary { height: var(--icon-btn); } }
+.by-ai { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; color: var(--text-muted); font-size: var(--fs-xs); white-space: nowrap; }
+.rule-why { color: var(--text-secondary); font-size: var(--fs-xs); line-height: var(--lh-body); overflow-wrap: anywhere; }
+.show-all { align-self: flex-start; color: var(--text-secondary); font-size: var(--fs-xs); }
 // The state's colour fills the dot only: the labels beside it take it as text colour (below), and
 // a background on them hid their text — FIRING was a red block on red.
 .rule-state { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0;
@@ -215,6 +226,8 @@
   // line of their own, right-aligned; a group's row drops its time and keeps its value.
   .rule-row { flex-wrap: wrap; }
   .rule-actions { width: 100%; justify-content: flex-end; }
+  .draft .rule-top { flex-wrap: wrap; }
+  .by-ai { margin-left: 0; width: 100%; }
   .groups, .rule-error, .groups-hidden { padding-left: 12px; }
   // The actions keep room for three buttons: acknowledge, silence, forget.
   .g-row { grid-template-columns: 10px 64px minmax(0, 1fr) 64px 64px; .g-since { display: none; } }

@@ -68,6 +68,16 @@ internal static class QueryGuard
         catch (RefusedException refused) { return Prepared.Refused(refused.Message, refused.Kind); }
     }
 
+    /// <summary>The rules for a table that reads a source, by the logs rules and — for a profile that may read spans — those of the traces.</summary>
+    internal static MaskingPolicy PolicyOf(QuerySource source, MaskingPolicy logs, MaskingPolicy? traces) =>
+        traces is null ? logs : MaskingPolicy.ForTable(source, logs, traces);
+
+    /// <summary>What the conditions of a query of <paramref name="source"/> are judged by; <paramref name="policy"/> is that of its table.</summary>
+    internal static FilterGuard.Terms TermsOf(
+        QuerySource source, MaskingPolicy policy, MaskingPolicy logs, MaskingPolicy? traces, TokenVault vault, McpProfile profile,
+        Func<FilterNode?, QuerySource, FilterNode?>? within) =>
+        new(policy, vault, profile.Services, traces is null ? null : of => of == source ? policy : PolicyOf(of, logs, traces), within);
+
     private sealed class Walk(
         QueryStatement query, MaskingPolicy logs, MaskingPolicy? traces, TokenVault vault, McpProfile profile, MaskStats leftOut)
     {
@@ -83,14 +93,11 @@ internal static class QueryGuard
         private readonly DocumentSearch _search = new();   // of all the columns together
         private int _words;    // plain words in all the conditions together
 
-        private static MaskingPolicy PolicyOf(QuerySource source, MaskingPolicy logs, MaskingPolicy? traces) =>
-            traces is null ? logs : MaskingPolicy.ForTable(source, logs, traces);
-
-        private FilterNode ScopeOf(QuerySource source) => FilterGuard.ScopeOf(profile, source);
+        private FilterNode InScope(FilterNode? condition, QuerySource source) => FilterGuard.Narrowed(condition, profile, source);
 
         public Prepared Statement(int maxRows)
         {
-            string filter = FilterGuard.Compose(Condition(query.FilterText, ScopeOf), profile, source: query.Source);
+            string filter = FilterGuard.Compose(Condition(query.FilterText, InScope), profile, source: query.Source);
 
             if (query.Rows is { } rows) return Rows(rows, filter, maxRows);
             if (query.Groups is { } groups) return Groups(groups, filter, maxRows);
@@ -103,9 +110,9 @@ internal static class QueryGuard
                 : Counted)]);
         }
 
-        private FilterNode? Condition(string? text, Func<QuerySource, FilterNode>? scope)
+        private FilterNode? Condition(string? text, Func<FilterNode?, QuerySource, FilterNode?>? within)
         {
-            var terms     = new FilterGuard.Terms(policy, vault, _services, traces is null ? null : source => source == query.Source ? policy : PolicyOf(source, logs, traces), scope);
+            var terms     = TermsOf(query.Source, policy, logs, traces, vault, profile, within);
             var condition = FilterGuard.Prepare(text, query.Source, terms, ref _words);
             return condition.Error is null ? condition.Node : throw new RefusedException(condition.Error, condition.Kind);
         }
@@ -209,7 +216,7 @@ internal static class QueryGuard
             {
                 Kind  = value.Kind,
                 Field = field,
-                Where = value.Where is { Expression: { } text } && Condition(text, scope: null) is { } where
+                Where = value.Where is { Expression: { } text } && Condition(text, within: null) is { } where
                     ? Compiled(FilterGuard.Write(where, query.Source))
                     : null,
                 Alias = value.Alias,

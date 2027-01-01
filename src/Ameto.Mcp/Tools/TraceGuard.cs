@@ -1,4 +1,5 @@
 using Ameto.Mcp.Masking;
+using Ameto.Query.Filtering;
 using Ameto.Tracing.TraceQL;
 
 namespace Ameto.Mcp.Tools;
@@ -89,26 +90,68 @@ internal static class TraceGuard
     public static Prepared Prepare(
         string? filter, MaskingPolicy policy, TokenVault vault, McpProfile profile, string? service)
     {
-        SpanPredicate written = TruePredicate.Instance;
-        if (!string.IsNullOrWhiteSpace(filter))
-        {
-            string text = filter.Trim();
-            if (text.Length > FilterGuard.MaxFilterChars)
-                return Prepared.Unreadable($"The filter is {text.Length} characters long; a call may carry at most {FilterGuard.MaxFilterChars}.");
-            if (!text.StartsWith('{')) text = string.Concat("{ ", text, " }");
-            try
-            {
-                written = TraceQLParser.Parse(text);
-            }
-            catch (TraceQLException e)
-            {
-                return Prepared.Unreadable(
-                    $"The filter is not TraceQL this server reads: {e.Message}. " +
-                    "Example: { status = error && .http.route = \"/pay\" }. traces_fields ends with the syntax.");
-            }
-        }
+        var (_, written, refusal) = Parse(filter);
+        return refusal ?? PrepareParsed(written, policy, vault, profile, service);
+    }
 
-        return PrepareParsed(written, policy, vault, profile, service);
+    /// <summary>A filter in its braces, and its tree; or why it is none.</summary>
+    private static (string Text, SpanPredicate Tree, Prepared? Refusal) Parse(string? filter)
+    {
+        if (string.IsNullOrWhiteSpace(filter)) return ("{ }", TruePredicate.Instance, null);
+        string text = filter.Trim();
+        if (text.Length > FilterGuard.MaxFilterChars)
+            return (text, TruePredicate.Instance, Prepared.Unreadable($"The filter is {text.Length} characters long; a call may carry at most {FilterGuard.MaxFilterChars}."));
+        if (!text.StartsWith('{')) text = string.Concat("{ ", text, " }");
+        try { return (text, TraceQLParser.Parse(text), null); }
+        catch (TraceQLException e)
+        {
+            return (text, TruePredicate.Instance, Prepared.Unreadable(
+                $"The filter is not TraceQL this server reads: {e.Message}. " +
+                "Example: { status = error && .http.route = \"/pay\" }. traces_fields ends with the syntax."));
+        }
+    }
+
+    // ── A filter that is kept ─────────────────────────────────────────────────
+
+    /// <summary>
+    /// A filter for a rule, as <see cref="KeptQuery.KeepFilter"/> has one of the logs: judged as one that runs, its tokens made
+    /// the values they stand for, and by itself of no span the profile does not see.
+    /// </summary>
+    public static KeptQuery.Kept Keep(string? filter, MaskingPolicy policy, TokenVault vault, McpProfile profile)
+    {
+        var (text, written, refusal) = Parse(filter);
+        if (refusal is null && FirstUnseen(written, profile) is { } service)
+            refusal = Prepared.OutOfScope(ServiceScope.Refusal(profile, service, "filter", "service"));
+        if (refusal is not null) return KeptQuery.Refused(refusal.Error!, refusal.Kind);
+
+        bool confined = IsConfined(written, profile);
+        try
+        {
+            string? asked = Text(new Judge(policy, vault, profile.Services) { LeavesTokens = true });
+            string? kept  = refusal is null ? Text(new Judge(policy, vault, profile.Services)) : null;
+            return refusal is not null ? KeptQuery.Refused(refusal.Error!, refusal.Kind)
+                 : TraceQLLexer.Tokenize(filter).Exists(static token => token.Kind == Ameto.Tracing.TraceQL.TokenKind.String && token.Text.Contains(FilterMask.Hidden, StringComparison.Ordinal))
+                                                 ? KeptQuery.Refused(KeptQuery.HiddenIsNoValue, RefusalKind.Input)
+                 : asked is null || kept is null ? KeptQuery.NotExact
+                 : KeptQuery.TooLong(asked)
+                   ?? new KeptQuery.Kept(kept, asked, QuerySource.Spans) { Narrowed = !confined && profile.Services.Count > 0 };
+        }
+        catch (NotSupportedException) { return KeptQuery.NotExact; }
+
+        // As it was written where the judge changed nothing of it.
+        string? Text(Judge judge)
+        {
+            if (judge.Visit(written) is not { } judged)
+            {
+                refusal = judge.Refusal;
+                return null;
+            }
+            bool same = TraceFilterText.Spell(judged) == TraceFilterText.Spell(written);
+            return confined                    ? (same ? text : TraceFilterText.Write(judged))
+                 : written is TruePredicate    ? TraceFilterText.Write(Scope(profile))
+                 : same                        ? TraceFilterText.Join(text, written, Scope(profile))
+                 : TraceFilterText.Write(new AndPredicate(judged, Scope(profile)));
+        }
     }
 
     /// <summary>
@@ -159,6 +202,35 @@ internal static class TraceGuard
         AndPredicate and => AsksForAnUnseenService(and.Left, profile) || AsksForAnUnseenService(and.Right, profile),
         ServicePredicate { Op: TraceQLOp.Eq } service => !FilterGuard.MaySee(profile, service.Value),
         _ => false,
+    };
+
+    /// <summary>True when the filter by itself is of spans the profile sees: <see cref="ServiceScope.IsConfined"/>.</summary>
+    public static bool IsConfined(SpanPredicate filter, McpProfile profile) => filter switch
+    {
+        AndPredicate and                            => IsConfined(and.Left, profile) || IsConfined(and.Right, profile),
+        OrPredicate or                              => IsConfined(or.Left, profile) && IsConfined(or.Right, profile),
+        ServicePredicate { Op: TraceQLOp.Eq } one   => FilterGuard.MaySee(profile, one.Value),
+        _                                           => false,
+    };
+
+    /// <summary>Whether the filter names, in any way, a service a limited profile does not see: <see cref="ServiceScope.MentionsUnseen"/>.</summary>
+    public static bool MentionsUnseen(SpanPredicate filter, McpProfile profile) => profile.Services.Count > 0 && filter switch
+    {
+        AndPredicate and                            => MentionsUnseen(and.Left, profile) || MentionsUnseen(and.Right, profile),
+        OrPredicate or                              => MentionsUnseen(or.Left, profile) || MentionsUnseen(or.Right, profile),
+        NotPredicate not                            => MentionsUnseen(not.Inner, profile),
+        ServicePredicate one                        => !FilterGuard.MaySee(profile, one.Value),
+        RegexPredicate { Target: RegexTarget.Service } => true,
+        _                                           => false,
+    };
+
+    /// <summary>The first service the filter asks for that the profile does not see, whatever stands beside it; null where there is none.</summary>
+    public static string? FirstUnseen(SpanPredicate filter, McpProfile profile) => filter switch
+    {
+        AndPredicate and                            => FirstUnseen(and.Left, profile) ?? FirstUnseen(and.Right, profile),
+        OrPredicate or                              => FirstUnseen(or.Left, profile) ?? FirstUnseen(or.Right, profile),
+        ServicePredicate { Op: TraceQLOp.Eq } one   => FilterGuard.MaySee(profile, one.Value) ? null : one.Value,
+        _                                           => null,   // a '!' asks for the others
     };
 
     /// <summary>
@@ -224,6 +296,9 @@ internal static class TraceGuard
     private sealed class Judge(MaskingPolicy policy, TokenVault vault, IReadOnlyList<string> services)
     {
         public Prepared? Refusal { get; private set; }
+
+        /// <summary>A token is judged, and then left as it is written (<see cref="FilterGuard.Terms.LeavesTokens"/>).</summary>
+        public bool LeavesTokens { get; init; }
 
         public SpanPredicate? Visit(SpanPredicate node)
         {
@@ -369,7 +444,7 @@ internal static class TraceGuard
                 Refuse(Prepared.Hidden(TokenInTheOpen(token, shown)));
                 return null;
             }
-            return entry.Text;
+            return LeavesTokens ? token : entry.Text;
         }
 
         private SpanPredicate? Refuse(Prepared refusal)

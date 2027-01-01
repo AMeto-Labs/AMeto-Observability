@@ -63,8 +63,12 @@
     }
     <button [class.active]="detailTab() === 'overview'" (click)="detailTab.set('overview')">Overview</button>
     <button [class.active]="detailTab() === 'json'" (click)="detailTab.set('json')">JSON</button>
-    <button [class.active]="detailTab() === 'trace'" (click)="detailTab.set('trace')">Trace</button>
-    <button [class.active]="detailTab() === 'metrics'" (click)="detailTab.set('metrics')">Metrics</button>
+    @if (canReadTraces()) {
+      <button [class.active]="detailTab() === 'trace'" (click)="detailTab.set('trace')">Trace</button>
+    }
+    @if (canReadMetrics()) {
+      <button [class.active]="detailTab() === 'metrics'" (click)="detailTab.set('metrics')">Metrics</button>
+    }
   </nav>
 
   <!-- ── Body ───────────────────────────────────────────────────────── -->
@@ -125,7 +129,7 @@
             </button>
             <span class="d-fact-k">TraceId</span>
             <div class="d-fact-v">
-              @if (phone()) {
+              @if (phone() && canReadTraces()) {
                 <!-- The phone's id is the way into the trace (design canvas); the menu has it wider. -->
                 <a class="d-fact-val d-mono d-id d-trace-link" [href]="traceHref()" target="_blank" rel="noopener">
                   <span class="d-trace-link-id">{{ traceId() }}</span>
@@ -147,14 +151,6 @@
             <div class="d-fact-v">
               <span class="d-fact-val d-mono d-id">{{ spanId() }}</span>
             </div>
-          </div>
-        }
-
-        @for (it of overviewCustomItems(); track it.key) {
-          <div class="d-fact">
-            <span class="d-menu-spacer"></span>
-            <span class="d-fact-k">{{ it.key }}</span>
-            <div class="d-fact-v"><span class="d-fact-val">{{ it.value }}</span></div>
           </div>
         }
       </div>
@@ -557,14 +553,16 @@
     @if (menuType() === 'traceId') {
       <div class="ctx-label">TraceId</div>
       <button (click)="filterAttr('@tr', traceId())"><lucide-icon name="list-filter" [size]="13" />Find this TraceId</button>
-      <button (click)="openTraceExternal()"><lucide-icon name="external-link" [size]="13" />Open in Traces page</button>
+      @if (canReadTraces()) {
+        <button (click)="openTraceExternal()"><lucide-icon name="external-link" [size]="13" />Open in Traces page</button>
+      }
       <hr />
       <button (click)="copyTraceId()"><lucide-icon name="copy" [size]="13" />Copy TraceId</button>
     }
     @if (menuType() === 'spanId') {
       <div class="ctx-label">SpanId</div>
       <button (click)="filterAttr('@sp', spanId())"><lucide-icon name="list-filter" [size]="13" />Find this SpanId</button>
-      @if (traceId()) {
+      @if (traceId() && canReadTraces()) {
         <button (click)="openTraceExternal()"><lucide-icon name="external-link" [size]="13" />Open parent trace</button>
       }
       <hr />
@@ -673,7 +671,7 @@
           <lucide-icon name="maximize-2" [size]="16" />
           <span class="bs-act-t"><span class="bs-act-a">View full value</span></span>
         </button>
-        @if (!m.entry.isStructured && m.entry.node === undefined) {
+        @if (propInTraces()) {
           <button type="button" class="bs-act" (click)="propFindInTraces()">
             <lucide-icon name="activity" [size]="16" />
             <span class="bs-act-t"><span class="bs-act-a">Find in traces</span></span>
@@ -727,7 +725,7 @@
     [traceable]="propTraceable()"
     [queryable]="!!propCondition()"
     [keyLabel]="m.entry.node === undefined ? 'Key' : 'Path'"
-    [crossLabel]="m.entry.isStructured || m.entry.node !== undefined ? null : 'Find in traces'"
+    [crossLabel]="propInTraces() ? 'Find in traces' : null"
     (wholeTraces)="propWholeTraces()"
     (anyElement)="propAnyElement($event)"
     (viewValue)="propViewValue()"

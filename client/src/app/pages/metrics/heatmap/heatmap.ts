@@ -34,6 +34,8 @@ export class HeatmapComponent implements OnDestroy {
   readonly data  = input<HeatmapDto | null>(null);
   /** Multiply bucket bounds for display (e.g. 1000 for seconds → ms). */
   readonly scale = input<number>(1);
+  /** Whether a cell opens anything; where it does not, the pointer over it does not say so, and a click is nothing. */
+  readonly clickable = input(true);
   /** Emitted when a cell is clicked — for trace correlation (values already scaled). */
   readonly cellClick = output<{ tsMs: number; loMs: number; hiMs: number; count: number }>();
 
@@ -104,10 +106,10 @@ export class HeatmapComponent implements OnDestroy {
         maintainAspectRatio: false,
         animation: false,
         onHover: (e: any, els: any[]) => {
-          const t = e?.native?.target; if (t) t.style.cursor = els.length ? 'pointer' : 'default';
+          const t = e?.native?.target; if (t) t.style.cursor = els.length && this.clickable() ? 'pointer' : 'default';
         },
         onClick: (_e: any, els: any[]) => {
-          if (!els.length) return;
+          if (!els.length || !this.clickable()) return;
           const raw = (this.chart!.data.datasets[0].data as any[])[els[0].index];
           if (!raw) return;
           const bi = raw.y as number;

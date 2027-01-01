@@ -49,7 +49,7 @@ internal sealed class McpAudit(StorageEngine storage, ILogger<McpAudit> logger)
                             Events = "Events", Masked = "Masked", MaskedBy = "MaskedBy", Tokens = "Tokens",
                             ElapsedMs = "ElapsedMs", Arguments = "Arguments", Refusal = "Refusal", Client = "Client",
                             Filter = "Filter", RefusalKind = "RefusalKind", Repeats = "Repeats",
-                            Signal = "Signal", ToolId = "ToolId";
+                            Signal = "Signal", ToolId = "ToolId", Saved = "Saved";
 
         /// <summary>
         /// The groups inside <see cref="MaskedBy"/>: what hid the values. The first three count
@@ -138,6 +138,7 @@ internal sealed class McpAudit(StorageEngine storage, ILogger<McpAudit> logger)
             // of it, and a record that says nothing is a call that was not such a refusal.
             if (repeats > 0) properties[Fields.Repeats] = repeats;
             if (toolId is not null) properties[Fields.ToolId] = toolId;
+            if (result.Saved is not null) properties[Fields.Saved] = result.Saved;
             if (!string.IsNullOrEmpty(client))
                 properties[Fields.Client] = client.Length <= MaxClientChars ? client : string.Concat(client.AsSpan(0, MaxClientChars), "…");
             // The filter the call asked with; for a published tool, its template with this call's

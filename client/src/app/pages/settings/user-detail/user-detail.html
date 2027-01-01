@@ -55,14 +55,17 @@
             <span class="label">Display name</span>
             <input class="field-input" [ngModel]="editDisplayName()" (ngModelChange)="editDisplayName.set($event)" />
           </label>
-          <label class="field">
-            <span class="label">Role</span>
-            <select class="field-select" [ngModel]="editRole()" (ngModelChange)="editRole.set($event)">
-              <option value="viewer">viewer</option>
-              <option value="manager">manager</option>
-              <option value="admin">admin</option>
-            </select>
-          </label>
+          <div class="role-field">
+            <label class="field">
+              <span class="label">Role</span>
+              <select class="field-select" [ngModel]="editRole()" (ngModelChange)="editRole.set($event)" aria-describedby="role-hint">
+                <option value="viewer">viewer</option>
+                <option value="manager">manager</option>
+                <option value="admin">admin</option>
+              </select>
+            </label>
+            <span class="sublabel" id="role-hint">{{ roleHints[editRole()] }}</span>
+          </div>
           <div class="field">
             <span class="label">View permissions</span>
             @if (editRole() === 'admin') {
@@ -143,14 +146,16 @@
             Cannot sign in, and every session has been ended. Unblock to let them back.
           } @else {
             <span class="state-badge active">Active</span>
-            @if (providerName(); as provider) {
+            @if (isSelf()) {
+              This is your own account: you cannot block it.
+            } @else if (providerName(); as provider) {
               Disabling the account in {{ provider }} also signs them out here within about an hour.
             } @else {
               Blocking signs them out everywhere at once.
             }
           }
         </span>
-        <button class="btn" [class.danger]="!u.blocked" (click)="toggleBlocked()" [disabled]="blocking()">
+        <button class="btn" [class.danger]="!u.blocked" (click)="toggleBlocked()" [disabled]="blocking() || isSelf()">
           <lucide-icon [name]="blocking() ? 'loader-circle' : (u.blocked ? 'check' : 'ban')" [size]="13" />
           {{ u.blocked ? 'Unblock' : 'Block user' }}
         </button>
@@ -204,10 +209,14 @@
     <app-section title="Danger zone">
       <div class="row">
         <span class="sublabel">
-          Permanently delete this user. To keep someone out, block them instead: a deleted user can be
-          added again by an OAuth domain rule at their next sign-in.
+          @if (isSelf()) {
+            This is your own account: you cannot delete it. Another administrator can.
+          } @else {
+            Permanently delete this user. To keep someone out, block them instead: a deleted user can be
+            added again by an OAuth domain rule at their next sign-in.
+          }
         </span>
-        <button class="btn danger" (click)="remove()" [disabled]="deleting()">
+        <button class="btn danger" (click)="remove()" [disabled]="deleting() || isSelf()">
           <lucide-icon [name]="deleting() ? 'loader-circle' : 'trash-2'" [size]="13" />
           {{ deleting() ? 'Deleting…' : 'Delete user' }}
         </button>

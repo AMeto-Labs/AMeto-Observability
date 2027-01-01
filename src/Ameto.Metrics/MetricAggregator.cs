@@ -67,8 +67,8 @@ public sealed class MetricAggregator : IMetricAggregator
             fragments.Add(s);
         if (fragments.Count == 0) return [];
 
-        // Merge per-segment fragments of the same series into continuous series first.
-        var raw = MergeFragments(fragments);
+        // Last needs only one winner per full label set before the group reduction.
+        var raw = MergeFragments(fragments, latestOnly: request.Aggregation == MetricAggregation.Last);
 
         IReadOnlyList<MetricSeries> result = request.Aggregation switch
         {
@@ -589,8 +589,10 @@ public sealed class MetricAggregator : IMetricAggregator
     /// they would render as separate lines. Points are concatenated and sorted by time
     /// (later fragment wins on exact-timestamp collisions — and inside one fragment, the later
     /// point: each point OVERWRITES its timestamp's slot, in fragment order then point order).
+    /// With <paramref name="latestOnly"/> a series that came in several fragments keeps only its latest
+    /// point, by the same rule; one that came in a single fragment is passed on as it is.
     /// </summary>
-    private static List<MetricSeries> MergeFragments(IReadOnlyList<MetricSeries> raw)
+    private static List<MetricSeries> MergeFragments(IReadOnlyList<MetricSeries> raw, bool latestOnly = false)
     {
         var groups = Grouping.ByFullLabels(raw);
         var result = new List<MetricSeries>(groups.Count);
@@ -603,6 +605,11 @@ public sealed class MetricAggregator : IMetricAggregator
             {
                 var members = groups.MembersOf(g);
                 if (members.Length == 1) { result.Add(raw[members[0]]); continue; }
+                if (latestOnly)
+                {
+                    result.Add(LatestFragmentPoint(raw, members));
+                    continue;
+                }
 
                 slots ??= new TimestampSlots();
                 slots.Reset();
@@ -638,6 +645,32 @@ public sealed class MetricAggregator : IMetricAggregator
             Return(winners, clear: true);    // the points hold bucket arrays
         }
         return result;
+    }
+
+    private static MetricSeries LatestFragmentPoint(IReadOnlyList<MetricSeries> raw, ReadOnlySpan<int> members)
+    {
+        // Fragments may overlap or arrive out of order. An equal timestamp replaces
+        // the previous value, even when the new value is NaN or infinity.
+        MetricDataPoint latest = default;
+        bool found = false;
+        foreach (int m in members)
+        {
+            var points = raw[m].Points;
+            for (int i = 0; i < points.Count; i++)
+            {
+                var point = points[i];
+                if (found && point.TimestampUnixNano < latest.TimestampUnixNano) continue;
+                latest = point;
+                found = true;
+            }
+        }
+
+        var first = raw[members[0]];
+        return new MetricSeries
+        {
+            Name = first.Name, Kind = first.Kind, Unit = first.Unit, Labels = first.Labels,
+            Points = found ? [latest] : [],
+        };
     }
 
     private static LabelSet ReduceLabels(LabelSet labels, string[] keep, string[] scratch)
@@ -810,6 +843,7 @@ public sealed class MetricAggregator : IMetricAggregator
         private int[]  _cellOf = [];   // slot → the table cell it occupies, so a reset clears only those
         private int[]  _sorted = [];   // Sorted()'s answer
         private long[] _sortKeys = [];
+        private bool   _outOfOrder;
         private int    _mask   = -1;
         private int    _count;
 
@@ -826,6 +860,7 @@ public sealed class MetricAggregator : IMetricAggregator
         public void Reset()
         {
             for (int s = 0; s < _count; s++) _cells[_cellOf[s]] = 0;
+            _outOfOrder = false;
             _count = 0;
         }
 
@@ -845,6 +880,8 @@ public sealed class MetricAggregator : IMetricAggregator
                     _cells[i] = slot + 1;
                     Grow(ref _bySlot, _count, clear: false);
                     Grow(ref _cellOf, _count, clear: false);
+                    // Overwriting a previous timestamp never changes the order of distinct slots.
+                    if (slot > 0 && ts < _bySlot[slot - 1]) _outOfOrder = true;
                     _bySlot[slot] = ts;
                     _cellOf[slot] = i;
                     added = true;
@@ -859,6 +896,11 @@ public sealed class MetricAggregator : IMetricAggregator
         public ReadOnlySpan<int> Sorted()
         {
             Grow(ref _sorted, _count, clear: false);
+            if (!_outOfOrder)
+            {
+                for (int s = 0; s < _count; s++) _sorted[s] = s;
+                return _sorted.AsSpan(0, _count);
+            }
             Grow(ref _sortKeys, _count, clear: false);
             for (int s = 0; s < _count; s++) { _sorted[s] = s; _sortKeys[s] = _bySlot[s]; }
             Array.Sort(_sortKeys, _sorted, 0, _count);

@@ -30,6 +30,38 @@ public sealed class PageIndexTests
 
     private static byte[] Props(params (string Key, object? Value)[] fields) => ExceptionShapes.MapBytes(fields);
 
+    [Fact]
+    public void Empty_fixmap_and_empty_map16_produce_identical_indexes_between_populated_rows()
+    {
+        static byte[] WithMiddle(byte[] map) => Build([[
+            new Row(Props(("id", 1))),
+            new Row(map, LogLevel.Warning, Service: "worker"),
+            new Row(Props(("id", 2), ("path", "/items")))
+        ]]);
+
+        Assert.Equal(WithMiddle([0xde, 0, 0]), WithMiddle([0x80]));
+    }
+
+    [Fact]
+    public void Indexing_a_short_template_does_not_allocate_a_large_memo_per_builder()
+    {
+        // A text of a property: a template does not go through the memo.
+        byte[] props = Props(("User", "alice"));
+        void Index()
+        {
+            using var builder = new PageIndexBuilder();
+            var ev = new SegmentEventRef(1, 1000, LogLevel.Information, 0, 0, 0,
+                                         "request handled", null, props, default);
+            builder.Add(0, in ev);
+            builder.EndPage();
+        }
+
+        Index(); // Warm the shared pools before measuring a new builder.
+        const int budget = 64 * 1024; // The old memo alone used 96 KiB.
+        var bytes = AllocationWindows.Measure(budget, _ => Index());
+        Assert.True(bytes.Fewest < budget, $"Unexpected allocation for a short page: {bytes}.");
+    }
+
     private static byte[] Build(Row[][] pages, PageIndexOptions? options = null, int depth = IndexingOptions.DefaultMaxPropertyFlattenDepth)
     {
         using var builder = new PageIndexBuilder(depth, options);

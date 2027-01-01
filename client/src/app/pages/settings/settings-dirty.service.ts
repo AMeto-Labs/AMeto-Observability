@@ -1,4 +1,4 @@
-import { Injectable, computed, signal } from '@angular/core';
+import { DestroyRef, Injectable, computed, effect, inject, signal } from '@angular/core';
 import { SettingsTabId } from './settings-tab';
 
 /**
@@ -19,6 +19,15 @@ export class SettingsDirtyService {
 
   /** Human-readable list of dirty tab ids (for confirm dialogs). */
   readonly dirtyTabsList = computed(() => [...this.dirtyTabs()]);
+
+  /**
+   * Reports a section's unsaved state for as long as the section is on the page: a role can fall
+   * and take the section with it, and its form is gone then. Called from the section's constructor.
+   */
+  track(tab: SettingsTabId, isDirty: () => boolean): void {
+    effect(() => this.mark(tab, isDirty()));
+    inject(DestroyRef).onDestroy(() => this.clear(tab));
+  }
 
   mark(tab: SettingsTabId, isDirty: boolean): void {
     this.dirtyTabs.update(current => {

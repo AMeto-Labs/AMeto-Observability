@@ -25,6 +25,7 @@ import { SuggestInputDirective } from '../../shared/suggest/suggest-input.direct
 import { SearchHistoryComponent } from '../../shared/components/search-history/search-history';
 import { ScopedSearchHistory, SearchHistoryService } from '../../core/services/search-history.service';
 import { SearchScope } from '../../core/models/search-history.model';
+import { ViewPermission } from '../../core/models/auth.model';
 import { AuthService } from '../../core/services/auth.service';
 import { groupByParam, parseMetricFilters } from '../../shared/utils/metric-filters';
 
@@ -59,8 +60,11 @@ export class MetricsComponent implements OnInit, OnDestroy {
   private router         = inject(Router);
   private route          = inject(ActivatedRoute);
   private historyService = inject(SearchHistoryService);
+  private auth           = inject(AuthService);
   /** Rules are an admin's to write: the Alert button is theirs. */
-  readonly canCreateAlert = inject(AuthService).isAdmin;
+  readonly canCreateAlert = this.auth.isAdmin;
+  /** Whoever may not read traces sees the same charts; a cell and an exemplar then lead nowhere. */
+  readonly canReadTraces = computed(() => this.auth.can(ViewPermission.Traces));
   /** The one place this page names its scope; the template binds [scope]="historyScope",
    *  so the component and the panel cannot quietly disagree. */
   readonly historyScope: SearchScope = 'metrics';
@@ -558,7 +562,7 @@ export class MetricsComponent implements OnInit, OnDestroy {
     }
 
     const opts = lineOpts(!single || showEx);
-    if (showEx) {
+    if (showEx && this.canReadTraces()) {
       opts.onClick = (_e: any, els: any[]) => {
         for (const el of els) if (el.datasetIndex === exIdx) {
           const t = this.exemplars[el.index]?.traceId; if (t) this.openTrace(t); return;

@@ -49,6 +49,9 @@ internal sealed class ToolResult
     /// </summary>
     public string? Filter { get; init; }
 
+    /// <summary>What the call saved for people — <c>query “Slow payments”</c> — or null for one that saved nothing.</summary>
+    public string? Saved { get; init; }
+
     /// <summary>Why the call was refused; <see cref="RefusalKind.None"/> for a call that ran.</summary>
     public RefusalKind Refusal { get; init; }
 
@@ -71,13 +74,25 @@ internal sealed class ToolCall
     /// <summary>True once the call's time budget has run out: what it has found so far is a part.</summary>
     public required Func<bool> TimedOut { get; init; }
 
+    /// <summary>The client has gone away: nobody reads the answer. The token a tool is run with is cancelled then too, and when the time budget runs out.</summary>
+    public CancellationToken Gone { get; init; }
+
     /// <summary>Whether <see cref="BuiltInTools.Query"/> may read spans in this call (<see cref="McpToolHost.MayQuerySpans"/>).</summary>
     public bool MayQuerySpans { get; init; }
+
+    /// <summary>Whether the profile reads the logs by any tool: what a query over events may be saved by (<see cref="McpToolHost.ReadsLogs"/>).</summary>
+    public bool ReadsLogs { get; init; }
+
+    /// <summary>Whether the profile reads metrics: what a rule over them may be read and proposed by.</summary>
+    public bool ReadsMetrics { get; init; }
 
     public MaskingPolicy Policy    => Snapshot.PolicyFor(Profile);
 
     /// <summary>The policy of the traces rules: the hiding rules that apply to traces, and the span name's own.</summary>
     public MaskingPolicy TracesPolicy => Snapshot.PolicyFor(Profile, McpSignals.Traces);
+
+    /// <summary>The policy of the rules for metrics: what it hides is the values of their labels.</summary>
+    public MaskingPolicy MetricsPolicy => Snapshot.PolicyFor(Profile, McpSignals.Metrics);
 
     public int           MaxEvents => Math.Min(Profile.MaxEvents, Snapshot.Settings.MaxEvents);
     public TimeSpan      MaxWindow => TimeSpan.FromMinutes(Math.Min(Profile.MaxWindowMinutes, Snapshot.Settings.MaxWindowMinutes));
@@ -558,7 +573,7 @@ internal sealed class LogTools(
     /// (<see cref="FilterGuard.IsWrittenText"/>) and go past the detectors as they do in a search.
     /// Everything else is a property, whatever its name begins with, and the rules judge it.
     /// </summary>
-    private static string? GroupKey(string encoded, string? value, MaskingPolicy policy, MaskStats stats, IReadOnlyList<string> services)
+    internal static string? GroupKey(string encoded, string? value, MaskingPolicy policy, MaskStats stats, IReadOnlyList<string> services)
     {
         if (value is null) return null;
         if (!BuiltinFields.TryResolve(encoded, out var field))

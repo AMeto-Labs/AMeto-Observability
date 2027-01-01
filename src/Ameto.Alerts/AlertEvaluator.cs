@@ -518,11 +518,14 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// The editor's preview as the whole reading — every group, the partial flag, the cost — read
     /// by <see cref="ReadAsync"/> exactly as a check reads it, under a search slot of its own.
     /// </summary>
-    public async ValueTask<AlertReading> PreviewReadingAsync(AlertRule rule, CancellationToken ct = default)
+    /// <param name="admits">Which stored values a log rule's sum, min, max or avg is made of
+    /// (<see cref="AggregationQuery.Admits"/>); null for all of them, as a check takes them.</param>
+    public async ValueTask<AlertReading> PreviewReadingAsync(
+        AlertRule rule, CancellationToken ct = default, Func<object, bool>? admits = null)
     {
         using var slot = new AlertSearchSlot(_gate);
         var now = DateTimeOffset.UtcNow;
-        return await ReadAsync(rule, now - rule.Window, now, slot, ct, preview: true);
+        return await ReadAsync(rule, now - rule.Window, now, slot, ct, preview: true, admits: admits);
     }
 
     /// <summary>
@@ -1593,9 +1596,10 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     /// longer than from where it stopped to this (<see cref="AlertReading.SampleLongestMs"/>).</param>
     /// <param name="filter">A log rule's filter compiled by the caller for all its reads — a history check's, for its
     /// windows (<see cref="FilterOf"/>).</param>
+    /// <param name="admits">A preview's: see <see cref="PreviewReadingAsync"/>.</param>
     internal async ValueTask<AlertReading> ReadAsync(
         AlertRule rule, DateTimeOffset from, DateTimeOffset to, AlertSearchSlot slot, CancellationToken ct, bool preview = false,
-        DateTimeOffset? readAt = null, CompiledFilter? filter = null)
+        DateTimeOffset? readAt = null, CompiledFilter? filter = null, Func<object, bool>? admits = null)
     {
         IQueryAvailability? store = rule.Source switch
         {
@@ -1627,7 +1631,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
                 AlertSource.Metric when rule.IsPerGroup => await MetricGroupsAsync(rule, from, to, ct, preview),
                 AlertSource.Metric           => AlertReading.Single(await MetricValueAsync(rule, from, to, ct, preview)),
                 AlertSource.Trace            => await TraceReadingAsync(rule, from, to, readAt ?? to, ct, preview),
-                _ when rule.IsLogAggregation => await LogAggregationAsync(rule, from, to, ct, preview, filter),
+                _ when rule.IsLogAggregation => await LogAggregationAsync(rule, from, to, ct, preview, filter, admits),
                 _                            => await LogCountAsync(rule, from, to, ct, preview, filter),
             };
         }
@@ -1869,9 +1873,11 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
 
         // The executor ENDS its stream when its token is cancelled — it does not throw — so a
         // budget that ran out is seen here, not only in the catch above: what was counted is a floor.
-        if (budget.IsCancellationRequested && !ct.IsCancellationRequested)
+        // Whoever's budget it was: the CALLER's — a history's, a call's — cut the window short as well, and
+        // the count so far, often a 0, passed for the whole window's.
+        if (budget.IsCancellationRequested)
         {
-            if (!preview) WarnPartialCount(rule, count, expired);
+            if (!preview && !ct.IsCancellationRequested) WarnPartialCount(rule, count, expired);
             return (count, expired);
         }
 

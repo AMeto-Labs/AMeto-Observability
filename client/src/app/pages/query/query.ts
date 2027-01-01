@@ -2,11 +2,11 @@ import {
   ChangeDetectionStrategy, Component, TemplateRef, ViewContainerRef, computed, effect, inject, signal, viewChild,
 } from '@angular/core';
 import { Router } from '@angular/router';
-import { format } from 'date-fns';
+import { format, isToday, isYesterday } from 'date-fns';
 import { LucideAngularModule } from 'lucide-angular';
 
 import { ViewPermission } from '../../core/models/auth.model';
-import { SavedQueryDto } from '../../core/models/query.model';
+import { AiQueryDto, SavedQueryDto } from '../../core/models/query.model';
 import { AuthService } from '../../core/services/auth.service';
 import { ViewportService } from '../../core/services/viewport.service';
 import { DateDropdownController, DateRangeDropdownComponent } from '../../shared/components/date-range-dropdown/date-range-dropdown';
@@ -32,7 +32,8 @@ const TRACE_ID = /^[0-9a-f]{32}$/;
 /**
  * The Query page (design canvas, «Консоль запросов»): a query is written, its answer is a table, a
  * chart or JSON, and what is seen in a value goes back into the query. The queries are the user's
- * own; one is passed on as a link, for the address holds its text.
+ * own, and beside them are those an AI saved for everybody; one is passed on as a link, for the
+ * address holds its text.
  */
 @Component({
   selector: 'app-query',
@@ -58,6 +59,16 @@ export class QueryComponent {
 
   protected readonly seesLogs   = computed(() => this.auth.can(ViewPermission.Logs));
   protected readonly seesTraces = computed(() => this.auth.can(ViewPermission.Traces));
+  /** The AI's list is everybody's: an admin alone takes a query out of it. */
+  protected readonly mayRemove  = this.auth.isAdmin;
+  /** Who saved the query of the AI's that is open, and when. */
+  protected readonly savedBy = computed(() => {
+    const open = this.store.openAi();
+    if (!open) return '';
+    const at = new Date(open.savedAt);
+    return `from ${open.profile} · ${isToday(at) ? `today ${format(at, 'HH:mm')}` : isYesterday(at) ? `yesterday ${format(at, 'HH:mm')}` : format(at, 'd MMM yyyy')}`;
+  });
+  protected readonly openName = computed(() => (this.store.open() ?? this.store.openAi())?.name ?? 'New query');
   /** What the rows of the answer are: `event`, `span`, `event or span`. */
   protected readonly one  = computed(() => this.store.answered().map(s => s.slice(0, -1)).join(' or '));
   protected readonly many = computed(() => this.store.answered().join(' and '));
@@ -171,13 +182,26 @@ export class QueryComponent {
     this.store.openText(saved.query, saved.id);
   }
 
+  protected openFromAi(query: AiQueryDto): void {
+    this.closeMenu();
+    this.store.openFromAi(query);
+  }
+
+  protected async removeFromAi(query: AiQueryDto): Promise<void> {
+    const open = query.id === this.store.openAiId();
+    try {
+      await this.store.removeFromAi(query.id);
+      this.tell(`Removed “${query.name}” for everybody.${open ? ' Its text is still in the editor.' : ''}`);
+    } catch (e) { this.tell((e as Error).message); }
+  }
+
   protected clear(): void {
     this.closeMenu();
     this.store.clear();
     this.editor().focus();
   }
 
-  /** Over the query that is open, or under a new name when none is. */
+  /** Over the query of the user's that is open, or under a new name: when none is, and when it is the AI's. */
   protected async save(): Promise<void> {
     if (!this.store.text().trim()) return;
     if (!this.store.open()) { this.askName(null); return; }
@@ -191,7 +215,7 @@ export class QueryComponent {
     this.closeMenu();
     if (!rename && !this.store.text().trim()) return;
     this.refused.set(null);
-    this.naming.set({ rename, name: rename?.name ?? '' });
+    this.naming.set({ rename, name: rename?.name ?? this.store.openAi()?.name ?? '' });
   }
 
   protected rename(name: string): void {

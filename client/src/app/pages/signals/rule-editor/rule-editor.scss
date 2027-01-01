@@ -52,6 +52,13 @@
   background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius-card);
   padding: var(--section-pad); display: flex; flex-direction: column; gap: 10px; min-width: 0;
 }
+// A rule an AI assistant proposes: who, when and why, above its fields.
+.from-ai { flex-direction: row; align-items: flex-start; gap: 9px; border-style: dashed;
+  lucide-icon { margin-top: 1px; color: var(--text-secondary); }
+  div { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+  p { margin: 0; font-size: var(--fs-sm); line-height: var(--lh-body); color: var(--text-primary); overflow-wrap: anywhere; }
+  q { quotes: '“' '”'; color: var(--text-secondary); }
+}
 .sec-hdr { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .sct { font-size: var(--fs-2xs); font-weight: var(--fw-semibold); letter-spacing: var(--ls-caps); text-transform: uppercase; color: var(--text-muted); }
 .hint { font-size: var(--fs-xs); color: var(--text-muted); line-height: var(--lh-ui);

@@ -1,5 +1,7 @@
 # Runs the test classes that a pull request adds or changes, and no others (feature.yml says why).
 #
+# The install scripts are code with one test class, and a change to them runs it.
+#
 # A class runs whole, its parts in other files too. A changed file with no test in it (a fixture,
 # tests/Shared) is named in the summary and runs nothing: what it does to the other tests is for the
 # release's full run to say.
@@ -26,6 +28,11 @@ foreach ($file in $changed) {
   if (-not $isTest) { $others += $file; continue }
   if ($names.Count -eq 0) { throw "$file holds tests and no class could be read from it" }
   $classes[$project] = @(@($classes[$project]) + $names | Where-Object { $_ } | Sort-Object -Unique)
+}
+
+if (git diff --name-only $Base HEAD -- install/linux/install.sh install/windows/install.ps1) {
+  $project = 'tests/Ameto.Integration.Tests'
+  $classes[$project] = @(@($classes[$project]) + 'InstallScriptTests' | Where-Object { $_ } | Sort-Object -Unique)
 }
 
 $summary = @('### Tests of this pull request', '')

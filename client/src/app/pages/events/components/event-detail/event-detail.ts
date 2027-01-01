@@ -14,8 +14,9 @@ import { EventDto, levelShort } from '../../../../core/models/event.model';
 import { SpanDto, TraceGap } from '../../../../core/models/span.model';
 import { BottomSheetComponent } from '../../../../shared/components/bottom-sheet/bottom-sheet';
 import { MetricSeriesDto } from '../../../../core/models/metric.model';
-import { UserPreferencesService } from '../../../../core/services/user-preferences.service';
 import { ApiService } from '../../../../core/services/api.service';
+import { AuthService } from '../../../../core/services/auth.service';
+import { ViewPermission } from '../../../../core/models/auth.model';
 import { renderMessageHtml } from '../../../../shared/utils/clef-renderer';
 import { serviceColor } from '../../../../shared/utils/service-color';
 import { copyToClipboard } from '../../../../shared/utils/clipboard';
@@ -226,7 +227,13 @@ export class EventDetailComponent {
   /** Header close button — the parent hides the drawer. */
   closed = output<void>();
 
-  private api = inject(ApiService);
+  private api  = inject(ApiService);
+  private auth = inject(AuthService);
+
+  /** Traces are for those who may open the Traces page: for anyone else there is no tab of the trace here, no request, and no way to that page. */
+  readonly canReadTraces = computed(() => this.auth.can(ViewPermission.Traces));
+  /** Metrics likewise: the tab of them asks the metric store. */
+  readonly canReadMetrics = computed(() => this.auth.can(ViewPermission.Metrics));
 
   // ── Local state ───────────────────────────────────────────────────────
   detailTab  = signal<'overview' | 'message' | 'json' | 'exception' | 'trace' | 'metrics'>('overview');
@@ -278,7 +285,6 @@ export class EventDetailComponent {
   private metricsSubRef?: any;
 
   private sanitizer = inject(DomSanitizer);
-  private prefs = inject(UserPreferencesService);
   private vcr = inject(ViewContainerRef);
   private jvActions = inject(JsonViewerActions);
   private contextMenu = inject(ContextMenuService);
@@ -325,7 +331,7 @@ export class EventDetailComponent {
         this.messageModalOpen.set(false);
         this.valueModalOpen.set(false);
         this.valueModal.set(null);
-        this.detailTab.set(this.hasException() ? 'exception' : 'overview');
+        this.openFirstTab();
         this.lastFetchedTid.set('');
         this.traceSpans.set([]);
         this.traceGap.set(null);
@@ -335,6 +341,12 @@ export class EventDetailComponent {
         this.metricSeries.set([]);
         this.metricsLoading.set(false);
       });
+    });
+
+    // A scope may be taken away while its tab is open.
+    effect(() => {
+      const tab = this.detailTab();
+      if (tab === 'trace' && !this.canReadTraces() || tab === 'metrics' && !this.canReadMetrics()) untracked(() => this.openFirstTab());
     });
 
     // Fetch trace spans lazily when the Trace tab is first opened.
@@ -454,6 +466,10 @@ export class EventDetailComponent {
     });
   }
 
+  private openFirstTab(): void {
+    this.detailTab.set(this.hasException() ? 'exception' : 'overview');
+  }
+
   private readTrace(tid: string): void {
     const before = this.traceSpans();
     this.traceSubRef?.unsubscribe();
@@ -560,14 +576,6 @@ export class EventDetailComponent {
   allProps = computed(() => buildProps(this.event().props ?? {}, this.event()['@service']));
 
   hasException  = computed(() => !!this.event()['@x']);
-
-  overviewCustomItems = computed(() => {
-    const props = this.event().props ?? {};
-    return this.prefs.overviewCustomProps()
-      .map(k => ({ key: k, value: props[k] }))
-      .filter(it => it.value !== undefined && it.value !== null && String(it.value).length > 0)
-      .map(it => ({ key: it.key, value: formatInline(it.value) }));
-  });
 
   metricItems = computed(() => Object.entries(this.event().props ?? {})
     .filter(([, v]) => typeof v === 'number')
@@ -905,6 +913,15 @@ export class EventDetailComponent {
     if (this.touch()) this.topValues.set(null);
     this.filterSelected.emit(filter);
   }
+
+  /**
+   * Whether traces may be looked for by it: not by an object or a node of a document, which no condition over spans
+   * reaches, and only by those who may read traces.
+   */
+  propInTraces = computed(() => {
+    const entry = this.propMenu()?.entry;
+    return !!entry && !entry.isStructured && entry.node === undefined && this.canReadTraces();
+  });
 
   /** Cross-signal jump: open the Traces page filtered by this attribute. */
   propFindInTraces(): void {

@@ -29,7 +29,7 @@ public sealed class McpSignalSettingsTests(McpSignalSettingsTests.Host host) : I
     {
         var admin = host.CreateClient();
         var overview = await admin.GetFromJsonAsync<JsonElement>("/api/mcp");
-        Assert.Equal(["logs", "traces"], overview.GetProperty("signals").EnumerateArray().Select(static s => s.GetString()));
+        Assert.Equal(["logs", "traces", "metrics"], overview.GetProperty("signals").EnumerateArray().Select(static s => s.GetString()));
 
         var tools = overview.GetProperty("tools").EnumerateArray().ToDictionary(static t => t.GetProperty("name").GetString()!);
         foreach (string name in (string[])["logs_overview", "logs_search", "logs_aggregate", "logs_query", "logs_context", "logs_fields"])

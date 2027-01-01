@@ -1,6 +1,7 @@
 using System.Buffers;
 using MessagePack;
 using Ameto.Core;
+using Ameto.Testing;
 using Xunit;
 
 namespace Ameto.Storage.Tests;
@@ -235,15 +236,32 @@ public sealed class SegmentSortOrderTests
         }
     }
 
+    [Fact]
+    public void OrderForSplit_OrderedTier_AllocatesNothing()
+    {
+        var pool = new StringInternPool();
+        using var hot = BuildTier(MakeRows(5_000, seed: 21, tiedTimestamps: true), pool);
+        Assert.Null(SegmentWriter.OrderForSplit(hot)); // Warm up before measuring.
+
+        int[]? order = null;
+        var bytes = AllocationWindows.Measure(below: 1, _ => order = SegmentWriter.OrderForSplit(hot));
+
+        Assert.Null(order);
+        Assert.True(bytes.Fewest == 0, $"Expected no allocation for an ordered tier, measured {bytes}.");
+    }
+
     /// <summary>
     /// The pooled split must partition the order exactly as the obvious per-level list does —
     /// same events, same levels, same relative order — and report each level's length, because
     /// the array it returns is longer than that.
     /// </summary>
-    [Fact]
-    public void SplitByLevel_PartitionsExactly_AndReportsItsOwnLength()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SplitByLevel_PartitionsExactly_AndReportsItsOwnLength(bool reversed)
     {
         var rows = MakeRows(5_000, seed: 21);
+        if (reversed) rows.Reverse();
         var pool = new StringInternPool();
         using var hot = BuildTier(rows, pool);
         int[] order = SegmentWriter.ComputeSortOrder(hot);
@@ -257,7 +275,9 @@ public sealed class SegmentSortOrderTests
 
         var perLevel = new int[6][];
         var counts   = new int[6];
-        StorageEngine.SplitOrderByLevel(hot, order, perLevel, counts);
+        var splitOrder = SegmentWriter.OrderForSplit(hot);
+        Assert.Equal(reversed, splitOrder is not null);
+        StorageEngine.SplitOrderByLevel(hot, splitOrder, perLevel, counts);
         try
         {
             Assert.Equal(order.Length, counts.Sum());

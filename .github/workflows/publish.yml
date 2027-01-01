@@ -84,10 +84,13 @@ jobs:
           fi
 
       # ── Publish + package both RIDs ──────────────────────────────────────────
+      # ONE FILE, AND NOT COMPRESSED INSIDE. A compressed assembly is unpacked at every start into memory
+      # the system can only swap out, and one with native code is there twice: 130 MB of the process on
+      # Linux, 65 MB on Windows. The archive is no smaller for it, it compresses by itself.
       - name: Package linux-x64
         run: |
           dotnet publish "$PROJECT" -c Release -r linux-x64 --self-contained true \
-            -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true \
+            -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=false \
             -p:DebugType=None -p:DebugSymbols=false \
             -p:Version="${RELEASE_VERSION#v}" \
             -o out/linux-x64
@@ -95,11 +98,12 @@ jobs:
           chmod +x out/linux-x64/install.sh out/linux-x64/Ameto.Server
           tar -C out/linux-x64 -czf "ameto-${RELEASE_VERSION}-linux-x64.tar.gz" .
 
+      # Not compressed inside, for the same reason: see linux-x64 above.
       - name: Package win-x64
         if: ${{ !inputs.prerelease }}
         run: |
           dotnet publish "$PROJECT" -c Release -r win-x64 --self-contained true \
-            -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true \
+            -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=false \
             -p:DebugType=None -p:DebugSymbols=false \
             -p:Version="${RELEASE_VERSION#v}" \
             -o out/win-x64

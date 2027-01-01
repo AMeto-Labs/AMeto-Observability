@@ -46,6 +46,7 @@ builder.Configuration
 builder.Logging.SetMinimumLevel(Microsoft.Extensions.Logging.LogLevel.Information);
 builder.Logging.AddFilter("Microsoft.AspNetCore",       Microsoft.Extensions.Logging.LogLevel.Error);
 builder.Logging.AddFilter("Microsoft.Hosting.Lifetime", Microsoft.Extensions.Logging.LogLevel.None);
+if (OperatingSystem.IsWindows()) EventLogSink.Guard(builder.Logging);
 
 // ── Host filtering: allow any host (previously "AllowedHosts": "*") ──────────────
 builder.Services.Configure<Microsoft.AspNetCore.HostFiltering.HostFilteringOptions>(o =>
@@ -124,7 +125,8 @@ builder.Services.AddSingleton<Ameto.Core.ISecretProtector>(sp =>
         serverOptions.DataDirectory,
         builder.Configuration["Ameto:MasterKey"],
         path => sp.GetRequiredService<ILogger<Ameto.Core.AesGcmSecretProtector>>().LogWarning(
-            "Secret protector: generated a new master key at {Path}. For production set AMETO__MasterKey and keep it off the data volume.",
+            "Secret protector: generated a new master key at {Path}. For production keep it off the data volume: set AMETO__MasterKey to what "
+          + "that file holds (with a new value the stored secrets cannot be read), and once the server has started with it, take the file away.",
             path)));
 
 // ── Auth services (SQLite) ──────────────────────────────────────────────────────
@@ -397,11 +399,14 @@ app.UseWhen(static ctx => !IngestRoutes.IsIngestRequest(ctx), static branch =>
     branch.UseAuthentication();
     // An event stream outlives a revoked session by hours unless something cuts it: a live tail
     // authenticates once, at connect. Registered here, after authentication has named its session,
-    // and aborted by AuthRevocations when that session ends or its user is blocked.
+    // and aborted by AuthRevocations when that session ends, its user is blocked or a right the
+    // token carries is taken from them. The tail by its address as well: it streams whatever the
+    // client says it accepts, and it is the one that has no end of its own.
     branch.Use(static async (ctx, next) =>
     {
         if (ctx.User.Identity?.IsAuthenticated != true
-            || !ctx.Request.Headers.Accept.ToString().Contains("text/event-stream", StringComparison.OrdinalIgnoreCase))
+            || (!ctx.Request.Headers.Accept.ToString().Contains("text/event-stream", StringComparison.OrdinalIgnoreCase)
+                && !ctx.Request.Path.Equals("/api/events/live", StringComparison.OrdinalIgnoreCase)))
         {
             await next(ctx);
             return;
@@ -433,7 +438,8 @@ async Task EntryDocumentOrNextAsync(HttpContext ctx, RequestDelegate next)
 }
 app.UseStaticFiles();
 
-// /mcp answers 503 while the section is switched off in Settings. Frame-free unless it refuses.
+// /mcp answers 503 while the section is switched off in Settings, or the secret of its tokens
+// cannot be read. Frame-free unless it refuses.
 if (enableMcp) app.UseAmetoMcpSwitch();
 
 // ── Endpoints ─────────────────────────────────────────────────────────────────
@@ -445,6 +451,7 @@ app.MapQueryEndpoints();
 app.MapEventGroupsEndpoints();
 app.MapEventExportEndpoints();
 app.MapSavedQueryEndpoints();
+app.MapAiQueryEndpoints();
 if (enableAlerts)
     app.MapAlertEndpoints();
 app.MapRetentionEndpoints();
@@ -484,6 +491,18 @@ app.MapFallback("{*path:nonfile}", async (HttpContext ctx) =>
 {
     if (!await spaIndex.TryWriteAsync(ctx)) ctx.Response.StatusCode = StatusCodes.Status404NotFound;
 }).WithMetadata(new HttpMethodMetadata(["GET", "HEAD"]));
+
+// ── The first account ─────────────────────────────────────────────────────────
+// Made here, and not by whoever first asks for the store: that is the sign-in page, so an operator
+// who looked for admin's password in the log of a server just installed found nothing there.
+// A failure is not the end of the start: what the server takes in does not need the accounts, and
+// the next request that does makes the store again.
+try { app.Services.GetRequiredService<Ameto.Server.Auth.AuthStore>(); }
+catch (Exception ex)
+{
+    app.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Ameto")
+       .LogError(ex, "The accounts could not be read at startup. Signing in tries again.");
+}
 
 // ── Startup banner ────────────────────────────────────────────────────────────
 app.Lifetime.ApplicationStarted.Register(() =>

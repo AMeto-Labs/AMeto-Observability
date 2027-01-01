@@ -209,18 +209,31 @@ public sealed class AlertDispatcher
     private static bool SeverityAllows(AlertChannel c, AlertSeverity ruleSeverity) =>
         c.MinSeverity is null || ruleSeverity >= c.MinSeverity.Value;
 
-    private Task DispatchOneAsync(AlertChannel channel, AlertFiredEvent fired, PagerDutyPart pagerDuty) => channel switch
+    private Task DispatchOneAsync(AlertChannel channel, AlertFiredEvent fired, PagerDutyPart pagerDuty)
     {
-        WebhookChannel   wh => SendWebhookAsync(wh, fired),
-        SmtpChannel      sm => SendSmtpAsync(sm, fired),
-        TelegramChannel  tg => SendTelegramAsync(tg, fired),
-        SlackChannel     sl => SendSlackAsync(sl, fired),
-        DiscordChannel   dc => SendDiscordAsync(dc, fired),
-        TeamsChannel     tm => SendTeamsAsync(tm, fired),
-        PagerDutyChannel pd => SendPagerDutyAsync(pd, fired, pagerDuty),
-        HttpFlowChannel  hf => SendHttpFlowAsync(hf, fired),
-        _                   => Task.CompletedTask,
-    };
+        // A secret that cannot be read is in the channel as it is stored: nobody is sent it, and the
+        // channel is not tried without it.
+        if (channel.FindUnreadableSecrets() is { Count: > 0 } unreadable)
+        {
+            _logger.LogError(
+                "Nothing was sent to a {Channel} channel of rule {Rule}, whose secret cannot be read: {Secrets}. It was encrypted with "
+              + "another master key, or it is damaged. Start the server with the old key, or enter it again in the rule",
+                channel.Type, fired.Rule.Name, string.Join(", ", unreadable));
+            return Task.CompletedTask;
+        }
+        return channel switch
+        {
+            WebhookChannel   wh => SendWebhookAsync(wh, fired),
+            SmtpChannel      sm => SendSmtpAsync(sm, fired),
+            TelegramChannel  tg => SendTelegramAsync(tg, fired),
+            SlackChannel     sl => SendSlackAsync(sl, fired),
+            DiscordChannel   dc => SendDiscordAsync(dc, fired),
+            TeamsChannel     tm => SendTeamsAsync(tm, fired),
+            PagerDutyChannel pd => SendPagerDutyAsync(pd, fired, pagerDuty),
+            HttpFlowChannel  hf => SendHttpFlowAsync(hf, fired),
+            _                   => Task.CompletedTask,
+        };
+    }
 
     // ── HTTP flow (multi-step, Postman-style) ───────────────────────────────────
 

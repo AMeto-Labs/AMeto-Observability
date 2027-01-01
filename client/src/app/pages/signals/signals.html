@@ -1,3 +1,16 @@
+<!-- What a rule, or a draft of one, watches: its value, its filter, its split and its condition. -->
+<ng-template #ruleCondition let-r>
+  @let cond = condition(r);
+  <div class="rule-cond">
+    <code><app-expression dialect="logs" [text]="cond.what" />@if (cond.where) {&ngsp;<span data-kind="clause">where</span>&ngsp;<app-expression
+      [dialect]="r.source === 'Trace' ? 'traceql' : r.source === 'Metric' ? 'metrics' : 'logs'"
+      [text]="cond.where" /> }</code>
+    @if (cond.by) { <code class="by"><span data-kind="clause">by</span> {{ cond.by }}</code> }
+    <span class="cond-op">{{ condOp(r) }}</span>
+    <span class="cond-meta">window {{ fmtSecs(secsOf(r.window)) }}@if (secsOf(r.for)) { · for {{ fmtSecs(secsOf(r.for)) }} }</span>
+  </div>
+</ng-template>
+
 <div class="alerts-page">
 
   <!-- Header -->
@@ -31,6 +44,38 @@
 
   <!-- ══ RULES ═════════════════════════════════════════════════════════════ -->
   @if (tab() === 'rules') {
+    @if (drafts().length) {
+      <section class="drafts" aria-labelledby="drafts-hdr">
+        <div class="drafts-hdr">
+          <h2 class="sub-hdr" id="drafts-hdr">Drafts from AI · {{ drafts().length }}</h2>
+          <span class="mute-hint">Not checked and not sent until an admin approves them.</span>
+        </div>
+        @for (d of draftsShown(); track d.id) {
+          <div class="rule-card draft">
+            <div class="rule-row">
+              <div class="rule-main">
+                <div class="rule-top">
+                  <span class="sev-tag" [class]="sevCls(d.rule.severity)">{{ d.rule.severity }}</span>
+                  <lucide-icon [name]="sourceIcon(d.rule.source)" [size]="13" class="src-icon" [title]="d.rule.source" />
+                  <span class="rule-name">{{ d.rule.name }}</span>
+                  @if (isSplit(d.rule)) { <span class="split-pill"><lucide-icon name="layers" [size]="10" />per group</span> }
+                  <span class="by-ai"><lucide-icon name="bot" [size]="12" />{{ d.profile }} · {{ fmtAgo(d.savedAt) }}</span>
+                </div>
+                <ng-container [ngTemplateOutlet]="ruleCondition" [ngTemplateOutletContext]="{ $implicit: d.rule }" />
+                <div class="rule-why">{{ d.why }}</div>
+              </div>
+              <div class="rule-actions">
+                <button type="button" class="btn-secondary" (click)="review(d)" [attr.aria-label]="'Review ' + d.rule.name">Review</button>
+                <button type="button" class="ic danger" (click)="reject(d)" title="Reject" [attr.aria-label]="'Reject ' + d.rule.name"><lucide-icon name="trash-2" [size]="14" /></button>
+              </div>
+            </div>
+          </div>
+        }
+        @if (drafts().length > draftsShown().length) {
+          <button type="button" class="link show-all" (click)="allDrafts.set(true)">Show all {{ drafts().length }}</button>
+        }
+      </section>
+    }
     @if (!rules().length && !loading()) {
       @if (canWrite()) {
         <div class="panel-empty">No alert rules yet. Click <b>New rule</b> to create one, or <b>Alert</b> on the Logs, Traces or Metrics page to start from what it shows.</div>
@@ -42,7 +87,6 @@
         @for (r of rules(); track r.id) {
           @let split = isSplit(r);
           @let st = stateOf(r.id);
-          @let cond = condition(r);
           <div class="rule-card" [id]="ruleCardId(r.id)" tabindex="-1" [class.disabled]="!r.enabled" [class.has-error]="st?.error">
             <div class="rule-row">
               <span class="rule-state" [class]="stateCls(r.id)" [title]="stateLabel(r.id)"></span>
@@ -58,14 +102,7 @@
                     <span class="ack-badge" [title]="'acknowledged by ' + ackedBy(r.id)">✓ ack{{ ackedBy(r.id) ? ' · ' + ackedBy(r.id) : '' }}</span>
                   }
                 </div>
-                <div class="rule-cond">
-                  <code><app-expression dialect="logs" [text]="cond.what" />@if (cond.where) {&ngsp;<span data-kind="clause">where</span>&ngsp;<app-expression
-                    [dialect]="r.source === 'Trace' ? 'traceql' : r.source === 'Metric' ? 'metrics' : 'logs'"
-                    [text]="cond.where" /> }</code>
-                  @if (cond.by) { <code class="by"><span data-kind="clause">by</span> {{ cond.by }}</code> }
-                  <span class="cond-op">{{ condOp(r) }}</span>
-                  <span class="cond-meta">window {{ fmtSecs(secsOf(r.window)) }}@if (secsOf(r.for)) { · for {{ fmtSecs(secsOf(r.for)) }} }</span>
-                </div>
+                <ng-container [ngTemplateOutlet]="ruleCondition" [ngTemplateOutletContext]="{ $implicit: r }" />
               </div>
 
               <div class="rule-right">
@@ -119,6 +156,13 @@
                 } @else {
                   <span>{{ skippedText(r, skip) }}</span>
                 }
+              </div>
+            }
+            @if (muteChannels(r); as mute) {
+              <!-- Beside what its checks say: the rule may fire, and nobody is told. -->
+              <div class="rule-error" role="status">
+                <lucide-icon name="circle-alert" [size]="13" />
+                <span>{{ mute }} @if (canWrite()) { <button type="button" class="link" (click)="edit(r)">Edit to fix</button> }</span>
               </div>
             }
 

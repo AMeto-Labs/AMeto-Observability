@@ -7,7 +7,7 @@ import { FormsModule } from '@angular/forms';
 import { HttpErrorResponse } from '@angular/common/http';
 import { ActivatedRoute, Router, RouterLink } from '@angular/router';
 import { LucideAngularModule } from 'lucide-angular';
-import { EMPTY, Subject, catchError, concat, distinctUntilChanged, filter, map, of, switchMap, take, timer } from 'rxjs';
+import { EMPTY, Observable, Subject, catchError, concat, distinctUntilChanged, filter, map, of, switchMap, take, timer } from 'rxjs';
 
 import { ApiService } from '../../../core/services/api.service';
 import { AuthService } from '../../../core/services/auth.service';
@@ -15,8 +15,8 @@ import { ViewPermission } from '../../../core/models/auth.model';
 import { MetricCatalogDto } from '../../../core/models/metric.model';
 import { MayLeave } from '../../../core/guards/may-leave.guard';
 import {
-  AlertComparator, AlertDraft, AlertMeasureKind, AlertPreviewHistory, AlertPreviewResult, AlertReadRoad, AlertRuleError,
-  AlertRuleUpsertRequest, AlertSeverity, AlertSource, PreviewRange, TraceMetricKind,
+  AlertComparator, AlertDraft, AlertMeasureKind, AlertPreviewHistory, AlertPreviewResult, AlertReadRoad, AlertRule, AlertRuleError,
+  AlertRuleUpsertRequest, AlertSeverity, AlertSource, PreviewRange, ProposedRule, TraceMetricKind,
 } from '../../../core/models/alert.model';
 import { FilterFieldComponent } from '../../../shared/components/filter-field/filter-field';
 import { SuggestInputDirective } from '../../../shared/suggest/suggest-input.directive';
@@ -31,7 +31,7 @@ import { BUILTIN_SUGGESTIONS } from '../../events/store/events-filter.util';
 import { RuleChannelsComponent } from '../rule-channels/rule-channels';
 import {
   MAX_GROUPS_LIMIT, QUANTILES, RuleDraft, TRACE_MEASURES, blankDraft, clampGroups, definitionOnly, draftToRequest,
-  fieldsOfSearch, fmtCover as coverText, fmtThreshold as thresholdText, fmtValue, isTraceCount, isTraceQuery, measureText, metricQueryText, previewVerdict,
+  fieldsOfSearch, fmtAgo, fmtCover as coverText, fmtThreshold as thresholdText, fmtValue, isTraceCount, isTraceQuery, measureText, metricQueryText, previewVerdict,
   quantileLabel as quantileText, ruleToDraft, traceMeasureText, traceMeasureUnit,
 } from '../rule-draft';
 import { RuleChart, ruleChart, suggestThreshold } from './rule-chart';
@@ -110,6 +110,8 @@ const DURATIONS = [0, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200, 21600, 4
  *
  * <p>Reached from the rule list (<code>/signals/rules/:id</code>, <code>/signals/rules/new</code>)
  * and from the Alert button of the Logs, Traces and Metrics pages, which pass what the page shows.
+ * <code>/signals/drafts/:draftId</code> opens it on a rule an AI assistant proposes: approved, it goes
+ * into force as the page shows it; rejected, it is gone.
  * Nothing here reads a filter by rules of its own: the server takes a Logs search or a
  * <code>select</code> apart, parses TraceQL and checks a metric rule — the same calls a save makes.</p>
  */
@@ -169,6 +171,8 @@ export class RuleEditorComponent implements MayLeave {
   readonly draftError = signal<string | null>(null);
   readonly isNew      = signal(true);
   readonly fromPage   = signal<FromPage | null>(null);
+  /** The draft of an AI assistant the page is open on, until an admin decides; null for any other rule. */
+  readonly proposed   = signal<ProposedRule | null>(null);
   /** A Logs table with several value columns: the ones the rule could watch. */
   readonly columns    = signal<AlertDraft['measures']>([]);
   readonly propNames  = signal<string[]>([]);
@@ -552,16 +556,14 @@ export class RuleEditorComponent implements MayLeave {
     if (this.auth.can(ViewPermission.Metrics))
       this.api.getMetricCatalog().subscribe({ next: c => this.catalog.set(c), error: () => {} });
 
+    const draftId = this.route.snapshot.paramMap.get('draftId');
+    if (draftId) { this.loadProposed(draftId); return; }
+
     const id = this.route.snapshot.paramMap.get('id');
     if (id) {
       this.isNew.set(false);
       this.api.getAlert(id).subscribe({
-        next: r => {
-          this.draft.set(ruleToDraft(r));
-          this.labelsInput.set(metricFiltersText(r.labels));
-          this.labelsTyped.set(false);
-          this.ready();
-        },
+        next: r => this.show(r),
         error: (e: unknown) => {
           this.loadError.set(serverSentence(e) ?? 'The rule could not be loaded.');
           this.loading.set(false);
@@ -598,6 +600,29 @@ export class RuleEditorComponent implements MayLeave {
         else this.draftError.set(`The Logs query could not be taken apart (${serverSentence(e) ?? 'the server did not answer'}), so the rule starts empty. The query was: ${q}`);
         this.ready();
       },
+    });
+  }
+
+  /** A rule the server holds, in the fields. */
+  private show(r: AlertRule): void {
+    this.draft.set(ruleToDraft(r));
+    this.labelsInput.set(metricFiltersText(r.labels));
+    this.labelsTyped.set(false);
+    this.ready();
+  }
+
+  private loadProposed(id: string): void {
+    this.isNew.set(false);
+    const failed = (why: string) => { this.loadError.set(why); this.loading.set(false); };
+    if (!this.canSave()) { failed('The drafts of AI assistants are an admin\'s to decide.'); return; }
+    this.api.getProposedRules().subscribe({
+      next: list => {
+        const found = list.find(p => p.id === id);
+        if (!found) { failed('There is no such draft any more: it has been approved or rejected.'); return; }
+        this.proposed.set(found);
+        this.show(found.rule);
+      },
+      error: (e: unknown) => failed(serverSentence(e) ?? 'The draft could not be loaded.'),
     });
   }
 
@@ -878,12 +903,27 @@ export class RuleEditorComponent implements MayLeave {
     this.saving.set(true);
     this.saveError.set(null);
     const req = draftToRequest(d);
-    const op = d.id ? this.api.updateAlert(d.id, req) : this.api.createAlert(req);
+    const proposed = this.proposed();
+    const op = proposed ? this.api.approveProposedRule(proposed.id, req) : d.id ? this.api.updateAlert(d.id, req) : this.api.createAlert(req);
+    this.decide(op, 'The rule could not be saved.');
+  }
+
+  /** The draft is deleted, whatever has been changed in the fields. */
+  reject(): void {
+    const p = this.proposed();
+    if (!p || this.saving() || !window.confirm(`Reject the draft "${p.rule.name}"? It will be deleted.`)) return;
+    this.saving.set(true);
+    this.saveError.set(null);
+    this.decide(this.api.rejectProposedRule(p.id), 'The draft could not be rejected.');
+  }
+
+  /** Done, the page goes back to the rules; refused, it stays and says why. */
+  private decide(op: Observable<unknown>, failed: string): void {
     op.subscribe({
       next: () => { this.saving.set(false); this.leaving = true; void this.router.navigate(['/signals']); },
       error: (e: unknown) => {
         this.saving.set(false);
-        this.saveError.set(ruleError(e) ?? { error: serverSentence(e) ?? 'The rule could not be saved.' });
+        this.saveError.set(ruleError(e) ?? { error: serverSentence(e) ?? failed });
       },
     });
   }
@@ -893,7 +933,8 @@ export class RuleEditorComponent implements MayLeave {
     if (!d.channels.length) { this.testStatus.set('Add a channel first'); return; }
     this.testStatus.set('Sending…');
     this.api.testAlert(draftToRequest(d)).subscribe({
-      next: r => this.testStatus.set(`Test sent to ${r.sent} channel(s) — check they arrived`),
+      next: r => this.testStatus.set(`Test sent to ${r.sent} channel(s) — check they arrived`
+        + (r.unreadable ? `. Nothing was sent to ${r.unreadable}: a secret cannot be read` : '')),
       error: (e: unknown) => this.testStatus.set(serverSentence(e) ?? 'Test failed'),
     });
   }
@@ -919,6 +960,7 @@ export class RuleEditorComponent implements MayLeave {
     return `${s} s`;
   }
 
+  readonly fmtAgo = fmtAgo;
   /** Lengths of time added up: "18 h 30 min". */
   readonly fmtTotal = coverText;
 

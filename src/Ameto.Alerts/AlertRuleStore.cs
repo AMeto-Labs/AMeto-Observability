@@ -14,7 +14,9 @@ namespace Ameto.Alerts;
 /// Row-level storage is deliberately robust: each rule is loaded independently,
 /// so a single unparseable rule is skipped (and logged) instead of taking the
 /// whole rule set down — the failure mode the old single-JSON-file store had.
-/// Channel secrets stay encrypted at rest inside each row's payload.
+/// Channel secrets stay encrypted at rest inside each row's payload. One that cannot be decrypted —
+/// the server was started with another master key, or the value is damaged — stays so in the loaded
+/// rule too, and saving the rule writes it back as it was: with the old key it is read again.
 ///
 /// A one-time migration imports a legacy <c>alerts.json</c> on first start and
 /// renames it aside.
@@ -42,6 +44,9 @@ public sealed class AlertRuleStore : IDisposable
     // Fired whenever the rule list changes.
     public event Action? RulesChanged;
 
+    /// <summary>When each rule was last saved.</summary>
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, DateTimeOffset> _savedAt = new(StringComparer.Ordinal);
+
     private static readonly JsonSerializerOptions _jsonOpts = new()
     {
         PropertyNameCaseInsensitive = true,
@@ -68,6 +73,12 @@ public sealed class AlertRuleStore : IDisposable
         _rules.FirstOrDefault(r => r.Id == id);
 
     /// <summary>
+    /// When the rule was last saved, turned on or off included: what its history says of the time before may be of another
+    /// condition. Null for a rule that is not here, and for one whose row does not say.
+    /// </summary>
+    public DateTimeOffset? SavedAt(string id) => _savedAt.TryGetValue(id, out var at) ? at : null;
+
+    /// <summary>
     /// Whether a rule this store does not hold may be in its database all the same: its row did not
     /// parse at the start, or the read of the rules failed before it. Such a rule is not deleted, and
     /// what is kept of it — its state, its groups — is kept (#203).
@@ -80,6 +91,7 @@ public sealed class AlertRuleStore : IDisposable
         lock (_lock)
         {
             WriteRow(rule);
+            _savedAt[rule.Id] = DateTimeOffset.UtcNow;
             var list  = _rules.ToList();
             int index = list.FindIndex(r => r.Id == rule.Id);
             if (index >= 0) list[index] = rule;
@@ -178,7 +190,7 @@ public sealed class AlertRuleStore : IDisposable
         {
             using var conn = Open();
             using var cmd  = conn.CreateCommand();
-            cmd.CommandText = "SELECT id, data, filter_go, filter_before FROM alert_rules";
+            cmd.CommandText = "SELECT id, data, filter_go, filter_before, updated_at FROM alert_rules";
             using var r = cmd.ExecuteReader();
             while (r.Read())
             {
@@ -191,6 +203,9 @@ public sealed class AlertRuleStore : IDisposable
                     if (dto is null) { unread.Add(id); continue; }
                     ReadFilterBeforeEscapes(id, dto, r.IsDBNull(2) ? null : r.GetString(2), r.IsDBNull(3) ? null : r.GetString(3));
                     rules.Add(FromDto(dto));
+                    if (DateTimeOffset.TryParse(r.GetString(4), System.Globalization.CultureInfo.InvariantCulture,
+                            System.Globalization.DateTimeStyles.RoundtripKind, out var savedAt))
+                        _savedAt[rules[^1].Id] = savedAt;
                 }
                 catch (Exception ex)
                 {
@@ -207,6 +222,20 @@ public sealed class AlertRuleStore : IDisposable
         _unread = unread;
         _rules  = rules.AsReadOnly();
         _logger.LogInformation("Loaded {Count} alert rule(s) from the database", _rules.Count);
+        WarnOfUnreadableSecrets();
+    }
+
+    /// <summary>Says once, at the start, which rules have a channel that gets nothing for a secret that cannot be read.</summary>
+    private void WarnOfUnreadableSecrets()
+    {
+        const int Named = 10;
+        var names = _rules.Where(static r => r.Channels.Any(static c => c.FindUnreadableSecrets().Count > 0))
+                          .Select(static r => r.Name).ToList();
+        if (names.Count == 0) return;
+        _logger.LogWarning(
+            "{Count} alert rule(s) have a channel whose secret cannot be read: it was encrypted with another master key, or it is damaged. "
+          + "Nothing is sent to such a channel until the server is started with the old key, or the secret is entered again in the rule: {Rules}",
+            names.Count, string.Join(", ", names.Take(Named)) + (names.Count > Named ? $" and {names.Count - Named} more" : ""));
     }
 
     private void WriteRow(AlertRule rule)
@@ -297,7 +326,27 @@ public sealed class AlertRuleStore : IDisposable
 
     // ── DTO mapping ───────────────────────────────────────────────────────────
 
-    private AlertRule FromDto(AlertRuleDto d) => new()
+    /// <summary>
+    /// The definition of a rule as text, for a store of rules that are not in force (<see cref="AlertDraftStore"/>): all of it
+    /// but the channels, so that no secret is ever in one.
+    /// </summary>
+    internal static string WriteDefinition(AlertRule rule)
+    {
+        var dto = ToDto(rule, static channel => channel);
+        dto.Channels = null;
+        return JsonSerializer.Serialize(dto, _jsonOpts);
+    }
+
+    internal static AlertRule ReadDefinition(string json)
+    {
+        var dto = JsonSerializer.Deserialize<AlertRuleDto>(json, _jsonOpts) ?? throw new JsonException("No rule in the row.");
+        dto.Channels = null;
+        return FromDto(dto, static channel => channel);
+    }
+
+    private AlertRule FromDto(AlertRuleDto d) => FromDto(d, UnprotectChannel);
+
+    private static AlertRule FromDto(AlertRuleDto d, Func<AlertChannel, AlertChannel> unprotect) => new()
     {
         Id          = d.Id   ?? Guid.NewGuid().ToString("N")[..8],
         Name        = d.Name ?? "Unnamed",
@@ -329,11 +378,13 @@ public sealed class AlertRuleStore : IDisposable
         Service     = d.Service,
         TraceMetric = ParseEnum(d.TraceMetric, TraceMetricKind.ErrorRatePct),
         TraceSearch = d.TraceSearch,
-        Channels    = (d.Channels ?? []).Select(UnprotectChannel).ToList(),
+        Channels    = (d.Channels ?? []).Select(unprotect).ToList(),
         Template    = d.Template,
     };
 
-    private AlertRuleDto ToDto(AlertRule r) => new()
+    private AlertRuleDto ToDto(AlertRule r) => ToDto(r, ProtectChannel);
+
+    private static AlertRuleDto ToDto(AlertRule r, Func<AlertChannel, AlertChannel> protect) => new()
     {
         Id              = r.Id,
         Name            = r.Name,
@@ -360,7 +411,7 @@ public sealed class AlertRuleStore : IDisposable
         Service         = r.Service,
         TraceMetric     = r.TraceMetric.ToString(),
         TraceSearch     = r.TraceSearch,
-        Channels        = r.Channels.Select(ProtectChannel).ToList(),
+        Channels        = r.Channels.Select(protect).ToList(),
         Template        = r.Template,
     };
 
@@ -371,7 +422,19 @@ public sealed class AlertRuleStore : IDisposable
     // Channel objects are init-only, so protecting/unprotecting produces a fresh copy.
 
     private AlertChannel ProtectChannel(AlertChannel ch) => Transform(ch, _protector.Protect);
-    private AlertChannel UnprotectChannel(AlertChannel ch) => Transform(ch, _protector.Unprotect);
+    private AlertChannel UnprotectChannel(AlertChannel ch) => Transform(ch, ReadSecret);
+
+    /// <summary>
+    /// A stored secret's value; of one that cannot be decrypted, which <see cref="ISecretProtector.Unprotect"/>
+    /// answers with an empty string, the stored text itself. An empty one would be written over it by the next
+    /// save; this one passes through <see cref="ISecretProtector.Protect"/> unchanged, and is known for what it
+    /// is (<see cref="AlertChannel.FindUnreadableSecrets"/>).
+    /// </summary>
+    private string ReadSecret(string? stored)
+    {
+        string value = _protector.Unprotect(stored);
+        return value.Length == 0 && _protector.IsProtected(stored) ? stored! : value;
+    }
 
     private static AlertChannel Transform(AlertChannel ch, Func<string?, string> f)
     {

@@ -74,7 +74,7 @@ describe('the open trace', () => {
     TestBed.configureTestingModule({
       imports: [TracesComponent],
       providers: [
-        { provide: AuthService, useValue: { isAdmin: signal(false) } },
+        { provide: AuthService, useValue: { isAdmin: signal(false), can: () => true } },
         provideRouter([]),
         { provide: ApiService, useValue: api },
         { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider({ ...icons, AlertCircle }) },
@@ -114,7 +114,7 @@ describe('the open trace', () => {
       ticks:  () => [...root.querySelectorAll('.wf-tick')].map(text),
       openLogs: () => click([...root.querySelectorAll<HTMLElement>('.span-tab-bar .stab')][1]),
       /** The span's Logs tab: the count on it, the words of its toolbar, the rows, and the wait. */
-      logs:   () => ({ count: text(root.querySelector('.stab-count')), total: text(root.querySelector('.logs-total')),
+      logs:   () => ({ count: text(root.querySelector('.span-tab-bar .stab-count')), total: text(root.querySelector('.logs-total')),
                        rows: root.querySelectorAll('.tl-log-row').length, waits: !!root.querySelector('.logs-empty .spin') }),
       tabs:   () => [...root.querySelectorAll('.detail-tabs .tab-btn')].map(text),
       busy:   () => !!root.querySelector('.trace-detail-panel > .panel-empty .spin'),
@@ -299,7 +299,7 @@ describe('the open trace', () => {
       await page.open('t');
       expect(page.asked.logs.length).toBe(1);           // not before its spans are there
       await page.answer(page.asked.spans[1], [{ ...ROOT }, { ...A }]);
-      expect(page.asked.windows.map(w => w.map(t => (Date.parse(t) * MS - T0) / MS))).toEqual([[20 - 60_000, 420 + 60_000], [-60_000, 500 + 60_000]]);
+      expect(page.asked.windows.map(w => w.map(t => (Date.parse(t) * MS - T0) / MS))).toEqual([[20 - 600_000, 420 + 600_000], [-60_000, 500 + 60_000]]);
       expect(page.logs()).toEqual({ count: '1', total: '1 / 1 logs', rows: 1, waits: false });
       await page.answer(page.asked.logs[1], [log('r'), log('a'), log('a')]);
       expect(page.logs()).toEqual({ count: '2', total: '2 / 3 logs', rows: 2, waits: false });
@@ -344,7 +344,7 @@ describe('the open trace', () => {
       await page.open('t');
       await page.answer(page.asked.spans[1], [{ ...ROOT }, { ...A }]);
       await page.fail(page.asked.logs[1]);
-      expect(page.logs()).toMatchObject({ count: null, waits: false });
+      expect(page.logs()).toMatchObject({ count: '1', rows: 1, waits: false });   // those read before, and the words over them
       await page.openLogs();
       await page.answer(page.asked.logs[2], [log('a'), log('a')]);
       expect(page.logs()).toMatchObject({ count: '2', rows: 2 });
@@ -369,7 +369,7 @@ describe('the open trace', () => {
   });
 
   describe('with no spans to show', () => {
-    const EVERY = ['Timeline', 'Flamegraph', 'Details'];
+    const EVERY = ['Timeline', 'Flamegraph', 'Details', 'Logs'];
 
     it('says that none were found, on every tab, and no duration: it was 1ns over an empty scale', async () => {
       const page = await boot();
@@ -380,7 +380,7 @@ describe('the open trace', () => {
         expect({ tab, says: page.says(), chips: page.chips(), shown: page.shown() })
           .toEqual({ tab, says: 'No spans found for this trace', chips: ['—', '0 spans'], shown: [] });
       }
-      expect([page.tabs(), page.asked.graph.length]).toEqual([EVERY, 0]);
+      expect([page.tabs(), page.asked.graph.length, page.asked.logs.length]).toEqual([EVERY, 0, 0]);
     });
 
     it('says that it could not be read, and not that it has 0 spans', async () => {

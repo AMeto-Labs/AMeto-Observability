@@ -83,11 +83,17 @@ internal static class FilterGuard
     /// reads — null or empty for all of them —, and the events and spans it is let through to.
     /// </summary>
     /// <param name="Of">The policy of a source (<see cref="MaskingPolicy.ForTable"/>); null where nothing but the events is asked.</param>
-    /// <param name="Scope">What a subquery is asked of, by what it reads, and no more (<see cref="ScopeOf"/>); without it there may be none.</param>
+    /// <param name="Within">
+    /// The condition of a subquery — null for none — held to what the subquery may be asked of, by what it reads
+    /// (<see cref="Narrowed"/>); without it there may be no subquery.
+    /// </param>
     internal sealed record Terms(
         MaskingPolicy Policy, TokenVault Vault, IReadOnlyList<string>? Services,
-        Func<QuerySource, MaskingPolicy>? Of = null, Func<QuerySource, FilterNode>? Scope = null)
+        Func<QuerySource, MaskingPolicy>? Of = null, Func<FilterNode?, QuerySource, FilterNode?>? Within = null)
     {
+        /// <summary>A token is judged, and then left as it is written: for the text of a filter that is kept, as the AI is shown it.</summary>
+        public bool LeavesTokens { get; init; }
+
         public MaskingPolicy PolicyOf(QuerySource source) =>
             Of is not null ? Of(source) : source == QuerySource.Events ? Policy : throw new InvalidOperationException("Spans are read here by no rules.");
     }
@@ -147,10 +153,26 @@ internal static class FilterGuard
         // and groups it stands in, which the text alone does not say.
         if (WrittenDepth(ready) > MaxNesting)
             return Prepared.Unreadable($"The filter nests more than {MaxNesting} levels deep: each parenthesis and each 'not' is a level. Simplify the grouping.");
+        return Writable(judged, ready, source);
+    }
 
-        // Written out once here, so that a filter called ready is one that can be run: a value
-        // the language has no spelling for is found now, and said to the caller, rather than
-        // when the answer is being put together.
+    /// <summary>
+    /// The same of a filter that is kept and has been read, as <see cref="TraceGuard.PrepareParsed"/>: how long it may be and how
+    /// deep is asked of what a call carries, and a rule has the services of its profile written into it besides.
+    /// </summary>
+    internal static Prepared PrepareParsed(FilterNode root, MaskingPolicy policy, TokenVault vault, IReadOnlyList<string>? services)
+    {
+        if (root is MatchAllNode) return Prepared.Nothing;
+        var judged = Judged(root, policy, vault, services);
+        return judged.Node is { } ready ? Writable(judged, ready, QuerySource.Events) : judged;
+    }
+
+    /// <summary>
+    /// Written out once here, so that a filter called ready is one that can be run: a value the language has no spelling for is
+    /// found now, and said to the caller, rather than when the answer is being put together.
+    /// </summary>
+    private static Prepared Writable(Prepared judged, FilterNode ready, QuerySource source)
+    {
         try { Write(ready, source); }
         catch (InvalidOperationException)
         {
@@ -179,7 +201,7 @@ internal static class FilterGuard
     }
 
     /// <summary>A filter's text as its tree, read and compiled as the engine will. A subquery in it is a node like any other.</summary>
-    private static FilterNode Read(string filter, QuerySource source)
+    internal static FilterNode Read(string filter, QuerySource source)
     {
         var root = FilterParser.ParseWithSubqueries(filter, source);
         CompiledFilter.OfTree(filter, root);
@@ -369,15 +391,20 @@ internal static class FilterGuard
     /// <param name="source">What the filter is asked of.</param>
     public static string Compose(FilterNode? prepared, McpProfile profile, string? service = null, QuerySource source = QuerySource.Events)
     {
-        FilterNode scope = ScopeOf(profile, source);
-
         // One chain, leaning left: the filter, then the service, then the scope. Written out it
         // is `… and @service = '…' and @service in […]`, with the filter in parentheses when it
         // is an `or` — and that it reads back as exactly this is checked, like everything Write
         // writes: a scope that an `or` could slip out from under would be a different tree.
         FilterNode? node = prepared;
         if (service is not null) node = node is null ? Equal(Service, service) : new AndNode(node, Equal(Service, service));
-        return Write(node is null ? scope : new AndNode(node, scope), source);
+        return Write(Narrowed(node, profile, source), source);
+    }
+
+    /// <summary>A condition, or none, held to the rows of a source a profile may see.</summary>
+    internal static FilterNode Narrowed(FilterNode? condition, McpProfile profile, QuerySource source)
+    {
+        var scope = ScopeOf(profile, source);
+        return condition is null ? scope : new AndNode(condition, scope);
     }
 
     /// <summary>
@@ -660,14 +687,13 @@ internal static class FilterGuard
         /// </summary>
         private FilterNode? Subquery(InSubqueryNode subquery)
         {
-            if (terms.Scope is not { } scopeOf)
+            if (terms.Within is not { } within)
                 return Refuse(Prepared.Unreadable(
                     $"in (select …) is answered by {BuiltInTools.Query}, where the profile has that tool: select @t, @service, @mt from events where @tr in (select @tr where @l = 'Error') limit 50."));
 
             if (subquery.Source != QuerySource.Events && terms.Of is null) return Refuse(Prepared.OutOfScope(EventsOnly));
 
             var  inner     = terms.PolicyOf(subquery.Source);
-            var  scope     = scopeOf(subquery.Source);
             bool openField = IsBuiltIn(subquery.Property, _source), openValues = IsBuiltIn(subquery.Selected, subquery.Source);
             if (openField  && IsHidden(inner,   subquery.Selected, _services)) return Refuse(Prepared.Hidden(MayNotMeet(subquery)));
             if (openValues && IsHidden(_policy, subquery.Property, _services)) return Refuse(Prepared.Hidden(MayNotMeet(subquery)));
@@ -676,9 +702,11 @@ internal static class FilterGuard
 
             var outer = (_policy, _source);
             (_policy, _source) = (inner, subquery.Source);
-            var where = subquery.Where is MatchAllNode ? scope : Visit(subquery.Where) is { } judged ? new AndNode(judged, scope) : null;
+            var where = subquery.Where is MatchAllNode ? null : Visit(subquery.Where);
             (_policy, _source) = outer;
-            return where is null ? null : new InSubqueryNode(subquery.Property, subquery.Selected, where, subquery.Source);
+            return where is null && subquery.Where is not MatchAllNode
+                ? null
+                : new InSubqueryNode(subquery.Property, subquery.Selected, within(where, subquery.Source) ?? new MatchAllNode(), subquery.Source);
         }
 
         private bool TellsOfAnUnseenService(FilterNode node)
@@ -741,6 +769,7 @@ internal static class FilterGuard
                 Refuse(Prepared.Hidden(TokenInTheOpen(written!, property, _source)));
                 return false;
             }
+            if (terms.LeavesTokens) return true;
             // A number is put back as a number, so that it equals the number it was read from.
             value = entry.IsNumber && TryNumber(entry.Text, out object? number) ? number : entry.Text;
             return true;
@@ -979,8 +1008,8 @@ internal static class FilterGuard
                 WritePath(sb, subquery.Property, bracketed);
                 sb.Append(" in (select ");
                 WritePath(sb, subquery.Selected, bracketed);
-                sb.Append(" from ").Append(QuerySources.Written(subquery.Source)).Append(" where ");
-                Write(sb, subquery.Where, bracketed);
+                sb.Append(" from ").Append(QuerySources.Written(subquery.Source));
+                if (subquery.Where is not MatchAllNode) Write(sb.Append(" where "), subquery.Where, bracketed);
                 sb.Append(')');
                 break;
 
@@ -1012,7 +1041,7 @@ internal static class FilterGuard
     }
 
     /// <summary>The members of a chain of one operator — its left spine, followed by a loop — the last first.</summary>
-    private static List<FilterNode> Members(FilterNode chain)
+    internal static List<FilterNode> Members(FilterNode chain)
     {
         bool and     = chain is AndNode;
         var  members = new List<FilterNode>(4);
@@ -1309,6 +1338,8 @@ internal static class FilterGuard
                 Describe(sb, subquery.Where, values);
                 sb.Append(')');
                 break;
+
+            case MatchAllNode: sb.Append("all()"); break;   // of a subquery with no 'where'
 
             // Anything else has no line of its own, so no tree that holds one equals another.
             default: sb.Append('?').Append(node.GetType().Name).Append('#').Append(Guid.NewGuid().ToString("N")); break;

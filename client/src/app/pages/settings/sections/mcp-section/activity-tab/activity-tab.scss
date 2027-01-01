@@ -1,7 +1,7 @@
 .side { width: 400px; }
 
 /* The status column holds the status and, beside it, the ×N of a refusal recorded for many. */
-.cols { grid-template-columns: 62px minmax(0, 1fr) 54px 128px 96px 44px 50px 50px; }
+.cols { grid-template-columns: 58px minmax(0, 1fr) 54px 150px 88px 40px 46px 46px; }
 
 .facts {
   display: grid;

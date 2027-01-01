@@ -18,6 +18,7 @@ const OVERVIEW: McpOverview = {
   path: '/mcp',
   enabled: true,
   signals: ['logs', 'traces'],
+  secretReadable: true,
   secretCreatedAt: '2026-11-10T08:00:00Z',
   limits: { responseBudgetTokens: 8000, maxWindowMinutes: 10080, maxEvents: 500, callsPerMinute: 60, maxConcurrent: 2 },
   detectors: [
@@ -37,6 +38,18 @@ const TRACE_TOOLS: McpBuiltInTool[] = [
   { name: 'traces_search', title: 'Search traces', description: 'Traces by TraceQL.', takesFreeFilter: true, signal: 'traces', defaultOn: false, available: true, enabled: true },
 ];
 const WITH_TRACES: McpOverview = { ...OVERVIEW, tools: [...OVERVIEW.tools, ...TRACE_TOOLS] };
+/** What the AI keeps for people: one tool that reads and one that writes. */
+const QUERY_TOOLS: McpBuiltInTool[] = [
+  { name: 'queries_list', title: 'Saved queries', description: 'The queries this profile has saved.', takesFreeFilter: false, signal: 'logs', group: 'queries', writes: false, defaultOn: false, available: true, enabled: true },
+  { name: 'queries_save', title: 'Save a query', description: 'Keeps a query by name.', takesFreeFilter: true, signal: 'logs', group: 'queries', writes: true, defaultOn: false, available: true, enabled: true },
+];
+const WITH_QUERIES: McpOverview = { ...OVERVIEW, tools: [...OVERVIEW.tools, ...QUERY_TOOLS] };
+/** What the AI may do with alerts. They are no signal the server would name among those it keeps. */
+const ALERT_TOOLS: McpBuiltInTool[] = [
+  { name: 'alerts_list', title: 'Alerts', description: 'Rules and what fires now.', takesFreeFilter: false, signal: 'alerts', group: 'alerts', writes: false, defaultOn: false, available: true, enabled: true },
+  { name: 'alerts_create', title: 'Propose a rule', description: 'Saves a draft of a rule.', takesFreeFilter: true, signal: 'alerts', group: 'alerts', writes: true, defaultOn: false, available: true, enabled: true },
+];
+const WITH_ALERTS: McpOverview = { ...OVERVIEW, signals: ['logs'], tools: [...OVERVIEW.tools, ...ALERT_TOOLS] };
 /** A server with tracing switched off: it keeps no spans, so its trace tools are not available. */
 const NO_TRACES: McpOverview = {
   ...OVERVIEW, signals: ['logs'], tools: [...OVERVIEW.tools, ...TRACE_TOOLS.map(t => ({ ...t, available: false }))],
@@ -380,6 +393,55 @@ describe('Settings → AI / MCP', () => {
     expect(text(f)).toContain('MCP endpoint');
   });
 
+  it('says on every tab that the endpoint is closed while the tokens\' secret cannot be read, and what helps', async () => {
+    const f = await open('connection', { overview: { ...OVERVIEW, secretReadable: false } });
+    const said = (): string => el(f, '.m-closed').textContent!.replace(/\s+/g, ' ');
+    expect(said()).toContain('The AI endpoint is closed');
+    expect(said()).toContain('another master key');
+    expect(said()).toContain('Start the server with the old key');
+    expect(said()).toContain('every token changes');
+
+    // The switch stays as it was set; what is said beside it is what a client finds.
+    expect(el(f, '[aria-label="MCP endpoint enabled"]').getAttribute('aria-checked')).toBe('true');
+    expect(el(f, 'app-mcp-connection-tab .state').textContent).toBe('Closed');
+    expect(el(f, 'app-mcp-connection-tab .state').classList).not.toContain('on');
+
+    await show(f, 'Profiles');
+    expect(said()).toContain('The AI endpoint is closed');
+  });
+
+  it('says nothing of the secret while it can be read', async () => {
+    const f = await open('connection');
+    expect(all(f, '.m-closed')).toEqual([]);
+    expect(el(f, 'app-mcp-connection-tab .state').textContent).toBe('Enabled');
+    expect(el(f, 'app-mcp-connection-tab .state').classList).toContain('on');
+  });
+
+  it('a new secret opens the endpoint, and the preview refused without one is taken', async () => {
+    const f = await open('masking', { overview: { ...OVERVIEW, secretReadable: false } });
+    http.expectOne('/api/mcp/preview').flush('{"error":"The secret of the masking tokens cannot be read."}', BUSY);
+    await settle(f);
+    expect(el(f, '#mcp-preview-error').textContent).toBe('The secret of the masking tokens cannot be read.');
+    expect(text(f)).toContain('cannot be read. It is kept as it is until you rotate it.');
+
+    button(f, 'Rotate secret', 'app-mcp-masking-tab').click();
+    await settle(f);
+    button(f, 'Rotate secret', '.modal').click();
+    await settle(f);
+    http.expectOne({ method: 'POST', url: '/api/mcp/secret/rotate' }).flush({ secretCreatedAt: '2027-01-01T09:00:00Z' });
+    await settle(f);
+
+    http.expectOne('/api/mcp/preview').flush(JSON.stringify(PREVIEW));
+    await settle(f);
+    expect(all(f, '#mcp-preview-error')).toEqual([]);
+    expect(text(f)).toContain('2 values replaced: 1 by field rules, 1 by detectors.');
+    expect(all(f, '.m-closed')).toEqual([]);
+    expect(text(f)).toContain('The secret in use was created on');
+
+    await show(f, 'Connection');
+    expect(el(f, 'app-mcp-connection-tab .state').textContent).toBe('Enabled');
+  });
+
   it('the key dialog takes no place in the section\'s column, so no gap is put before it', async () => {
     const f = TestBed.createComponent(McpSectionComponent);
     await land(f);
@@ -557,6 +619,64 @@ describe('Settings → AI / MCP', () => {
     button(f, 'Cancel').click();
     await settle(f);
     await lists(f, [saved], TOOLS);
+  });
+
+  it('a tool that writes is switched on by itself: the switch of its group leaves it off', async () => {
+    const f = await open('profiles', { overview: WITH_QUERIES });
+    const group = el(f, 'app-mcp-profiles-tab [role=group][aria-label="Queries tools"]');
+    const tool = (name: string): HTMLButtonElement => el(f, `app-mcp-profiles-tab .tool-grid button.m-sw[aria-label="${name}"]`);
+    const on = () => ['queries_list', 'queries_save'].map(n => tool(n).getAttribute('aria-checked'));
+    const all2 = el<HTMLButtonElement>(f, 'app-mcp-profiles-tab button.m-sw[aria-label="Queries tools"]');
+    expect(group.textContent).toContain('kept for people on the Query page');
+    expect(tool('queries_save').parentElement!.textContent).toContain('writes');
+    expect(tool('queries_list').parentElement!.textContent).not.toContain('writes');
+    expect(text(f)).toContain('writes — saves something for people. Off in every profile until switched on here, one by one. At most 50 queries and 20 waiting drafts per profile.');
+    // The log tools are counted apart from it.
+    expect(el(f, '[role=row].pick').textContent).toContain('Logs 2');
+    expect(el(f, '[role=row].pick').textContent).not.toContain('Queries');
+
+    all2.click();
+    await settle(f);
+    expect(on()).toEqual(['true', 'false']);
+    tool('queries_save').click();
+    await settle(f);
+    expect(on()).toEqual(['true', 'true']);
+
+    button(f, 'Save').click();
+    await settle(f);
+    const put = http.expectOne({ method: 'PUT', url: '/api/mcp/profiles/p1' });
+    expect(put.request.body).toEqual({ tools: ['logs_overview', 'logs_search', 'queries_list', 'queries_save'] });
+    const saved = { ...PROFILES[0], tools: ['logs_overview', 'logs_search', 'queries_list', 'queries_save'] };
+    put.flush(saved);
+    await settle(f);
+    expect(el(f, '[role=row].pick').textContent).toContain('Logs 2 · Queries 2');
+
+    // Off goes for all of them, the one that writes too.
+    all2.click();
+    await settle(f);
+    expect(on()).toEqual(['false', 'false']);
+    button(f, 'Cancel').click();
+    await settle(f);
+    await lists(f, [saved], TOOLS);
+  });
+
+  it('the alert tools are a group of their own, whatever signals the server keeps', async () => {
+    const f = await open('profiles', { overview: WITH_ALERTS });
+    const tool = (name: string): HTMLButtonElement => el(f, `app-mcp-profiles-tab .tool-grid button.m-sw[aria-label="${name}"]`);
+    expect(el(f, 'app-mcp-profiles-tab [role=group][aria-label="Alerts tools"]').textContent).toContain('of the signals switched on above');
+    expect(tool('alerts_list').disabled).toBe(false);
+    el<HTMLButtonElement>(f, 'app-mcp-profiles-tab button.m-sw[aria-label="Alerts tools"]').click();
+    await settle(f);
+    expect(['alerts_list', 'alerts_create'].map(n => tool(n).getAttribute('aria-checked'))).toEqual(['true', 'false']);
+    button(f, 'Cancel').click();
+    await settle(f);
+  });
+
+  it('with the alerts switched off on the server, their tools say so', async () => {
+    const f = await open('profiles', { overview: { ...WITH_ALERTS, tools: [...OVERVIEW.tools, ...ALERT_TOOLS.map(t => ({ ...t, available: false }))] } });
+    const tool = el<HTMLButtonElement>(f, 'app-mcp-profiles-tab .tool-grid button.m-sw[aria-label="alerts_list"]');
+    expect(tool.disabled).toBe(true);
+    expect(tool.closest('[title]')!.getAttribute('title')).toBe('Not offered: the alerts are switched off on this server.');
   });
 
   it('a trace tool is not offered while the server keeps no spans, and the switch says so', async () => {
@@ -2637,6 +2757,23 @@ describe('Settings → AI / MCP', () => {
       .toBe('filter');
   });
 
+  it('marks the tools that write, in the list of all of them', async () => {
+    const f = await open('tools', { overview: WITH_QUERIES });
+    await offered(f);
+    const row = (name: string) => el(f, `button.m-sw[aria-label="${name} for every profile"]`).closest('[role=row]')!;
+    expect(el(f, '[aria-label="Queries tools"]').textContent).toContain('2 tools · kept for people on the Query page');
+    expect(Array.from(row('queries_save').querySelectorAll('.m-sig')).map(m => m.textContent)).toEqual(['filter', 'writes']);
+    expect(row('queries_list').querySelector('.m-sig')).toBeNull();
+    expect(text(f)).toContain('the server does not offer it yet. writes — saves something for people.');
+  });
+
+  it('lists the alert tools, offered though alerts are no signal', async () => {
+    const f = await open('tools', { overview: WITH_ALERTS });
+    await offered(f);
+    expect(el(f, '[aria-label="Alerts tools"]').textContent).toContain('2 tools · of the signals a profile reads');
+    expect(el(f, 'button.m-sw[aria-label="alerts_create for every profile"]').closest('[role=row]')!.querySelector('.m-cd')!.classList).not.toContain('m-dim');
+  });
+
   it('a tool of a signal the server keeps nothing of is greyed, whatever its switch says', async () => {
     const f = await open('tools', { overview: NO_TRACES });
     await offered(f);
@@ -3074,6 +3211,24 @@ describe('Settings → AI / MCP', () => {
     expect(go).toHaveBeenLastCalledWith(['/events'], expect.objectContaining({
       queryParams: expect.objectContaining({ filter: `@service = 'ameto-mcp' and (Signal = 'logs' or not has(Signal))` }),
     }));
+  });
+
+  it('takes a proposed rule apart: what it is over, the draft it left, and its token as people see it', async () => {
+    const f = await open('activity', { overview: WITH_ALERTS });
+    http.expectOne(isActivity).flush({ more: false, calls: [call('8', 'OK', {
+      tool: 'alerts_create', builtIn: true, signal: 'traces', events: 1, filter: '{ .card = "h:3aa0715ce9d4" }', saved: 'draft “Slow card”', arguments: '{}',
+    })] });
+    await settle(f);
+    const row = el(f, 'app-mcp-activity-tab [role=row].pick');
+    expect(Array.from(row.querySelectorAll('.m-sig')).map(m => m.textContent)).toEqual(['traces', 'writes']);
+    expect(text(f)).toContain('1 rule, about');
+    expect(el(f, 'app-mcp-activity-tab .facts').textContent).toContain('Saveddraft “Slow card”');
+    expect(text(f)).toContain('The token was saved as the value it stands for: people who open what was saved see it.');
+
+    // The lists of the rules read no store: they are found under the alerts.
+    button(f, 'Alerts', 'app-mcp-activity-tab [aria-label=Signal]').click();
+    await settle(f);
+    expect(http.expectOne(isActivity).request.params.get('signal')).toBe('alerts');
   });
 
   it('shows a call\'s 64-bit argument with the digits the filter under it has', async () => {

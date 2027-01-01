@@ -99,8 +99,9 @@ internal static class AuthEndpoints
         // The session cookie is the credential, not the bearer token: this is what runs when
         // the access token has already expired, so it cannot require one. AuthSessions decides
         // whether the session may continue (revoked, blocked, deleted, provider refusal) and
-        // rotates the cookie. Role and permissions come from the database each time, so an
-        // admin's change reaches the user within one access-token lifetime.
+        // rotates the cookie. Role and permissions come from the database each time: what an admin
+        // added reaches the user with the next token, and what they took away ends the current one
+        // at once (AuthRevocations), which brings the page here for the next.
         app.MapPost("/api/auth/refresh", async (HttpContext ctx, AuthSessions sessions, JwtIssuer issuer) =>
         {
             var session = await sessions.RefreshAsync(ctx, ctx.RequestAborted);
@@ -194,15 +195,20 @@ internal static class AuthEndpoints
         }).RequireAuthorization();
 
         // ── Users: update role ────────────────────────────────────────────────
-        app.MapPatch("/api/users/{id}/role", (HttpContext ctx, string id, UpdateRoleRequest req, AuthStore store) =>
+        // Here and below: the database first, then the tokens that carry more than it says.
+        app.MapPatch("/api/users/{id}/role", (
+            HttpContext ctx, string id, UpdateRoleRequest req, AuthStore store, AuthRevocations revocations) =>
         {
             if (!IsAdmin(ctx)) return Results.Forbid();
             var role = AuthStore.NormaliseRole(req.Role);
-            return store.UpdateUserRole(id, role) ? Results.NoContent() : Results.NotFound();
+            if (!store.UpdateUserRole(id, role)) return Results.NotFound();
+            revocations.RightsChanged(id);
+            return Results.NoContent();
         }).RequireAuthorization();
 
         // ── Users: update display name + role (detail page) ───────────────────
-        app.MapPatch("/api/users/{id}", (HttpContext ctx, string id, UpdateUserRequest req, AuthStore store) =>
+        app.MapPatch("/api/users/{id}", (
+            HttpContext ctx, string id, UpdateUserRequest req, AuthStore store, AuthRevocations revocations) =>
         {
             if (!IsAdmin(ctx)) return Results.Forbid();
             var name = req.DisplayName?.Trim();
@@ -213,7 +219,9 @@ internal static class AuthEndpoints
             var perms = req.Permissions is int p
                 ? (ViewPermissions)p & ViewPermissions.All
                 : (store.GetUser(id)?.Permissions ?? ViewPermissions.All);
-            return store.UpdateUser(id, name, role, perms) ? Results.NoContent() : Results.NotFound();
+            if (!store.UpdateUser(id, name, role, perms)) return Results.NotFound();
+            revocations.RightsChanged(id);
+            return Results.NoContent();
         }).RequireAuthorization();
 
         // ── Users: reset password (admin, local users only) ───────────────────
@@ -300,14 +308,16 @@ internal static class AuthEndpoints
 
             if (!store.DeleteUser(id)) return Results.NotFound();
             // Its open tabs stop now, not when their access tokens run out. And the username is
-            // free again — an OAuth domain rule may provision the same person afresh — so it must
-            // not stay on the blocked list.
+            // free again — an OAuth domain rule may provision the same person afresh — so nothing
+            // remembered of the old account may hold for the new one.
             sessions.RevokeAllForUser(id, "deleted");
-            if (target is not null) revocations.UserUnblocked(target.Username);
+            if (target is not null) revocations.UserDeleted(target.Username);
             return Results.NoContent();
         }).RequireAuthorization();
 
         // ── API keys: list (manager+) ─────────────────────────────────────────
+        // Every key, also one that covers more than the manager sees: the list holds no secret, and
+        // whoever is on duty has to see which keys there are. Such a key can be looked at only.
         app.MapGet("/api/auth/keys", (AuthStore store) =>
             Results.Ok(store.ListApiKeys().Select(k => new
             {
@@ -319,7 +329,7 @@ internal static class AuthEndpoints
             })))
             .RequireAuthorization(AuthServiceExtensions.PolicyManager);
 
-        // ── API keys: create (manager+) ───────────────────────────────────────
+        // ── API keys: create (manager+, within their own scopes) ──────────────
         app.MapPost("/api/auth/keys", (
             HttpContext ctx, CreateApiKeyRequest req, AuthStore store, ApiKeyCache cache) =>
         {
@@ -331,24 +341,42 @@ internal static class AuthEndpoints
             // key with no scope is useless, and read is opt-in so it stays off unless asked).
             var permissions = (ApiKeyPermissions)(req.Permissions ?? 0) & ApiKeyPermissions.All;
             if (permissions == ApiKeyPermissions.None) permissions = ApiKeyPermissions.Ingest;
-            var rec = store.CreateApiKey(
-                req.Name.Trim(), req.Description?.Trim() ?? string.Empty,
-                permissions, createdBy, req.Key?.Trim());
-            cache.Invalidate();
-            return Results.Ok(new
+            // After the default, so that rights left out of the request are held to the same measure.
+            if (ApiKeyScopes.Refusal(ApiKeyScopes.Of(ctx.User, store), permissions, stored: false) is { } refused)
+                return refused;
+            try
             {
-                rec.Id, rec.Name, rec.Description,
-                Permissions = (int)rec.Permissions,
-                rec.Key, rec.CreatedBy,
-                CreatedAt = rec.CreatedAt.ToString("O"),
-            });
+                var rec = store.CreateApiKey(
+                    req.Name.Trim(), req.Description?.Trim() ?? string.Empty,
+                    permissions, createdBy, req.Key?.Trim());
+                cache.Invalidate();
+                return Results.Ok(new
+                {
+                    rec.Id, rec.Name, rec.Description,
+                    Permissions = (int)rec.Permissions,
+                    rec.Key, rec.CreatedBy,
+                    CreatedAt = rec.CreatedAt.ToString("O"),
+                });
+            }
+            catch (Microsoft.Data.Sqlite.SqliteException ex) when (ex.SqliteErrorCode == 19)
+            {
+                // Not whose: the one who asks may be a manager, and the key one they have no say over.
+                return Results.Conflict(new { error = "This key value is already in use. Enter another one, or leave it empty to have one generated." });
+            }
         }).RequireAuthorization(AuthServiceExtensions.PolicyManager);
 
-        // ── API keys: update name / description / permissions (manager+) ──────
-        app.MapPatch("/api/auth/keys/{id}", (string id, UpdateApiKeyRequest req, AuthStore store, ApiKeyCache cache) =>
+        // ── API keys: update name / description / permissions ──────────────────
+        // (manager+, a key within their own scopes, to rights within them). A key that covers more
+        // is refused whole, a narrower set of rights included: it may be one the manager made before
+        // they lost a scope, and what is taken from it is taken from whoever uses it.
+        app.MapPatch("/api/auth/keys/{id}", (
+            HttpContext ctx, string id, UpdateApiKeyRequest req, AuthStore store, ApiKeyCache cache) =>
         {
             var existing = store.ListApiKeys().FirstOrDefault(k => k.Id == id);
             if (existing is null) return Results.NotFound();
+
+            var own = ApiKeyScopes.Of(ctx.User, store);
+            if (ApiKeyScopes.Refusal(own, existing.Permissions, stored: true) is { } notTheirs) return notTheirs;
 
             var name = string.IsNullOrWhiteSpace(req.Name) ? existing.Name : req.Name.Trim();
             var desc = req.Description?.Trim() ?? existing.Description;
@@ -356,15 +384,21 @@ internal static class AuthEndpoints
                 ? (ApiKeyPermissions)p & ApiKeyPermissions.All
                 : existing.Permissions;
             if (permissions == ApiKeyPermissions.None) permissions = existing.Permissions;
+            if (ApiKeyScopes.Refusal(own, permissions, stored: false) is { } refused) return refused;
 
             if (!store.UpdateApiKey(id, name, desc, permissions)) return Results.NotFound();
             cache.Invalidate();
             return Results.NoContent();
         }).RequireAuthorization(AuthServiceExtensions.PolicyManager);
 
-        // ── API keys: delete (manager+) ───────────────────────────────────────
-        app.MapDelete("/api/auth/keys/{id}", (string id, AuthStore store, ApiKeyCache cache) =>
+        // ── API keys: delete (manager+, a key within their own scopes) ────────
+        app.MapDelete("/api/auth/keys/{id}", (HttpContext ctx, string id, AuthStore store, ApiKeyCache cache) =>
         {
+            var existing = store.ListApiKeys().FirstOrDefault(k => k.Id == id);
+            if (existing is null) return Results.NotFound();
+            if (ApiKeyScopes.Refusal(ApiKeyScopes.Of(ctx.User, store), existing.Permissions, stored: true) is { } refused)
+                return refused;
+
             var deleted = store.DeleteApiKey(id);
             if (deleted) cache.Invalidate();
             return deleted ? Results.NoContent() : Results.NotFound();
@@ -380,7 +414,7 @@ internal static class AuthEndpoints
         token       = issuer.Issue(user, sessionId),
         expiresIn   = JwtIssuer.ExpiresInSeconds,
         role        = user.Role,
-        permissions = (int)(user.Role == "admin" ? ViewPermissions.All : user.Permissions),
+        permissions = (int)JwtIssuer.ScopesOf(user),
     };
 }
 

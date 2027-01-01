@@ -6,7 +6,7 @@ import {
 } from '../models/event.model';
 import {
   AlertRule, AlertRuleUpsertRequest, AlertStateSnapshot, AlertHistoryEntry,
-  AlertSilence, AlertPreviewResult, MaintenanceWindow, AlertDraft, AlertValidation,
+  AlertSilence, AlertPreviewResult, MaintenanceWindow, AlertDraft, AlertValidation, ProposedRule,
 } from '../models/alert.model';
 import { NodeDto } from '../models/node.model';
 import { RetentionDto, RetentionRunResult } from '../models/retention.model';
@@ -444,6 +444,17 @@ export class ApiService {
   deleteAlert(id: string): Observable<void> {
     return this.http.delete<void>(`/api/alerts/${id}`);
   }
+  /** The rules AI assistants propose, the newest first. An admin's to read and to decide. */
+  getProposedRules(): Observable<ProposedRule[]> {
+    return this.http.get<ProposedRule[]>('/api/alerts/drafts');
+  }
+  /** The rule as the editor shows it goes into force, and the draft is gone. */
+  approveProposedRule(id: string, req: AlertRuleUpsertRequest): Observable<AlertRule> {
+    return this.http.post<AlertRule>(`/api/alerts/drafts/${encodeURIComponent(id)}/approve`, req);
+  }
+  rejectProposedRule(id: string): Observable<void> {
+    return this.http.delete<void>(`/api/alerts/drafts/${encodeURIComponent(id)}`);
+  }
   getAlertState(): Observable<AlertStateSnapshot[]> {
     return this.http.get<AlertStateSnapshot[]>('/api/alerts/state');
   }
@@ -480,8 +491,9 @@ export class ApiService {
   draftAlert(query: string): Observable<AlertDraft> {
     return this.http.post<AlertDraft>('/api/alerts/draft', { query });
   }
-  testAlert(req: AlertRuleUpsertRequest): Observable<{ sent: number }> {
-    return this.http.post<{ sent: number }>('/api/alerts/test', req);
+  /** `unreadable`: the channels that were sent nothing, as a secret of theirs cannot be read. */
+  testAlert(req: AlertRuleUpsertRequest): Observable<{ sent: number; unreadable?: number }> {
+    return this.http.post<{ sent: number; unreadable?: number }>('/api/alerts/test', req);
   }
   /** Acknowledges the rule — or, with `group`, one group of it. */
   ackAlert(id: string, group?: string): Observable<void> {
@@ -512,8 +524,9 @@ export class ApiService {
     return this.http.delete<void>(`/api/search-history?query=${encodeURIComponent(query)}&scope=${scope}`);
   }
 
+  /** The nodes of the cluster, the one that answers among them. Empty: the server runs without a cluster. */
   getNodes(): Observable<NodeDto[]> {
-    return this.http.get<NodeDto[]>('/api/nodes');
+    return this.http.get<NodeDto[]>('/api/replication/nodes');
   }
 
   getRetention(): Observable<RetentionDto> {
@@ -773,11 +786,12 @@ export class ApiService {
     return this.http.get<EventDto[]>(`/api/spans/${encodeURIComponent(spanId)}/logs${qs ? '?' + qs : ''}`);
   }
 
-  /** All logs correlated to a trace (filtered on @tr). Primary trace↔logs view. */
-  getTraceLogs(traceId: string, from?: string, to?: string): Observable<EventDto[]> {
+  /** The logs correlated to a trace (filtered on @tr), the earliest first, `count` at most: 2000 when it is not given. Primary trace↔logs view. */
+  getTraceLogs(traceId: string, from?: string, to?: string, count?: number): Observable<EventDto[]> {
     const p = new URLSearchParams();
     if (from) p.set('from', from);
     if (to) p.set('to', to);
+    if (count) p.set('count', String(count));
     const qs = p.toString();
     return this.http.get<EventDto[]>(`/api/traces/${encodeURIComponent(traceId)}/logs${qs ? '?' + qs : ''}`);
   }

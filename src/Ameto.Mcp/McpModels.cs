@@ -2,7 +2,8 @@ namespace Ameto.Mcp;
 
 /// <summary>
 /// The kinds of telemetry the AI can be given. A built-in tool reads one of them; a field rule
-/// applies to any set of them.
+/// applies to any set of them. Beside them, and no kind of its own — no field rule is for it, and
+/// <see cref="All"/> does not hold it — are the alert rules, which are over the three.
 /// </summary>
 [Flags]
 public enum McpSignals : byte
@@ -12,12 +13,13 @@ public enum McpSignals : byte
     Traces  = 2,
     Metrics = 4,
     All     = Logs | Traces | Metrics,
+    Alerts  = 8,
 }
 
 /// <summary>Names of the signals as the settings API and the record of calls spell them.</summary>
 public static class McpSignalNames
 {
-    public const string Logs = "logs", Traces = "traces", Metrics = "metrics";
+    public const string Logs = "logs", Traces = "traces", Metrics = "metrics", Alerts = "alerts";
 
     /// <summary>The name of one signal; empty for none or for more than one.</summary>
     public static string Of(McpSignals signal) => signal switch
@@ -25,6 +27,7 @@ public static class McpSignalNames
         McpSignals.Logs    => Logs,
         McpSignals.Traces  => Traces,
         McpSignals.Metrics => Metrics,
+        McpSignals.Alerts  => Alerts,
         _                  => "",
     };
 
@@ -137,8 +140,8 @@ public sealed record McpProfile
 
     /// <summary>
     /// False withdraws the tools that take a filter or a query written by the AI
-    /// (<c>logs_search</c>, <c>logs_aggregate</c>, <c>logs_query</c>, <c>traces_search</c>): a filter is a way to ask
-    /// about a hidden value.
+    /// (<c>logs_search</c>, <c>logs_aggregate</c>, <c>logs_query</c>, <c>traces_search</c>, <c>queries_save</c>): a filter is a
+    /// way to ask about a hidden value.
     /// </summary>
     public bool FreeFilters { get; init; } = true;
 

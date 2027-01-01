@@ -3,20 +3,24 @@
 Ameto serves a [Model Context Protocol](https://modelcontextprotocol.io) endpoint at `/mcp`, so an
 AI assistant — Claude Code, Cursor, VS Code, an agent of your own — can investigate logs and
 traces: look at the shape of a time window, read events, count and group them, open one event with
-what happened around it; find traces with TraceQL and read one as a tree of spans.
+what happened around it; find traces with TraceQL and read one as a tree of spans; see which alerts
+fire and propose a rule.
 
 Three things make it different from handing an assistant a read API key:
 
 - **The assistant gets tools, not the REST API.** Six read-only log tools, four
   [trace tools](#trace-tools), and the tools you publish yourself: a saved query with parameters,
   which the assistant calls by name. Answers are written for a model: grouped by message template,
-  cut to a size budget, with a cursor to continue.
+  cut to a size budget, with a cursor to continue. Where an admin allows it, the assistant also
+  [saves queries](#saved-queries) for the people who use Ameto, and reads the
+  [alerts](#alert-tools) and proposes rules for an admin to approve.
 - **Confidential values are hidden on the way out.** Field rules and value detectors replace them
   with tokens before an answer leaves the server — in events and in spans alike. The store, its
   indexes and the UI are untouched.
 - **Every call is recorded** in the log store itself, with what was asked and how much was hidden.
 
-It covers logs and traces. Metrics are not exposed yet.
+It covers logs and traces. Of the metrics it has the names and the labels, for a rule over one; their
+values are not exposed yet.
 
 The endpoint is on by default and useless until an admin creates a profile: without a profile key
 every request is answered `401`. `Ameto:Mcp:Enabled: false` removes it altogether (see
@@ -78,7 +82,7 @@ ones are kept.
 | Answer | Meaning |
 |--------|---------|
 | `401` | No profile key, or a key that belongs to no profile. An ingest or read API key is not a profile key, and neither is a user's token. |
-| `503` | The endpoint is switched off in Settings. |
+| `503` | The endpoint is switched off in Settings, or the server cannot read [the secret of its tokens](#tokens). `error` says which. |
 
 ## In the UI
 
@@ -89,8 +93,11 @@ ones are kept.
 | Connection | The endpoint's address and its switch, a ready snippet per client, the last 24 hours in four figures, and the server-wide [limits](#limits). |
 | Profiles | The [profiles](#profiles): a list, and the card of one — its tools in a group per signal, services, masking mode and limits. A key is shown once, when a profile is created or its key rotated. |
 | Masking | The [field rules](#field-rules) with the signals each applies to and how often each hid a value in the last day, the [rule packs](#rule-packs), what a span or a series never has hidden, the [detectors](#detectors), the token secret, and a preview: one real event — or span — as it is stored next to the same one as an answer would carry it, with what hid each value. |
-| Tools | A switch per built-in tool for the whole server, by signal, the [published tools](#published-tools) with their editor and its test run, and the tool list one profile's key is offered. |
-| Activity | [The record of calls](#the-record-of-calls), newest first, by signal if asked, and one call taken apart: arguments, the filter — or the TraceQL — as written, what was hidden and by what. |
+| Tools | A switch per built-in tool for the whole server, in a group per signal and one each for the [saved queries](#saved-queries) and the [alerts](#alert-tools), the [published tools](#published-tools) with their editor and its test run, and the tool list one profile's key is offered. |
+| Activity | [The record of calls](#the-record-of-calls), newest first, by signal or those about the alerts if asked, and one call taken apart: arguments, the filter — or the TraceQL — as written, what was hidden and by what, what it saved. |
+
+The rules an assistant proposes are on the **Alerts** page, above the rules in force, for administrators: see
+[Alert tools](#alert-tools).
 
 Everything the page does goes through the [settings API](#settings-api) below.
 
@@ -100,11 +107,11 @@ A profile is a key and what that key may do.
 
 | Setting | Default | Meaning |
 |---------|---------|---------|
-| Tools | the six log tools | Which tools the profile is offered. A tool that is switched off is not in its tool list and cannot be called. The [trace tools](#trace-tools) are each profile's own choice: a new profile is not given them. |
+| Tools | the six log tools | Which tools the profile is offered. A tool that is switched off is not in its tool list and cannot be called. The [trace tools](#trace-tools), `metrics_catalog`, and the tools of the [saved queries](#saved-queries) and of the [alerts](#alert-tools) are each profile's own choice: a new profile is not given them. In Settings the switch of a whole group leaves a tool marked `writes` as it is: what saves something is switched on by itself. |
 | Tools mode | built-in and published | `publishedOnly` offers no built-in tool: the profile can call the [published tools](#published-tools) it was granted and nothing else. |
 | Services | all | The services whose events and spans the profile sees. Events and spans of other services are neither returned nor counted. |
 | Masking | Standard | `standard` or `strict` — see [Hidden values](#hidden-values). One mode for every signal. |
-| Free-form filters | on | Off withdraws `logs_search`, `logs_aggregate`, `logs_query` and `traces_search`, the tools that take a filter the assistant writes. |
+| Free-form filters | on | Off withdraws `logs_search`, `logs_aggregate`, `logs_query`, `traces_search`, `queries_save`, `alerts_preview` and `alerts_create`, the tools that take a filter the assistant writes. |
 | Rows per call | 200 | The most rows one answer returns: events, or the traces of a trace search. |
 | Time window | 24 h | The widest window one call may ask for. A wider one is narrowed to its most recent part, and the answer says so. |
 | Calls per minute | 30 | Counted per calendar minute; every call counts, one that is refused included. A call past it is refused with the seconds left. |
@@ -132,6 +139,13 @@ the server's instructions to a profile with log tools alone say nothing about tr
 | `logs_query` | A table of fields of events, or of values picked from each group of events — out of a JSON or an XML body too, and by a subquery. For a profile with `traces_search` as well, of spans and of events and spans together. See [Queries](#queries). |
 | `logs_context` | One event in full, the events of its service just before and after it, and the events of its trace. |
 | `logs_fields` | The properties found in recent events: how often, which type, sample values, whether hidden — `= only` for a field hidden in every service the profile reads, `= only, no token` for one that some of them show as stored (see [Tokens](#tokens)). Ends with a filter-syntax reference. |
+| `queries_save` | Keeps a query by name for people to open and run. Off until an admin switches it on. See [Saved queries](#saved-queries). |
+| `queries_list` | The queries the profile has saved. |
+| `alerts_list` | The alert rules over what the profile reads, with their state, and its own drafts. See [Alert tools](#alert-tools), for the three below too. |
+| `alerts_history` | When those rules fired and were resolved. |
+| `alerts_preview` | What a rule would say now and when it would have fired, without saving it. |
+| `alerts_create` | Saves a draft of a rule for an admin to approve. Off until an admin switches it on. |
+| `metrics_catalog` | The names, kinds and units of the metrics, and the labels of one: what a rule over metrics is written with. No values. |
 
 A built-in tool can be switched off for the whole server (Settings → AI / MCP → Tools, or
 `disabledTools` in `PUT /api/mcp/settings`). It is then offered to no profile, whatever the
@@ -243,6 +257,125 @@ select @tr, first(@name where @duration > 500) as slow, first(@mt where @l = 'Er
 - While the trace store is reading its disk after a start, or could not read a part of it, the answer says
   so, also of a trace asked for by its id, `@tr = '…'`; after it has shut down such a query is refused, and
   one that reads events alone is not.
+
+### Saved queries
+
+With `queries_save` the assistant keeps a query, under a name, for the people who use Ameto. They find it on
+the **Query** page in the list **From AI**, with the profile's name and the time it was saved, open it, run it,
+and save a copy of their own if they want to change it. It is one list for everybody, of which each sees the
+queries over what they may read: the Logs scope for a query of events, Traces for one of spans. An admin
+removes a query from it.
+
+**Nobody's assistant saves anything until an admin allows it.** `queries_save` and `queries_list` are switched
+on in a profile by name, and `queries_save` goes with its free-form filters. A query over events is saved by a
+profile that has a tool which reads the logs, and one over spans by a profile with `traces_search`: saving
+opens no signal.
+
+**A query is judged before it is kept, as one that `logs_query` runs**, and refused in the same words. What is
+kept is the text as the assistant wrote it, but for its conditions, which are written out anew where they have
+to say something else:
+
+- **A token becomes the value it stands for**, where a search would take it, and nowhere else. People run the
+  query with their own rights and are shown the values, and a token means nothing on the Query page. A token
+  the server no longer remembers is refused: the assistant runs the search again and saves with the new one.
+- **The services of a limited profile are written into the query**, and into its subqueries:
+  `and @service in ['payments', 'orders']`, unless it names some of them itself. One that asks for
+  another service is refused, and the assistant is told which it may ask for. A query of a profile that
+  sees every service is given nothing.
+- **Plain words** become the conditions the search ran with: on the message template and the exception.
+
+The assistant reads its queries back with `queries_list`, its own and no other profile's, **by the rules of
+that moment**. A token it wrote the query with is that token again. Any other value that a rule or a detector
+hides stands as `(hidden)`, also one a rule hides since: it is not turned into a token, or a list of made-up
+values would come back as the tokens of them all. Saved back with that word in a string, a query is refused: it would
+look for the word, in the place of the query that had the value. The assistant writes the value or its token there. Where the profile sees less than it did — it is limited to
+services the query goes beyond, or lost the logs or the spans — the text is not shown.
+
+**What is kept shows what it holds.** A character that does not show — one that turns the direction of the
+writing, a blank letter, a soft hyphen — is refused in a name and in a query, but for the two that Persian and emoji
+are written with.
+
+A profile keeps at most 50 queries. One saved under a name it has used, in any case, takes the place of
+that query. A query outlives its profile and keeps its name. Each save is in
+[the record of calls](#the-record-of-calls), with what it saved.
+
+### Alert tools
+
+| Tool | What it does |
+|------|--------------|
+| `alerts_list` | The rules over what the profile reads: what each watches, its threshold, its value at the last check, the groups that fire, the silences, and the kinds of channels it is sent by. Then the profile's own drafts that wait. `firing: true` for those that fire now, `rule` for one by its id. |
+| `alerts_history` | When those rules fired and were resolved, newest first, with the value they fired at. The last day by default. |
+| `alerts_preview` | What a rule would say now and, with `range` (`6h`, `1d`, at most `7d` and the profile's window), when it would have fired. Saves nothing. |
+| `alerts_create` | Saves a draft of a rule. `name` and `why` — the reason, for the admin — are required. |
+| `metrics_catalog` | The metrics with their kinds and units; with `metric`, the labels of one and up to 20 values of each. No values of the metrics themselves. It is the tool a profile needs for rules over metrics. |
+
+**A rule an assistant proposes does nothing until an admin approves it.** It stands on the **Alerts** page, above the
+rules in force and for administrators alone, with the profile's name and its reason. *Review* opens it in the
+rule editor with the preview of the last day; the admin changes what they like, adds the channels and approves it,
+or rejects it. What comes into force is the rule as it stood in the editor then, and not what the assistant may have
+written over the draft meanwhile. From then on it is the admins': the assistant reads it as any other rule and cannot
+change it, turn it off or delete it. An approved rule without a channel fires on the Alerts page only.
+
+**No tool takes or gives anything about a channel** but its kind and how many there are: `sent by: Telegram, Email ×2`.
+An assistant does not acknowledge, silence or switch off a rule either.
+
+**A rule is written in the words of the searches**, for any of the three signals, and each needs a tool that reads
+that signal: one that reads the logs, `traces_search`, `metrics_catalog`.
+
+| `signal` | What is compared with `threshold` |
+|----------|----------------------------------|
+| `logs` | `filter` as `logs_search` takes it, and `measure`: `count` (the default), or `count_of`, `sum`, `min`, `max`, `avg` of a `property`. |
+| `traces` | `filter` in TraceQL as `traces_search` takes it, and `measure`: `count` of spans, `error_rate` in percent, `p50`, `p95`, `p99`, `max`, `avg` of their durations in milliseconds; or `traces`, the number of traces a `trace_search` finds, as the Traces page lists them. |
+| `metrics` | `metric`, `aggregation` (`last`, `avg`, `min`, `max`, `sum`, `rate`, `increase`, `quantile`) and `labels`. |
+
+With `group_by`, an alert for each group, or with `per_group: false` one for the group furthest past the threshold;
+`comparator`, `window` (5 minutes by default, at least one), `for`, `severity`. The rule goes through the checks the
+page saves one by ([API](API.md#alerts)), and a refusal begins with the argument it is about: `filter: …`,
+`group_by: …`. A character that does not show, such as one that turns the direction of the writing, is refused anywhere in it: the
+admin has to read the rule that will work. So is `(hidden)`, which stands in `alerts_list` for a value the profile may
+not read, in the place of a value: a draft written anew with it would watch for that word.
+
+**It is judged as a search is, and then kept as a [saved query](#saved-queries) is.** The filter passes the guard in
+the same words; a hidden field can be counted and grouped by, and not summed or put against a threshold of its own;
+a token becomes its value where a search would compare it — in a filter, or as the value of a label whose
+values are hidden from every service the profile reads — and nowhere else. The services of a limited profile are written into the rule,
+since it goes on working where no profile is asked: into the filter, or as the label `service.name` of a metric — there as the metric's own
+series spell them, since labels are compared letter for letter.
+Such a profile may count the traces of one of its services, and by nothing but the service: the other fields of a
+`trace_search` are asked of the whole trace, the spans of other services in it. A preview leaves out of a `sum`, a
+`min`, a `max` and an `avg` the values an [aggregate](#aggregates) leaves out, and says how many; a rule in force
+counts them in. One whose `range` takes longer to read than a call has answers with the value now and the most recent
+part of the history, and says how much of it was read.
+
+**What a profile is told of the rules**, whoever wrote them, is what it could have asked itself:
+
+- A profile limited to services is told of the rules that are of its services by themselves — their filter says so — and
+  of no others, nor how many there are: that a rule `count(*) where Amount > 1000000` fires is an answer about every
+  service. A rule over a signal the profile has no tool for is not listed, and the answer says which signals those are.
+- A value a person typed into a filter stands as `(hidden)` where a rule or a detector hides it, and is not turned into a
+  token. A rule whose filter the guard would refuse — one that orders a hidden field — is listed by its name and its state, without its
+  filter and its numbers. Names, reasons of silences and the keys of groups go past the rules and the detectors.
+- The value of a rule that sums a hidden field is not shown, nor one that reads as an identifier, nor — of a rule in
+  force, which adds up what an answer leaves out — a sum, a `min`, a `max` or an `avg` of a billion or more, unless a
+  `keep` rule shows the field. The threshold, which somebody wrote, is.
+- Groups of one value, and groups whose values are hidden, come in the order of their keys as the answer shows them:
+  any other would say how the hidden ones compare. So do the values of a label in `metrics_catalog`. A rule keeps of a
+  key longer than 256 characters its beginning alone, and such a key is shown as `(a text too long to show)`, but for a template
+  and the like and a field a `keep` rule shows: of a card number cut in two no detector knows the half.
+- Of a rule saved since its last check the state is not shown: it is that of the rule as it was. Nor is the time a rule
+  that goes on firing was last sent, where that was before it was last changed.
+- A limited profile gets no entry of a rule's history from before the rule was last changed: it may have been of other
+  services then. Any other is told that there was one, without the numbers.
+- What is wrong with a rule that cannot be checked or sent is on the Alerts page, and not in an answer: the words
+  may quote a value or an address.
+- A rule that watches the assistants' own calls is not listed, or the assistant would read how near it is to being
+  noticed: one that names the service `ameto-mcp` — but to a profile given that service by name —, and one that names no service and has a field of [the record of calls](#the-record-of-calls)
+  little else has — `RefusalKind`, `Refusal`, `Repeats`, `Masked`, `MaskedBy`, `Tool`, `ToolId`, `Profile`, `ProfileId` — or the words
+  `AI call`. One on `Status` or `ElapsedMs` alone could be of anything and is listed: name the service in it.
+
+A draft is read back by its profile alone, with the tokens it was written with. `draft` with its id writes a draft that
+still waits anew. At most 20 wait at a time, and then the assistant is told to replace one or to ask for a decision.
+Drafts outlive their profile.
 
 ### What an answer looks like
 
@@ -612,7 +745,8 @@ one. A filter that asks for a service the profile does not see (`{ service = "ot
 nothing, and is answered so at once, as for a service that does not exist.
 
 With tracing switched off on the server (`Ameto:Tracing:Enabled: false`) no trace tool is offered
-to any profile, whatever its list says; `GET /api/mcp` marks them `available: false`.
+to any profile, whatever its list says; `GET /api/mcp` marks them `available: false`. Nor is an alert tool:
+the alerts need the traces and the metrics, and are off where either is.
 
 ## Published tools
 
@@ -819,7 +953,8 @@ rule hiding never shows what it hid. A `keep` moved onto `@name` or off it witho
 given those of a `keep` on its new field — `traces` on `@name`, `logs` anywhere else: what it
 showed where it was says nothing of what it should show there, and a `keep` for logs moved onto
 `@name` would show the log property whole in Strict mode, which nothing says it was written for.
-Metrics have no tools yet; a rule for them waits for the tools.
+In metrics a rule is about the labels: in `metrics_catalog`, and in the rules and the groups
+of the [alert tools](#alert-tools).
 
 A new installation starts with three `remove` rules — `*Password*`, `*Secret*`, `Authorization` —
 for every signal, and with the personal-data pack below.
@@ -897,6 +1032,11 @@ of the digits are decimal that they could read as a phone number or an IIN, one 
   Where tokens have to match across fields, store the value in one spelling.
 - **A token cannot be turned back into its value** without the secret. Rotating the secret
   (Settings → Masking, or `POST /api/mcp/secret/rotate`) changes every token.
+- **Without the secret there are no answers.** The secret is encrypted with the server's master key.
+  While the server cannot read it — it was started with another master key, or the value is
+  damaged — the endpoint answers `503`, switched on or not, and so do the preview and a tool's test
+  run in Settings. The old master key brings the same tokens back; rotating the secret opens the
+  endpoint with new ones ([CONFIGURATION.md](CONFIGURATION.md#ai-endpoint-ametomcp)).
 
 **Searching by a token.** In `CardNumber = 'h:92f7e6d86459'` the server puts the value in the
 token's place, so the search uses the index as any other. It does that in the parsed filter, where
@@ -1072,6 +1212,18 @@ asked only about the spans the profile sees.
   of the same kind as a guessed equality. So is what a refusal tells: a token compared with a
   field no rule hides is let through only when its value is a card number, an IIN or an email
   address, so whether a value hidden by a rule has one of those shapes can be told.
+- **A saved query shows people the value a token stood for.** That is what it is for: whoever opens it may
+  read the field on the Logs page too. It is not shown to an assistant again, but by the rules above. A
+  token taken from a span may be saved in a query over events, where a rule hides the field in both: then
+  somebody with the Logs scope and without Traces reads a value that came of a span.
+- **An alert rule goes on comparing what it was approved with.** A token in it is the value from the moment it
+  is saved, on the Alerts page too, and its notifications name the values of its groups as they are stored: they
+  go to people. Of a rule an assistant is told only what [Alert tools](#alert-tools) says.
+- **Which groups a rule in force tracks can be learnt.** Of more groups with one value than it may track, it takes up those
+  first whose keys come first as they are stored, and the assistant sees the tokens of the ones it tracks: one yes or no
+  about their order for each rule an admin approves.
+- **A rule that names no service counts the assistants' calls with the other events**, as it does for people, and its value
+  is shown to a profile of every service. A rule an assistant proposes leaves them out.
 - **Built-in fields are never hidden**: the timestamp, level, service, trace and span ids, event
   references. Of a span: its ids, service, kind, status, start and duration — and its name, but
   for a rule on `@name` for traces.
@@ -1092,8 +1244,10 @@ asked only about the spans the profile sees.
 | AI searches at once | 2 | A third call waits up to 10 s for a place, then is refused. |
 | Filter or query | 4 000 characters | Fixed. Parentheses nest at most 32 deep. |
 | Arguments of one call | 6 000 characters of JSON | Fixed. |
+| Saved queries of a profile | 50 | Fixed. A query has at most 8 000 characters as it stands in an address, where the page sends it and the server takes a line of 8 KB: a space, a quote or a bracket is three there, a Cyrillic letter six. The services of the profile count, and each token as 256. |
+| Drafts of a profile that wait for an admin | 20 | Fixed. One approved or rejected makes room. A name has at most 120 characters, the reason 500. |
 
-The last two are what the record of calls keeps of a call, whole. A call is refused rather than
+The filter and the arguments are what the record of calls keeps of a call, whole. A call is refused rather than
 run with more than its record holds, so there is no part of a filter past the record's reach.
 
 An AI call that reads logs also takes one of the server's search slots and runs under the search
@@ -1135,14 +1289,15 @@ Every call is written to the log store as an event of the service `ameto-mcp`, w
 |----------|---|
 | `Tool`, `Profile`, `ProfileId` | |
 | `ToolId` | Which tool of that name the call was to: `built-in`, a published tool's id — the one the profile was granted under that name, else one it was not, whose call is refused; so that the calls of a published tool saved under a name a later build gave a built-in tool are told apart from the built-in one's —, or `none` for a name no tool had: such a call is not counted for a tool published under that name later. Absent only on a record an earlier build wrote, which is read by its name. |
-| `Signal` | `logs` or `traces`: what the tool reads. A published tool reads logs. A call of `logs_query` is one of `logs`, whatever its query reads: that is in `Filter`. A record written before there were other signals has none, and was a log call. |
+| `Signal` | `logs`, `traces` or `metrics`: what the tool reads. `alerts` for `alerts_list` and `alerts_history`, which read the rules; `alerts_preview` and `alerts_create` have what their rule is over. A published tool reads logs. A call of `logs_query` is one of `logs`, whatever its query reads: that is in `Filter`. A record written before there were other signals has none, and was a log call. |
 | `Status` | `OK`, `Trimmed` (cut to the budget, a table whose scan stopped early, or a trace search its filter's patterns stopped after it had moved), `Refused`, `Timed out`, `Failed` |
-| `Events`, `Masked`, `Tokens`, `ElapsedMs` | Events returned, values hidden, estimated size, time taken. |
+| `Events`, `Masked`, `Tokens`, `ElapsedMs` | Events returned — or queries saved or listed, rules listed or saved, entries of a history, values of a preview —, values hidden, estimated size, time taken. |
 | `MaskedBy` | Values hidden, by what hid them: `rules` (a field rule) and `strict` (Strict mode) count by field path, `detectors` by detector id — `cardNumber`, `email`, `phone`, `iin`, `secret`, `iban`, plus `unscannable` and `tooDeep` for a text or a value hidden whole because it could not be looked through. `ruleIds` counts the same values as `rules`, by the id of the rule that decided. |
 | `Arguments` | As the assistant sent them, whole: a token stays a token. |
 | `Filter` | The filter a search asked with. For a published tool, its template with the call's arguments in place — what the arguments alone do not show. As written and whole: a token in it is still a token, and the filter with the value in the token's place is not kept anywhere. Absent when the call had no filter. |
+| `Saved` | What the call saved for people: `query “Slow payments”`, `draft “Payments fail”`. Absent on a call that saved nothing. |
 | `Refusal` | Why a refused call was refused. |
-| `RefusalKind` | The same in one word: `input` (the arguments: a filter that does not parse, an unknown parameter, a bad cursor or time, a cursor handed on by another search), `limit` (calls per minute, AI searches at once, the server's search slots, the 10 000 spans one answer reads of a trace), `masking` (a hidden field asked about in a way that would spell it out, or a token nobody was given), `scope` (a tool, a service, an event, a trace or a span the profile does not reach), `unavailable` (the log store, or for a trace tool the trace store, has shut down — or, for `traces_get`, the trace store was not whole while the call read it, and what it asked for was not in what it read). An alert rule on `RefusalKind = 'masking'` watches for an assistant probing hidden values. |
+| `RefusalKind` | The same in one word: `input` (the arguments: a filter that does not parse, an unknown parameter, a bad cursor or time, a cursor handed on by another search), `limit` (calls per minute, AI searches at once, the server's search slots, the 10 000 spans one answer reads of a trace), `masking` (a hidden field asked about in a way that would spell it out, or a token nobody was given), `scope` (a tool, a service, an event, a trace or a span the profile does not reach), `unavailable` (the log store, or for a trace tool the trace store, has shut down — or, for `traces_get`, the trace store was not whole while the call read it, and what it asked for was not in what it read). An alert rule on `@service = 'ameto-mcp' and RefusalKind = 'masking'` watches for an assistant probing hidden values, and `alerts_list` does not show it ([Alert tools](#alert-tools)). |
 | `Repeats` | On a call refused because the profile's minute was spent: which such refusal of that minute it is, from `1`. Only the 1st, 2nd, 4th, 8th… are written down, so a client that keeps asking fills no store, and the last record of a minute says about how many calls there were. Absent on every other call. |
 | `Client` | The client's name and version, when it gives them, and the protocol revision it spoke: `my-agent 1.4 · MCP 2026-07-28`. |
 
@@ -1155,6 +1310,18 @@ assistant typed, and may contain a value typed in full.
 write the record of a call that was never made. Nothing is dropped; the name says how it came.
 
 ## Upgrading and rolling back
+
+**Upgrading to the build with the alert tools** shows no profile a rule and lets none propose one: the four tools
+and `metrics_catalog` are off in the profiles there are and in a new one, until an admin switches them on. A
+published tool saved under one of these names keeps it, as below. A build before this one reads no drafts; they
+stay in the database, and are on the Alerts page again when this build is back. A rule that was approved is a rule
+like any other, for that build too.
+
+**Upgrading to the build where the assistant saves queries** lets no profile save anything: `queries_save` and
+`queries_list` are off in the profiles there are and in a new one, until an admin switches them on. A
+published tool saved under one of these names keeps it, as below. A build before this one does not know the two
+tools, and a profile that has them is saved in its Settings only without them; the queries stay in the
+database, and are in the list again when this build is back.
 
 **Upgrading to the build where `logs_query` reads spans** changes something for the profiles that have both
 `logs_query` and `traces_search`, and for no other: they may ask `from spans`. Such a query shows spans of the
@@ -1215,14 +1382,14 @@ ordinary events, and trace calls stay in it. Three things to know:
 
 ## Settings API
 
-Under `/api/mcp`. Reading needs the `manager` role, every change `admin`.
+Under `/api/mcp`, for the `admin` role: reading as well as every change ([ROLES.md](ROLES.md)).
 
 | Endpoint | |
 |----------|---|
-| `GET /api/mcp` | The section: `path`, `enabled`, `signals` (what this server keeps: `logs`, and `traces` unless tracing is switched off), `limits`, `detectors`, `tools` (the built-in ones, each with its `signal`, `defaultOn` — given to a new profile: the log tools —, `available` — false when the server keeps nothing of the tool's signal, so no profile is offered it — and `enabled`), `secretCreatedAt`. |
+| `GET /api/mcp` | The section: `path`, `enabled`, `signals` (what this server keeps: `logs`, `traces` unless tracing is switched off, and `metrics`), `limits`, `detectors`, `tools` (the built-in ones, each with its `signal`, the `group` it is listed under — its signal, `queries` or `alerts` —, `writes` — it leaves something behind for people —, `defaultOn` — given to a new profile: the log tools —, `available` — false when the server keeps nothing of the tool's signal, so no profile is offered it — and `enabled`), `secretCreatedAt`, `secretReadable` (false while the server cannot read [the secret of the tokens](#tokens): the endpoint is then closed, whatever `enabled` says). |
 | `PUT /api/mcp/settings` | `enabled`, `detectors` (ids), `disabledTools` (names of built-in tools), `responseBudgetTokens`, `maxWindowMinutes`, `maxEvents`, `callsPerMinute`, `maxConcurrent`. A field left out keeps its value. |
 | `GET /api/mcp/summary` | The calls of the last `hours` (24 by default) added up: `calls`, `profiles`, `events`, `medianEvents` (of the calls that returned any), `masked` and `maskedBy` (`rules`, `strict`, `detectors`), `statuses`, `signals` (the calls by the signal they read), `refusals` by kind, `unrecorded`, and the hidden values by rule id (`rules`) and by detector id (`detectors`). `calls` and `statuses` count the calls that were written down. Refusals past a profile's minute are counted by what their records say (`Repeats`), not by how many records there are: `refusals.limit` is at least that many, `unrecorded` is how many of them left no record of their own, and `thinned` is true whenever there are any — then every figure they are part of is a floor, `unrecorded` 0 included: a minute whose last record is its 2nd refusal may have had a 3rd. `partial` is true when the window holds more than 50 000 calls or the read ran out of time: the figures are then of the newest calls only. |
-| `POST /api/mcp/secret/rotate` | A new token secret. |
+| `POST /api/mcp/secret/rotate` | A new token secret → `{ secretCreatedAt }`. It also opens an endpoint that was closed because the secret before it could not be read. |
 | `GET /api/mcp/profiles` | Profiles, each with an 8-character preview of its key's hash and the ids of the published tools it is granted (`publishedTools`). |
 | `POST /api/mcp/profiles` | Create: `name`, `description`, `toolsMode`, `tools`, `services`, `maskingMode`, `freeFilters`, `maxEvents`, `maxWindowMinutes`, `callsPerMinute`, `publishedTools`. Answers `{ profile, key }` — the only time the key is returned. |
 | `PUT /api/mcp/profiles/{id}` | Change the profile's settings. A field left out keeps its value, as for `PUT /api/mcp/settings`: `{ "name": "…" }` renames the profile and changes nothing else. A list that is given is the whole list — `services: []` is every service, and a tool left out of `publishedTools` is withdrawn. `maskingMode` and `toolsMode` are names; a number is refused. |
@@ -1237,4 +1404,4 @@ Under `/api/mcp`. Reading needs the `manager` role, every change `admin`.
 | `POST /api/mcp/tools/test` | `{ tool, profileId, arguments, id? }` → `{ text, isError, status, filter, events, masked, maskedBy, tokens, elapsedMs, definition }`, `maskedBy` in the three groups of the record of calls. Saves nothing. |
 | `GET /api/mcp/tools/usage` | Calls over the last `days` (7 by default), from the record of calls: `builtIn` by the built-in tool's name, `published` by the published tool's id, and `calls` by name alone, as an earlier build counted them — for a name a published tool and a built-in one share, both together. A call to a name no tool had (`ToolId` `none`) is counted in `calls` alone, whatever tool has the name since. A record an earlier build wrote, which has no `ToolId`, counts for the built-in tool of its name if that build had one — a log tool — and else for the published tool that has its name now, one saved under a name a built-in tool took later included, while it keeps that name; when no published tool has the name now — renamed or deleted since —, the record is counted in `calls` alone. `partial` when the read stopped early. |
 | `POST /api/mcp/preview` | The most recent event matching `filter` in the last 24 hours that is not a record of the AI's own calls (service `ameto-mcp`) — read page by page down the day until one is found, however many such records are newer — as stored (`stored`) and as an answer would carry it (`sent`) under `mode` (or a profile's), with what was hidden (`masked`: `total`, `rules`, `strict`, `detectors`). `found` says whether there was one, and `partial` — for an event as for a span — is true when the time budget (for a span, also a millisecond that holds more matching spans or traces than the largest page keeps, a page's budget of some 100 000 spans asked about spent before the page got under the instant it went on from, or a stored file that would not read just then) stopped the search or the read before its end, or the filter's pattern ran out of time on an event, so that `found: false` is then no answer that there is no such event or span. Each of `sent.properties` is `{ name, value, stored }`: `stored` is the name the property is stored under, which differs from `name` when the name itself held a value and went out as a token. With a `profileId`, only an event of a service the profile reads, as for a span. Admin only: it returns the stored event. With `signal: "traces"`, a span instead: of `trace` (32 hex digits), the span `span` (16) or else the trace's root; without `trace`, the span `query` (TraceQL) matched in the newest trace it finds in the last 24 hours, read page by page down the day until one is found. With a `profileId`, only a span of a service the profile reads. Answers `{ signal, found, partial, traceId, spanId, service, startTimeUnixNano, durationNanos, kind, status, name, attributes, masked }`: the four after `service` as the traces API gives them, which no rule changes; `name` and each of `attributes` are `{ stored, sent, by }` — an attribute also with its `key` and the `name` it is sent under — `sent` and `name` are null for an attribute an answer leaves out, and `by` says what hid the value: `rule:<id>`, `strict`, `detector:<id>`. `attributesUnreadable` is true when the stored attributes could not be read. A `400` when tracing is switched off, and one with `field` `query` when the query does not parse (`Invalid TraceQL: …`) or could not be run to its end — a regular expression in it ran longer than 250 ms on one value, or the matches of all the pages it read longer than 5 s together (`TraceQL error: …`, in the engine's words, which name the pattern); a `503` when the trace store has shut down. |
-| `GET /api/mcp/activity` | The record of calls, newest first: `profile`, `tool`, `status`, `signal` (`logs`, `traces`), `from`, `to`, `count`, and `afterTs` / `afterId` to continue. Each call carries the properties of [the record](#the-record-of-calls), `repeats` and `signal` among them, and which tool of its name it was to: `toolId`, a published tool's id, and `builtIn`, true for a built-in tool — `toolId` null and `builtIn` false on a call to a name no tool had, both null on a record an earlier build wrote. |
+| `GET /api/mcp/activity` | The record of calls, newest first: `profile`, `tool`, `status`, `signal` (`logs`, `traces`, `metrics`, or `alerts` for the calls of the [alert tools](#alert-tools), whatever their rule is over), `from`, `to`, `count`, and `afterTs` / `afterId` to continue. Each call carries the properties of [the record](#the-record-of-calls), `repeats`, `signal` and `saved` among them, and which tool of its name it was to: `toolId`, a published tool's id, and `builtIn`, true for a built-in tool — `toolId` null and `builtIn` false on a call to a name no tool had, both null on a record an earlier build wrote. |
