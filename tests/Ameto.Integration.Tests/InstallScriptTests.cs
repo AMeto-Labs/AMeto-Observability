@@ -180,6 +180,20 @@ public sealed class InstallScriptTests : IDisposable
         Assert.Equal(UnixFileMode.None, File.GetUnixFileMode(Path.Combine(data, "Ameto.db")) & Others);   // the service's own in it
     }
 
+    /// <summary>As of a config.yml that is a link to a file on a read-only mount.</summary>
+    [Fact]
+    public async Task On_Linux_a_config_whose_rights_cannot_be_set_does_not_leave_the_service_stopped()
+    {
+        MakeBundle(Shell);
+        MakeEarlierInstall(Shell);
+
+        var run = await Run(Shell, lockedConfig: true);
+
+        Assert.True(run.Exit == 0, run.Output);
+        Assert.Contains("could not be set", run.Output, StringComparison.Ordinal);
+        Assert.Contains("start ameto", File.ReadAllLines(Calls));
+    }
+
     private const UnixFileMode Others = UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
 
     /// <summary>By the end of the path: the bash of Git may write its beginning as <c>/tmp</c>.</summary>
@@ -287,7 +301,8 @@ public sealed class InstallScriptTests : IDisposable
         OperatingSystem.IsWindows() && script == Shell ? $"/{char.ToLowerInvariant(path[0])}{path[2..].Replace('\\', '/')}" : path;
 
     private async Task<(int Exit, string Output)> Run(
-        string script, int? port = null, string? data = null, bool uninstall = false, string? answer = null, string? shared = null)
+        string script, int? port = null, string? data = null, bool uninstall = false, string? answer = null, string? shared = null,
+        bool lockedConfig = false)
     {
         bool shell = script == Shell;
         var start = new ProcessStartInfo(shell ? Bash() : "pwsh")
@@ -311,6 +326,7 @@ public sealed class InstallScriptTests : IDisposable
         start.Environment["TEST_CALLS"]    = ForScript(script, Calls);
         start.Environment["TEST_RIGHTS"]   = ForScript(script, Rights);
         start.Environment["TEST_SHARED"]   = shared is null ? "" : ForScript(script, shared);
+        start.Environment["TEST_LOCKED"]   = lockedConfig ? "1" : "0";
         start.Environment["TEST_SYSTEM"]   = WorkingDirectory(script);
         start.Environment["TEST_TERMINAL"] = answer is null ? "0" : "1";
         start.Environment["TEST_ANSWER"]   = answer ?? "yes";   // without a terminal nobody may take it
@@ -361,7 +377,8 @@ public sealed class InstallScriptTests : IDisposable
             SERVICE_USER="$(command id -un)"   # the files are of who runs the tests
             shared_directory() { [[ "$1" -ef "$TEST_SHARED" ]]; }
         fi
-        sleep() { :; }; id() { :; }; useradd() { :; }; userdel() { :; }; chown() { :; }
+        sleep() { :; }; id() { :; }; useradd() { :; }; userdel() { :; }
+        chown() { [[ "$1" != :* || "$TEST_LOCKED" != 1 ]]; }   # :group is asked for config.yml alone
         journalctl() { echo "Listening on: http://localhost"; }
         systemctl() {
             if [[ "$1" != show ]]; then echo "$*" >> "$TEST_CALLS"; return 0; fi

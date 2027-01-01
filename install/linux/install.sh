@@ -293,8 +293,8 @@ own_files() {
 
     chown -R "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR"
     # By name: where config.yml is a link, the line above changed the link and not the file.
-    chown ":$SERVICE_USER" "$config"
-    chmod g+r,o-rwx "$config" || warn "The rights of $config could not be set."
+    # A file that cannot be changed stays as it is: the service is stopped here, and has to start again.
+    { chown ":$SERVICE_USER" "$config" && chmod g+r,o-rwx "$config"; } || warn "The rights of $config could not be set."
 
     if shared_directory "$data"; then
         # It is others' too: only what the service has in it.
