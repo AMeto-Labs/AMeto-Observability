@@ -104,6 +104,7 @@ public sealed class UpdateChecker(
         if (watchtower.ConfigurationProblem is { } problem)
             logger.LogWarning("{Problem}: updating the container from Settings → Updates is off", problem);
 
+        ClearCutOffUpdate();
         if (!_opts.Enabled) return;
 
         var interval = TimeSpan.FromMinutes(Math.Max(15, _opts.CheckIntervalMinutes));
@@ -113,6 +114,21 @@ public sealed class UpdateChecker(
         {
             await CheckAsync(ct).ConfigureAwait(false);
             await Task.Delay(interval, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>After a kill in the middle of a self-update the install folder holds files of both versions.</summary>
+    private void ClearCutOffUpdate()
+    {
+        if (!OperatingSystem.IsLinux() || !CanSelfUpdate) return;
+        try
+        {
+            if (InPlaceUpdate.Recover(AppContext.BaseDirectory))
+                logger.LogWarning("An update was cut off in the middle: the files of {Version} were put back", RunningVersion);
+        }
+        catch (Exception ex)
+        {
+            logger.LogError(ex, "What an earlier update left in {Folder} could not be cleared", AppContext.BaseDirectory);
         }
     }
 

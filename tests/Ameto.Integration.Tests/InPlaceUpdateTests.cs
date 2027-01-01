@@ -96,6 +96,39 @@ public sealed class InPlaceUpdateTests : IDisposable
         Assert.Equal(before.Append("config.yml.new = mine").Order(StringComparer.Ordinal), Files());
     }
 
+    /// <summary>
+    /// The states a kill leaves: the server is the last file to be replaced, so until it is the old version is
+    /// put back, and from then on the new one is whole.
+    /// </summary>
+    [Fact]
+    public void An_update_that_was_cut_off_is_undone_at_the_next_start_and_a_whole_one_is_not()
+    {
+        Install();
+        Assert.Equal("Ameto.Server", InPlaceUpdate.FilesInOrder(_dir)[^1]);
+        var before = Files();
+        Put(".update/new/Ameto.Server", "new server");
+        Put(".update/added.txt", "wwwroot/app.js\nwwwroot/fonts/inter.woff2\nwwwroot/fonts\n");
+        Put(".update/old/wwwroot/index.html", "old page");
+        Put("wwwroot/index.html", "new page");
+        Put("wwwroot/app.js", "new script");
+        Directory.CreateDirectory(At("wwwroot/fonts"));
+
+        Assert.True(InPlaceUpdate.Recover(_dir));
+        Assert.Equal(before, Files());
+        Assert.False(Directory.Exists(At("wwwroot/fonts")));
+        Assert.False(InPlaceUpdate.Recover(_dir));
+
+        // Cut off after the last file, while the old ones were still there.
+        InPlaceUpdate.Apply(Release(), _dir, _ => Plenty);
+        before = Files();
+        Put(".update/added.txt", "wwwroot/app.js\n");
+        Put(".update/old/Ameto.Server", "old server");
+        Put(".update/old/wwwroot/index.html", "old page");
+
+        Assert.False(InPlaceUpdate.Recover(_dir));
+        Assert.Equal(before, Files());
+    }
+
     private void Install()
     {
         Put("Ameto.Server", "old server");
