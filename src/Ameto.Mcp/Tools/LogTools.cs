@@ -430,6 +430,7 @@ internal sealed class LogTools(
         if (spec.Handed is { } handed && (handed.FromTicks != spec.Frame.FromTicks || handed.ToTicks != spec.Frame.ToTicks))
             NoteOtherWindow(sb, handed, spec.Frame, spec.OldestFirst);
         if (timedOut) sb.Append("note: the search ran out of its time budget, so this is a part of the result. Narrow the window or the filter.\n");
+        else if (page.PartialReason is { } reason) sb.Append("note: PARTIAL — ").Append(reason).Append(". Events may be missing.\n");
 
         EventTable.Write(sb, shown);
 
@@ -444,7 +445,7 @@ internal sealed class LogTools(
             sb.Append(trimmed ? "more: the answer reached its size budget. " : "more: ")
               .Append("call again with the same arguments and cursor=").Append(SearchCursor.Format(next.Ticks, next.Id, spec.Frame, spec.Print)).Append('\n');
         else if (shown.Count == 0 && spec.AfterTicks is null)
-            sb.Append("No events match in this window.\n");
+            sb.Append(page.PartialReason is null ? "No events match in this window.\n" : "No events match in the part of the window that was read.\n");
         else
             // After a cursor, an answer with nothing left to send is the end of what the answers
             // before it sent, which were events of this window: never "no events match".
@@ -453,7 +454,7 @@ internal sealed class LogTools(
         return new ToolResult
         {
             Text   = sb.ToString(),
-            Status = timedOut ? ToolResult.TimedOut : trimmed ? ToolResult.Trimmed : ToolResult.Ok,
+            Status = timedOut ? ToolResult.TimedOut : trimmed || page.PartialReason is not null ? ToolResult.Trimmed : ToolResult.Ok,
             Events = shown.Count,
             Stats  = stats,
             Filter = spec.AsWritten,
@@ -889,9 +890,10 @@ internal sealed class LogTools(
 
     /// <summary>
     /// A page of events: the ones found, whether there are more, and — when a whole page was
-    /// read without filling the request — the last event read, to go on from.
+    /// read without filling the request — the last event read, to go on from. With a reason where
+    /// the filter's pattern ran out of time on some values, and events may be missing from it.
     /// </summary>
-    private sealed record Page(List<LogEvent> Events, bool More, (long Ticks, ulong Id)? Resume);
+    private sealed record Page(List<LogEvent> Events, bool More, (long Ticks, ulong Id)? Resume, string? PartialReason);
 
     /// <summary>
     /// Reads up to <paramref name="want"/> events the profile may see. The filter already carries
@@ -904,9 +906,11 @@ internal sealed class LogTools(
         long? afterTicks, EventId? afterId, McpProfile profile, int want, CancellationToken ct)
     {
         int ask = (int)Math.Min(10_000, (long)want * 2 + 64);
-        var request = new QueryRequest
+        var compiled = CompiledFilter.Compile(filter);
+        var request  = new QueryRequest
         {
             Filter              = filter,
+            Prepared            = compiled,
             FromUtc             = from,
             ToUtc               = to,
             Count               = ask,
@@ -942,6 +946,6 @@ internal sealed class LogTools(
             more   = true;
             resume = (last.Timestamp.UtcTicks, last.Id.RawValue);
         }
-        return new Page(events, more, resume);
+        return new Page(events, more, resume, compiled.PartialReason);
     }
 }

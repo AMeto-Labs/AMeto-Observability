@@ -126,9 +126,13 @@ public static class EndpointMapper
 
             var levelSet = ParseLevels(levels);
 
+            // One with a subquery is compiled once its subqueries are answered (FilterScan).
+            var compiled = alsoReads != 0 ? null : Ameto.Query.Filtering.CompiledFilter.Compile(filter);
+
             var request = new QueryRequest
             {
                 Filter              = filter,
+                Prepared            = compiled,
                 FromUtc             = fromUtc,
                 ToUtc               = toUtc,
                 Count               = Math.Clamp(count, 1, 10_000),
@@ -190,11 +194,11 @@ public static class EndpointMapper
                     //
                     // A filter with `in (select …)` in it asks the events a question of its own first,
                     // under the same budget. What it could not find in full is said after the rows.
-                    IQueryExecutor source  = executor;
-                    string?        missing = null;
+                    IQueryExecutor source = executor;
+                    FilterScan?    scan   = null;
                     if (alsoReads != 0)
                     {
-                        var scan = await FilterScan.PrepareAsync(
+                        scan = await FilterScan.PrepareAsync(
                             executor, filter, fromUtc, toUtc, deadline.Token, spans: QueryEndpointMapper.SpansOf(traces));
                         // A trace store that closed under the subquery found nothing and does not say so: "not in" that is everything.
                         if (QueryEndpointMapper.Closed(alsoReads & QuerySource.Spans, storage, traces) is not null)
@@ -202,10 +206,12 @@ public static class EndpointMapper
                             await SafeErrorAsync(sse, QueryEndpointMapper.ClosedTracesMessage, ctx);
                             return Results.Empty;
                         }
-                        source  = scan;
-                        missing = scan.PartialReason;
+                        source = scan;
                     }
                     await sse.WriteLogEventsAsync(source.ExecuteAsync(request, deadline.Token), deadline.Token);
+
+                    // Known once the rows are read: the filter's pattern may have run out of time on some of them.
+                    string? missing = scan is not null ? scan.PartialReason : compiled!.PartialReason;
 
                     // CHECKED AFTER THE LOOP, not only in a catch filter: the executor turns
                     // cancellation into a normal end-of-stream on its hot paths (a
@@ -748,14 +754,18 @@ public static class EndpointMapper
                         catch (OperationCanceledException) when (deadline.TimedOut) { break; }
                     }
 
-                    if (counted == 0)
+                    if (counted == 0 && compiled.PartialReason is null)
                         await SafeDoneAsync(sse, ctx);
+                    else if (counted == 0)
+                        await SafePartialCountAsync(sse, CountsFrame(scan, buckets, bucketSeconds, buckets[0], PatternRanOut), ctx);
                     else if (!deadline.TimedOut)
                         { /* the client left between two slices */ }
                     else if (counted == nBuckets)
                         await SafeErrorAsync(sse, outOfTime, ctx);
                     else
-                        await SafePartialCountAsync(sse, CountsFrame(scan, buckets, bucketSeconds, buckets[counted], outOfTime), ctx);
+                        await SafePartialCountAsync(sse, CountsFrame(
+                            scan, buckets, bucketSeconds, buckets[counted],
+                            compiled.PartialReason is null ? outOfTime : outOfTime + " " + PatternRanOut), ctx);
                 }
                 catch (OperationCanceledException) when (deadline.TimedOut)
                 {
@@ -841,6 +851,7 @@ public static class EndpointMapper
             // text matches before trusting it); the deadline's linked source and timer are
             // re-armed per poll instead of rebuilt — a tail polls up to ten times a second.
             var prepared = KeptForATail(filter);
+            bool saidRanOut = false;   // once a connection, of a pattern that ran out of time
             using var deadline = guard.StartDeadline(ctx.RequestAborted);
             deadline.Disarm();
 
@@ -891,6 +902,9 @@ public static class EndpointMapper
                     // PageSize/MinInterval however fast the machine is.
                     int wanted = behind ? Math.Min(pageSize * CatchUpPageFactor, 10_000) : pageSize;
 
+                    // Each poll is a read of its own: what one spent on a slow pattern is not the next one's.
+                    var own = prepared?.ForOneRead() ?? Ameto.Query.Filtering.CompiledFilter.Compile(filter);
+
                     var request = new QueryRequest
                     {
                         Filter              = filter,
@@ -900,7 +914,7 @@ public static class EndpointMapper
                         AfterEventId        = cursor,
                         AfterTimestampTicks = cursorTs,
                         Levels              = levelSet,
-                        Prepared            = prepared,
+                        Prepared            = own,
                     };
 
                     int newCount = 0;
@@ -984,6 +998,14 @@ public static class EndpointMapper
                         // out: nothing here writes them again.
                         catch (OperationCanceledException) when (deadline.TimedOut) { }
                         deadline.Disarm();   // the budget is per poll: stop the clock while parked
+
+                        // The page has no place for it while the tail goes on, so the log says it.
+                        if (!saidRanOut && own.PartialReason is { } ranOut)
+                        {
+                            saidRanOut = true;
+                            loggerFactory.CreateLogger(QueryLogCategory).LogWarning(
+                                "A live tail may leave out events: in its filter {Reason}. Said once for this connection", ranOut);
+                        }
 
                         // The cursor follows the WRITER, not the enumerator: it moves past every
                         // row whose frame was accepted — a refused send's rows included, since
@@ -1324,8 +1346,9 @@ public static class EndpointMapper
     }
 
     /// <summary>
-    /// The last frame of a count its budget stopped, and the <c>done</c> after it. Bounded by a
-    /// deadline of its own, like <see cref="SafeErrorAsync"/>: the request's budget is spent.
+    /// The last frame of a count that is a part — its budget stopped it, or a pattern ran out of time — and the
+    /// <c>done</c> after it. Bounded by a deadline of its own, like <see cref="SafeErrorAsync"/>: the request's
+    /// budget may be spent.
     /// </summary>
     private static async Task SafePartialCountAsync(SseJsonWriter sse, EventCountsFrame frame, HttpContext ctx)
     {
@@ -1458,6 +1481,9 @@ public static class EndpointMapper
         catch { /* the client is gone, or will not read — nothing left to tell */ }
     }
 
+    /// <summary><see cref="Ameto.Query.Filtering.CompiledFilter.RanOutOfTime"/> as a sentence of its own, for the answers whose reason is one.</summary>
+    internal const string PatternRanOut = "A pattern ran out of time on some values.";
+
     /// <summary>The terminal frame for a search stopped by its budget.</summary>
     private static Task TimedOutAsync(SseJsonWriter sse, QueryGuard guard, HttpContext ctx) =>
         SafeErrorAsync(
@@ -1467,7 +1493,8 @@ public static class EndpointMapper
 
     /// <summary>
     /// A live tail's filter, compiled once for all its polls. Null for one that compares <c>@t</c> to a
-    /// literal: a time without a date is of the day it is read on, so each poll compiles that one.
+    /// literal: a time without a date is of the day it is read on, so each poll compiles that one. A poll reads by
+    /// <see cref="Ameto.Query.Filtering.CompiledFilter.ForOneRead()"/> of it.
     /// </summary>
     internal static Ameto.Query.Filtering.CompiledFilter? KeptForATail(string? filter)
     {
