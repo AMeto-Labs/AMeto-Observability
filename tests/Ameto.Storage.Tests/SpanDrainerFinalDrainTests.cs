@@ -58,7 +58,7 @@ public sealed class SpanDrainerFinalDrainTests : IDisposable
                     DurationNanos     = 1_000,
                     Kind              = SpanKind.Server,
                 };
-                Assert.True(ring.TryEnqueueRaw(in h, "GET /late"u8, -1, "gateway"u8, []));
+                Assert.True(ring.TryEnqueueRaw(in h, "GET /late"u8, -1, "gateway"u8, [], []));
                 ring.EndBatch();
                 cts.Cancel();
                 cancelledWhileParking.TrySetResult();
@@ -128,7 +128,7 @@ public sealed class SpanDrainerFinalDrainTests : IDisposable
                     DurationNanos     = 1_000,
                     Kind              = SpanKind.Server,
                 };
-                Assert.True(ring.TryEnqueueRaw(in h, "GET /held"u8, -1, "gateway"u8, []));
+                Assert.True(ring.TryEnqueueRaw(in h, "GET /held"u8, -1, "gateway"u8, [], []));
                 ring.EndBatch();
                 cts.Cancel();
             });
@@ -201,7 +201,7 @@ public sealed class SpanDrainerFinalDrainTests : IDisposable
                         DurationNanos     = 1_000,
                         Kind              = SpanKind.Server,
                     };
-                    Assert.True(ring.TryEnqueueRaw(in h, "GET /faulted"u8, -1, "gateway"u8, []));
+                    Assert.True(ring.TryEnqueueRaw(in h, "GET /faulted"u8, -1, "gateway"u8, [], []));
                     ring.EndBatch();
                     return;                                       // the loop drains it into the tier
                 }
@@ -269,7 +269,7 @@ public sealed class SpanDrainerFinalDrainTests : IDisposable
                         DurationNanos     = 1_000,
                         Kind              = SpanKind.Server,
                     };
-                    Assert.True(ring.TryEnqueueRaw(in h, "GET /batch"u8, -1, "gateway"u8, []));
+                    Assert.True(ring.TryEnqueueRaw(in h, "GET /batch"u8, -1, "gateway"u8, [], []));
                 }
                 ring.EndBatch();
                 cts.Cancel();

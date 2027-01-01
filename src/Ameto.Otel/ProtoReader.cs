@@ -80,7 +80,7 @@ internal ref struct ProtoReader
     public ReadOnlySpan<byte> ReadLengthDelimited()
     {
         int len = checked((int)ReadVarint());
-        if (len < 0 || _pos + len > _buf.Length) throw new InvalidDataException("Truncated length-delimited field");
+        if (len < 0 || len > _buf.Length - _pos) throw new InvalidDataException("Truncated length-delimited field");
         var slice = _buf.Slice(_pos, len);
         _pos += len;
         return slice;

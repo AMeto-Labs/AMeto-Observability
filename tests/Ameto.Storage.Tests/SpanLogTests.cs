@@ -202,6 +202,7 @@ public sealed class SpanLogTests : IDisposable
         string half = new('x', SpanLog.EnoughBytes / 2);
         Assert.Equal(2, FrameOf([.. Enumerable.Repeat(new SpanIngestItem { Name = half }, 5)]));
         Assert.Equal(2, FrameOf([.. Enumerable.Repeat(new SpanIngestItem { ServiceName = half }, 5)]));
+        Assert.Equal(2, FrameOf([.. Enumerable.Repeat(new SpanIngestItem { MoreBytes = new byte[SpanLog.EnoughBytes / 2] }, 5)]));
         // And what every row has beside them.
         const int Each = 1_000 + SpanLogRows.MostFixedBytes;
         Assert.Equal((SpanLog.EnoughBytes + Each - 1) / Each, FrameOf([.. Enumerable.Repeat(new SpanIngestItem { AttributesBytes = new byte[1_000] }, 400)]));
@@ -394,7 +395,7 @@ public sealed class SpanLogTests : IDisposable
         {
             using var again = SpanLog.Open(_dir, _lines);
             int taken = 0;
-            Assert.Same(fault, Record.Exception(() => again.Replay((in span, name, service, attributes) => { if (++taken == 2) throw fault; })));
+            Assert.Same(fault, Record.Exception(() => again.Replay((in span, name, service, attributes, more) => { if (++taken == 2) throw fault; })));
             Assert.Equal(2, taken);
         }
         Assert.Empty(_lines.Above(LogLevel.Warning));
@@ -1319,9 +1320,42 @@ public sealed class SpanLogTests : IDisposable
         BinaryPrimitives.WriteUInt16LittleEndian(later.AsSpan(4), SpanLog.Version);
         BinaryPrimitives.WriteUInt32LittleEndian(later.AsSpan(SpanLog.FileHead - 4), Crc32c.Append(0, later.AsSpan(0, SpanLog.FileHead - 4)));
         File.WriteAllBytes(PathOf(2), later);
-        Restart(null, out found);
+        log = Restart(null, out found);
         Assert.Empty(found);
         Assert.Empty(LogFiles());
+
+        // And this one's says so as well until its own flush is over: one of that release's files that would not go is not read again when that is back.
+        Append(log, Request(4, 2));
+        log.Covers(upTo = log.Cut(), "another.trc");
+        Assert.Equal(new SpanLogMark.Words(2, upTo, "another.trc", SpanLog.Version, DoneVersion: SpanLog.Version + 1), Marked(shared: true));
+    }
+
+    /// <summary>
+    /// A log of version 4 has the same rows, but that none of them says there is more behind its attributes. What a server of that release had not flushed is read
+    /// by this one, which goes on in a file of its own.
+    /// </summary>
+    [Fact]
+    public void The_log_of_version_4_is_read()
+    {
+        var log = Open();
+        var spans = SpanLogFiles.Random(new Random(3), 40, more: false);
+        Append(log, spans);
+        log.Dispose();
+        byte[] earlier = File.ReadAllBytes(PathOf(1));
+        Assert.Equal(5, BinaryPrimitives.ReadUInt16LittleEndian(earlier.AsSpan(4)));
+        BinaryPrimitives.WriteUInt16LittleEndian(earlier.AsSpan(4), 4);
+        BinaryPrimitives.WriteUInt32LittleEndian(earlier.AsSpan(SpanLog.FileHead - 4), Crc32c.Append(0, earlier.AsSpan(0, SpanLog.FileHead - 4)));
+        File.WriteAllBytes(PathOf(1), earlier);
+
+        log = Restart(null, out var found);
+        SpanLogFiles.AssertSame(spans, found);
+        Assert.Empty(_lines.Above(LogLevel.Information));
+        var more = SpanLogFiles.Random(new Random(4), 40);
+        Assert.Contains(more, static s => s.MoreBytes.Length > 0);
+        Append(log, more);
+        Restart(log, out found);
+        SpanLogFiles.AssertSame([.. spans, .. more], found);
+        Assert.Equal(earlier, ReadShared(PathOf(1)));
     }
 
     /// <summary>
@@ -1342,6 +1376,114 @@ public sealed class SpanLogTests : IDisposable
         Assert.Equal(4, log.Number);
         log.LetGo(log.Cut());
         Assert.Empty(LogFiles());
+    }
+
+    /// <summary>
+    /// They are in no segment before a flush of this release has come to its end. The mark that is written ahead of it does not say that they are: a start after
+    /// one that was cut off has them, and not a second time when the segment got its name.
+    /// </summary>
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void A_log_that_an_earlier_release_passed_over_is_done_with_once_a_flush_is(bool isNamed)
+    {
+        const int Earlier = SpanLog.Version - 1;
+        var log = Open();
+        Append(log, Request(1, 2));
+        log.Dispose();
+        using (var mark = SpanLogMark.Open(_dir)) mark.Say(new SpanLogMark.Words(3, 0, null, Earlier));
+
+        log = Restart(null, out _);
+        Append(log, Request(2, 2));
+        long upTo = log.Cut();
+        log.Covers(upTo, "a segment.trc");
+        Assert.Equal(new SpanLogMark.Words(3, upTo, "a segment.trc", SpanLog.Version, DoneVersion: Earlier), Marked(shared: true));
+        if (isNamed) File.WriteAllText(Path.Combine(_dir, "a segment.trc"), "the segment");
+        log = Restart(log, out var found);
+        SpanLogFiles.AssertSame(isNamed ? [] : [.. Request(1, 2), .. Request(2, 2)], found);
+
+        // And another start in the same place still has them. After the flush the mark speaks of all there is.
+        log = Restart(log, out found);
+        Assert.Equal(isNamed ? 0 : 4, found.Count);
+        Append(log, Request(3, 2));
+        log.Covers(upTo = log.Cut(), "the next.trc");
+        log.LetGo(upTo);
+        Assert.Empty(LogFiles());
+        Append(log, Request(4, 2));
+        long next = log.Cut();
+        log.Covers(next, "the last.trc");
+        Assert.Equal(new SpanLogMark.Words(upTo, next, "the last.trc", SpanLog.Version), Marked(shared: true));
+        Restart(log, out found);
+        SpanLogFiles.AssertSame(Request(4, 2), found);
+        Assert.Empty(_lines.Above(LogLevel.Information));
+    }
+
+    /// <summary>
+    /// A start writes the mark where a file that is done with will not go. Of an earlier release's file it says so, and not of the log which that release passed over.
+    /// </summary>
+    [Fact]
+    public void An_earlier_releases_file_that_will_not_go_says_nothing_of_the_log_it_passed_over()
+    {
+        if (!OperatingSystem.IsWindows()) return;                // elsewhere a file that is open can be deleted
+        var log = Open();
+        Append(log, Request(1, 2));
+        log.Cut();
+        Append(log, Request(2, 2));
+        log.Dispose();
+        SaysItIsOf(PathOf(2), SpanLog.Version - 1);
+        using (var mark = SpanLogMark.Open(_dir)) mark.Say(new SpanLogMark.Words(2, 0, null, SpanLog.Version - 1));
+
+        List<SpanIngestItem> found;
+        using (new FileStream(PathOf(2), FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        {
+            for (int start = 0; start < 3; start++)
+            {
+                Restart(null, out found).Dispose();
+                SpanLogFiles.AssertSame(Request(1, 2), found, $"start {start}");
+            }
+        }
+        Restart(null, out found);
+        SpanLogFiles.AssertSame(Request(1, 2), found);
+        Assert.Equal([SpanLog.NameOf(1)], LogFiles());
+    }
+
+    /// <summary>
+    /// Whether a file is of the release that says it is done with can only be seen in it. One that cannot be opened may be the one that was passed over: the server
+    /// does not start without its spans, as with any other. And of one that nobody can read it is not said that nothing is missing.
+    /// </summary>
+    [Fact]
+    public void A_file_that_cannot_be_read_may_be_the_one_an_earlier_release_passed_over()
+    {
+        var log = Open();
+        Append(log, Request(1, 2));
+        log.Dispose();
+        using (var mark = SpanLogMark.Open(_dir)) mark.Say(new SpanLogMark.Words(3, 0, null, SpanLog.Version - 1));
+
+        FileRefusal.ForTest.Value = (path, access) => path == PathOf(1) && access == FileRefusal.Access.Open ? new IOException("test") : null;
+        Assert.Throws<IOException>(Open);
+        FileRefusal.ForTest.Value = null;
+        Restart(null, out var found).Dispose();
+        SpanLogFiles.AssertSame(Request(1, 2), found);
+        Assert.Empty(_lines.Above(LogLevel.Information));
+
+        byte[] bytes = File.ReadAllBytes(PathOf(1));
+        bytes[0] ^= 1;
+        bytes[SpanLog.FileHead] ^= 1;
+        File.WriteAllBytes(PathOf(1), bytes);
+        Restart(null, out found);
+        Assert.Empty(found);
+        Assert.Contains("are missing", Assert.Single(_lines.Of(LogLevel.Error)));
+        Assert.Empty(_lines.Of(LogLevel.Warning));
+        Assert.Equal(bytes, ReadShared(PathOf(1)));
+    }
+
+    /// <summary>Has the head of a file say that it is of another version.</summary>
+    private static void SaysItIsOf(string path, int version)
+    {
+        byte[] bytes = File.ReadAllBytes(path);
+        BinaryPrimitives.WriteUInt16LittleEndian(bytes.AsSpan(4), (ushort)version);
+        BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(SpanLog.FileHead - 4), Crc32c.Append(0, bytes.AsSpan(0, SpanLog.FileHead - 4)));
+        File.WriteAllBytes(path, bytes);
     }
 
     [Fact]

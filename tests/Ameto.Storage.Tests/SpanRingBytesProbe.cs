@@ -148,7 +148,7 @@ public sealed class SpanRingBytesProbe : IDisposable
                 sink.TryIngestRaw(new TraceId(0x9E37UL, (ulong)(i / 10 + 1)), new SpanId((ulong)(i + 1)),
                                   i % 10 == 0 ? default : new SpanId((ulong)(i / 10 * 10 + 1)),
                                   baseNano + i * 1_000_000L, 1_000_000L, name, idx, svc,
-                                  SpanKind.Client, SpanStatusCode.Unset, 0, blob, 0);
+                                  SpanKind.Client, SpanStatusCode.Unset, 0, blob, 0, []);
             sink.EndBatch();
             produce.Stop();
             long a1 = GC.GetAllocatedBytesForCurrentThread();

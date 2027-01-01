@@ -96,6 +96,10 @@
     overflow: visible;
   }
 
+  // The panel's height is fixed here and its fields do not scroll: a long text does so by itself, or it would push the tabs out of the
+  // panel. The half of a line under the third says that there is more.
+  .sd-status-text { max-height: 3.5lh; overflow-y: auto; }
+
   .span-detail-right {
     flex: 1;
     min-height: 0;
@@ -527,16 +531,24 @@
     border-radius: 4px;
   }
 
-  // The span sheet covers the bottom of the waterfall; this keeps the last rows reachable.
-  .has-span .wf-body { padding-bottom: 372px; }
+  .wf-mark {
+    top: 2px;
+    height: 4px;
+    &.exc { top: -1px; height: 10px; }
+  }
 
-  // ── Span sheet: 372px, a drag handle, three KPIs, then the Tags / Logs tabs ──
+  // The span sheet covers the bottom of the waterfall; this keeps the last rows reachable.
+  .has-span { --sheet-h: min(470px, 62vh); }
+  .has-span .wf-body { padding-bottom: var(--sheet-h); }
+
+  // ── Span sheet: a drag handle, three KPIs, then the tabs. Under them a stack has to be readable, over the
+  //    sheet some rows of the waterfall ──
   .span-detail {
     position: fixed;
     left: 0;
     right: 0;
     bottom: var(--bottom-nav-h, 0px);
-    height: 372px;
+    height: var(--sheet-h);
     max-height: calc(100vh - 48px - var(--bottom-nav-h, 0px));
     max-height: calc(100dvh - 48px - var(--bottom-nav-h, 0px));
     flex-direction: column;
@@ -604,6 +616,18 @@
     .sd-val { font-size: var(--fs-md); font-weight: var(--fw-semibold); word-break: break-word; }
   }
 
+  // …and why it failed is the line under it.
+  .sd-field--status {
+    order: -1;
+    grid-column: 1 / -1;
+    padding: 0 36px 4px 0;
+    background: none;
+    border: none;
+
+    .sd-key { display: none; }
+    .sd-val { font-size: var(--fs-sm); font-weight: var(--fw-regular); }
+  }
+
   // …the ids are a tap away in the Details tab, and Start stands in as the third KPI only
   // when a span has no HTTP status to show there.
   .sd-field--id,
@@ -620,6 +644,7 @@
   }
 
   .stab { padding: 8px 12px; }
+  .span-tab-bar::after { content: none; }   // the close button is over the sheet's title
 
   // A 360px sheet cannot give the service column 112px and still show a message.
   .logs-wrap { --svc-col: 84px; }

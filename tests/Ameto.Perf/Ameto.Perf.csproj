@@ -33,6 +33,7 @@
     <Compile Include="..\Shared\TestDataDirectory.cs" Link="Shared\TestDataDirectory.cs" />
     <!-- What a call allocates, read in up to five windows: a collection can move the count by kilobytes. -->
     <Compile Include="..\Shared\AllocationWindows.cs" Link="Shared\AllocationWindows.cs" />
+    <Compile Include="..\Shared\SpanMoreSample.cs" Link="Shared\SpanMoreSample.cs" />
     <!-- The corpus of LogEngineBaseline: the same events the load generator sends. -->
     <Compile Include="..\..\tools\loggen\EventGenerator.cs" Link="EventGenerator.cs" />
     <!-- What "from spans" reads through, so TraceEngineBaseline asks its queries as the server does. -->

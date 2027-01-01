@@ -1,3 +1,5 @@
+@use 'panel-table' as *;
+
 // ── Host ─────────────────────────────────────────────────────────────────────
 :host {
   display: flex;
@@ -1344,6 +1346,31 @@
   &.bar-error { opacity: 1; box-shadow: 0 0 0 1px var(--error); }
 }
 
+// An event of the span, where it was: a tick on the bar, dark on whatever colour the service has. An exception stands out of it.
+.wf-mark {
+  position: absolute;
+  top: calc((var(--wf-row-h) - var(--wf-bar-h)) / 2 + 2px);
+  width: 2px;
+  height: calc(var(--wf-bar-h) - 4px);
+  margin-left: -1px;
+  border-radius: 1px;
+  background: #101616;
+  opacity: .75;
+
+  &.exc {
+    top: calc(var(--wf-row-h) / 2 - 5px);
+    width: 10px;
+    height: 10px;
+    margin-left: -5px;
+    box-sizing: border-box;
+    border: 1.5px solid #FFFFFF;
+    border-radius: 2px;
+    background: var(--lvl-f);
+    opacity: 1;
+    transform: rotate(45deg);
+  }
+}
+
 .wf-dur-col {
   display: flex;
   align-items: center;
@@ -1363,7 +1390,7 @@
 .span-detail {
   display: flex;
   flex-shrink: 0;
-  height: var(--span-h, 200px);
+  height: var(--span-h, 268px);
   min-height: 140px;
   max-height: 90vh;
   border-top: 1px solid var(--border);
@@ -1425,6 +1452,9 @@
   overflow-y: auto;
 }
 
+// The fields take what they need, and in a narrow panel the smaller half: the rest is for a stack, whose lines are long.
+.span-detail-left { flex: 0 0 min(340px, 45%); }
+
 .span-detail-right {
   border-left: 1px solid var(--border);
   display: flex;
@@ -1466,12 +1496,30 @@
   &.code.small { font-size: var(--fs-dense); }
 }
 
+.sd-status { flex-shrink: 0; color: var(--lvl-e-text); font-weight: var(--fw-semibold); }
+.sd-status-text { word-break: break-word; }
+
 // ── Span tags ──────────────────────────────────────────────────────────────
+// A span may have five tabs, and half of a narrow panel does not hold them: they scroll then. The line under
+// them is a shadow, which the active one covers; past a border the bar would cut it off.
 .span-tab-bar {
   display: flex;
-  border-bottom: 1px solid var(--border);
   flex-shrink: 0;
   margin-bottom: 6px;
+  box-shadow: inset 0 -1px var(--border);
+  overflow-x: auto;
+  scrollbar-width: none;
+  &::-webkit-scrollbar { display: none; }
+
+  // The close button is over this end, which stays where it is: the tabs pass out of sight before they reach it.
+  &::after {
+    content: '';
+    position: sticky;
+    right: 0;
+    flex: 0 0 28px;
+    margin: 0 0 1px auto;
+    background: var(--surface);
+  }
 }
 
 .stab {
@@ -1482,10 +1530,17 @@
   font-size: var(--fs-sm);
   padding: 3px 10px;
   cursor: pointer;
-  margin-bottom: -1px;
+  flex-shrink: 0;
   white-space: nowrap;
 
   &.active { color: var(--accent); border-bottom-color: var(--accent); }
+
+  &.exc {
+    color: var(--lvl-e);
+    opacity: .85;
+    &.active { border-bottom-color: var(--lvl-e); opacity: 1; }
+    lucide-icon { display: inline-block; margin-right: 4px; vertical-align: -2px; }
+  }
 }
 
 // ── Span logs ─────────────────────────────────────────────────────────────────
@@ -1517,29 +1572,9 @@
 }
 
 .tags-table {
-  width: 100%;
-  border-collapse: collapse;
-  font-size: var(--fs-sm);
-
-  th {
-    font-size: var(--fs-2xs);
-    font-weight: var(--fw-semibold);
-    text-transform: uppercase;
-    letter-spacing: var(--ls-caps);
-    color: var(--text-muted);
-    padding: 3px 6px;
-    text-align: left;
-    border-bottom: 1px solid var(--border);
-  }
-
-  tr:hover td { background: var(--bg-card); }
+  @include panel-table;
 
   td {
-    padding: 3px 6px;
-    border-bottom: 1px solid color-mix(in srgb, var(--border) 40%, transparent);
-    vertical-align: top;
-    color: var(--text-primary);
-
     &.tag-key { color: var(--msg-key); font-family: var(--font-ui); white-space: nowrap; }
     &.tag-val { color: var(--msg-val); font-family: var(--font-code); word-break: break-all; }
   }

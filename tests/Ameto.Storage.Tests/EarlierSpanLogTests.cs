@@ -37,7 +37,7 @@ public sealed class EarlierSpanLogTests : IDisposable
         _lines.Clear();
         File.WriteAllBytes(LogPath, file);
         var spans = new List<SpanIngestItem>();
-        EarlierSpanLog.Read(LogPath, _lines, (in span, name, service, attributes) => spans.Add(SpanLogFiles.ItemOf(in span, name, service, attributes)));
+        EarlierSpanLog.Read(LogPath, _lines, (in span, name, service, attributes, more) => spans.Add(SpanLogFiles.ItemOf(in span, name, service, attributes, more)));
         Assert.Equal(file, File.ReadAllBytes(LogPath));          // as it was found
         return spans;
     }
@@ -153,7 +153,7 @@ public sealed class EarlierSpanLogTests : IDisposable
     [InlineData(3)]
     public void The_spans_of_the_last_two_flushes_are_read_as_they_were_written(int version)
     {
-        var spans = SpanLogFiles.Random(new Random(version), 60);
+        var spans = SpanLogFiles.Random(new Random(version), 60, more: false);
         foreach (uint generation in new uint[] { 5, 1, uint.MaxValue })
         {
             uint next = generation == uint.MaxValue ? 1 : generation + 1, before = generation == 1 ? uint.MaxValue : generation - 1;

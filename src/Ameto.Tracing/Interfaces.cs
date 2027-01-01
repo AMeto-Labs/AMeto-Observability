@@ -50,6 +50,7 @@ public interface ISpanSink
     /// </summary>
     /// <param name="msgpackAttributes">One map: the pairs of the span's resource first, then its own.</param>
     /// <param name="resourceBytes">How many bytes the pairs of the resource take, which all spans of its block have alike: they are kept once.</param>
+    /// <param name="more">Its status text, its events and its links (<see cref="SpanMore"/>). Empty for a span without, as most are.</param>
     bool TryIngestRaw(
         TraceId            traceId,
         SpanId             spanId,
@@ -63,7 +64,8 @@ public interface ISpanSink
         SpanStatusCode     status,
         short              httpStatusCode,
         ReadOnlySpan<byte> msgpackAttributes,
-        int                resourceBytes);
+        int                resourceBytes,
+        ReadOnlySpan<byte> more);
 
     /// <summary>
     /// The batch is over: gives back the arena the calling thread held for it, and reports what
@@ -108,6 +110,9 @@ public sealed class SpanIngestItem
 
     /// <summary>How many of its bytes behind the head of the map are the pairs of the span's resource; 0 when that is not known.</summary>
     public int            ResourceBytes       { get; init; }
+
+    /// <summary>The span's status text, its events and its links (<see cref="SpanMore"/>). Empty when it has none.</summary>
+    public byte[]         MoreBytes           { get; init; } = [];
 
     /// <summary>Promoted HTTP response status code (0 = absent). Extracted before msgpack serialisation.</summary>
     public short          HttpStatusCode      { get; init; }
@@ -686,6 +691,24 @@ public interface ITraceProvider : Ameto.Core.IQueryAvailability
     /// <param name="maxSpans">At least 1; <c>int.MaxValue</c> for no limit.</param>
     IAsyncEnumerable<SpanRecord> GetTraceAsync(TraceId traceId, TraceReadReport report, int maxSpans, CancellationToken ct = default) =>
         TraceReadsOverGetTrace.GetAsync(this, traceId, report, maxSpans, ct);
+
+    /// <summary>
+    /// The same, each span with a brief of what it has besides its attributes: for who shows the trace span by span. Every other read of a whole trace
+    /// comes without, for nobody would look at it there.
+    /// </summary>
+    IAsyncEnumerable<SpanRecord> GetTraceWithBriefsAsync(TraceId traceId, TraceReadReport report, int maxSpans, CancellationToken ct = default) =>
+        GetTraceAsync(traceId, report, maxSpans, ct);
+
+    /// <summary>
+    /// ONE SPAN WITH ALL IT HAS. A read of a whole trace has no more than a brief of what its spans have besides their attributes: the
+    /// texts, the events and the links of thousands of spans at once are more than anybody looks at.
+    /// </summary>
+    /// <returns>
+    /// Null when the trace has no such span — or when it was not found; then <paramref name="report"/> says what could not be read. An
+    /// empty id finds nothing: the spans that came without one are not told apart.
+    /// </returns>
+    Task<SpanRecord?> GetSpanAsync(TraceId traceId, SpanId spanId, TraceReadReport report, CancellationToken ct = default) =>
+        TraceReadsOverGetTrace.GetSpanAsync(this, traceId, spanId, report, ct);
 
     /// <summary>
     /// The spans of many traces at once (Д5): of each trace of <paramref name="read"/>, the spans of its window the

@@ -179,7 +179,7 @@ public sealed class TraceFlushStartFaultTests : IDisposable
                 DurationNanos     = 1_000_000,
                 Kind              = SpanKind.Server,
             };
-            Assert.True(ring.TryEnqueueRaw(in h, "GET /api/pay"u8, -1, "gateway"u8, i % FrameSpans == FrameSpans - 1 ? endsAFrame : []));
+            Assert.True(ring.TryEnqueueRaw(in h, "GET /api/pay"u8, -1, "gateway"u8, i % FrameSpans == FrameSpans - 1 ? endsAFrame : [], []));
         }
         ring.EndBatch();
 

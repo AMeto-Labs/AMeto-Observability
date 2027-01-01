@@ -40,15 +40,23 @@ public sealed partial class TraceStorageEngine
     /// be read is said only when it may have held spans of the trace: what else is damaged is nothing to it.
     /// </summary>
     public IAsyncEnumerable<SpanRecord> GetTraceAsync(
-        TraceId traceId, TraceReadReport report, int maxSpans, CancellationToken ct = default)
+        TraceId traceId, TraceReadReport report, int maxSpans, CancellationToken ct = default) =>
+        GetTrace(traceId, report, maxSpans, SpanMorePart.None, ct);
+
+    /// <inheritdoc/>
+    public IAsyncEnumerable<SpanRecord> GetTraceWithBriefsAsync(
+        TraceId traceId, TraceReadReport report, int maxSpans, CancellationToken ct = default) =>
+        GetTrace(traceId, report, maxSpans, SpanMorePart.Brief, ct);
+
+    private IAsyncEnumerable<SpanRecord> GetTrace(TraceId traceId, TraceReadReport report, int maxSpans, SpanMorePart more, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(report);
         ArgumentOutOfRangeException.ThrowIfLessThan(maxSpans, 1);
-        return GetTraceIterator(traceId, report, maxSpans, ct);
+        return GetTraceIterator(traceId, report, maxSpans, more, ct);
     }
 
     private async IAsyncEnumerable<SpanRecord> GetTraceIterator(
-        TraceId traceId, TraceReadReport report, int maxSpans, [EnumeratorCancellation] CancellationToken ct)
+        TraceId traceId, TraceReadReport report, int maxSpans, SpanMorePart more, [EnumeratorCancellation] CancellationToken ct)
     {
         _beforeTraceReadForTest?.Invoke();
         if (!TryEnterEngine())
@@ -58,7 +66,7 @@ public sealed partial class TraceStorageEngine
             yield break;
         }
         SpanRecord[] spans;
-        try     { spans = ReadTrace(traceId, report, maxSpans, ct); }
+        try     { spans = ReadTrace(traceId, new EarliestSpans(maxSpans, more: more), report, ct); }
         finally { ExitEngine(); }
 
         for (int i = 0; i < spans.Length; i++)
@@ -69,13 +77,32 @@ public sealed partial class TraceStorageEngine
         await Task.CompletedTask.ConfigureAwait(false);   // an iterator whose every step completes at once
     }
 
-    /// <summary>The spans of one trace in the order of their starts, each once: the first copy met is the one kept.</summary>
-    private SpanRecord[] ReadTrace(TraceId id, TraceReadReport report, int maxSpans, CancellationToken ct)
+    /// <inheritdoc/>
+    public Task<SpanRecord?> GetSpanAsync(TraceId traceId, SpanId spanId, TraceReadReport report, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+        if (ct.IsCancellationRequested) return Task.FromCanceled<SpanRecord?>(ct);
+        if (spanId.IsEmpty) return Task.FromResult<SpanRecord?>(null);
+        _beforeTraceReadForTest?.Invoke();
+        if (!TryEnterEngine())
+        {
+            report.Missed(TraceReadGaps.Retry);
+            return Task.FromResult<SpanRecord?>(null);
+        }
+        try { return Task.FromResult(ReadTrace(traceId, new EarliestSpans(1, only: spanId, SpanMorePart.Whole), report, ct) is [var span, ..] ? span : null); }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return Task.FromCanceled<SpanRecord?>(ct);
+        }
+        finally { ExitEngine(); }
+    }
+
+    /// <summary>The spans of one trace, those that <paramref name="found"/> takes, in the order of their starts and each once: the first copy met is the one kept.</summary>
+    private SpanRecord[] ReadTrace(TraceId id, EarliestSpans found, TraceReadReport report, CancellationToken ct)
     {
         var lost = _unreadable.Capture();
         if (!_store.Loaded.IsCompleted) report.Missed(TraceReadGaps.Retry);
 
-        var found = new EarliestSpans(maxSpans);
         UnflushedRuns unflushed;
         SegmentList   list;
         _lock.EnterReadLock();
@@ -124,7 +151,7 @@ public sealed partial class TraceStorageEngine
             foreach (int at in places.Span)
             {
                 ref readonly var span = ref tier.Spans[at];
-                if (found.Takes(span.SpanId, span.StartTimeUnixNano, span.DurationNanos)) found.Add(tier.Spans.Rows.RecordOf(in span));
+                if (found.Takes(span.SpanId, span.StartTimeUnixNano, span.DurationNanos)) found.Add(tier.Spans.Rows.RecordOf(in span, more: found.More));
             }
         }
     }

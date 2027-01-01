@@ -1,0 +1,219 @@
+import { signal } from '@angular/core';
+import { TestBed } from '@angular/core/testing';
+import { provideRouter } from '@angular/router';
+import { LUCIDE_ICONS, LucideIconProvider, icons, AlertCircle } from 'lucide-angular';
+import { NEVER, Subject, of } from 'rxjs';
+import { TracesComponent } from './traces';
+import { ApiService } from '../../core/services/api.service';
+import { AuthService } from '../../core/services/auth.service';
+import { SpanDto, SpanMoreDto, TraceRead, TraceRowDto } from '../../core/models/span.model';
+import { StreamFrame } from '../../core/models/stream.model';
+
+/**
+ * WHAT A SPAN SAYS BESIDES ITS ATTRIBUTES, ON THE PAGE: a failed span opens at its exception and says why it failed, a tab is there
+ * only for what the span has, its bar shows where its events were, and a link leads to its trace.
+ */
+class NoopResizeObserver {
+  observe(): void { /* no layout in jsdom */ }
+  unobserve(): void { /* no-op */ }
+  disconnect(): void { /* no-op */ }
+}
+(globalThis as any).ResizeObserver ??= NoopResizeObserver;
+
+// jsdom does no layout, so the virtualizer would render nothing into a 0px viewport (as in the
+// sibling specs).
+Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+  configurable: true,
+  get(this: HTMLElement) { return this.classList.contains('trace-rows') ? 600 : 62; },
+});
+
+const T0 = 1_700_000_000_000_000_000;
+const MS = 1_000_000;
+const HERE = '5b1f0c7a9e3d4286b0c19d7e42af6810', THERE = '91ce77d2045b4a1ba6f0e83b5c2d9f04';
+
+const span = (spanId: string, atMs: number, lastedMs: number, more: Partial<SpanDto> = {}): SpanDto => ({
+  traceId: HERE, spanId, parentSpanId: spanId === 'root' ? '' : 'root', name: 'op ' + spanId, serviceName: 'gateway', kind: 'Internal',
+  status: 'Ok', httpStatusCode: null, startTimeUnixNano: T0 + atMs * MS, durationNanos: lastedMs * MS, attributes: {}, ...more,
+});
+const ROOT   = span('root', 0, 400, { status: 'Error' });
+const CHARGE = span('charge', 100, 300, {
+  status: 'Error', statusMessage: 'The bank did not an…', eventCount: 40,
+  events: [{ name: 'retry.scheduled', at: 20 * MS }, { name: 'late', at: null }, { name: 'exception', at: 200 * MS }],
+  exception: { type: 'TimeoutException', message: 'no answer' },
+});
+const BATCH = span('batch', 10, 40, { linkCount: 2 });
+const HANDLED = span('handled', 60, 20, { eventCount: 1, events: [{ name: 'exception', at: MS }], exception: { type: 'IOException', message: 'tried again' } });
+
+const whole = (more: Partial<SpanMoreDto>): SpanMoreDto => ({
+  statusMessage: null, events: [], links: [], droppedEvents: 0, droppedLinks: 0, leftOutEvents: 0, leftOutLinks: 0, ...more,
+});
+
+describe('what a span says besides its attributes, on the page', () => {
+  async function boot(spans: SpanDto[] = [ROOT, BATCH, HANDLED, CHARGE]) {
+    const traces: [string, Subject<TraceRead>][] = [];
+    const wholes: [string, Subject<SpanMoreDto>][] = [];
+    const api: Partial<ApiService> = {
+      streamTraceList:  () => of({ kind: 'end', end: { complete: true, reason: 'exhausted' } } as StreamFrame<TraceRowDto>),
+      streamTraceQuery: () => NEVER as any,
+      getTraceStats:    () => NEVER as any,
+      getServiceNames:  () => of([]) as any,
+      getSearchHistory: () => NEVER as any,
+      recordSearch:     () => NEVER as any,
+      getTrace:         (id: string) => { const answer = new Subject<TraceRead>(); traces.push([id, answer]); return answer; },
+      getSpanMore:      (trace: string, id: string) => { const answer = new Subject<SpanMoreDto>(); wholes.push([`${trace}/${id}`, answer]); return answer; },
+      getTraceLogs:     () => NEVER as any,
+      getServiceGraph:  () => NEVER as any,
+      getFlamegraph:    () => NEVER as any,
+    };
+    TestBed.configureTestingModule({
+      imports: [TracesComponent],
+      providers: [
+        { provide: AuthService, useValue: { isAdmin: signal(false) } },
+        provideRouter([]),
+        { provide: ApiService, useValue: api },
+        { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider({ ...icons, AlertCircle }) },
+      ],
+    });
+    const fixture = TestBed.createComponent(TracesComponent);
+    const settle = async () => { fixture.detectChanges(); await fixture.whenStable(); fixture.detectChanges(); };
+    const root = fixture.nativeElement as HTMLElement;
+    const text = (el: Element | null | undefined) => el?.textContent?.replace(/\s+/g, ' ').trim() ?? null;
+    const answer = async (all: SpanDto[]) => { const s = traces.at(-1)![1]; s.next({ spans: all, gap: null }); s.complete(); await settle(); };
+    const tabs = () => [...root.querySelectorAll<HTMLElement>('.stab')];
+    await settle();
+    (fixture.componentInstance as any).openTrace(HERE);
+    await settle();
+    await answer(spans);
+    return {
+      traces, wholes, answer, root, text,
+      open:  async (name: string) => { [...root.querySelectorAll<HTMLElement>('.wf-row')].find(r => text(r.querySelector('.wf-op')) === 'op ' + name)!.click(); await settle(); },
+      again: async () => { (fixture.componentInstance as any).openTrace(HERE); await settle(); await answer(spans.map(s => ({ ...s }))); },
+      read:  async (more: SpanMoreDto) => { const s = wholes.at(-1)![1]; s.next(more); s.complete(); await settle(); },
+      fail:  async () => { wholes.at(-1)![1].error(new Error('503')); await settle(); },
+      click: async (what: string) => { root.querySelector<HTMLElement>(what)!.click(); await settle(); },
+      tab:   async (name: string) => { tabs().find(t => text(t)!.startsWith(name))!.click(); await settle(); },
+      tabs:  () => tabs().map(text),
+      at:    () => text(root.querySelector('.stab.active')),
+      status: () => [...root.querySelectorAll('.sd-field--status .sd-val > *')].map(text),
+      selected: () => text(root.querySelector('.wf-row.selected-span .wf-op')),
+      /** Where the marks on the bar of each span are, an exception with a star. */
+      marks: () => Object.fromEntries([...root.querySelectorAll('.wf-row')].map(r => [text(r.querySelector('.wf-op')),
+        [...r.querySelectorAll<HTMLElement>('.wf-mark')].map(m => parseFloat(m.style.left) + (m.classList.contains('exc') ? '*' : ''))])),
+    };
+  }
+
+  afterEach(() => TestBed.resetTestingModule());
+
+  it('opens a failed span at its exception, with a tab for each thing it has', async () => {
+    const page = await boot();
+    await page.open('charge');
+    expect(page.tabs()).toEqual(['Exception', 'Events (40)', 'Tags (0)', 'Logs']);
+    expect(page.at()).toBe('Exception');
+    expect(page.text(page.root.querySelector('.exc-says'))).toBe('TimeoutException: no answer');
+    expect(page.wholes.map(w => w[0])).toEqual([HERE + '/charge']);
+
+    await page.read(whole({ events: [{ name: 'exception', at: 200 * MS, attributes: { 'exception.type': 'TimeoutException', 'exception.stacktrace': 'at Bank' } }] }));
+    expect(page.root.querySelector('.exc-stack')!.textContent).toBe('at Bank');
+    await page.tab('Events');
+    expect(page.root.querySelectorAll('.more-table tbody tr').length).toBe(1);
+    await page.click('.more-table tr.exc');
+    expect(page.at()).toBe('Exception');
+    await page.tab('Tags');
+    expect([page.at(), page.root.querySelector('app-span-more')]).toEqual(['Tags (0)', null]);
+  });
+
+  it('reads the rest of a span again when asked', async () => {
+    const page = await boot();
+    await page.open('charge');
+    await page.fail();
+    document.body.append(page.root);                       // for a focus to be somewhere
+    page.root.querySelector<HTMLElement>('app-span-more .read-again')!.focus();
+    await page.click('app-span-more .read-again');
+    expect(page.wholes.map(w => w[0])).toEqual([HERE + '/charge', HERE + '/charge']);
+    expect(document.activeElement).toBe(page.root.querySelector('app-span-more'));   // the button is gone, and not to the top of the page
+    await page.read(whole({ events: [{ name: 'exception', at: 200 * MS, attributes: { 'exception.stacktrace': 'at Bank' } }] }));
+    expect([page.text(page.root.querySelector('.exc-stack')), page.root.querySelector('app-span-more .read-again')]).toEqual(['at Bank', null]);
+  });
+
+  it('opens any other at its tags, and has no tab for what it has not', async () => {
+    const page = await boot();
+    for (const [name, tabs] of [
+      ['root', ['Tags (0)', 'Logs']], ['batch', ['Links (2)', 'Tags (0)', 'Logs']], ['handled', ['Exception', 'Events (1)', 'Tags (0)', 'Logs']],
+    ] as const) {
+      await page.open(name);
+      expect({ name, tabs: page.tabs(), at: page.at() }).toEqual({ name, tabs, at: 'Tags (0)' });
+    }
+    expect(page.wholes.map(w => w[0])).toEqual([HERE + '/batch', HERE + '/handled']);   // of the root its trace brought all
+  });
+
+  it('has a tab for what a span had, too, when none of it is here', async () => {
+    const page = await boot([ROOT, span('cut', 1, 2, { eventCount: 0, events: [], linkCount: 0 })]);
+    await page.open('cut');
+    expect([page.tabs(), page.at()]).toEqual([['Events (0)', 'Links (0)', 'Tags (0)', 'Logs'], 'Tags (0)']);
+    await page.read(whole({ droppedEvents: 12, leftOutLinks: 1 }));
+    await page.tab('Events');
+    expect(page.text(page.root.querySelector('app-span-more'))).toBe('12 events were left out by the sender');
+    await page.tab('Links');
+    expect(page.text(page.root.querySelector('app-span-more'))).toBe('1 link was left out');
+  });
+
+  it('says why a span failed, and all of it once it is read', async () => {
+    const page = await boot();
+    await page.open('root');
+    expect(page.status()).toEqual(['Error']);
+    await page.open('charge');
+    expect(page.status()).toEqual(['Error', 'The bank did not an…']);
+    await page.read(whole({ statusMessage: 'The bank did not answer in 280 ms' }));
+    expect(page.status()).toEqual(['Error', 'The bank did not answer in 280 ms']);
+    await page.open('handled');
+    expect(page.status()).toEqual([]);
+  });
+
+  it('marks on the bar of a span where its events were, one for those at one place', async () => {
+    const crowd = span('crowd', 0, 400, { eventCount: 5, events: [
+      { name: 'a', at: 99.9 * MS }, { name: 'exception', at: 100 * MS }, { name: 'b', at: 100.2 * MS }, { name: 'before', at: -5 * MS }, { name: 'after', at: 500 * MS },
+    ] });
+    const page = await boot([ROOT, CHARGE, crowd]);
+    expect(page.marks()).toEqual({ 'op root': [], 'op charge': ['30', '75*'], 'op crowd': ['0', '100', '25*'] });
+    expect(page.root.querySelector<HTMLElement>('.wf-mark.exc')!.title).toBe('exception +100.00 ms');
+  });
+
+  it('goes by a link to its trace, and in the trace that is open to the span', async () => {
+    const page = await boot();
+    await page.open('batch');
+    await page.tab('Links');
+    await page.read(whole({ links: [{ traceId: HERE, spanId: 'charge', attributes: {} }, { traceId: THERE, spanId: 'x', attributes: {} }] }));
+    await page.click('button.link-id');
+    expect([page.selected(), page.at(), page.traces.length]).toEqual(['op charge', 'Exception', 1]);
+
+    await page.open('batch');
+    await page.read(whole({ links: [{ traceId: HERE, spanId: 'batch', attributes: {} }, { traceId: THERE, spanId: 'x', attributes: {} }] }));
+    await page.tab('Links');
+    await page.click('button.link-id');   // to itself: it stays open
+    expect(page.selected()).toBe('op batch');
+    await page.click('tr:nth-child(2) button.link-id');
+    expect([page.traces.map(t => t[0]), page.selected()]).toEqual([[HERE, THERE], null]);
+  });
+
+  it('reads the trace again for a span of it that is not here', async () => {
+    const page = await boot();
+    await page.open('batch');
+    await page.tab('Links');
+    await page.read(whole({ links: [{ traceId: HERE, spanId: 'late', attributes: {} }] }));
+    await page.click('button.link-id');
+    expect([page.traces.map(t => t[0]), page.selected()]).toEqual([[HERE, HERE], 'op batch']);
+    await page.answer([ROOT, BATCH, span('late', 50, 5)]);
+    await page.click('button.link-id');
+    expect([page.traces.length, page.selected()]).toEqual([2, 'op late']);
+  });
+
+  it('keeps the tab and what was read when the trace is read again', async () => {
+    const page = await boot();
+    await page.open('charge');
+    await page.read(whole({ events: [{ name: 'retry.scheduled', at: MS, attributes: { attempt: '1' } }] }));
+    await page.tab('Events');
+    await page.again();
+    expect([page.selected(), page.at(), page.wholes.length]).toEqual(['op charge', 'Events (40)', 1]);
+    expect(page.text(page.root.querySelector('.more-table .ev-more'))).toBe('attempt: 1');
+  });
+});

@@ -54,7 +54,7 @@ internal static class SpanFiles
                 var page  = file.OpenPage(p, read);
                 var first = page.FirstRows;
                 for (int t = 0; t < first.Length - 1; t++)
-                    for (int row = first[t]; row < first[t + 1]; row++) spans.Add(page.ReadSpan(row, t, pools: null));
+                    for (int row = first[t]; row < first[t + 1]; row++) spans.Add(page.ReadSpan(row, t, pools: null, more: SpanMorePart.Whole));
             }
         }
         finally

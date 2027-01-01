@@ -9,7 +9,9 @@ namespace Ameto.Tracing.Storage.Segments;
 /// first where two start at once, and by id where they last as long too. No more of them are held
 /// than were asked for, however many the trace has.
 /// </summary>
-internal sealed class EarliestSpans(int most)
+/// <param name="only">The one that is asked for by its id; empty, any of them.</param>
+/// <param name="more">How much of what a span has besides its attributes it is to come with.</param>
+internal sealed class EarliestSpans(int most, SpanId only = default, SpanMorePart more = SpanMorePart.None)
 {
     private readonly record struct Place(long Start, long Duration, ulong Id);
 
@@ -25,6 +27,11 @@ internal sealed class EarliestSpans(int most)
     /// <summary>Whether the trace has more spans than were asked for.</summary>
     public bool Cut { get; private set; }
 
+    public SpanMorePart More => more;
+
+    /// <summary>The one asked for by its id is here, and there is nothing left to look for.</summary>
+    public bool IsFound => !only.IsEmpty && _spans.Count > 0;
+
     /// <summary>
     /// Whether a span is one of those kept so far; if so it is to be <see cref="Add"/>ed. A copy of one
     /// that is kept is not: a span is sent twice when the answer to the first time was lost. Spans
@@ -32,6 +39,7 @@ internal sealed class EarliestSpans(int most)
     /// </summary>
     public bool Takes(SpanId id, long start, long duration)
     {
+        if (!only.IsEmpty && !id.Equals(only)) return false;
         if (_ids.Contains(id.RawValue)) return false;
         if (_spans.Count < most) return true;
         Cut = true;
@@ -64,7 +72,7 @@ internal sealed class EarliestSpans(int most)
 /// <summary>What the files have of the traces a read asks for by their ids: the directories say on which pages.</summary>
 internal static class TracePages
 {
-    /// <summary>Offers <paramref name="into"/> every span the files have of the trace.</summary>
+    /// <summary>Offers <paramref name="into"/> every span the files have of the trace, or as many as it takes to find the one it is for.</summary>
     /// <param name="unread">Called for each part of a file that could not be read. The read goes on without it.</param>
     public static void ReadTrace(TraceId id, IReadOnlyList<SpanSegment> files, EarliestSpans into, SpanReadSession read, SpanStringPools? pools,
                                  Action<SpanSegment, Exception> unread, CancellationToken ct = default)
@@ -73,6 +81,7 @@ internal static class TracePages
         var found = new List<(int Which, int Page)>();
         foreach (var file in files)
         {
+            if (into.IsFound) return;
             ct.ThrowIfCancellationRequested();
             found.Clear();
             try { file.FindPages(wanted, read, found); }
@@ -94,7 +103,7 @@ internal static class TracePages
         var starts    = page.Starts;
         var durations = page.Durations;
         for (int row = page.FirstRows[trace]; row < page.FirstRows[trace + 1]; row++)
-            if (into.Takes(new SpanId(ids[row]), starts[row], durations[row])) into.Add(page.ReadSpan(row, trace, pools));
+            if (into.Takes(new SpanId(ids[row]), starts[row], durations[row])) into.Add(page.ReadSpan(row, trace, pools, more: into.More));
     }
 }
 

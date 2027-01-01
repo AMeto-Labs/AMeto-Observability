@@ -16,7 +16,7 @@ import { LogDeletionPreview, LogDeletionPreviewRequest, LogDeletionRow } from '.
 import { DiagnosticsDto } from '../models/diagnostics.model';
 import { ApiKeyDto, CreatedApiKeyDto, OAuthDomainDto, UserDetailDto, UserDto } from '../models/auth.model';
 import {
-  CompareTracesDto, ComparedTraces, LatencyServiceDto, SpanDto, SpanQueryParams, TRACE_GAP_HEADER, TraceGap, TraceQueryRequest, TraceRead,
+  CompareTracesDto, ComparedTraces, LatencyServiceDto, SpanDto, SpanMoreDto, SpanQueryParams, TRACE_GAP_HEADER, TraceGap, TraceQueryRequest, TraceRead,
   TraceRowDto, TraceStatsDto, traceGapOf,
 } from '../models/span.model';
 import {
@@ -754,6 +754,11 @@ export class ApiService {
   getTrace(traceId: string): Observable<TraceRead> {
     return this.http.get<SpanDto[]>(`/api/traces/${encodeURIComponent(traceId)}`, { observe: 'response' }).pipe(
       map(r => ({ spans: r.body ?? [], gap: traceGapOf(r.headers.get(TRACE_GAP_HEADER)) })));
+  }
+
+  /** What one span says besides its attributes, whole: its trace brings only a brief of it. */
+  getSpanMore(traceId: string, spanId: string): Observable<SpanMoreDto> {
+    return this.http.get<SpanMoreDto>(`/api/traces/${encodeURIComponent(traceId)}/spans/${encodeURIComponent(spanId)}/events`);
   }
 
   queryTraces(req: TraceQueryRequest): Observable<TraceRowDto[]> {

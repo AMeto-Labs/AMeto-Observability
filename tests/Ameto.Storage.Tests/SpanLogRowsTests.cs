@@ -25,7 +25,7 @@ public sealed class SpanLogRowsTests
         var spans = new List<SpanIngestItem>();
         using var before = new PooledBytes(16);
         using var now    = new PooledBytes(16);
-        SpanLogRows.Read(rows, count, before, now, (in span, name, service, attributes) => spans.Add(SpanLogFiles.ItemOf(in span, name, service, attributes)));
+        SpanLogRows.Read(rows, count, before, now, (in span, name, service, attributes, more) => spans.Add(SpanLogFiles.ItemOf(in span, name, service, attributes, more)));
         return spans;
     }
 
@@ -140,13 +140,26 @@ public sealed class SpanLogRowsTests
         Assert.Contains("one before it", Assert.Throws<InvalidDataException>(() => Read(rows, 1)).Message);
     }
 
-    /// <summary>The bit nobody has a use for yet. Ignored here, it could never be given one: this version would read past what it stands for.</summary>
+    /// <summary>
+    /// What a span has besides its attributes lies at the end of its row, and a row of a span that has nothing says nothing of it: such a row is one of
+    /// version 4, to the byte.
+    /// </summary>
     [Fact]
-    public void A_row_that_says_what_this_version_does_not_know_is_refused()
+    public void What_a_span_has_besides_its_attributes_is_at_the_end_of_its_row()
     {
-        byte[] rows = RowsOf([new SpanIngestItem { TraceId = new TraceId(1, 2), SpanId = new SpanId(3), Name = "a", ServiceName = "b" }]);
-        rows[0] = 128;
-        Assert.Contains("does not know", Assert.Throws<InvalidDataException>(() => Read(rows, 1)).Message);
+        static SpanIngestItem Of(ulong id, byte[] more) => new()
+        {
+            TraceId = new TraceId(1, 2), SpanId = new SpanId(id), Name = "a", ServiceName = "b", AttributesBytes = [0x81, 1, 2], ResourceBytes = 90, MoreBytes = more,
+        };
+        byte[] more = [.. Enumerable.Range(0, 200).Select(static i => (byte)i)];
+        byte[] none = RowsOf([Of(3, []), Of(4, [])]), some = RowsOf([Of(3, more), Of(4, [])]), last = RowsOf([Of(3, []), Of(4, [7])]);
+
+        int first = RowsOf([Of(3, [])]).Length;
+        Assert.Equal(64, none[0]);
+        Assert.Equal([64 | 128, .. none.AsSpan(1, first - 1), 200, 1, .. more, .. none.AsSpan(first)], some);
+        Assert.Equal([.. none.AsSpan(0, first), (byte)(none[first] | 128), .. none.AsSpan(first + 1), 1, 7], last);
+        SpanLogFiles.AssertSame([Of(3, more), Of(4, [])], Read(some, 2));
+        SpanLogFiles.AssertSame([Of(3, []), Of(4, [7])], Read(last, 2));
     }
 
     /// <summary>

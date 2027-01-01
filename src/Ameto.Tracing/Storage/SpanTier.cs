@@ -64,14 +64,15 @@ internal sealed class SpanTier(SpanTier? before = null)
     /// of a map nothing on this path reads. They are copied: they may lie in the ring's arena, which is used again the moment its
     /// last span is taken in.
     /// </param>
-    public void Add(in SpanHeader span, string name, bool isNamePooled, string service, bool isServicePooled, ReadOnlySpan<byte> attributes)
+    /// <param name="more">What it has besides them (<see cref="SpanMore"/>), copied likewise.</param>
+    public void Add(in SpanHeader span, string name, bool isNamePooled, string service, bool isServicePooled, ReadOnlySpan<byte> attributes, ReadOnlySpan<byte> more)
     {
-        var resource = _rows.MakeRoom(service, isServicePooled, attributes, span.ResourceByteLength);
+        var resource = _rows.MakeRoom(service, isServicePooled, attributes, span.ResourceByteLength, more);
         _starts.Append(span.StartTimeUnixNano);             // throws before it changes anything, or not at all
 
         ref int last = ref _lastOf[BucketOf(span.TraceId)];
         if (last == 0 || !_rows[last - 1].TraceId.Equals(span.TraceId)) Traces++;
-        _rows.Add(in span, name, isNamePooled, resource, attributes, before: last);
+        _rows.Add(in span, name, isNamePooled, resource, attributes, more, before: last);
         Volatile.Write(ref last, _rows.Count);              // who finds it here finds all of it
         Since ??= DateTime.UtcNow;
     }

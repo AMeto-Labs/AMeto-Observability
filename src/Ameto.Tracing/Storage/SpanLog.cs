@@ -45,8 +45,11 @@ namespace Ameto.Tracing.Storage;
 /// </summary>
 internal sealed partial class SpanLog : IDisposable
 {
-    /// <summary>The version of the log. 1 to 3 were those of the one file <c>spans.wal</c>, see <see cref="EarlierSpanLog"/>.</summary>
-    public const int Version = 4;
+    /// <summary>
+    /// The version of the log. 1 to 3 were those of the one file <c>spans.wal</c>, see <see cref="EarlierSpanLog"/>. The rows of 4 say
+    /// nothing of what a span has besides its attributes, and are read as those of 5 that have nothing to say of it.
+    /// </summary>
+    public const int Version = 5;
 
     private const uint Magic = 0x474F_4C53;                 // "SLOG"
     internal const int FileHead = 20, FrameHead = 16;
@@ -103,6 +106,7 @@ internal sealed partial class SpanLog : IDisposable
     private readonly Lock         _marking = new();
     private readonly SpanLogMark  _mark;
     private long                  _done;                    // all files up to this one are in segments
+    private int                   _doneVersion = Version;   // that are of this version or an earlier one. See SpanLogMark.Words
     private long                  _inDoubt;                 // up to this one they are in a segment whose name may not have reached the disk
     private readonly List<string> _refused = [];            // files that were to be deleted
     private readonly List<string> _tried   = [];            // segments the flushes since it last let go have given a name, or were about to
@@ -155,13 +159,14 @@ internal sealed partial class SpanLog : IDisposable
 
         var said = mark.Found;
         _done    = said.Done;
+        if (said.Done > 0) _doneVersion = said.DoneVersion > 0 ? said.DoneVersion : said.Version;
         _number  = Math.Max(said.Earlier.Number, Math.Max(said.Done, said.UpTo));
         // A segment that cannot be looked at is not known to be there: at worst its spans are there twice.
         string? there = said.UpTo <= said.Done ? null : IsThere(said.Segment) ? said.Segment : IsThere(said.Other) ? said.Other : null;
         if (there is not null)
         {
             DurableFile.SyncDirectory(directory);           // the segment has its name for good before its spans are in no log any more
-            _done = said.UpTo;
+            (_done, _doneVersion) = (said.UpTo, said.Version);
         }
 
         bool isLeft = false;
@@ -170,11 +175,12 @@ internal sealed partial class SpanLog : IDisposable
             string name = Path.GetFileName(path);
             if (!TryParseName(name, out long number)) continue;
             _number = Math.Max(_number, number);
-            bool isDone = number <= _done;
+            // Of a file of a later version than it knew an earlier release has said nothing: that one is not done before it is known what it is.
+            bool isDone = number <= _done, isSurelyDone = isDone && _doneVersion >= Version;
 
             int version;
             try { version = VersionOf(path, number); }
-            catch (Exception ex) when (isDone && ex is IOException or UnauthorizedAccessException)
+            catch (Exception ex) when (isSurelyDone && ex is IOException or UnauthorizedAccessException)
             {
                 // It is not needed. That it is this log's to delete is not known either.
                 _logger.LogWarning(ex, "{File} could not be opened to be deleted: its spans are in a segment. The next start tries it again", name);
@@ -189,10 +195,10 @@ internal sealed partial class SpanLog : IDisposable
             else if (version == NotKnown)
             {
                 // One of this log's whose spans are in a segment, or one that nobody could read before this log began: the number does not tell them apart.
-                if (isDone) _logger.LogWarning("{File} is no span log this release can read. It is left as it is. Nothing is missing if it is one of this log's, for the files of that number are in segments. Delete it when nothing is to be made of it any more", name);
-                else        _logger.LogError("{File} is no span log this release can read: its head is damaged, and nothing sound is behind it. It is left as it is: spans that were only in there are missing. Delete it when nothing is to be made of it any more", name);
+                if (isSurelyDone) _logger.LogWarning("{File} is no span log this release can read. It is left as it is. Nothing is missing if it is one of this log's, for the files of that number are in segments. Delete it when nothing is to be made of it any more", name);
+                else              _logger.LogError("{File} is no span log this release can read: its head is damaged, and nothing sound is behind it. It is left as it is: spans that were only in there are missing. Delete it when nothing is to be made of it any more", name);
             }
-            else if (isDone && version <= said.Version) Delete(path);
+            else if (isDone && version <= _doneVersion) Delete(path);
             else _files.Add(new LogFile(number, path));
         }
         FindEarlier(said.Earlier);
@@ -236,7 +242,7 @@ internal sealed partial class SpanLog : IDisposable
     public int Replay(LoggedSpan each)
     {
         int spans = 0;
-        LoggedSpan count = (in span, name, service, attributes) => { each(in span, name, service, attributes); spans++; };
+        LoggedSpan count = (in span, name, service, attributes, more) => { each(in span, name, service, attributes, more); spans++; };
         using var decoder = new ZstandardDecoder();
         LogFile? unread = null;
         foreach (var file in _files)
@@ -264,10 +270,10 @@ internal sealed partial class SpanLog : IDisposable
         using var now    = new PooledBytes(4096);
 
         bool isHandedOver = false;                          // what is thrown then says nothing of the file
-        LoggedSpan hand = (in span, name, service, attributes) =>
+        LoggedSpan hand = (in span, name, service, attributes, more) =>
         {
             isHandedOver = true;
-            each(in span, name, service, attributes);
+            each(in span, name, service, attributes, more);
             isHandedOver = false;
         };
         long length = RandomAccess.GetLength(handle), at = FileHead;
@@ -391,7 +397,7 @@ internal sealed partial class SpanLog : IDisposable
         int  to = Math.Min(batch.Count, from + MostSpans), i = from;
         long bytes = 0;
         for (; i < to && bytes < EnoughBytes; i++)
-            bytes += SpanLogRows.MostFixedBytes + batch.NameUtf8(i).Length + batch.ServiceUtf8(i).Length + batch.Attributes(i).Length;
+            bytes += SpanLogRows.MostFixedBytes + batch.NameUtf8(i).Length + batch.ServiceUtf8(i).Length + batch.Attributes(i).Length + batch.More(i).Length;
         return i - from;
     }
 
@@ -553,7 +559,7 @@ internal sealed partial class SpanLog : IDisposable
     {
         try
         {
-            _mark.Say(_done, upTo, segment, _earlier, other);
+            _mark.Say(_done, upTo, segment, _earlier, other, _doneVersion);
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
@@ -600,7 +606,7 @@ internal sealed partial class SpanLog : IDisposable
             gone = _files.FindAll(file => file.Number <= upTo);
             _files.RemoveAll(file => file.Number <= upTo);
         }
-        _done = Math.Max(_done, upTo);
+        (_done, _doneVersion) = (Math.Max(_done, upTo), Version);           // a flush takes along all that was read
         _tried.Clear();
         DeleteRefused();
         foreach (var file in gone) Delete(file.Path);

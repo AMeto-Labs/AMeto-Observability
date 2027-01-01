@@ -16,13 +16,15 @@ import { copyToClipboard } from '../../shared/utils/clipboard';
 import { gapNote, noSpansGapNote, spansAfterReading } from '../../shared/utils/trace-gap';
 import { ReadAgainComponent } from '../../shared/components/read-again/read-again';
 import { EventDto } from '../../core/models/event.model';
-import { SpanDto, TraceGap, TraceRowDto, TraceStatsDto, rootSpanOf } from '../../core/models/span.model';
+import { SpanDto, SpanLinkDto, TraceGap, TraceRowDto, TraceStatsDto, rootSpanOf } from '../../core/models/span.model';
 import { StreamEndDto, StreamFrame } from '../../core/models/stream.model';
 import { subHours, formatISO } from 'date-fns';
 import { ServiceGraphComponent } from './service-graph/service-graph';
 import { FlamegraphComponent } from './flame-graph/flame-graph';
 import { LatencyComponent } from './latency/latency';
 import { CompareTraceComponent } from './compare-trace/compare-trace';
+import { SpanMoreComponent, SpanMoreTab, isException, offsetLabel } from './span-more/span-more';
+import { WholeSpanStore } from './span-more/whole-span';
 import { SuggestInputDirective } from '../../shared/suggest/suggest-input.directive';
 import { ModalComponent } from '../../shared/components/ui';
 import { EventDetailComponent } from '../events/components/event-detail/event-detail';
@@ -167,9 +169,10 @@ const LOSS_SENTENCE: Readonly<Record<SegmentLoss, string>> = {
 
 @Component({
   selector: 'app-traces',
-  imports: [FormsModule, LucideAngularModule, ReadAgainComponent, ServiceGraphComponent, FlamegraphComponent, LatencyComponent, CompareTraceComponent, SuggestInputDirective, ModalComponent, EventDetailComponent, EventListRowComponent, PropertyMenuComponent, SearchHistoryComponent],
+  imports: [FormsModule, LucideAngularModule, ReadAgainComponent, ServiceGraphComponent, FlamegraphComponent, LatencyComponent, CompareTraceComponent, SpanMoreComponent, SuggestInputDirective, ModalComponent, EventDetailComponent, EventListRowComponent, PropertyMenuComponent, SearchHistoryComponent],
   templateUrl: './traces.html',
   styleUrls: ['./traces.scss', './traces.responsive.scss'],
+  providers: [WholeSpanStore],
   changeDetection: ChangeDetectionStrategy.OnPush,
 })
 export class TracesComponent implements OnInit, OnDestroy {
@@ -184,6 +187,8 @@ export class TracesComponent implements OnInit, OnDestroy {
   private history = inject(SearchHistoryService).forScope('traces');
   /** Rules are an admin's to write: the Alert button is theirs. */
   readonly canCreateAlert = inject(AuthService).isAdmin;
+  /** What the open span says besides its attributes; its trace brought only a brief of that. */
+  readonly wholeSpan = inject(WholeSpanStore);
 
   // ── Loading / data ────────────────────────────────────────────────────────
   statsLoading  = signal(false);
@@ -214,7 +219,7 @@ export class TracesComponent implements OnInit, OnDestroy {
 
   activeMainTab:  'traces' | 'graph' | 'latency' | 'compare' = 'traces';
   activeTraceTab: 'timeline' | 'flamegraph' | 'details' = 'timeline';
-  activeSpanTab:  'tags' | 'logs' = 'tags';
+  activeSpanTab:  SpanMoreTab | 'tags' | 'logs' = 'tags';
 
   // Trace logs (correlated by @tr — primary trace↔logs view).
   // Loaded once per trace; the selected span narrows them client-side.
@@ -769,6 +774,24 @@ export class TracesComponent implements OnInit, OnDestroy {
       map.set(span.spanId, depth);
     }
     return map;
+  });
+
+  /** Where a span has events, on its bar: places over the whole trace in percent, an exception over what is about it. */
+  readonly eventMarks = computed(() => {
+    const { minNs, totalNs } = this.traceRange();
+    const marks = new Map<SpanDto, EventMark[]>();
+    for (const span of this.traceSpans()) {
+      const at = new Map<number, EventMark>();
+      for (const event of span.events ?? []) {
+        if (event.at === null) continue;
+        const left  = Math.min(100, Math.max(0, (span.startTimeUnixNano - minNs + event.at) / totalNs * 100));
+        const place = Math.round(left * 4);   // a mark is as wide as a quarter of a percent: more at one place are one
+        const thrown = isException(event);
+        if (thrown || !at.has(place)) at.set(place, { left, thrown, title: `${event.name} ${offsetLabel(event.at)}` });
+      }
+      if (at.size) marks.set(span, [...at.values()].sort((a, b) => +a.thrown - +b.thrown));
+    }
+    return marks;
   });
 
   uniqueServices = computed(() => {
@@ -2025,10 +2048,35 @@ export class TracesComponent implements OnInit, OnDestroy {
     this.runTraceQLUser();
   }
 
+  /** Opens a span, or closes the one that is open. A failed one shows the exception that says why, when there is one. */
   selectSpan(span: SpanDto) {
     const same = this.selectedSpan()?.spanId === span.spanId;
     this.selectedSpan.set(same ? null : span);
-    if (!same) this.activeSpanTab = 'tags';
+    if (same) return;
+    this.activeSpanTab = span.status === 'Error' && span.exception ? 'exception' : 'tags';
+    this.wholeSpan.open(span);
+  }
+
+  /** Why a span failed, in the words of its sender. */
+  statusText(span: SpanDto): string {
+    const whole = this.wholeSpan.of(span);
+    return (whole && typeof whole === 'object' ? whole.statusMessage : null) ?? span.statusMessage ?? '';
+  }
+
+  /** The tab that is open, if it is one of {@link SpanMoreComponent}. */
+  moreTab(): SpanMoreTab | null {
+    return this.activeSpanTab === 'tags' || this.activeSpanTab === 'logs' ? null : this.activeSpanTab;
+  }
+
+  /**
+   * A link of the open span: opens the trace it leads to, and in the trace that is open already the span. When that one is not
+   * among those read, the trace is read again: it may have come since.
+   */
+  openLink(link: SpanLinkDto): void {
+    if (link.traceId !== this.selectedTraceId()?.toLowerCase()) return this.openTrace(link.traceId);
+    const span = this.traceSpans().find(s => s.spanId === link.spanId);
+    if (!span) this.readTraceAgain();
+    else if (span !== this.selectedSpan()) this.selectSpan(span);
   }
 
   /** Closes the span detail panel. */
@@ -2335,6 +2383,9 @@ export class TracesComponent implements OnInit, OnDestroy {
     return 'lvl-info';
   }
 }
+
+/** One event on the bar of its span, or several too near each other to tell apart. */
+interface EventMark { left: number; thrown: boolean; title: string; }
 
 function isZeroId(id: string): boolean {
   return !id || /^0+$/.test(id);

@@ -80,7 +80,7 @@ public sealed class BackgroundLoopGuardTests : IDisposable
             DurationNanos     = 1_000,
             Kind              = SpanKind.Server,
         };
-        Assert.True(ring.TryEnqueueRaw(in h, "GET /guarded"u8, -1, "gateway"u8, []));
+        Assert.True(ring.TryEnqueueRaw(in h, "GET /guarded"u8, -1, "gateway"u8, [], []));
         ring.EndBatch();
     }
 

@@ -72,14 +72,14 @@ public sealed class SpanSegmentTests : IDisposable
                 var page  = file.OpenPage(p, read);
                 var first = page.FirstRows;
                 for (int t = 0; t + 1 < first.Length; t++)
-                    for (int row = first[t]; row < first[t + 1]; row++) spans.Add(page.ReadSpan(row, t, pools: null));
+                    for (int row = first[t]; row < first[t + 1]; row++) spans.Add(page.ReadSpan(row, t, pools: null, more: SpanMorePart.Whole));
             }
         });
         return spans;
     }
 
     private static string Text(SpanRecord s) =>
-        $"{s.TraceId} {s.SpanId} {s.ParentSpanId} {s.StartTimeUnixNano} {s.DurationNanos} {s.Name} {s.ServiceName} {s.Kind} {s.Status} {s.HttpStatusCode} {s.ResourceBytes} {Convert.ToHexString(s.AttributesBytes.Span)}";
+        $"{s.TraceId} {s.SpanId} {s.ParentSpanId} {s.StartTimeUnixNano} {s.DurationNanos} {s.Name} {s.ServiceName} {s.Kind} {s.Status} {s.HttpStatusCode} {s.ResourceBytes} {Convert.ToHexString(s.AttributesBytes.Span)} {Convert.ToHexString(s.MoreBytes.Span)}";
 
     internal static string[] Texts(IEnumerable<SpanRecord> spans) => [.. spans.Select(Text).Order(StringComparer.Ordinal)];
 
@@ -778,7 +778,7 @@ public sealed class SpanSegmentTests : IDisposable
     {
         // Not so many files that a flush leaves pages unread that it could find calls in.
         var rng = new Random(seed);
-        var all = new RandomSpans(seed + 200).Next(flushSpans < 10 ? 8 : 50, RandomSpans.Noon, 40);
+        var all = new RandomSpans(seed + 200, more: false).Next(flushSpans < 10 ? 8 : 50, RandomSpans.Noon, 40);
         for (int i = all.Count / 4; i > 0; i--) all.Insert(rng.Next(all.Count + 1), all[rng.Next(all.Count)]);
         var files = new List<SpanSegment>();
         foreach (var batch in all.Chunk(flushSpans)) files.Add(Flush(batch, files));
@@ -1206,7 +1206,7 @@ public sealed class SpanSegmentTests : IDisposable
     public void All_pages_with_traces_that_have_no_outline_are_read_and_so_many_for_calls_alone()
     {
         // Some hundred traces in pages of 16 rows, two or three to a page; then a late span of each.
-        var before = new RandomSpans(43).Next(600, RandomSpans.Noon, 300).GroupBy(static s => s.TraceId).Where(static t => t.Count() < 16).SelectMany(static t => t).ToList();
+        var before = new RandomSpans(43, more: false).Next(600, RandomSpans.Noon, 300).GroupBy(static s => s.TraceId).Where(static t => t.Count() < 16).SelectMany(static t => t).ToList();
         var ids    = before.Select(static s => s.TraceId).Distinct().ToArray();
         var first  = Flush(before);
         Assert.True(first.Pages.Length > 2 * TraceJoin.MostPages, $"{first.Pages.Length} pages");

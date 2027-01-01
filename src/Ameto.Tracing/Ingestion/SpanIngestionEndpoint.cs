@@ -153,7 +153,7 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
         long startTimeUnixNano, long durationNanos,
         ReadOnlySpan<byte> nameUtf8, int serviceIdx, ReadOnlySpan<byte> serviceUtf8,
         SpanKind kind, SpanStatusCode status, short httpStatusCode,
-        ReadOnlySpan<byte> msgpackAttributes, int resourceBytes)
+        ReadOnlySpan<byte> msgpackAttributes, int resourceBytes, ReadOnlySpan<byte> more)
     {
         ref var batch = ref t_batch;
         if (batch.Owner != this) batch = new RawBatch { Owner = this };
@@ -173,7 +173,7 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
             HttpStatusCode     = httpStatusCode,
             ResourceByteLength = SpanHeader.ResourceLength(resourceBytes),
         };
-        if (_ring.TryEnqueueRaw(in fields, nameUtf8, serviceIdx, serviceUtf8, msgpackAttributes)) return true;
+        if (_ring.TryEnqueueRaw(in fields, nameUtf8, serviceIdx, serviceUtf8, msgpackAttributes, more)) return true;
 
         batch.Refused = 1;
         batch.ForRoom = _ring.LastRefusalWasForRoom;

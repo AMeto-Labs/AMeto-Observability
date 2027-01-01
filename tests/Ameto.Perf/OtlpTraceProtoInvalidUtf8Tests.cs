@@ -127,8 +127,8 @@ public sealed class OtlpTraceProtoInvalidUtf8Tests
     /// <summary>
     /// The check that keeps invalid input correct must not cost valid input anything: after the
     /// thread scratch has grown, a realistic batch parses with nothing but the per-span name
-    /// string, attribute blob and item — the shape the JSON path already had, and the floor
-    /// until the raw span sink lands.
+    /// string, item, attribute blob and the one of its events and links — the shape the JSON path
+    /// already had, and the floor until the raw span sink lands.
     /// </summary>
     [Fact]
     public void ValidInput_AllocatesOnlyThePerSpanItem()
@@ -141,11 +141,11 @@ public sealed class OtlpTraceProtoInvalidUtf8Tests
         for (int i = 0; i < iters; i++) OtlpTraceProtoParser.Parse(payload);
         long bytes = GC.GetAllocatedBytesForCurrentThread() - b0;
 
-        // The DOM path allocated 10 245 B/span on this payload. What is left here is the ~400 B
-        // attribute blob, the name string and the item — nothing per attribute, nothing per
-        // nested message, and nothing at all for the events and links it no longer materialises.
+        // The DOM path allocated 10 245 B/span on this payload. What is left here is the two blobs,
+        // the name string and the item — nothing per attribute, nothing per nested message.
         double perSpan = bytes / (double)iters / 200;
-        Assert.True(perSpan < 700, $"expected under 700 B/span, got {perSpan:F0} B/span ({bytes} B total)");
+        double blobs   = OtlpTraceProtoParser.Parse(payload).Average(static s => s.AttributesBytes!.Length + s.MoreBytes.Length);
+        Assert.True(perSpan < blobs + 300, $"expected under 300 B/span and its blobs of {blobs:F0} B, got {perSpan:F0} B/span ({bytes} B total)");
     }
 
     /// <summary>A length-delimited field holding arbitrary bytes: WriteString cannot produce invalid UTF-8.</summary>

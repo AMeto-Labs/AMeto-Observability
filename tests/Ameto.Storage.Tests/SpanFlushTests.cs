@@ -199,7 +199,7 @@ public sealed class SpanFlushTests(ITestOutputHelper log) : IDisposable
             for (int number = 0; number < file.Pages.Length; number++)
             {
                 var page = file.OpenPage(number, read);
-                for (int row = 0; row < page.RowCount; row++) yield return page.ReadSpan(row, PageRows.TraceOf(page, row), pools: null);
+                for (int row = 0; row < page.RowCount; row++) yield return page.ReadSpan(row, PageRows.TraceOf(page, row), pools: null, more: SpanMorePart.Whole);
             }
         }
         finally { SpanReadSession.Return(read); }

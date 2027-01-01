@@ -191,7 +191,7 @@ public sealed class TeardownWaitNotSetUpTests : IDisposable
                     DurationNanos     = 1_000,
                     Kind              = SpanKind.Server,
                 };
-                Assert.True(ring.TryEnqueueRaw(in h, "GET /held"u8, -1, "gateway"u8, []));
+                Assert.True(ring.TryEnqueueRaw(in h, "GET /held"u8, -1, "gateway"u8, [], []));
                 ring.EndBatch();
                 cts.Cancel();
             });

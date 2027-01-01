@@ -198,6 +198,17 @@ internal static class TraceReadsOverGetTrace
         foreach (var s in spans) yield return s;
     }
 
+    /// <summary>The default of <see cref="ITraceProvider.GetSpanAsync"/>.</summary>
+    internal static async Task<SpanRecord?> GetSpanAsync(
+        ITraceProvider provider, TraceId traceId, SpanId spanId, TraceReadReport report, CancellationToken ct)
+    {
+        ArgumentNullException.ThrowIfNull(report);
+        if (spanId.IsEmpty) return null;
+        await foreach (var s in provider.GetTraceAsync(traceId, report, int.MaxValue, ct).ConfigureAwait(false))
+            if (s.SpanId.Equals(spanId)) return s;
+        return null;
+    }
+
     /// <summary>The default of <see cref="ITraceProvider.ReadTracesAsync"/>.</summary>
     internal static async IAsyncEnumerable<SpanRecord> ReadAsync(
         ITraceProvider provider, TraceRead read, TraceReadReport report, [EnumeratorCancellation] CancellationToken ct)

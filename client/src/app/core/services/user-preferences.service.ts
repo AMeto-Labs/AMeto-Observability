@@ -14,9 +14,9 @@ const SPAN_DETAIL_MIN = 140;
 /** The waterfall above it has to stay readable; past this the panel IS the tab. The drag is
  *  additionally capped against the live viewport in the component, which this cannot see. */
 const SPAN_DETAIL_MAX = 900;
-/** 200px (design canvas, dense UI, 2026-11). Was 220 — the height the panel had when it was
- *  fixed (min 180 / max 240 in SCSS). A stored height still wins over this default. */
-const SPAN_DETAIL_DEFAULT = 200;
+/** 268px (design canvas, the exception of a span, 2026-12): every field of a failed span, and beside them
+ *  the beginning of a stack. Was 200. A stored height still wins over this default. */
+const SPAN_DETAIL_DEFAULT = 268;
 
 @Injectable({ providedIn: 'root' })
 export class UserPreferencesService {

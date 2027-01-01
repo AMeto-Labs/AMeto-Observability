@@ -505,12 +505,12 @@ public sealed class OtlpOutOfMemoryTests : IClassFixture<OtlpOutOfMemoryTests.Fa
         public bool TryIngestRaw(TraceId traceId, SpanId spanId, SpanId parentSpanId, long startTimeUnixNano,
                                  long durationNanos, ReadOnlySpan<byte> nameUtf8, int serviceIdx,
                                  ReadOnlySpan<byte> serviceUtf8, SpanKind kind, SpanStatusCode status,
-                                 short httpStatusCode, ReadOnlySpan<byte> msgpackAttributes, int resourceBytes)
+                                 short httpStatusCode, ReadOnlySpan<byte> msgpackAttributes, int resourceBytes, ReadOnlySpan<byte> more)
         {
             if (host.Failing == "traces" && nameUtf8.StartsWith(Encoding.UTF8.GetBytes(Marker)))
                 throw host.Fault("injected: the span ring ran out");
             return inner.TryIngestRaw(traceId, spanId, parentSpanId, startTimeUnixNano, durationNanos, nameUtf8,
-                                      serviceIdx, serviceUtf8, kind, status, httpStatusCode, msgpackAttributes, resourceBytes);
+                                      serviceIdx, serviceUtf8, kind, status, httpStatusCode, msgpackAttributes, resourceBytes, more);
         }
 
         public void EndBatch() => inner.EndBatch();

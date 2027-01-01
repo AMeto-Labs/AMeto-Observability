@@ -163,7 +163,7 @@ public enum SpanStatusCode : byte
 
 /// <summary>
 /// A span's fixed part — 72 bytes, no references — as the ingest ring carries it (TI#3). Its
-/// variable part (name, service and attribute blob, UTF-8 / msgpack) lives in the ring's payload
+/// variable part (name, service, attribute blob and what else it has, UTF-8 / msgpack) lives in the ring's payload
 /// arena at <see cref="PayloadArenaOffset"/>, in that order.
 ///
 /// <para><b>It was dead code until the ring.</b> Written for "the ring buffer and hot-tier
@@ -204,11 +204,14 @@ public struct SpanHeader
     /// </summary>
     public ushort  ResourceByteLength;      // 2 bytes
 
-    /// <summary>Where the payload (name, service, attributes) starts in the ring's arena; -1 when there is none; <c>-2 - n</c> when it is parked apart in place n (larger than a chunk).</summary>
+    /// <summary>Where the payload (name, service, attributes and what else) starts in the ring's arena; -1 when there is none; <c>-2 - n</c> when it is parked apart in place n (larger than a chunk).</summary>
     public int     PayloadArenaOffset;      // 4 bytes
 
-    /// <summary>Byte length of the msgpack attributes blob — the last bytes of the payload.</summary>
-    public int     AttributesByteLength;    // 4 bytes
+    /// <summary>
+    /// The length of the last bytes of the payload: the msgpack attributes blob, and what the span has besides it when it has
+    /// something. As <see cref="SpanTail"/> keeps it, whose sign says which.
+    /// </summary>
+    public int     TailLength;              // 4 bytes
 
     /// <summary>UTF-8 bytes of the service name — between the name and the attributes.</summary>
     public int     ServiceByteLength;       // 4 bytes
@@ -219,8 +222,8 @@ public struct SpanHeader
     /// <summary>Promoted HTTP response status code (0 = not set). Avoids msgpack attr scan on filter.</summary>
     public short          HttpStatusCode;   // 2 bytes
 
-    /// <summary>The whole payload: name, service and attributes.</summary>
-    public readonly int PayloadByteLength => NameByteLength + ServiceByteLength + AttributesByteLength;
+    /// <summary>The whole payload: name, service, attributes and what else there is.</summary>
+    public readonly int PayloadByteLength => NameByteLength + ServiceByteLength + SpanTail.Bytes(TailLength);
 
     /// <summary>A resource's length as <see cref="ResourceByteLength"/> says it: one that is longer than that can be is not said.</summary>
     internal static ushort ResourceLength(int bytes) => bytes is > 0 and <= ushort.MaxValue ? (ushort)bytes : (ushort)0;
@@ -474,6 +477,12 @@ public sealed class SpanRecord
     /// have these bytes alike, and a file keeps them once.
     /// </summary>
     internal int ResourceBytes { get; init; }
+
+    /// <summary>
+    /// The span's status text, its events and its links (<see cref="SpanMore"/>), of a span that was read BY THE ID of its trace: those
+    /// are what the reader of one trace looks at. Empty when it has none, and of a span out of any other read, which then does not carry them.
+    /// </summary>
+    internal ReadOnlyMemory<byte> MoreBytes { get; init; }
 
     /// <summary>
     /// THE DRAFT A SPAN SCAN ASKS ITS FILTER ABOUT (Д1): this one instance, filled in again for every

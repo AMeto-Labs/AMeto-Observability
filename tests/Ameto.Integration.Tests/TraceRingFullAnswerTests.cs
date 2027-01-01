@@ -40,7 +40,7 @@ public sealed class TraceRingFullAnswerTests : IClassFixture<TraceRingFullAnswer
 
         public bool TryIngestRaw(TraceId traceId, SpanId spanId, SpanId parentSpanId, long startTimeUnixNano,
             long durationNanos, ReadOnlySpan<byte> nameUtf8, int serviceIdx, ReadOnlySpan<byte> serviceUtf8,
-            SpanKind kind, SpanStatusCode status, short httpStatusCode, ReadOnlySpan<byte> msgpackAttributes, int resourceBytes)
+            SpanKind kind, SpanStatusCode status, short httpStatusCode, ReadOnlySpan<byte> msgpackAttributes, int resourceBytes, ReadOnlySpan<byte> more)
             => Interlocked.Increment(ref _offered) <= TakeFirst;
 
         public bool RefusedForRoom => ForRoom;
