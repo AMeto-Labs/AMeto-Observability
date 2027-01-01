@@ -20,10 +20,6 @@
   font-variant-ligatures: none;
   font-feature-settings: normal;
   text-rendering: optimizeLegibility;
-  /* Not dead, despite no rule in THIS file giving :host a background: the Traces log list uses
-     this component with `class="tl-log-row"` and tints the host itself when a log belongs to the
-     selected span (traces.scss `.tl-log-row--match`). This is what makes that tint fade in. */
-  transition: background 120ms ease;
 }
 
 /* The level: a badge on every row; a stripe and a tint only where there is something to look at —

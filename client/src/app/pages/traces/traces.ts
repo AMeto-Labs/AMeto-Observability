@@ -2,11 +2,11 @@ import { ExpressionComponent } from '../../shared/components/expression';
 import {
   Component, signal, computed, inject, OnInit, ElementRef,
   OnDestroy, HostListener, ChangeDetectionStrategy, ChangeDetectorRef,
-  viewChild, viewChildren, afterRenderEffect, effect, untracked,
+  viewChild, viewChildren, afterNextRender, afterRenderEffect, effect, untracked, Injector,
 } from '@angular/core';
 import { injectVirtualizer, measureElement as measureRenderedElement, type Virtualizer } from '@tanstack/angular-virtual';
 import { Observable, Subscription } from 'rxjs';
-import { Router, ActivatedRoute } from '@angular/router';
+import { Router, ActivatedRoute, Params, RouterLink } from '@angular/router';
 import { FormsModule } from '@angular/forms';
 import { LucideAngularModule } from 'lucide-angular';
 import { format } from 'date-fns';
@@ -29,16 +29,28 @@ import { WholeSpanStore, goesOn } from './span-more/whole-span';
 import { SuggestInputDirective } from '../../shared/suggest/suggest-input.directive';
 import { ModalComponent } from '../../shared/components/ui';
 import { EventDetailComponent } from '../events/components/event-detail/event-detail';
-import { EventListRowComponent } from '../events/components/event-list-row/event-list-row';
+import { TRACE_LOGS_SHOWN, TraceLogsComponent, TraceLogsOutcome } from './trace-logs/trace-logs';
 import { PropertyMenuComponent } from '../../shared/components/property-menu/property-menu';
 import { SearchHistoryComponent } from '../../shared/components/search-history/search-history';
 import { SearchHistoryService } from '../../core/services/search-history.service';
 import { AuthService } from '../../core/services/auth.service';
-import { localFromUrl, msToLocal } from '../../shared/utils/time-range';
+import { ViewPermission } from '../../core/models/auth.model';
+import { fmtDateInput, localFromUrl, msToLocal } from '../../shared/utils/time-range';
 import {
   TRACEQL_TOKENS, TRACEQL_WORD, TRACE_HTTP_STATUSES, TRACE_STATUSES, TraceFilterFields, eventAttribute, filtersFromParams, filtersToParams, listRefuses,
   tqlString, traceqlFromFilters,
 } from '../../shared/utils/traceql';
+
+/** The tabs of an open trace, as its address has them (`dtab`). */
+const TRACE_TABS = ['timeline', 'flamegraph', 'details', 'logs'] as const;
+export type TraceTab = typeof TRACE_TABS[number];
+
+/**
+ * How long before the first span of a trace and after its last its logs are looked for. A minute is enough for what its
+ * processes wrote just before and after, and for clocks that are apart, however short it was. How long one without its
+ * root went on is not known: the spans that did not come may have logs, earlier and later than those that did.
+ */
+const LOGS_AROUND_MS = 60_000, LOGS_AROUND_ROOTLESS_MS = 600_000;
 
 /**
  * Who asked for a load of the trace list.
@@ -172,7 +184,7 @@ const LOSS_SENTENCE: Readonly<Record<SegmentLoss, string>> = {
 
 @Component({
   selector: 'app-traces',
-  imports: [ExpressionComponent, FormsModule, LucideAngularModule, ReadAgainComponent, ServiceGraphComponent, FlamegraphComponent, LatencyComponent, CompareTraceComponent, SpanMoreComponent, SuggestInputDirective, ModalComponent, EventDetailComponent, EventListRowComponent, PropertyMenuComponent, SearchHistoryComponent],
+  imports: [ExpressionComponent, FormsModule, LucideAngularModule, ReadAgainComponent, ServiceGraphComponent, FlamegraphComponent, LatencyComponent, CompareTraceComponent, SpanMoreComponent, SuggestInputDirective, ModalComponent, EventDetailComponent, PropertyMenuComponent, SearchHistoryComponent, RouterLink, TraceLogsComponent],
   templateUrl: './traces.html',
   styleUrls: ['./traces.scss', './traces.responsive.scss'],
   providers: [WholeSpanStore],
@@ -183,13 +195,18 @@ export class TracesComponent implements OnInit, OnDestroy {
   private cdr    = inject(ChangeDetectorRef);
   private router = inject(Router);
   private route  = inject(ActivatedRoute);
+  private auth   = inject(AuthService);
+  private injector = inject(Injector);
+  private host   = inject<ElementRef<HTMLElement>>(ElementRef);
   /** Public: the template reads spanDetailHeight() to size the span panel. */
   readonly prefs = inject(UserPreferencesService);
   /** This page's slice of the shared per-user search history (scope keeps it apart
    *  from the Events/Metrics lists — see SearchHistoryService.forScope). */
   private history = inject(SearchHistoryService).forScope('traces');
   /** Rules are an admin's to write: the Alert button is theirs. */
-  readonly canCreateAlert = inject(AuthService).isAdmin;
+  readonly canCreateAlert = this.auth.isAdmin;
+  /** Logs are for those who may open the Logs page: for anyone else there is no tab of them here, and no request. */
+  readonly canReadLogs = computed(() => this.auth.can(ViewPermission.Logs));
   /** What the open span says besides its attributes; its trace brought only a brief of that. */
   readonly wholeSpan = inject(WholeSpanStore);
 
@@ -221,20 +238,23 @@ export class TracesComponent implements OnInit, OnDestroy {
   readonly traceReads = signal(0);
 
   activeMainTab:  'traces' | 'graph' | 'latency' | 'compare' = 'traces';
-  activeTraceTab: 'timeline' | 'flamegraph' | 'details' = 'timeline';
+  activeTraceTab: TraceTab = 'timeline';
   activeSpanTab:  SpanMoreTab | 'tags' | 'logs' = 'tags';
 
-  // Trace logs (correlated by @tr — primary trace↔logs view).
-  // Loaded once per trace; the selected span narrows them client-side.
-  traceLogs        = signal<EventDto[]>([]);
-  traceLogsLoading = signal(false);
-  traceLogsLoaded  = signal(false);
-  onlyThisSpan     = signal(false);
+  // Trace logs (correlated by @tr — primary trace↔logs view), for the trace's Logs tab and for
+  // that of a span, which narrows them client-side. Read once for a read of the trace's spans, when
+  // the first of the two is opened.
+  traceLogs    = signal<EventDto[]>([]);
+  /** The trace has more logs than {@link traceLogs} holds. */
+  readonly traceLogsCut = signal(false);
+  readonly logsOutcome  = signal<TraceLogsOutcome>(null);
+  readonly logsReading  = signal(false);
+  onlyThisSpan = signal(false);
 
   /** Log opened in the full-detail modal (the same renderer the Events page uses); null = closed. */
   logModalEvent    = signal<EventDto | null>(null);
 
-  /** Logs shown in the Logs tab: all trace logs, or only those of the selected span. */
+  /** Logs shown in the span's Logs tab: all trace logs, or only those of the selected span. */
   visibleLogs = computed(() => {
     const all = this.traceLogs();
     if (!this.onlyThisSpan()) return all;
@@ -878,8 +898,7 @@ export class TracesComponent implements OnInit, OnDestroy {
     }
 
     const dtab = q.get('dtab');
-    if (dtab === 'flamegraph' || dtab === 'details' || dtab === 'timeline')
-      this.activeTraceTab = dtab;
+    this.activeTraceTab = TRACE_TABS.find(t => t === dtab && (t !== 'logs' || this.canReadLogs())) ?? 'timeline';
 
     const fields = filtersFromParams(q);
     this.filterService       = fields.service;
@@ -991,9 +1010,10 @@ export class TracesComponent implements OnInit, OnDestroy {
     if (!this.listHeld()) this.loadTraces(this.fromIso(), this.toIso(), 'background');
   }
 
-  setTraceTab(tab: 'timeline' | 'flamegraph' | 'details') {
+  setTraceTab(tab: TraceTab) {
     this.activeTraceTab = tab;
     this.syncUrl();
+    if (tab === 'logs') this.askLogs();
   }
 
   setPreset(p: string) {
@@ -1863,9 +1883,9 @@ export class TracesComponent implements OnInit, OnDestroy {
           const selected = this.selectedSpan()?.spanId;
           this.selectedSpan.set(all.find(s => s.spanId === selected) ?? null);
           this.traceReads.update(n => n + 1);
-          // Its logs were read over the time the spans covered then.
-          if (this.traceLogsLoaded() || this.traceLogsLoading()) this.readLogs();
         }
+        // Its logs are read over the time its spans cover: for the tab that waits for them, and again if they have been.
+        if (this.activeTraceTab === 'logs' || this.logsOutcome() || this.logsReading()) this.readLogs();
       },
       error: () => {
         this.traceLoading.set(false);
@@ -2158,29 +2178,49 @@ export class TracesComponent implements OnInit, OnDestroy {
 
   private resetLogs() {
     this.logsSub?.unsubscribe();
-    this.traceLogsLoading.set(false);
+    this.logsReading.set(false);
+    this.logsOutcome.set(null);
     this.traceLogs.set([]);
-    this.traceLogsLoaded.set(false);
+    this.traceLogsCut.set(false);
     this.onlyThisSpan.set(false);
   }
 
-  /** Opens the Logs tab and lazily loads all logs for the trace (once for a read of its spans). */
+  /** Opens the span's Logs tab. */
   openSpanLogs() {
     this.activeSpanTab = 'logs';
-    if (!this.traceLogsLoaded() && !this.traceLogsLoading()) this.readLogs();
+    this.askLogs();
   }
 
-  /** Reads the open trace's logs. Those on screen stay until the new ones come, as its spans do. */
-  private readLogs(): void {
-    const traceId = this.selectedTraceId();
-    const spans   = this.traceSpans();
-    if (!traceId || !spans.length) return;
+  /** A Logs tab was opened: the trace's logs are read, unless they have been or are being. */
+  private askLogs(): void {
+    if (this.logsOutcome() !== 'read') this.readLogsAgain();
+  }
 
-    // Bound the query to the trace's own time span (+ buffer) so the executor
-    // can skip far segments. Logs are written by the same processes that own
-    // the spans, so their @t falls inside [traceStart, traceEnd] — or, when the
-    // clock of one was ahead, where its spans were before the server moved
-    // them: it does not move logs.
+  /** The button under the words that there are no logs, or that they could not be read. */
+  readLogsAgain(): void {
+    if (!this.logsReading()) this.readLogs();
+  }
+
+  /**
+   * From a log to the span that wrote it: on the timeline, open as by a click on it there, and in sight.
+   */
+  showOnTimeline(span: SpanDto): void {
+    this.setTraceTab('timeline');
+    if (this.selectedSpan()?.spanId !== span.spanId) this.selectSpan(span);
+    afterNextRender(
+      () => this.host.nativeElement.querySelector('.wf-row.selected-span')?.scrollIntoView?.({ block: 'nearest' }),
+      { injector: this.injector });
+  }
+
+  /**
+   * The time the open trace's logs are looked for in, so that the executor can skip far segments; null while it has no spans.
+   *
+   * <p>Logs are written by the same processes that own the spans, so their @t falls inside [traceStart, traceEnd] — or,
+   * when the clock of one was ahead, where its spans were before the server moved them: it does not move logs.</p>
+   */
+  private readonly logsWindow = computed<{ from: Date; to: Date } | null>(() => {
+    const spans = this.traceSpans();
+    if (!spans.length) return null;
     let minNs = spans[0].startTimeUnixNano;
     let maxNs = spans[0].startTimeUnixNano + spans[0].durationNanos;
     for (const s of spans) {
@@ -2188,27 +2228,35 @@ export class TracesComponent implements OnInit, OnDestroy {
       const end = Math.max(s.startTimeUnixNano, sentStartNano(s)) + s.durationNanos;
       if (end > maxNs) maxNs = end;
     }
-    const BUF_MS = 60_000;
-    const from = new Date(minNs / 1_000_000 - BUF_MS).toISOString();
-    const to   = new Date(maxNs / 1_000_000 + BUF_MS).toISOString();
+    const around = this.rootless() ? LOGS_AROUND_ROOTLESS_MS : LOGS_AROUND_MS;
+    return { from: new Date(minNs / 1_000_000 - around), to: new Date(maxNs / 1_000_000 + around) };
+  });
+
+  /** The Logs page with the open trace's logs, all of them: its window is of whole minutes, the last one included. */
+  readonly logsPage = computed<Params | null>(() => {
+    const id = this.selectedTraceId(), window = this.logsWindow();
+    return id && window
+      ? { filter: `@tr = '${id}'`, preset: 'custom', from: fmtDateInput(window.from), to: fmtDateInput(window.to) }
+      : null;
+  });
+
+  /** Reads the open trace's logs. Those on screen stay until the new ones come, as its spans do. */
+  private readLogs(): void {
+    const traceId = this.selectedTraceId(), window = this.logsWindow();
+    if (!traceId || !window || !this.canReadLogs()) return;
 
     this.logsSub?.unsubscribe();
-    this.traceLogsLoading.set(!this.traceLogsLoaded());
-    this.logsSub = this.api.getTraceLogs(traceId, from, to).subscribe({
+    this.logsReading.set(true);
+    this.logsSub = this.api.getTraceLogs(traceId, window.from.toISOString(), window.to.toISOString(), TRACE_LOGS_SHOWN + 1).subscribe({
       next: logs => {
-        this.traceLogs.set(logs);
-        this.traceLogsLoaded.set(true);
-        this.traceLogsLoading.set(false);
-        this.cdr.markForCheck();
+        this.traceLogs.set(logs.slice(0, TRACE_LOGS_SHOWN));
+        this.traceLogsCut.set(logs.length > TRACE_LOGS_SHOWN);
+        this.logsOutcome.set('read');
+        this.logsReading.set(false);
       },
-      // Not read, so the tab reads them when it is opened again.
-      error: () => { this.traceLogsLoaded.set(false); this.traceLogsLoading.set(false); this.cdr.markForCheck(); },
+      // Not read, so a tab of them reads them when it is opened again.
+      error: () => { this.logsOutcome.set('failed'); this.logsReading.set(false); },
     });
-  }
-
-  logMatchesSelectedSpan(log: EventDto): boolean {
-    const sp = this.selectedSpan()?.spanId;
-    return !!sp && log['@sp'] === sp;
   }
 
   private readonly presetHours: Record<string, number> = {

@@ -54,7 +54,7 @@ describe('a duration bound that is no number', () => {
     TestBed.configureTestingModule({
       imports: [TracesComponent],
       providers: [
-        { provide: AuthService, useValue: { isAdmin: signal(true) } },
+        { provide: AuthService, useValue: { isAdmin: signal(true), can: () => true } },
         provideRouter([]),
         { provide: ApiService, useValue: api },
         { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider({ ...icons, AlertCircle }) },

@@ -138,7 +138,7 @@ describe('traces list — who asked decides who owns the failure', () => {
       imports: [TracesComponent],
       providers: [
         // The Alert button asks whether the user is an admin; these pages are read as a viewer.
-        { provide: AuthService, useValue: { isAdmin: signal(false) } },
+        { provide: AuthService, useValue: { isAdmin: signal(false), can: () => true } },
         provideRouter([]),
         { provide: ApiService, useValue: api },
         { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider({ ...icons, AlertCircle }) },

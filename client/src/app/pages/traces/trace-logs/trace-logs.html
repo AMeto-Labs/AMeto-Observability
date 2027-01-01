@@ -1,0 +1,61 @@
+@if (cut()) {
+  <div class="logs-note">
+    <lucide-icon name="info" [size]="12" />
+    <span>Only the first {{ shown }} logs are shown. <a routerLink="/events" [queryParams]="page()">Open in Logs</a> has them all</span>
+  </div>
+}
+@if (!logs().length) {
+  <div class="logs-empty">
+    @if (!outcome()) {
+      <span class="logs-wait"><lucide-icon name="loader" [size]="14" class="spin" /> Loading logs…</span>
+    } @else {
+      <span role="status">{{ outcome() === 'failed' ? 'The logs could not be read' : none() }}</span>
+      <app-read-again [busy]="reading()" (again)="again.emit()" />
+    }
+  </div>
+} @else {
+  @if (outcome() === 'failed') {
+    <div class="logs-note">
+      <lucide-icon name="alert-circle" [size]="12" />
+      <span role="status">The logs could not be read again: newer ones may be missing</span>
+      <app-read-again [busy]="reading()" (again)="again.emit()" />
+    </div>
+  }
+
+  <div class="logs-wrap">
+    @if (spans() && !phone()) {
+      <div class="logs-head">
+        <span class="lh-time">Time</span><span class="lh-level">Lvl</span><span class="lh-service">Service</span>
+        <span class="lh-message">Message</span><span class="lh-span">Span</span>
+      </div>
+    }
+    @for (row of rows(); track $index) {
+      @if (spans() && phone() && row.isFirst) {
+        @if (row.span; as span) {
+          <button type="button" class="span-head" (click)="spanAsked.emit(span)">
+            <span class="span-dot" [style.background]="color(span.serviceName)"></span>
+            <span class="span-name">{{ span.name }}</span>
+            <lucide-icon name="chevron-right" [size]="14" />
+          </button>
+        } @else {
+          <div class="span-head none">{{ noSpanHint(row) }}</div>
+        }
+      }
+      <div class="tl-log" [class.tl-log--match]="!!openSpan() && row.log['@sp'] === openSpan()">
+        <app-event-list-row class="tl-log-row" [event]="row.log" [phone]="phone()"
+                            (selectRequested)="logAsked.emit(row.log)" (filterSelected)="filterPicked.emit($event)" />
+        @if (spans() && !phone()) {
+          @if (row.span; as span) {
+            <button type="button" class="log-span" [title]="span.serviceName + ' · ' + span.name + ': show it on the timeline'"
+                    (click)="spanAsked.emit(span)">
+              <span class="span-dot" [style.background]="color(span.serviceName)"></span>
+              <span class="span-name">{{ span.name }}</span>
+            </button>
+          } @else {
+            <span class="log-span none" [title]="noSpanHint(row)"><span class="span-name">{{ row.noSpan }}</span></span>
+          }
+        }
+      </div>
+    }
+  </div>
+}
