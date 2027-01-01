@@ -1448,7 +1448,7 @@ public sealed partial class StorageEngine
     private List<SegmentInfo> FlushTierByLevel(
         HotTierSegment hot, ulong firstSegId, CancellationToken ct, bool skipPublishedLevels = false, byte publishedLevels = 0)
     {
-        int[] order = SegmentWriter.ComputeSortOrder(hot);
+        int[]? order = SegmentWriter.OrderForSplit(hot);
 
         var perLevel = new int[LevelSegmentSlots][];
         var counts   = new int[LevelSegmentSlots];
@@ -1525,14 +1525,15 @@ public sealed partial class StorageEngine
     /// level's count — every consumer must be told how much of one is real, or it stages the
     /// rent's tail (stale tier indices from an earlier flush) as events. The caller returns them.</para>
     /// </summary>
-    internal static void SplitOrderByLevel(HotTierSegment hot, int[] order, int[]?[] perLevel, int[] counts)
+    internal static void SplitOrderByLevel(HotTierSegment hot, int[]? order, int[]?[] perLevel, int[] counts)
     {
-        var levels = ArrayPool<byte>.Shared.Rent(order.Length);
+        int length = order?.Length ?? hot.Count; // null denotes the identity permutation
+        var levels = ArrayPool<byte>.Shared.Rent(length);
         try
         {
-            for (int oi = 0; oi < order.Length; oi++)
+            for (int oi = 0; oi < length; oi++)
             {
-                int lvl = (int)hot.GetHeader(order[oi]).Level;
+                int lvl = (int)hot.GetHeader(order is null ? oi : order[oi]).Level;
                 if ((uint)lvl >= LevelSegmentSlots) lvl = (int)Ameto.Core.LogLevel.Information;   // defensive
                 levels[oi] = (byte)lvl;
                 counts[lvl]++;
@@ -1542,10 +1543,10 @@ public sealed partial class StorageEngine
                 if (counts[lvl] > 0) perLevel[lvl] = ArrayPool<int>.Shared.Rent(counts[lvl]);
 
             Span<int> fill = stackalloc int[LevelSegmentSlots];
-            for (int oi = 0; oi < order.Length; oi++)
+            for (int oi = 0; oi < length; oi++)
             {
                 int lvl = levels[oi];
-                perLevel[lvl]![fill[lvl]++] = order[oi];
+                perLevel[lvl]![fill[lvl]++] = order is null ? oi : order[oi];
             }
         }
         finally

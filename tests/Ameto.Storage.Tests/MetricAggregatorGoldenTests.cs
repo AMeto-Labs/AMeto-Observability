@@ -84,6 +84,24 @@ public sealed class MetricAggregatorGoldenTests
     }
 
     [Fact]
+    public async Task Ordered_slots_after_a_shuffled_group_keep_the_last_value_for_an_older_timestamp()
+    {
+        var a = L("s", "a");
+        var b = L("s", "b");
+        var agg = new MetricAggregator(new Fragments(
+        [
+            F("m", MetricKind.Gauge, a, null, P(T0 + S, 2)),
+            F("m", MetricKind.Gauge, a, null, P(T0, 1)),
+            F("m", MetricKind.Gauge, b, null, P(T0, 3), P(T0 + S, 4)),
+            F("m", MetricKind.Gauge, b, null, P(T0, 5), P(T0 + 2 * S, 6)),
+        ]));
+
+        var got = await agg.QueryAsync(new MetricQueryRequest { Metric = "m" });
+        Assert.Equal(new double[] { 1, 2 }, got[0].Points.Select(p => p.Value));
+        Assert.Equal(new double[] { 5, 4, 6 }, got[1].Points.Select(p => p.Value));
+    }
+
+    [Fact]
     public async Task A_group_sums_its_members_in_member_order()
     {
         // 1e16 + 1 + 1 - 1e16: member order gives 0 (each 1 is absorbed), any other order may not.

@@ -810,6 +810,7 @@ public sealed class MetricAggregator : IMetricAggregator
         private int[]  _cellOf = [];   // slot → the table cell it occupies, so a reset clears only those
         private int[]  _sorted = [];   // Sorted()'s answer
         private long[] _sortKeys = [];
+        private bool   _outOfOrder;
         private int    _mask   = -1;
         private int    _count;
 
@@ -826,6 +827,7 @@ public sealed class MetricAggregator : IMetricAggregator
         public void Reset()
         {
             for (int s = 0; s < _count; s++) _cells[_cellOf[s]] = 0;
+            _outOfOrder = false;
             _count = 0;
         }
 
@@ -845,6 +847,8 @@ public sealed class MetricAggregator : IMetricAggregator
                     _cells[i] = slot + 1;
                     Grow(ref _bySlot, _count, clear: false);
                     Grow(ref _cellOf, _count, clear: false);
+                    // Overwriting a previous timestamp never changes the order of distinct slots.
+                    if (slot > 0 && ts < _bySlot[slot - 1]) _outOfOrder = true;
                     _bySlot[slot] = ts;
                     _cellOf[slot] = i;
                     added = true;
@@ -859,6 +863,11 @@ public sealed class MetricAggregator : IMetricAggregator
         public ReadOnlySpan<int> Sorted()
         {
             Grow(ref _sorted, _count, clear: false);
+            if (!_outOfOrder)
+            {
+                for (int s = 0; s < _count; s++) _sorted[s] = s;
+                return _sorted.AsSpan(0, _count);
+            }
             Grow(ref _sortKeys, _count, clear: false);
             for (int s = 0; s < _count; s++) { _sorted[s] = s; _sortKeys[s] = _bySlot[s]; }
             Array.Sort(_sortKeys, _sorted, 0, _count);
