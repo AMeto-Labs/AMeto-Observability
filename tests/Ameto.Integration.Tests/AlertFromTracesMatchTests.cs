@@ -1,9 +1,11 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Json;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
+using Ameto.Alerts;
 using Ameto.Core;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
@@ -11,8 +13,12 @@ using Ameto.Tracing.Storage;
 namespace Ameto.Integration.Tests;
 
 /// <summary>
-/// A RULE MADE FROM A TRACES SEARCH COUNTS WHAT THE LIST SHOWS (А-В, design canvas «Алерты»,
-/// Alerts-from-traces).
+/// A RULE MADE FROM A TRACES SEARCH COUNTS WHAT THE LIST SHOWS (design canvas «Алерты»,
+/// Alerts-from-traces, Alerts-count-traces).
+///
+/// <para>A RULE OF THE SEARCH ITSELF (<c>traceSearch</c>) gives the list's number whatever the fields are. The rest is of a
+/// rule of the query nearest to it, which a page or a script from before such rules makes, and a release before them
+/// reads.</para>
 ///
 /// <para>The Traces page's Filter mode lists TRACES — by their root span's name, duration and HTTP code,
 /// and by a service or an error on any of their spans — and its Alert button writes the search as
@@ -52,7 +58,7 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
 
     // ── The table ────────────────────────────────────────────────────────────────
 
-    internal sealed record Row(string Service, string Name, string Status, string? MinMs, string? MaxMs, string Http, string Query, string Counts)
+    internal sealed record Row(string Service, string Name, string Status, string? MinMs, string? MaxMs, string Http, string Query, string Counts, string Address)
     {
         public override string ToString() =>
             $"service={Service} name={Name} status={Status} min={MinMs} max={MaxMs} http={Http} → {Query}";
@@ -74,7 +80,7 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
             string Text(string key) => f.TryGetProperty(key, out var v) ? v.GetString()! : "";
             string? Number(string key) => f.TryGetProperty(key, out var v) ? v.GetRawText() : null;
             rows.Add(new Row(Text("service"), Text("name"), Text("status"), Number("minMs"), Number("maxMs"), Text("http"),
-                r.GetProperty("query").GetString()!, r.GetProperty("counts").GetString()!));
+                r.GetProperty("query").GetString()!, r.GetProperty("counts").GetString()!, r.GetProperty("address").GetString()!));
         }
         Assert.NotEmpty(rows);
         return rows;
@@ -169,12 +175,26 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
     }
 
     /// <summary>What a count rule on the row's query reads over the last hour, as the rule editor's preview asks for it.</summary>
-    internal static async Task<int> RuleCount(HttpClient client, Row row)
+    internal static Task<int> RuleCount(HttpClient client, Row row) => Preview(client, row, new
     {
-        using var response = await client.PostAsJsonAsync("/api/alerts/preview", new
+        source = "Trace", filter = row.Query, measure = new { kind = "count" }, threshold = 1.0, windowSeconds = 3600, stringEscapes = true,
+    });
+
+    /// <summary>What a rule of the row's fields themselves counts over it.</summary>
+    internal static Task<int> TraceRuleCount(HttpClient client, Row row) => Preview(client, row, new
+    {
+        source = "Trace", threshold = 1.0, windowSeconds = 3600,
+        traceSearch = new
         {
-            source = "Trace", filter = row.Query, measure = new { kind = "count" }, threshold = 1.0, windowSeconds = 3600, stringEscapes = true,
-        });
+            service = row.Service, name = row.Name, status = row.Status, httpStatus = row.Http, minDurationMs = MsOf(row.MinMs), maxDurationMs = MsOf(row.MaxMs),
+        },
+    });
+
+    private static double? MsOf(string? written) => written is null ? null : double.Parse(written, CultureInfo.InvariantCulture);
+
+    private static async Task<int> Preview(HttpClient client, Row row, object rule)
+    {
+        using var response = await client.PostAsJsonAsync("/api/alerts/preview", rule);
         string body = await response.Content.ReadAsStringAsync();
         Assert.True(response.StatusCode == HttpStatusCode.OK, $"{row}: {(int)response.StatusCode} {body}");
         using var doc = JsonDocument.Parse(body);
@@ -195,6 +215,55 @@ public sealed class AlertFromTracesMatchTests : IClassFixture<AmetoWebAppFactory
             });
             Assert.True(response.StatusCode == HttpStatusCode.OK, $"{row}: {await response.Content.ReadAsStringAsync()}");
         }
+    }
+
+    /// <summary>
+    /// Whatever the fields are, a status and a service too: one walk finds the list's rows and the rule's number.
+    /// </summary>
+    [Fact]
+    public async Task A_rule_of_the_search_itself_counts_the_traces_the_list_shows()
+    {
+        await Seed();
+        using var admin = Admin();
+        foreach (var row in Table())
+        {
+            Assert.Equal((await ListCount(admin, row), row), (await TraceRuleCount(admin, row), row));
+            // And the query it is stored with counts what the page's own does.
+            Assert.Equal((await RuleCount(admin, row), row), (await RuleCount(admin, row with { Query = Near(row) }), row));
+        }
+    }
+
+    private static string Near(Row row) => Search(row).NearQuery();
+
+    private static AlertTraceSearch Search(Row row) => new AlertTraceSearch
+    {
+        Service = row.Service, Name = row.Name, Status = row.Status, HttpStatus = row.Http, MinDurationMs = MsOf(row.MinMs), MaxDurationMs = MsOf(row.MaxMs),
+    }.Tidied();
+
+    /// <summary>
+    /// Such a rule is stored with the query nearest to it, for a release that does not know the search: the one that the page
+    /// of that release wrote.
+    /// </summary>
+    [Theory]
+    [InlineData("en-US")]
+    [InlineData("ru-RU")]   // a decimal comma
+    public void The_query_nearest_to_a_search_is_the_one_the_client_writes_and_its_address_the_one_it_reads(string culture)
+    {
+        var before = CultureInfo.CurrentCulture;
+        CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo(culture);
+        try
+        {
+            foreach (var row in Table())
+            {
+                Assert.Equal(row.Query.Replace("1e-7ms", "1E-07ms"), Near(row));   // an exponent as this language spells it
+
+                // And the page's address with the search, which the client is shown to read back as its fields.
+                var    to    = new DateTimeOffset(2027, 1, 1, 12, 15, 30, TimeSpan.FromHours(5));
+                string after = (row.Address.Length == 0 ? "" : row.Address + "&") + "range=custom&cfrom=2027-01-01T07:10:30Z&cto=2027-01-01T07:15:30Z";
+                Assert.Equal("https://x.test/traces?" + after, Search(row).LinkOn("https://x.test", to.AddMinutes(-5), to));
+            }
+        }
+        finally { CultureInfo.CurrentCulture = before; }
     }
 
     /// <summary>The number of traces each row of the root's fields finds — none of them 0, so no row agrees by finding nothing.</summary>
@@ -329,8 +398,8 @@ public sealed class AlertFromTracesTwoRootsTests : IClassFixture<AmetoWebAppFact
         await Seeded.GetValue(_factory, SeedAsync);
         using var admin = _factory.CreateClient();
         admin.DefaultRequestHeaders.Add(TestAuthHandler.RoleHeader, "admin");
-        var row = new AlertFromTracesMatchTests.Row("", name, "", minMs, null, "", query, "traces");
-        Assert.Equal((listed, counted),
-            (await AlertFromTracesMatchTests.ListCount(admin, row), await AlertFromTracesMatchTests.RuleCount(admin, row)));
+        var row = new AlertFromTracesMatchTests.Row("", name, "", minMs, null, "", query, "traces", Address: "");
+        Assert.Equal((listed, counted, listed),
+            (await AlertFromTracesMatchTests.ListCount(admin, row), await AlertFromTracesMatchTests.RuleCount(admin, row), await AlertFromTracesMatchTests.TraceRuleCount(admin, row)));
     }
 }

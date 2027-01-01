@@ -33,6 +33,9 @@ public sealed class AlertDispatcher
     /// </summary>
     internal TimeProvider Time { get; set; } = TimeProvider.System;
 
+    /// <summary>The address people open Ameto at (<see cref="Ameto.Core.PublicAddress"/>). Null: no notification has a link.</summary>
+    public string? PublicUrl { get; init; }
+
     /// <summary>One notification — a test's — to every channel of its rule that takes it (<see cref="DispatchAsync(IReadOnlyList{AlertFiredEvent})"/>).</summary>
     public Task DispatchAsync(AlertFiredEvent fired) => DispatchAsync([fired]);
 
@@ -227,7 +230,7 @@ public sealed class AlertDispatcher
         catch (Exception ex) { _logger.LogError(ex, "HTTP flow dispatch failed for rule {Rule}", fired.Rule.Name); }
     }
 
-    private static Dictionary<string, string> BuildFlowVars(AlertFiredEvent fired)
+    private Dictionary<string, string> BuildFlowVars(AlertFiredEvent fired)
     {
         var r = fired.Rule;
         bool resolved = fired.State == AlertState.Ok;
@@ -241,6 +244,7 @@ public sealed class AlertDispatcher
             ["alert.source"]    = r.Source.ToString().ToLowerInvariant(),
             ["alert.message"]   = RenderMessage(fired),
             ["alert.at"]        = fired.At.ToString("O"),
+            ["alert.link"]      = LinkOf(fired) ?? "",
             ["alert.groups"]    = GroupLines(fired),
             ["alert.group"]     = fired.Groups.Count > 0 ? fired.Groups[0].Label : "",
             ["alert.count"]     = fired.Groups.Count.ToString(CultureInfo.InvariantCulture),
@@ -253,6 +257,21 @@ public sealed class AlertDispatcher
     private const int ListedGroups = 5;
 
     /// <summary>
+    /// The longest a text may be with a link in it. Telegram and Discord take one of 4 096 characters, and refuse a longer one
+    /// whole: a notification is not to be lost for its link.
+    /// </summary>
+    internal const int LongestWithLink = 4000;
+
+    /// <summary>
+    /// Where what a notification says is to be seen: for a rule that counts traces, the Traces page with its search, over the
+    /// window that was counted. Null for any other rule.
+    /// </summary>
+    private string? LinkOf(AlertFiredEvent fired) =>
+        PublicUrl is not null && fired.Rule is { IsTraceCount: true, TraceSearch: { } search }
+            ? search.LinkOn(PublicUrl, fired.At - fired.Rule.Window, fired.At)
+            : null;
+
+    /// <summary>
     /// Renders the notification text — custom template or a sensible default.
     ///
     /// <para><b>A group's label is data from the logs</b> — a request path, a user agent — set by
@@ -261,10 +280,12 @@ public sealed class AlertDispatcher
     /// is one. So the labels and notes of groups pass through <paramref name="escape"/>, the channel's
     /// own escaping; plain-text channels (Telegram without a parse mode, e-mail) take them as they are.</para>
     /// </summary>
-    private static string RenderMessage(AlertFiredEvent fired, Func<string, string>? escape = null)
+    /// <param name="linked">The channel's way to write a link, given its address; by itself in a plain text.</param>
+    private string RenderMessage(AlertFiredEvent fired, Func<string, string>? escape = null, Func<string, string>? linked = null)
     {
         var r = fired.Rule;
         escape ??= static s => s;
+        string? link = LinkOf(fired) is { } address ? linked?.Invoke(address) ?? address : null;
         bool resolved = fired.State == AlertState.Ok;
         string status = fired.IsTest       ? "🧪 TEST"
                       : fired.IsEscalation ? "⏫ ESCALATED"
@@ -287,6 +308,12 @@ public sealed class AlertDispatcher
                     .Replace("{{groups}}", GroupLines(fired, escape))
                     .Replace("{{group}}",  fired.Groups.Count > 0 ? escape(fired.Groups[0].Label) : "")
                     .Replace("{{count}}",  fired.Groups.Count.ToString(CultureInfo.InvariantCulture));
+            // So is the link's a placeholder of a rule that counts traces.
+            if (r.IsTraceCount)
+            {
+                string linkedText = text.Replace("{{link}}", link ?? "");
+                text = linkedText.Length <= LongestWithLink ? linkedText : text.Replace("{{link}}", "");
+            }
             return text;
         }
 
@@ -303,7 +330,7 @@ public sealed class AlertDispatcher
             if (fired.GroupsOverLimit > 0)
                 sb.AppendLine($"+{Plural(fired.GroupsOverLimit, "group")} past the threshold not tracked (limit {r.MaxGroups})");
             if (fired.ReadNote is not null) sb.AppendLine($"({fired.ReadNote})");
-            AppendWhat(sb, r);
+            AppendWhat(sb, r, escape);
             if (r.GroupBy is { Length: > 0 }) sb.AppendLine($"by: {string.Join(", ", r.GroupBy)}");
             sb.AppendLine($"at {fired.At:yyyy-MM-dd HH:mm:ss} UTC");
             return sb.ToString();
@@ -316,25 +343,33 @@ public sealed class AlertDispatcher
         if (fired.ReadNote is not null) sb.AppendLine($"({fired.ReadNote})");
         if (r.IsLogAggregation || r.IsTraceQuery)
             sb.AppendLine($"measure: {Measure(r)}{(r.GroupBy is { Length: > 0 } g ? " · worst of " + string.Join(", ", g) : "")}");
-        AppendWhat(sb, r);
+        AppendWhat(sb, r, escape);
         if (r.Source == AlertSource.Metric && r.GroupBy is { Length: > 0 } mg) sb.AppendLine($"worst of: {string.Join(", ", mg)}");
-        if (r.Source == AlertSource.Trace && !r.IsTraceQuery && !string.IsNullOrEmpty(r.Service)) sb.AppendLine($"service: {r.Service} · {r.TraceMetric}");
+        if (r.Source == AlertSource.Trace && !r.IsTraceQuery && !r.IsTraceCount && !string.IsNullOrEmpty(r.Service)) sb.AppendLine($"service: {r.Service} · {r.TraceMetric}");
         sb.AppendLine($"at {fired.At:yyyy-MM-dd HH:mm:ss} UTC");
+        if (link is not null && sb.Length + link.Length <= LongestWithLink) sb.AppendLine(linked is null ? $"{LinkWords}: {link}" : link);
         return sb.ToString();
     }
 
     /// <summary>
-    /// What the rule reads, as its author wrote it: a log or TraceQL rule's filter; a metric rule's
-    /// metric, aggregation and label filter. The rule's own text, not data from the window — so not
-    /// escaped, as a log rule's filter never was.
+    /// What the rule reads, as its author wrote it: a log or TraceQL rule's filter; the search of one that counts traces, in
+    /// the words of the list of rules; a metric rule's metric, aggregation and label filter. The rule's own text, not data from
+    /// the window — so not escaped, as a log rule's filter never was. A search is: its service is picked from those that sent
+    /// traces, and a name of a service or an operation is no markup, with two asterisks in it or not.
     /// </summary>
-    private static void AppendWhat(StringBuilder sb, AlertRule r)
+    private static void AppendWhat(StringBuilder sb, AlertRule r, Func<string, string> escape)
     {
         if (r.Source == AlertSource.Metric)
         {
             if (!string.IsNullOrEmpty(r.Metric)) sb.AppendLine($"metric: {r.Metric}");
             if (r.Labels is { Count: > 0 } labels)
                 sb.AppendLine($"labels: {string.Join(", ", labels.OrderBy(l => l.Key, StringComparer.Ordinal).Select(l => $"{l.Key}={l.Value}"))}");
+            return;
+        }
+        if (r.IsTraceCount)
+        {
+            string words = r.TraceSearch!.Words;
+            sb.AppendLine(words.Length == 0 ? "traces" : $"traces: {escape(words)}");
             return;
         }
         if ((r.Source == AlertSource.Log || r.IsTraceQuery) && !string.IsNullOrEmpty(r.Filter)) sb.AppendLine($"filter: {r.Filter}");
@@ -356,6 +391,15 @@ public sealed class AlertDispatcher
         if (fired.Groups.Count > ListedGroups) sb.AppendLine($"(+{fired.Groups.Count - ListedGroups} more)");
         return sb.ToString();
     }
+
+    /// <summary>What a link is called, as the rule's own to the same page is in its editor.</summary>
+    private const string LinkWords = "Open in Traces";
+
+    /// <summary>A link in Slack's mrkdwn: nothing in it may be one of the three characters that are written as entities there.</summary>
+    private static string SlackLink(string address) => $"<{EscapeSlack(address)}|{LinkWords}>";
+
+    /// <summary>A link in markdown, as Discord and Teams read it. The address has no bracket in it: all of the search is percent-encoded.</summary>
+    private static string MarkdownLink(string address) => $"[{LinkWords}]({address})";
 
     // ── Each chat channel's escaping of text from the logs ──────────────────────
 
@@ -394,9 +438,9 @@ public sealed class AlertDispatcher
     }
 
     /// <summary>
-    /// What a rule computes: a log rule's as the Logs page would write it — <c>count</c>,
-    /// <c>avg(Elapsed)</c>; a trace rule's over its spans — <c>count</c>, <c>error rate %</c>,
-    /// <c>p95(duration)</c>, in ms; a metric rule's as its aggregation of the metric — <c>rate(http_requests_total)</c>.
+    /// What a rule computes: a log rule's as the Logs page would write it — <c>count</c>, <c>avg(Elapsed)</c>; a trace rule's
+    /// over its spans — <c>count</c>, <c>error rate %</c>, <c>p95(duration)</c>, in ms — or <c>traces</c> when it counts these;
+    /// a metric rule's as its aggregation of the metric — <c>rate(http_requests_total)</c>.
     /// </summary>
     private static string Measure(AlertRule r)
     {
@@ -407,6 +451,7 @@ public sealed class AlertDispatcher
             if (agg == "quantile" && r.Quantile is { } q) agg = $"quantile {q.ToString("0.###", CultureInfo.InvariantCulture)}";
             return $"{agg}({r.Metric})";
         }
+        if (r.IsTraceCount) return "traces";
         var m = r.EffectiveMeasure;
         if (r.Source == AlertSource.Trace)
             return m.Kind switch
@@ -464,7 +509,7 @@ public sealed class AlertDispatcher
             {
                 color    = ColorHex(fired),
                 fallback = fired.Rule.Name,
-                text     = RenderMessage(fired, EscapeSlack),
+                text     = RenderMessage(fired, EscapeSlack, SlackLink),
             } } };
             await PostJsonAsync(ch.WebhookUrl, payload, "Slack");
         }
@@ -482,7 +527,7 @@ public sealed class AlertDispatcher
                 embeds = new[] { new
                 {
                     title       = (resolved ? "✅ RESOLVED — " : Icon(fired.Rule.Severity) + " FIRING — ") + fired.Rule.Name,
-                    description = RenderMessage(fired, EscapeDiscord),
+                    description = RenderMessage(fired, EscapeDiscord, MarkdownLink),
                     color       = ColorInt(fired),
                 } },
                 allowed_mentions = new { parse = Array.Empty<string>() },
@@ -505,7 +550,7 @@ public sealed class AlertDispatcher
                 ["themeColor"] = ColorHex(fired).TrimStart('#'),
                 ["summary"]    = fired.Rule.Name,
                 ["title"]      = (resolved ? "RESOLVED — " : "FIRING — ") + fired.Rule.Name,
-                ["text"]       = RenderMessage(fired, EscapeTeams).Replace("\n", "  \n"), // Teams needs 2 spaces for a line break
+                ["text"]       = RenderMessage(fired, EscapeTeams, MarkdownLink).Replace("\n", "  \n"), // Teams needs 2 spaces for a line break
             };
             await PostJsonAsync(ch.WebhookUrl, payload, "Teams");
         }
@@ -584,7 +629,7 @@ public sealed class AlertDispatcher
     private async Task PostPagerDutyAsync(
         PagerDutyChannel ch, AlertFiredEvent fired, PagerDutyPart part, string dedupKey, double value, string? group, string? groupId)
     {
-        string body = JsonSerializer.Serialize(PagerDutyBody(ch, fired, dedupKey, value, group), _json);
+        string body = JsonSerializer.Serialize(PagerDutyBody(ch, fired, dedupKey, value, group, LinkOf(fired)), _json);
         var time  = Time;
         long began = time.GetTimestamp();
         using var budget = new CancellationTokenSource(PagerDutyBudget, time);
@@ -665,7 +710,7 @@ public sealed class AlertDispatcher
     }
 
     private static Dictionary<string, object> PagerDutyBody(
-        PagerDutyChannel ch, AlertFiredEvent fired, string dedupKey, double value, string? group)
+        PagerDutyChannel ch, AlertFiredEvent fired, string dedupKey, double value, string? group, string? link)
     {
         bool resolved = fired.State == AlertState.Ok;
         var body = new Dictionary<string, object>
@@ -686,6 +731,7 @@ public sealed class AlertDispatcher
                     _                      => "info",
                 },
             };
+        if (!resolved && link is not null) body["links"] = new[] { new { href = link, text = LinkWords } };
         return body;
     }
 
@@ -737,7 +783,7 @@ public sealed class AlertDispatcher
                 rule      = new
                 {
                     id = fired.Rule.Id,
-                    measure = fired.Rule.IsLogAggregation || fired.Rule.IsTraceQuery || fired.Rule.Source == AlertSource.Metric ? Measure(fired.Rule) : null,
+                    measure = fired.Rule.IsLogAggregation || fired.Rule.IsTraceQuery || fired.Rule.IsTraceCount || fired.Rule.Source == AlertSource.Metric ? Measure(fired.Rule) : null,
                     groupBy = fired.Rule.GroupBy,
                 },
                 groups    = fired.Groups.Select(g => new
@@ -752,6 +798,7 @@ public sealed class AlertDispatcher
                 groupsOverLimit = fired.GroupsOverLimit,
                 note            = fired.Note,
                 readNote        = fired.ReadNote,
+                link            = LinkOf(fired),
             };
             var content = new StringContent(JsonSerializer.Serialize(payload, _json), Encoding.UTF8, "application/json");
 

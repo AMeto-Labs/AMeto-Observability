@@ -23,6 +23,12 @@ Ameto:
   # `proxy_pass http://ameto:5341;` with NO trailing slash.
   # BasePath: "/ameto"
 
+  # ── Public address ───────────────────────────────────────────────────────────
+  # The address at which people open this server, with the prefix above if there is
+  # one. A notification of an alert on the number of traces links to them by it.
+  # Blank (the default): notifications have no links.
+  # PublicUrl: "https://logs.example.com"
+
   # OTLP over gRPC. 0 = off. 4317 is the OTLP convention.
   #
   # It has to be its own port: gRPC needs HTTP/2, and without TLS there is no ALPN to negotiate

@@ -261,8 +261,11 @@ public static class AlertEndpointMapper
             // says whether part of the window's data went unread (unreadData).
             if (reading.Road is { } road)
             {
-                answer["road"] = road == AlertReadRoad.Spans ? "spans" : "stats";
+                answer["road"] = road switch { AlertReadRoad.Spans => "spans", AlertReadRoad.Traces => "traces", _ => "stats" };
                 if (road == AlertReadRoad.Spans) answer["scanned"] = reading.Scanned;
+                // A count that is not whole is the least there can be. It is said also where it decides nothing, and `value` is
+                // null.
+                if (road == AlertReadRoad.Traces && reading.Partial) answer["atLeast"] = reading.Values[0].Value;
                 if (reading.SpansRead is { } spansRead) answer["spansRead"] = spansRead;
                 if (reading.SampleCovers is { } covers) answer["spansCoverSeconds"] = Math.Round(covers.TotalSeconds, 3);
                 if (reading.UnreadData) answer["unreadData"] = true;
@@ -295,6 +298,7 @@ public static class AlertEndpointMapper
             // when it cannot (a preview then says which it took).
             string? road = AlertEvaluator.TraceRoadOf(rule) switch
             {
+                AlertReadRoad.Traces       => "traces",
                 AlertReadRoad.Spans        => "spans",
                 AlertReadRoad.StatsOrSpans => "statsOrSpans",
                 _                          => null,
@@ -435,7 +439,7 @@ public static class AlertEndpointMapper
     /// <param name="validateAll">Check the filter, measure and keys whether or not they changed —
     /// the editor's validate call and the preview, which act on the rule as sent, not as stored.</param>
     /// <param name="field">The part of the rule an <paramref name="error"/> is about: <c>filter</c>,
-    /// <c>measure</c>, <c>groupBy</c> or <c>channels</c>.</param>
+    /// <c>traceSearch</c>, <c>measure</c>, <c>groupBy</c> or <c>channels</c>.</param>
     private static bool TryBuildRule(
         string? id, AlertRuleUpsertRequest req, AlertRule? existing, bool validateAll,
         out AlertRule rule, out string? error, out string? field)
@@ -463,6 +467,12 @@ public static class AlertEndpointMapper
             measure = new AlertMeasure { Kind = kind, Property = string.IsNullOrWhiteSpace(m.Property) ? null : m.Property.Trim() };
         }
 
+        if (!TryReadTraceSearch(req, source, existing, measure, validateAll, out var search, out error, out field))
+        {
+            rule = null!;
+            return false;
+        }
+
         // A stored rule must stay editable even if a later parser refuses it — the first thing anyone
         // will want to do with it is turn it off. So a filter, measure and keys are held to the parser
         // only when they changed (or for the editor's validate call and the preview, which act on the
@@ -472,6 +482,7 @@ public static class AlertEndpointMapper
 
         bool ok = source switch
         {
+            AlertSource.Trace when search is not null => true,
             AlertSource.Trace  => TraceDefinitionHolds(req, measure, definitionChanged, out error, out field),
             AlertSource.Metric => MetricDefinitionHolds(req, existing, measure, validateAll, out error, out field),
             _                  => LogDefinitionHolds(req, existing, measure, validateAll, filterChanged, out error, out field),
@@ -533,10 +544,11 @@ public static class AlertEndpointMapper
             Cooldown       = TimeSpan.FromSeconds(req.CooldownSeconds > 0 ? req.CooldownSeconds : 900),
             RepeatInterval = TimeSpan.FromSeconds(req.RepeatSeconds > 0 ? req.RepeatSeconds : 0),
             EscalateAfter  = TimeSpan.FromSeconds(req.EscalateSeconds > 0 ? req.EscalateSeconds : 0),
-            Filter      = req.Filter,
+            Filter      = search is null ? req.Filter : search.NearQuery(),
+            TraceSearch = search,
             FilterBeforeEscapes = existing?.FilterBeforeEscapes is { } before && before != req.Filter ? before : null,
             NoData      = req.NoData,
-            Measure     = measure,
+            Measure     = search is null ? measure : new AlertMeasure { Kind = AlertMeasureKind.Count },
             PerGroup    = req.PerGroup,
             MaxGroups   = Math.Clamp(req.MaxGroups ?? AlertRule.DefaultMaxGroups, 1, AlertRule.MaxGroupsLimit),
             // Stored as the evaluator reads them: a metric's name without the spaces around it, an
@@ -569,6 +581,54 @@ public static class AlertEndpointMapper
         && ParseEnum(req.Source, AlertSource.Log) == AlertSource.Trace
             ? TraceQLString.FromBeforeEscapes(before)
             : req.Filter;
+
+    private static readonly JsonSerializerOptions TraceSearchJson =
+        new(JsonSerializerDefaults.Web) { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow };
+
+    /// <summary>
+    /// The search of a rule that counts traces; null for a rule that does not. It is read by the rules of the Traces page, and
+    /// refused in their words.
+    ///
+    /// <para>A CALLER THAT SAYS NOTHING OF IT KEEPS THE ONE THAT IS STORED, when what it sends of the filter, the measure and
+    /// the keys is what is stored too: a page left open over the upgrade, or a script from before it, puts the whole rule as it
+    /// knows it, to turn it off as well. To say that there is none is to send <c>null</c>.</para>
+    /// </summary>
+    private static bool TryReadTraceSearch(
+        AlertRuleUpsertRequest req, AlertSource source, AlertRule? existing, AlertMeasure? measure, bool validateAll,
+        out AlertTraceSearch? search, out string? error, out string? field)
+    {
+        search = null; error = null; field = null;
+        var stored = existing is { IsTraceCount: true } ? existing : null;
+        if (req.TraceSearch.ValueKind == JsonValueKind.Null) return true;
+        if (req.TraceSearch.ValueKind == JsonValueKind.Undefined)
+        {
+            // No filter and an empty one are the same: what is stored for a rule that counts every trace is the empty one.
+            if (source == AlertSource.Trace && stored is not null && (req.Filter ?? "") == (stored.Filter ?? "")
+                && SameMeasure(stored.Measure, measure) && req.GroupBy is not { Length: > 0 } && !req.PerGroup)
+                search = stored.TraceSearch;
+            return true;
+        }
+
+        if (source != AlertSource.Trace) return Refuse("Only a rule on traces has a traceSearch.", "traceSearch", out error, out field);
+        AlertTraceSearch? asked;
+        try { asked = req.TraceSearch.Deserialize<AlertTraceSearch>(TraceSearchJson); }
+        catch (JsonException) { asked = null; }
+        if (asked is null)
+            return Refuse("A traceSearch has the fields of the Traces page and no other: service, name, status, minDurationMs, maxDurationMs "
+                        + "and httpStatus, the durations in numbers and the rest in text.", "traceSearch", out error, out field);
+
+        if (!validateAll && asked == stored?.TraceSearch)        search = asked;
+        else if (asked.TryRead(out _, out string? refusal))      search = asked.Tidied();
+        else return Refuse(refusal, "traceSearch", out error, out field);
+
+        if (measure is { IsCount: false })
+            return Refuse("A rule with a traceSearch counts traces: it has no other measure.", "measure", out error, out field);
+        if (req.GroupBy is { Length: > 0 } || req.PerGroup)
+            return Refuse("A rule that counts traces is not split by groups.", "groupBy", out error, out field);
+        if (!string.IsNullOrWhiteSpace(req.Filter) && req.Filter != search.NearQuery() && req.Filter != stored?.Filter)
+            return Refuse("A rule on traces has a filter or a traceSearch, not both.", "filter", out error, out field);
+        return true;
+    }
 
     /// <summary>No measure and a count are not the same: with a group-by, only the count makes groups (<see cref="AlertRule.IsPlainLogCount"/>).</summary>
     private static bool SameMeasure(AlertMeasure? a, AlertMeasure? b) =>
@@ -987,7 +1047,7 @@ public static class AlertEndpointMapper
         Comparator  = r.Comparator, Threshold = r.Threshold, Window = r.Window, For = r.For, Cooldown = r.Cooldown,
         RepeatInterval = r.RepeatInterval, EscalateAfter = r.EscalateAfter,
         Filter      = r.Filter, NoData = r.NoData, Metric = r.Metric, Aggregation = r.Aggregation, Quantile = r.Quantile,
-        Measure     = r.Measure, PerGroup = r.PerGroup, MaxGroups = r.MaxGroups,
+        Measure     = r.Measure, PerGroup = r.PerGroup, MaxGroups = r.MaxGroups, TraceSearch = r.TraceSearch,
         GroupBy     = r.GroupBy, Labels = r.Labels, Service = r.Service, TraceMetric = r.TraceMetric,
         Channels    = r.Channels.Select(RedactChannel).ToList(), Template = r.Template,
     };
@@ -1076,6 +1136,11 @@ public sealed class AlertRuleUpsertRequest
     public Dictionary<string,string>? Labels { get; init; }
     public string?  Service     { get; init; }
     public string?  TraceMetric { get; init; }
+    /// <summary>
+    /// Trace rules: count the traces that the Traces page lists for these fields (<see cref="AlertTraceSearch"/>). As it came,
+    /// because one that is not there is not the same as <c>null</c> (<c>TryReadTraceSearch</c>).
+    /// </summary>
+    public JsonElement TraceSearch { get; init; }
     public List<ChannelDto>? Channels { get; init; }
     public string?  Template    { get; init; }
     /// <summary>Log rules: what to compute — null is a count of the matching events.</summary>

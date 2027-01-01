@@ -127,6 +127,9 @@ internal sealed class UnreadableRegionLog
         private readonly Region[]? _regions;
         internal Captured(object regions) => _regions = (Region[])regions;
 
+        /// <summary>There were none.</summary>
+        public bool IsEmpty => _regions is not { Length: > 0 };
+
         /// <summary><see cref="UnreadableRegionLog.Overlaps(long, long)"/>, of the ranges as they were.</summary>
         public bool Overlaps(long fromNano, long toNano) =>
             _regions is not null && UnreadableRegionLog.Overlaps(_regions, fromNano, toNano);

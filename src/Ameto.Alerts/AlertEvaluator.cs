@@ -47,6 +47,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
     private readonly ITraceStatsProvider   _traceStats;
     /// <summary>The span store a TraceQL rule reads; null only for a host without one (a test).</summary>
     private readonly ITraceProvider?       _traces;
+    private readonly ITraceSummaryProvider? _traceLists;
     private readonly ILogger<AlertEvaluator> _logger;
 
     /// <summary>
@@ -131,11 +132,12 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         IQueryExecutor logQuery, StorageEngine storage,
         IMetricAggregator metrics, ITraceStatsProvider traceStats,
         ILogger<AlertEvaluator> logger, TimeProvider? time = null, AlertEvaluatorOptions? options = null,
-        IAlertSearchGate? searchGate = null, ITraceProvider? traces = null)
+        IAlertSearchGate? searchGate = null, ITraceProvider? traces = null, ITraceSummaryProvider? traceLists = null)
     {
         _store = store; _dispatcher = dispatcher; _persist = persist;
         _logQuery = logQuery; _storage = storage; _metrics = metrics; _traceStats = traceStats;
         _traces = traces ?? traceStats as ITraceProvider;
+        _traceLists = traceLists ?? traceStats as ITraceSummaryProvider;
         _logger = logger;
         _time   = time ?? TimeProvider.System;
         _evaluateOnDegraded = options?.EvaluateOnDegradedStore ?? false;
@@ -1598,7 +1600,7 @@ public sealed partial class AlertEvaluator : IAsyncDisposable
         IQueryAvailability? store = rule.Source switch
         {
             AlertSource.Metric => _metrics,
-            AlertSource.Trace  => _traceStats,
+            AlertSource.Trace  => rule.IsTraceCount ? _traceLists : _traceStats,
             _                  => _storage,
         };
 

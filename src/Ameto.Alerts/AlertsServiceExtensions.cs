@@ -59,10 +59,12 @@ internal sealed class AlertsHostedService : IHostedService, IAsyncDisposable
 public static class AlertsServiceExtensions
 {
     /// <param name="options">The <c>Ameto:Alerts</c> settings the evaluator reads; the defaults when null.</param>
+    /// <param name="publicUrl">The address people open Ameto at (<see cref="PublicAddress"/>), for the links in notifications; none when null.</param>
     public static IServiceCollection AddAmetoAlerts(
         this IServiceCollection services,
         string dataDirectory,
-        AlertEvaluatorOptions? options = null)
+        AlertEvaluatorOptions? options = null,
+        string? publicUrl = null)
     {
         services.AddSingleton(options ?? new AlertEvaluatorOptions());
 
@@ -75,7 +77,7 @@ public static class AlertsServiceExtensions
         services.AddSingleton<AlertPersistence>(sp =>
             new AlertPersistence(dataDirectory, sp.GetRequiredService<ILogger<AlertPersistence>>()));
 
-        services.AddSingleton<AlertDispatcher>();
+        services.AddSingleton(sp => new AlertDispatcher(sp.GetRequiredService<ILogger<AlertDispatcher>>()) { PublicUrl = publicUrl });
         services.AddSingleton<AlertEvaluator>();
         services.AddHostedService<AlertsHostedService>();
 

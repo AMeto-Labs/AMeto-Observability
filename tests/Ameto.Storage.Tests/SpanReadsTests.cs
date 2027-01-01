@@ -785,6 +785,23 @@ public sealed class SpanReadsTests(ITestOutputHelper log) : IDisposable
         return page;
     }
 
+    /// <summary>How many rows the list has in all, whatever its limit.</summary>
+    /// <param name="reads">It is told to end soon when it has read so many parts of files.</param>
+    private static TraceCount Count(Store store, TraceListAsk ask, int reads = int.MaxValue)
+    {
+        TraceCount count = default;
+        using var soon = new CancellationTokenSource();
+        Read(read =>
+        {
+            var unflushed = Unflushed(store, read).Traces;
+            if (reads == 0) soon.Cancel();
+            foreach (var file in store.Files) file.ReadingForTest = _ => { if (--reads == 0) soon.Cancel(); };
+            using var list = new TraceListRead(ask, store.Files, unflushed, store.Pools, static (_, ex) => throw ex) { ForgetsAtOnceForTest = true };
+            count = list.Count(soon.Token, default);
+        });
+        return count;
+    }
+
     private static TraceListAsk Ask(Random rng, Store store) => SpanQuestions.Ask(rng, store.Spans);
 
     [Theory]
@@ -800,7 +817,7 @@ public sealed class SpanReadsTests(ITestOutputHelper log) : IDisposable
         var rng   = new Random(seed);
         var store = NewStore(rng, traces: 150, numbers: numbers);
         var rows  = new SpanTruth(store.Spans).Rows();
-        int more  = 0, stopped = 0;
+        int more  = 0, stopped = 0, cut = 0;
         for (int i = 0; i < 300; i++)
         {
             var ask      = Ask(rng, store);
@@ -808,6 +825,14 @@ public sealed class SpanReadsTests(ITestOutputHelper log) : IDisposable
             var page     = List(store, ask);
             AssertPage(rows, ask, page);
             more += page.Capped ? 1 : 0;
+
+            // How many there are is not a matter of the limit. Told to end soon, it has counted some of them, and says that
+            // there may be more.
+            Assert.Equal(new TraceCount(expected.Count), Count(store, ask));
+            var some = Count(store, ask, rng.Next(20));
+            Assert.Equal(new TraceCount(some.Stopped ? some.Traces : expected.Count, some.Stopped), some);
+            Assert.InRange(some.Traces, 0, expected.Count);
+            cut += some.Traces > 0 && some.Traces < expected.Count ? 1 : 0;
 
             // Told to end soon, it gives all there is above the height it says, and nothing from below.
             var whole = page;
@@ -817,8 +842,8 @@ public sealed class SpanReadsTests(ITestOutputHelper log) : IDisposable
             Assert.True(page.Capped && (Int128)ask.To - page.ScanFloorNano >= 1_000_000);
             stopped++;
         }
-        log.WriteLine($"{store.Files.Count} files, {store.Files.Sum(static f => f.Pages.Length)} pages, {store.Files.Sum(static f => f.CutTraces)} cut traces; went on {more}, ended soon {stopped} of 300");
-        Assert.True(more > 30 && stopped > 30);
+        log.WriteLine($"{store.Files.Count} files, {store.Files.Sum(static f => f.Pages.Length)} pages, {store.Files.Sum(static f => f.CutTraces)} cut traces; went on {more}, ended soon {stopped}, counted some {cut} of 300");
+        Assert.True(more > 30 && stopped > 30 && cut > 10);
     }
 
     [Theory]
@@ -1283,6 +1308,10 @@ public sealed class SpanReadsTests(ITestOutputHelper log) : IDisposable
                         return forGood;
                     });
                     page = list.Read(default, default);
+
+                    // What is counted has the rows that came, and says the same of the others.
+                    using var tally = new TraceListRead(ask, store.Files, unflushed, store.Pools, (_, _) => forGood);
+                    Assert.Equal(new TraceCount(page.Rows.Count, Stopped: false, page.Capped, page.Unreadable), tally.Count(default, default));
                 });
                 at.ReadingForTest = null;
                 store.Files[file] = at;
@@ -1339,6 +1368,29 @@ public sealed class SpanReadsTests(ITestOutputHelper log) : IDisposable
         }
 
         static long At(int minute) => RandomSpans.Noon + minute * 60_000_000_000L;
+    }
+
+    /// <summary>A rule asks how many traces there are at every check, and there may be a hundred thousand: nothing is made for one that is only counted.</summary>
+    [Fact]
+    public void A_count_makes_nothing_for_a_trace()
+    {
+        const int Traces = 20_000;
+        var store = new Store();
+        store.Files.Add(Flush(store, [.. Enumerable.Range(1, Traces).Select(static t => new SpanRecord
+        {
+            TraceId = new TraceId(84, (ulong)t), SpanId = new SpanId(1), StartTimeUnixNano = RandomSpans.Noon + t * 1_000_000L, DurationNanos = 5, Name = "n", ServiceName = "shop",
+        })], new PageSize(8_000, 1 << 20)));
+        Assert.Equal(Traces, Count());
+
+        var counting = AllocationWindows.Measure(below: 8 * Traces, _ => Count());
+        log.WriteLine($"{Traces:N0} traces on {store.Files[0].Pages.Length} pages: {counting}");
+        Assert.InRange(counting.Fewest, 0, 8 * Traces - 1);
+
+        long Count()
+        {
+            using var list = new TraceListRead(new TraceListAsk(long.MinValue, long.MaxValue, "shop", null, null, null, null, 10), store.Files, new Dictionary<TraceId, TraceOutline>(), store.Pools, static (_, ex) => throw ex);
+            return list.Count(default, default).Traces;
+        }
     }
 
     /// <summary>There is no time above the last there is: what was refused there is said by that one.</summary>

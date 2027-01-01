@@ -59,6 +59,21 @@ export function fromDateTimeLocal(v: string): string {
   return v ? v.replace('T', ' ').slice(0, 16) : '';
 }
 
+/** A moment as a datetime-local input holds it to the second, in the browser's time: `yyyy-MM-ddTHH:mm:ss`. */
+export function msToLocal(ms: number): string {
+  return format(ms, "yyyy-MM-dd'T'HH:mm:ss");
+}
+
+/**
+ * A bound of a window off a page's address, as a datetime-local input holds it: as the page itself wrote it, or
+ * made of a time in UTC, `2027-01-01T07:15:31Z`, which is how a notification's link has it — the server does
+ * not know the time of whoever opens that.
+ */
+export function localFromUrl(text: string | null): string {
+  const ms = text?.endsWith('Z') ? Date.parse(text) : NaN;
+  return Number.isNaN(ms) ? text ?? '' : msToLocal(ms);
+}
+
 /**
  * The last instant of `d`'s minute as an ISO-8601 UTC string with seven fractional digits —
  * the server's 100 ns tick. A To bound is a minute and the whole minute is in the window, while

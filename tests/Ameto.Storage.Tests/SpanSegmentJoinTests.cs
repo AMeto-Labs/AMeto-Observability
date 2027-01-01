@@ -106,6 +106,8 @@ public sealed partial class SpanSegmentJoinTests : IDisposable
             unflushed.Join(life.Older, files, read, null, static (_, ex) => throw ex);
             using var list = new TraceListRead(new TraceListAsk(long.MinValue, long.MaxValue, null, null, null, null, null, 100_000), files, unflushed.Traces, null, static (_, ex) => throw ex);
             Same("the list", truth.Rows().Select(static r => r.Line), list.Read(default, default).Rows.Select(SpanTruth.Line));
+            using var tally = new TraceListRead(new TraceListAsk(long.MinValue, long.MaxValue, null, null, null, null, null, 1), files, unflushed.Traces, null, static (_, ex) => throw ex);
+            Same("the count", [$"{new TraceCount(truth.Rows().Count)}"], [$"{tally.Count(default, default)}"]);
 
             if (volume)
             {
@@ -594,6 +596,10 @@ public sealed partial class SpanSegmentJoinTests : IDisposable
                 Assert.True(rows < 10_000, $"{what}: the list does not get below {to}");
                 to = page.ScanFloorNano;
             }
+
+            // However many rows a trace has, it is one.
+            using var tally = new TraceListRead(new TraceListAsk(long.MinValue, long.MaxValue, null, null, null, null, null, 1), files, unflushed.Traces, null, static (_, ex) => throw ex);
+            Assert.True(new TraceCount(counted.Count) == tally.Count(default, default), what);
         }
         finally { SpanReadSession.Return(read); }
 

@@ -281,9 +281,35 @@ public interface ITraceSummaryProvider : Ameto.Core.IQueryAvailability
         CancellationToken soon       = default,
         CancellationToken ct         = default);
 
+    /// <summary>
+    /// How many traces of the window have what is asked for: as many as <see cref="GetTraceListAsync"/> has rows when it is
+    /// read to its end, found by the same walk, so that the two cannot say different things. A trace with parts that lie more
+    /// than a day apart may have several rows, and is one trace. That a trace is there is known before what it is, so one whose
+    /// row is damaged may be counted all the same.
+    /// </summary>
+    /// <param name="soon">
+    /// Cancelled, the read stops where it is and answers what it has counted, and that there may be more
+    /// (<see cref="TraceCount.Stopped"/>).
+    /// </param>
+    Task<TraceCount> CountTracesAsync(
+        TraceListFilter filter, DateTimeOffset from, DateTimeOffset to, CancellationToken soon = default, CancellationToken ct = default);
+
     /// <summary>How many traces there were in <c>[from, to]</c> and how many of them failed, in all and by <paramref name="buckets"/> equal parts of it.</summary>
     Task<TraceVolume> GetTraceVolumeAsync(
         DateTimeOffset from, DateTimeOffset to, int buckets, CancellationToken ct = default);
+}
+
+/// <summary>
+/// How many traces a window has, and whether all of it was read: <paramref name="Traces"/> is what was found in the rest when
+/// it was not.
+/// </summary>
+/// <param name="Traces">Each trace once.</param>
+/// <param name="Stopped">The read was told to stop before it came to the start of the window.</param>
+/// <param name="AskAgain">Some of it could not be read right now: another read may have it.</param>
+/// <param name="Unreadable">Some of it is lost, and no later read will have it: as <see cref="TraceListPage.Unreadable"/>.</param>
+public readonly record struct TraceCount(long Traces, bool Stopped = false, bool AskAgain = false, bool Unreadable = false)
+{
+    public bool IsWhole => !Stopped && !AskAgain && !Unreadable;
 }
 
 /// <summary>
