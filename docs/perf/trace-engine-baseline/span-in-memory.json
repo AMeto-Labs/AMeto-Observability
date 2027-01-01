@@ -1,0 +1,6 @@
+[
+  {"Engine": "257d9af4 (v3)", "Corpus": "E", "Spans": 26997, "HeapBytesPerSpan": 691, "LogBytesPerSpan": 608.9},
+  {"Engine": "257d9af4 (v3)", "Corpus": "A", "Spans": 26989, "HeapBytesPerSpan": 620.2, "LogBytesPerSpan": 538.7},
+  {"Engine": "6e67c404 (v5)", "Corpus": "E", "Spans": 26997, "HeapBytesPerSpan": 383, "LogBytesPerSpan": 52.7},
+  {"Engine": "6e67c404 (v5)", "Corpus": "A", "Spans": 26989, "HeapBytesPerSpan": 311.1, "LogBytesPerSpan": 33.1}
+]

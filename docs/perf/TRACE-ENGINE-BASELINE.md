@@ -151,16 +151,17 @@ spans that were sent; the tool does not do that itself.
 
 The old engine at `257d9af4` (format v3) beside the new one at `6e67c404` (format v5, the engine of v1.0.7.192), both
 on .NET 11.0.1 and the same machine, with no build and no other test running. Five runs of each over A, B and C and three
-over E, in turn; the tables show medians, old → new.
+over E, in turn; the tables show medians, old → new. The old engine was measured again for this, so its times are not
+quite those of the tables above, which were taken on another day; its sizes and answers are the same.
 
-In short: the files are 2.6 to 2.8 times smaller, and the 34 reads together take a tenth of the time. What they allocate
-went from 2.6 GB to 21 MB in A. To take a span in, write it and merge it costs 28 to 58 % less CPU, and the pauses of
-the collector are a quarter of what they were or less. Taking a span in costs more by itself, and a trace asked for by its
-id can take up to 0.3 ms longer.
+In short: merged files are 2.6 to 2.8 times smaller, and 1.9 to 2.7 times before their merge. The 34 reads together take
+a tenth of the time, and what they allocate went from 2.6 GB to 21 MB in A. To take a span in, write it and merge it costs
+28 to 58 % less CPU, and the pauses of the collector are a quarter of what they were or less. Taking a span in costs more by
+itself, and a trace asked for by its id can take up to 0.3 ms longer.
 
 Corpus E is new: 400,002 spans and 50,416 traces of 28 services over 12 hours, thirteen attributes a span, many of them
-long, about 50 spans a request (`--spans 400000 --hours 12 --many-services`). It has the shape of the files of a server in
-use and none of their data.
+long (`--spans 400000 --hours 12 --many-services`). That is about 8 spans a trace, and they come about 50 in an OTLP
+request. It has the shape of the files of a server in use and none of their data.
 
 ### Size, bytes per span
 
@@ -175,7 +176,7 @@ use and none of their data.
 | E, after flush | 139 → 139 | 95.1 | 38.5 | 33.7 | 2.55 | 1.47 | 0.55 | 0.05 | 0.19 |
 | E, after merge | 1 → 1 | 88.5 | 31.7 | 28.8 | 1.97 | 0.43 | 0.42 | 0.01 | 0.01 |
 
-The pages of spans are their columns, in merged files 7,000 to 8,500 spans together. The page indexes say which pages may
+The pages of spans are their columns, in merged files 6,800 to 8,500 spans together. The page indexes say which pages may
 have a value; their figures are what the statistics and the service graph add up instead of reading spans. The traces by id
 and by time are how a trace and a page of the list are found. Cut traces are those with spans in more than one page or file.
 
@@ -248,15 +249,15 @@ Milliseconds, and kilobytes allocated by one read of corpus A. What was asked is
 
 ### A span in memory, and in the log
 
-Bytes a span, which do not depend on the machine:
+Bytes a span, of the first 27,000 of a corpus while they wait for their flush. They do not depend on the machine.
 
-| | Old | New |
-|---|---|---|
-| a span that waits in memory for its flush, 27,000 of E at once | 699 | 383 |
-| the same span in the log, E | 610 | 52.9 |
-| the same, A | 538 | 33.2 |
+| | In memory, A | In memory, E | In the log, A | In the log, E |
+|---|---|---|---|---|
+| Old | 620 | 691 | 539 | 609 |
+| New | 311 | 383 | 33.1 | 52.7 |
 
-The first is the managed heap they took, by a full collection before and after.
+In memory is the managed heap they took, by a full collection before and after. The program that weighed them is not in the
+repository: it gives the requests of a corpus to the decoder, the ring and the drainer, as the tool does.
 
 ### Two cores and a memory limit
 
@@ -280,7 +281,8 @@ The reasons follow from what is read, and from the rows; no profile was taken.
   for the six or eight that are asked for.
 - **The list by errors or by duration** reads on until its page of 500 is full. The old engine stopped after the file in
   which it had met five times as many traces as it was asked for. So they give 500 rows in A where they gave 168 and 68,
-  and in B 382 and 135, which are all there are, where they gave 73 and 30. By the row they are faster.
+  and in B 382 and 135, which are all there are, where they gave 73 and 30. By the row they are faster in A, C and E. In B a
+  row costs more: 25 µs instead of 18 by errors, and 73 instead of 47 by duration.
 - **In B, of small files:** the volume by 0.11 ms in every run, and by the median `list, everything` and `list, service` too, by
   0.5 and 1.0 ms. The old engine had a side file with a row for every trace beside each file, which it read whole: that took
   little where the files are small, and 14 ms or more in A, C and E.
@@ -301,7 +303,8 @@ were sent. None is wrong. Most of what differs is what [the old engine left out]
   it instead of 2.4. The next page goes on from there, and together they give the same traces.
 
 The result files are in [trace-engine-baseline](trace-engine-baseline), medians as well: `v5-…` for the new engine over the four
-corpora, and `v3-…` for the old one over E.
+corpora, `v3-rerun-…` for the old one measured beside it over A, B and C, and `v3-…` for the old one over E.
+`two-cores.json` has every run in a container, and `span-in-memory.json` the spans in memory and in the log.
 
 ## Comparing a later engine
 
