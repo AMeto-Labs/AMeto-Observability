@@ -47,8 +47,15 @@ cluster is upgraded as a whole. The details and the steps of a rollback:
 ## Install
 
 Self-contained binaries — **no runtime to install**. The server listens on
-**http://localhost:5341** and, on first start, creates an admin login
-**`admin` / `123123`** — change it immediately under **Settings → Users**.
+**http://localhost:5341** and, on the first start of a new install, creates the account **`admin`** with a random
+password. It is in the log of that start, in a line with `RANDOM password`:
+
+- Windows: `Select-String 'RANDOM password' 'C:\ProgramData\Ameto\data\logs\ameto-*.log'`
+- Linux: `sudo journalctl -u ameto | grep 'RANDOM password' | tail -n 1`
+- Docker: `docker logs ameto 2>&1 | grep 'RANDOM password'`
+- run by hand: in the console
+
+An upgrade makes no password: sign in as before. If `admin` still has the old default `123123`, change it now.
 
 > Verify a download (optional): `sha256sum -c SHA256SUMS.txt`
 > (Windows installers: `sha256sum -c SHA256SUMS-win-installer.txt`.)
@@ -96,7 +103,7 @@ configuration option.
 
 ### After install — send data
 
-1. Open <http://localhost:5341>, log in as `admin` / `123123`, **change the password**.
+1. Open <http://localhost:5341>, sign in as `admin` with the password from the log, **change it** under **Settings → Users**.
 2. Create an API key under **Settings → API Keys**.
 3. Point your telemetry at the server — Serilog / Seq sink → `http://localhost:5341`,
    or OpenTelemetry OTLP → `http://localhost:5341/otlp/v1/{logs,traces,metrics}`.
