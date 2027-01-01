@@ -46,6 +46,7 @@ builder.Configuration
 builder.Logging.SetMinimumLevel(Microsoft.Extensions.Logging.LogLevel.Information);
 builder.Logging.AddFilter("Microsoft.AspNetCore",       Microsoft.Extensions.Logging.LogLevel.Error);
 builder.Logging.AddFilter("Microsoft.Hosting.Lifetime", Microsoft.Extensions.Logging.LogLevel.None);
+if (OperatingSystem.IsWindows()) EventLogSink.Guard(builder.Logging);
 
 // ── Host filtering: allow any host (previously "AllowedHosts": "*") ──────────────
 builder.Services.Configure<Microsoft.AspNetCore.HostFiltering.HostFilteringOptions>(o =>
