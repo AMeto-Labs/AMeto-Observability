@@ -93,7 +93,12 @@ public static class AggregationParser
     /// Parses text the caller has already decided is a whole query, of either kind: what the query
     /// console sends. Throws <see cref="FormatException"/> for everything that is not one.
     /// </summary>
-    public static QueryStatement ParseStatement(string? text)
+    public static QueryStatement ParseStatement(string? text) => ParseStatement(text, places: null);
+
+    /// <summary>The same, which also says where in the text the conditions of the query stand.</summary>
+    internal static QueryStatement ParseStatement(string? text, out ConditionPlaces places) => ParseStatement(text, places = new ConditionPlaces());
+
+    private static QueryStatement ParseStatement(string? text, ConditionPlaces? places)
     {
         if (string.IsNullOrWhiteSpace(text))
             throw new FormatException("Expected a query, for example: " + ExampleQuery);
@@ -102,7 +107,26 @@ public static class AggregationParser
         if (!IsWord(tokens[0], "select") && !IsWord(tokens[0], "from"))
             throw new FormatException("A query starts with 'select' or 'from', for example: " + ExampleQuery);
 
-        return new Parser(tokens, text).ParseStatement();
+        return new Parser(tokens, text, places).ParseStatement();
+    }
+
+    /// <summary>
+    /// Where the conditions of a query stand in its text, for whoever has to change one of them and leave the rest of the
+    /// query as it was written.
+    /// </summary>
+    internal sealed class ConditionPlaces
+    {
+        /// <summary>A condition: where it begins, and its text as the query has it (with <c>= null</c> for <c>is null</c>, no longer and no shorter).</summary>
+        public readonly record struct Condition(int At, string Text);
+
+        /// <summary>Those inside aggregates, in the order written: of the select list, then of <c>order by</c>.</summary>
+        public List<Condition> InAggregates { get; } = [];
+
+        /// <summary>That of the <c>where</c> clause, if there is one.</summary>
+        public Condition? Where { get; set; }
+
+        /// <summary>Without a <c>where</c> clause, where one would begin.</summary>
+        public int WhereGoes { get; set; }
     }
 
     private const string ExampleQuery = "select @t, @service, @mt from events where @l = 'Error' limit 20";
@@ -264,7 +288,7 @@ public static class AggregationParser
         return t.Count - 1;
     }
 
-    private sealed class Parser(List<Token> tokens, string source)
+    private sealed class Parser(List<Token> tokens, string source, ConditionPlaces? places = null)
     {
         private readonly List<Token> _t = tokens;
         private int _pos;
@@ -331,6 +355,7 @@ public static class AggregationParser
                     // The list stands before the word that says what it is read of: read once more, now that it is known.
                     int after = _pos;
                     _pos  = list;
+                    places?.InAggregates.Clear();
                     items = ReadSelectList();
                     _pos  = after;
                 }
@@ -424,7 +449,11 @@ public static class AggregationParser
         /// </summary>
         private string? ReadWhere(bool subqueries)
         {
-            if (!AtWord("where")) return null;
+            if (!AtWord("where"))
+            {
+                places?.WhereGoes = Peek().Pos;
+                return null;
+            }
             int start = ++_pos;
             _pos = FindClauseHead(_t, start);
 
@@ -441,6 +470,7 @@ public static class AggregationParser
             string text = subqueries ? SliceCondition(start, _pos) : SliceSource(start, _pos);
             if (string.IsNullOrWhiteSpace(text))
                 throw new FormatException("'where' needs a filter expression after it.");
+            places?.Where = new ConditionPlaces.Condition(_t[start].Pos, text);
             // Report a bad filter here, not mid-scan. A subquery is answered by whoever runs the
             // query, so only a statement run through StatementExecutor may have one.
             string placed = InPlace(text, start);
@@ -685,6 +715,7 @@ public static class AggregationParser
                 _pos = ClosingParenthesis(condition);
                 string text = SliceCondition(condition, _pos);
                 if (text.Length == 0) throw new FormatException($"'where' inside {nameTok.Raw}() needs a filter expression after it.");
+                places?.InAggregates.Add(new ConditionPlaces.Condition(_t[condition].Pos, text));
                 where = CompiledFilter.OfTree(text, FilterParser.ParseCondition(InPlace(text, condition), _source));
             }
 

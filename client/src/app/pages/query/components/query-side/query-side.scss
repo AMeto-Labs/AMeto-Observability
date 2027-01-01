@@ -59,6 +59,11 @@ button { font: inherit; cursor: pointer; }
   position: relative;
   .qs-drop { position: absolute; top: 2px; right: 6px; opacity: 0; background: var(--bg-elevated); }
   &:hover .qs-drop, .qs-drop:focus-visible { opacity: 1; }
+  /* Where nothing hovers, a button that is not seen would be pressed by mistake. */
+  @media (hover: none) {
+    .qs-drop { opacity: 1; }
+    .qs-item { padding-right: 34px; }
+  }
 }
 
 .qs-path { flex: 0 1 auto; display: flex; min-width: 0; .qs-text { flex: 0 1 auto; } }

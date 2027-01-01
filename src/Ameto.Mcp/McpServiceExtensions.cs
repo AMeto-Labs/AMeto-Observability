@@ -82,10 +82,12 @@ public static class McpServiceExtensions
             dataDirectory,
             sp.GetRequiredService<ISecretProtector>(),
             sp.GetRequiredService<ILogger<McpStore>>()));
+        services.AddSingleton(_ => new AiQueryStore(dataDirectory));
         services.AddSingleton<LogTools>();
         // Reads the trace engine's providers when tracing is on; with it off, they are not
         // registered, and the trace tools are offered to nobody.
         services.AddSingleton<TraceTools>();
+        services.AddSingleton<SavedQueryTools>();
         services.AddSingleton<McpAudit>();
         services.AddSingleton<McpCallLimiter>();
         services.AddSingleton<McpSessions>();

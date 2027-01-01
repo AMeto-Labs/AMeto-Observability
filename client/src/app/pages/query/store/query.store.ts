@@ -4,7 +4,7 @@ import { patchState, signalStore, withComputed, withHooks, withMethods, withProp
 import { Subscription } from 'rxjs';
 
 import { ViewPermission } from '../../../core/models/auth.model';
-import { QueryField, QuerySourceName, QueryTableDto, SavedQueryDto } from '../../../core/models/query.model';
+import { AiQueryDto, QueryField, QuerySourceName, QueryTableDto, SavedQueryDto } from '../../../core/models/query.model';
 import { AuthService } from '../../../core/services/auth.service';
 import { QueryService } from '../../../core/services/query.service';
 import { SearchHistoryService } from '../../../core/services/search-history.service';
@@ -49,6 +49,10 @@ interface QueryState {
   saved: readonly SavedQueryDto[];
   /** The saved query in the editor, or one it was made from. */
   openId: string | null;
+  /** The queries the AI saved for people. */
+  fromAi: readonly AiQueryDto[];
+  /** The one of those in the editor; never beside `openId`. */
+  openAiId: string | null;
 }
 
 export const FIRST_QUERY = "select @t, @service, @mt\nfrom events\nwhere @l = 'Error'\norder by @t desc\nlimit 100";
@@ -64,7 +68,7 @@ export const QueryStore = signalStore(
     text: '', preset: DEFAULT_PRESET, customFrom: '', customTo: '',
     running: false, startedAt: 0, answer: null, answeredText: '', took: 0, error: null, mistake: null,
     tab: 'table', picked: null,
-    found: { events: NONE_YET, spans: NONE_YET }, saved: [], openId: null,
+    found: { events: NONE_YET, spans: NONE_YET }, saved: [], openId: null, fromAi: [], openAiId: null,
   }),
   withProps(() => ({
     history: inject(SearchHistoryService).forScope('query'),
@@ -95,7 +99,8 @@ export const QueryStore = signalStore(
     };
   }),
   withComputed(store => ({
-    open:  computed(() => store.saved().find(s => s.id === store.openId()) ?? null),
+    open:   computed(() => store.saved().find(s => s.id === store.openId()) ?? null),
+    openAi: computed(() => store.fromAi().find(q => q.id === store.openAiId()) ?? null),
     /** How the window reads on its button. */
     range: computed(() => {
       const preset = store.preset();
@@ -110,7 +115,7 @@ export const QueryStore = signalStore(
     }),
   })),
   withComputed(store => ({
-    changed: computed(() => { const open = store.open(); return !!open && open.query !== store.text().trim(); }),
+    changed: computed(() => { const open = store.open() ?? store.openAi(); return !!open && open.query !== store.text().trim(); }),
   })),
   withMethods(store => {
     const api    = inject(QueryService);
@@ -170,8 +175,10 @@ export const QueryStore = signalStore(
 
     const keep = (saved: SavedQueryDto) => patchState(store, {
       saved: [...store.saved().filter(s => s.id !== saved.id), saved].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })),
-      openId: saved.id,
+      openId: saved.id, openAiId: null,
     });
+    /** The query of a list that is the text in the editor, as after a link. */
+    const inEditor = (list: readonly { id: string; query: string }[]) => list.find(q => q.query === store.text().trim())?.id ?? null;
 
     return {
       /** The address of the query in the editor. */
@@ -181,12 +188,16 @@ export const QueryStore = signalStore(
       setText(text: string): void { patchState(store, { text }); },
       /** Another query in place of the one in the editor, and its answer. */
       openText(text: string, openId: string | null = null): void {
-        patchState(store, { text, openId });
+        patchState(store, { text, openId, openAiId: null });
+        run();
+      },
+      openFromAi(query: AiQueryDto): void {
+        patchState(store, { text: query.query, openId: null, openAiId: query.id });
         run();
       },
       clear(): void {
         cancel();
-        patchState(store, { text: '', openId: null, answer: null, error: null, mistake: null, picked: null });
+        patchState(store, { text: '', openId: null, openAiId: null, answer: null, error: null, mistake: null, picked: null });
         syncAddress();
       },
       setPreset(preset: TimePreset): void { patchState(store, { preset }); run(); },
@@ -216,9 +227,28 @@ export const QueryStore = signalStore(
       },
       loadSaved(): void {
         api.saved().subscribe({
-          next:  saved => patchState(store, { saved, openId: store.openId() ?? saved.find(s => s.query === store.text().trim())?.id ?? null }),
+          next:  saved => {
+            const openId = store.openId() ?? inEditor(saved);
+            patchState(store, { saved, openId, openAiId: openId ? null : store.openAiId() });
+          },
           error: () => { /* the list stays as it is */ },
         });
+      },
+      loadFromAi(): void {
+        api.fromAi().subscribe({
+          next:  fromAi => patchState(store, { fromAi, openAiId: store.openId() ? null : store.openAiId() ?? inEditor(fromAi) }),
+          error: () => { /* the list stays as it is */ },
+        });
+      },
+      /** Takes a query of the AI's out of everybody's list. */
+      removeFromAi(id: string): Promise<void> {
+        return new Promise((done, fail) => api.deleteFromAi(id).subscribe({
+          next: () => {
+            patchState(store, { fromAi: store.fromAi().filter(q => q.id !== id), openAiId: store.openAiId() === id ? null : store.openAiId() });
+            done();
+          },
+          error: fail,
+        }));
       },
       /** Keeps the text under a name; the promise ends in the server's reason when it will not. */
       saveAs(name: string): Promise<void> {
@@ -263,6 +293,7 @@ export const QueryStore = signalStore(
     onInit(store) {
       store.restore();
       store.loadSaved();
+      store.loadFromAi();
       store.history.load();
       effect(() => {
         store.reads();

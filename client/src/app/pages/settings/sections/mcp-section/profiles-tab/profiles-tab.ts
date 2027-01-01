@@ -6,7 +6,7 @@ import { ModalComponent, SectionComponent } from '../../../../../shared/componen
 import { mcpError } from '../../../../../core/services/mcp-api.service';
 import { McpBuiltInTool, McpProfile, McpProfileInput, McpPublishedTool } from '../../../../../core/models/mcp.model';
 import { McpSectionStore } from '../mcp.store';
-import { LATER_NOTE, SIGNALS, asCount, dayOf, freeFilterTools, isCount, lastCall, parseWindow, toolEntries } from '../mcp-format';
+import { LATER_NOTE, TOOL_GROUPS, WRITES_NOTE, asCount, dayOf, freeFilterTools, isCount, lastCall, parseWindow, toolEntries } from '../mcp-format';
 import { focusRow, rowKeyTarget } from '../pick-rows';
 import { ProfileForm, blankForm, changesOf, rebaseForm, sameForm, sameMembers, toForm } from './profile-form';
 
@@ -26,10 +26,13 @@ interface ToolSwitch {
   /** The id of the hidden text that says why it is blocked: a title reaches no screen reader. */
   whyId: string;
   /**
-   * True when the group's switch turns this one on: a tool of it that can be used — but neither a
-   * draft nor a published tool that would take a built-in one's place, which are switched on one by one.
+   * True when the group's switch turns this one on: a tool of it that can be used — but not one that
+   * writes, nor a draft, nor a published tool that would take a built-in one's place, which are
+   * switched on one by one.
    */
   bulk: boolean;
+  /** It saves something for people. */
+  writes: boolean;
   draft: boolean;
   /** A built-in tool of a later update: drawn in its place, never switched on. */
   later: boolean;
@@ -37,7 +40,7 @@ interface ToolSwitch {
   sharesName: boolean;
 }
 
-/** One group of the card's switches: the tools of a signal, or the published ones. */
+/** One group of the card's switches: the built-in tools of a group, or the published ones. */
 interface ToolGroup {
   id: string;
   label: string;
@@ -55,13 +58,8 @@ interface ToolGroup {
   wide: boolean;
 }
 
-/** What each group's line says it covers. */
-const GROUP_HINTS: Readonly<Record<string, string>> = {
-  logs: 'events of the services below',
-  traces: 'spans of the services below',
-  metrics: 'series whose service.name is below',
-  published: 'saved log queries granted to this profile',
-};
+/** What the line of the published group says it covers; the built-in ones have their own in {@link TOOL_GROUPS}. */
+const PUBLISHED_HINT = 'saved log queries granted to this profile';
 
 /** Why a tool of a signal the server keeps nothing of is not offered. */
 const NOT_KEPT: Readonly<Record<string, string>> = {
@@ -163,7 +161,7 @@ export class ProfilesTabComponent {
   // ── The list ────────────────────────────────────────────────────────────────
 
   /**
-   * The list. A profile's tools are what its key is offered: the built-in ones by signal — those
+   * The list. A profile's tools are what its key is offered: the built-in ones by group — those
    * switched off for the server, withdrawn with free-form filters, or given up to a published
    * tool of the same name not counted —, and the published ones granted to it.
    */
@@ -172,15 +170,15 @@ export class ProfilesTabComponent {
     const published = this.store.publishedTools();
     return this.store.profiles().map(p => {
       const granted = published.filter(t => t.profiles.includes(p.id));
-      const bySignal = SIGNALS
-        .map(s => ({ label: s.label, n: builtIn.filter(t => t.signal === s.id && offers(p, t, granted)).length }))
-        .filter(s => s.n > 0);
+      const byGroup = TOOL_GROUPS
+        .map(g => ({ label: g.label, n: builtIn.filter(t => (t.group ?? t.signal) === g.id && offers(p, t, granted)).length }))
+        .filter(g => g.n > 0);
       const publishedOnly = p.toolsMode === 'publishedOnly';
       return {
         profile: p,
         note: [p.description, p.services.length ? p.services.join(', ') : 'all services'].filter(Boolean).join(' · '),
         tools: publishedOnly ? 'Published only'
-          : bySignal.length ? bySignal.map(s => `${s.label} ${s.n}`).join(' · ') : 'No built-in tools',
+          : byGroup.length ? byGroup.map(g => `${g.label} ${g.n}`).join(' · ') : 'No built-in tools',
         published: publishedOnly || granted.length ? `${granted.length} published` : '',
         masking: p.maskingMode === 'strict' ? 'Strict' : 'Standard',
         last: lastCall(p.lastCallAt),
@@ -225,14 +223,14 @@ export class ProfilesTabComponent {
 
     const entries = toolEntries(this.store.overview()?.tools ?? []);
     const builtInNames = new Set(entries.map(e => e.name));
-    const groups: ToolGroup[] = SIGNALS.map(s => {
-      const own = entries.filter(e => e.signal === s.id);
-      return this.group(s.id, s.label, own.map(e => {
+    const groups: ToolGroup[] = TOOL_GROUPS.map(g => {
+      const own = entries.filter(e => e.group === g.id);
+      return this.group(g.id, g.label, g.hint, own.map(e => {
         const key = 'b:' + e.name;
         const blocked = e.tool ? blockedFor(e.tool) : LATER_NOTE;
         return {
           key, name: e.name, label: e.name, builtIn: true, on: !blocked && f.builtIn.includes(e.name), blocked,
-          whyId: whyIdOf(key), bulk: !blocked, draft: false, later: e.tool === null, sharesName: false,
+          whyId: whyIdOf(key), bulk: !blocked && !e.writes, writes: e.writes, draft: false, later: e.tool === null, sharesName: false,
         };
       }), own.length > 0 && own.every(e => e.tool === null));
     }).filter(g => g.switches.length > 0);
@@ -240,22 +238,26 @@ export class ProfilesTabComponent {
     const saved = this.store.tools().map<ToolSwitch>(t => ({
       key: 'p:' + t.id, name: t.name, label: builtInNames.has(t.name) ? `${t.name}, published` : t.name,
       builtIn: false, on: f.published.includes(t.id), blocked: null, whyId: whyIdOf('p:' + t.id),
-      bulk: t.published && !t.sharesBuiltInName, draft: !t.published, later: false, sharesName: !!t.sharesBuiltInName,
+      bulk: t.published && !t.sharesBuiltInName, writes: false, draft: !t.published, later: false, sharesName: !!t.sharesBuiltInName,
     }));
-    if (saved.length) groups.push(this.group('published', 'Published', saved, false));
+    if (saved.length) groups.push(this.group('published', 'Published', PUBLISHED_HINT, saved, false));
     return groups;
   });
 
-  private group(id: string, label: string, switches: ToolSwitch[], later: boolean): ToolGroup {
+  private group(id: string, label: string, hint: string, switches: ToolSwitch[], later: boolean): ToolGroup {
     const on = switches.filter(s => s.on).length;
     return {
-      id, label, hint: GROUP_HINTS[id] ?? '', later, switches,
+      id, label, hint, later, switches,
       count: `${on} of ${switches.length}`,
       on: on > 0,
       usable: on > 0 || switches.some(s => s.bulk),
       wide: id === 'published',
     };
   }
+
+  /** What the `writes` beside a switch means; empty while no tool of the server's writes. */
+  readonly writesNote = computed(() => this.toolGroups().some(g => g.switches.some(s => s.writes))
+    ? `${WRITES_NOTE} Off in every profile until switched on here, one by one. At most 50 queries per profile.` : '');
 
   /** The tools a profile's Free-form filters switch withdraws, named in its hint. */
   readonly freeFilterNote = computed(() => {
@@ -383,8 +385,8 @@ export class ProfilesTabComponent {
    * A group's switch: off while any of its tools is on switches them all off; otherwise it
    * switches on every tool of the group that can be — of the published ones, those that are
    * published and take no built-in tool's place: a draft, or a log query under a built-in name
-   * that would stand in for the built-in tool, is switched on by itself. A tool that cannot be
-   * used is left as it is.
+   * that would stand in for the built-in tool, is switched on by itself, and so is a tool that
+   * writes. A tool that cannot be used is left as it is.
    */
   toggleGroup(g: ToolGroup): void {
     const ids = g.switches.filter(s => (g.on ? s.on : s.bulk)).map(s => s.key.slice(2));

@@ -43,7 +43,7 @@
 .tool-grid > .m-row { gap: 5px; }
 
 /* A tool of a later update among the signal's own takes the room its mark needs. */
-.tool-grid > .later { grid-column: span 2; }
+.tool-grid > .marked { grid-column: span 2; }
 
 .blocked .m-cd { color: var(--text-muted); }
 

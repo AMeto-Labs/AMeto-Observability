@@ -101,6 +101,9 @@ export class ActivityTabComponent {
   readonly selected = computed<McpCall | null>(() =>
     this.calls().find(c => c.id === this.selectedId()) ?? this.calls()[0] ?? null);
 
+  /** The tools that save something for people, marked in the list. */
+  private readonly writing = computed(() => new Set(this.store.overview()?.tools.filter(t => t.writes).map(t => t.name)));
+
   readonly rows = computed(() => this.calls().map(c => {
     const answered = c.status !== 'Refused';
     const repeats = repeatsOf(c);
@@ -110,6 +113,7 @@ export class ActivityTabComponent {
       day: dayOf(c.at),
       /** The store the call read: a record from before there were other signals was a log call. */
       signal: signalOf(c.signal),
+      writes: this.writing().has(c.tool ?? '') && c.builtIn !== false,
       events: answered ? fmtCount(c.events) : '—',
       masked: answered ? fmtCount(c.masked) : '—',
       ms: fmtCount(c.elapsedMs),
@@ -160,6 +164,7 @@ export class ActivityTabComponent {
       filterLabel: signal === 'traces' ? 'TraceQL as written' : 'Filter as written',
       tokenNote: signal === 'traces'
         ? 'A token stays a token: the value it stood for is not kept anywhere.'
+        : c.saved ? 'The token was saved as the value it stands for, which people who open the query see.'
         : 'The token was resolved to the stored value on the server. The value itself is not recorded.',
       masked: maskedLines(c.maskedBy, this.store.detectorNames()),
       took: `${fmtCount(c.elapsedMs)} ms · ${dayOf(c.at)} ${clockTime(c.at)}`,

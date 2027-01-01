@@ -2,11 +2,12 @@
   <h1 class="q-title">Query</h1>
   @if (!viewport.phone()) {
     <button #nameBtn type="button" class="q-name" aria-haspopup="menu" (click)="openMenu(nameBtn, queries)">
-      <lucide-icon name="book-open" [size]="13" />
-      <span class="q-name-text">{{ store.open()?.name ?? 'New query' }}</span>
+      <lucide-icon [name]="store.openAi() ? 'bot' : 'book-open'" [size]="13" />
+      <span class="q-name-text">{{ openName() }}</span>
       @if (store.changed()) { <span class="q-changed">· changed</span> }
       <lucide-icon name="chevron-down" [size]="11" />
     </button>
+    @if (savedBy(); as by) { <span class="q-from">{{ by }}</span> }
   }
   <span class="q-grow"></span>
   @if (notice(); as n) { <span class="q-notice" role="status">{{ n }}</span> }
@@ -14,7 +15,7 @@
     <lucide-icon name="calendar" [size]="13" /><span class="q-range">{{ store.range() }}</span><lucide-icon name="chevron-down" [size]="11" />
   </button>
   @if (!viewport.phone()) {
-    <button type="button" class="btn q-ctl" [disabled]="!store.text().trim()" (click)="save()">Save</button>
+    <button type="button" class="btn q-ctl" [disabled]="!store.text().trim()" (click)="save()">{{ store.openAi() ? 'Save a copy' : 'Save' }}</button>
   }
   <button type="button" class="btn primary q-ctl q-run" [disabled]="!store.text().trim()" title="Run the query (F5 or Ctrl+Enter)" (click)="store.run()">
     <lucide-icon name="play" [size]="12" />Run
@@ -24,8 +25,8 @@
 
 @if (viewport.phone()) {
   <button type="button" class="q-pick" aria-haspopup="menu" #pickBtn (click)="openMenu(pickBtn, queries)">
-    <lucide-icon name="book-open" [size]="14" />
-    <span class="q-name-text">{{ store.open()?.name ?? 'New query' }}</span>
+    <lucide-icon [name]="store.openAi() ? 'bot' : 'book-open'" [size]="14" />
+    <span class="q-name-text">{{ openName() }}</span>
     @if (store.changed()) { <span class="q-changed">· changed</span> }
     <span class="q-grow"></span>
     <lucide-icon name="chevron-down" [size]="13" />
@@ -36,6 +37,8 @@
   @if (!viewport.phone()) {
     <app-query-side class="q-side"
       [saved]="store.saved()" [openId]="store.openId()" [history]="store.history.recent()"
+      [fromAi]="store.fromAi()" [openAiId]="store.openAiId()" [mayRemove]="mayRemove()"
+      (openFromAi)="openFromAi($event)" (removeFromAi)="removeFromAi($event)"
       [fields]="store.fields()" [fieldsState]="store.fieldsState()" [of]="store.reads().join(' and ')"
       (keep)="askName(null)" (openSaved)="openSaved($event)" (openText)="store.openText($event)"
       (forget)="store.history.remove($event)" (insert)="insert($event)" (reload)="store.loadFields(true)" />
@@ -140,8 +143,17 @@
       </button>
     }
     @if (store.saved().length > 0) { <hr /> }
+    @if (store.fromAi().length > 0) {
+      <h3>From AI</h3>
+      @for (q of store.fromAi(); track q.id) {
+        <button type="button" role="menuitem" [class.on]="q.id === store.openAiId()" [title]="q.query" (click)="openFromAi(q)">
+          <lucide-icon name="bot" [size]="13" /><span class="q-name-text">{{ q.name }}</span>
+        </button>
+      }
+      <hr />
+    }
     <button type="button" role="menuitem" (click)="clear()"><lucide-icon name="plus" [size]="13" />New query</button>
-    <button type="button" role="menuitem" [disabled]="!store.text().trim()" (click)="askName(null)"><lucide-icon name="save" [size]="13" />Save as…</button>
+    <button type="button" role="menuitem" [disabled]="!store.text().trim()" (click)="askName(null)"><lucide-icon name="save" [size]="13" />{{ store.openAi() ? 'Save a copy…' : 'Save as…' }}</button>
     @if (store.open(); as o) {
       @if (store.changed()) {
         <button type="button" role="menuitem" (click)="closeMenu(); save()"><lucide-icon name="save" [size]="13" />Save the changes</button>
