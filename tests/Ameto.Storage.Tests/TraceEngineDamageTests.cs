@@ -57,6 +57,11 @@ public sealed class TraceEngineDamageTests : IDisposable
             DateTimeOffset from = At(first), to = At(last);
             var page = engine.GetTraceListAsync(from, to, null, null, null, null, null, 10_000).Result;
             said.Add(new("the list", string.Join('\n', page.Rows.Select(SpanTruth.Line)), page.Unreadable || page.Capped));
+            var count = engine.CountTracesAsync(default, from, to).Result;
+            said.Add(new("the count", $"{count.Traces}", !count.IsWhole));
+            // That a trace is there is known before what it is: damage may cost the list a row that is counted, and nothing the
+            // other way round.
+            Assert.True(count.Traces >= page.Rows.Count && !(count.AskAgain && !page.Capped) && !(count.Unreadable && !page.Unreadable), $"{count} and a list of {page.Rows.Count}");
             var stats = engine.GetWindowStatsAsync(from, to).Result;
             said.Add(new("the statistics", string.Join('\n', stats.Services.OrderBy(static s => s.ServiceName, StringComparer.Ordinal).Select(static s => $"{s.ServiceName} {s.SpanCount} {s.ErrorCount} {s.DurationSumNanos}")), stats.Unreadable));
             said.Add(new("the volume", JsonSerializer.Serialize(engine.GetTraceVolumeAsync(from, to, 20).Result), null));
