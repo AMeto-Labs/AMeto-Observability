@@ -57,7 +57,7 @@
       <form class="inline-form" (ngSubmit)="addUser()">
         <input class="field-input" type="text" placeholder="Username" autocomplete="off" [ngModel]="newUsername()" (ngModelChange)="newUsername.set($event)" name="uname" />
         <input class="field-input" type="password" placeholder="Password" autocomplete="new-password" [ngModel]="newPassword()" (ngModelChange)="newPassword.set($event)" name="pwd" />
-        <select class="field-select" [ngModel]="newRole()" (ngModelChange)="newRole.set($event)" name="role">
+        <select class="field-select" [ngModel]="newRole()" (ngModelChange)="newRole.set($event)" name="role" aria-describedby="role-hint">
           <option value="viewer">viewer</option>
           <option value="manager">manager</option>
           <option value="admin">admin</option>
@@ -67,6 +67,7 @@
           Add local user
         </button>
       </form>
+      <span class="sublabel" id="role-hint">{{ roleHints[newRole()] }}</span>
       @if (userError()) { <span class="form-error">{{ userError() }}</span> }
     }
 
@@ -78,7 +79,7 @@
           <option value="google">Google</option>
           <option value="microsoft">Microsoft</option>
         </select>
-        <select class="field-select" [ngModel]="newOAuthRole()" (ngModelChange)="newOAuthRole.set($event)" name="orole">
+        <select class="field-select" [ngModel]="newOAuthRole()" (ngModelChange)="newOAuthRole.set($event)" name="orole" aria-describedby="role-hint">
           <option value="viewer">viewer</option>
           <option value="manager">manager</option>
           <option value="admin">admin</option>
@@ -97,6 +98,7 @@
           Add to allowlist
         </button>
       </form>
+      <span class="sublabel" id="role-hint">{{ roleHints[newOAuthRole()] }}</span>
       <span class="sublabel">Allow a specific email to sign in via the selected OAuth provider. Scopes apply unless the role is admin.</span>
       @if (oauthUserError()) { <span class="form-error">{{ oauthUserError() }}</span> }
     }
@@ -108,7 +110,7 @@
           <option value="google">Google</option>
           <option value="microsoft">Microsoft</option>
         </select>
-        <select class="field-select" [ngModel]="newDomainRole()" (ngModelChange)="newDomainRole.set($event)" name="drole">
+        <select class="field-select" [ngModel]="newDomainRole()" (ngModelChange)="newDomainRole.set($event)" name="drole" aria-describedby="role-hint">
           <option value="viewer">viewer</option>
           <option value="manager">manager</option>
           <option value="admin">admin</option>
@@ -127,6 +129,7 @@
           Add domain
         </button>
       </form>
+      <span class="sublabel" id="role-hint">{{ roleHints[newDomainRole()] }}</span>
       <span class="sublabel">Any user whose email ends with this domain may sign in via the provider (auto-provisioned on first login).</span>
       @if (domainError()) { <span class="form-error">{{ domainError() }}</span> }
 

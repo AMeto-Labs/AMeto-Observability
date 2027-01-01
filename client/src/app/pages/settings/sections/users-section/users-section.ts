@@ -14,7 +14,7 @@ import { LucideAngularModule } from 'lucide-angular';
 import { SectionComponent } from '../../../../shared/components/ui';
 import { ApiService } from '../../../../core/services/api.service';
 import { AuthService } from '../../../../core/services/auth.service';
-import { UserDto, UserRole, UserProvider, OAuthDomainDto, ViewPermission, ALL_VIEW_PERMISSIONS } from '../../../../core/models/auth.model';
+import { UserDto, UserRole, UserProvider, OAuthDomainDto, ViewPermission, ALL_VIEW_PERMISSIONS, ROLE_HINTS } from '../../../../core/models/auth.model';
 import { SettingsDirtyService } from '../../settings-dirty.service';
 
 type AddTab = 'local' | 'oauth-email' | 'oauth-domain';
@@ -57,6 +57,9 @@ export class UsersSectionComponent implements OnInit {
   readonly newDomainProvider = signal<UserProvider>('google');
   readonly newDomainRole = signal<UserRole>('viewer');
   readonly newDomainPerms = signal<number>(ALL_VIEW_PERMISSIONS);
+
+  /** Under each form: what the role chosen in it can do. */
+  readonly roleHints = ROLE_HINTS;
 
   /** View-scope checkboxes shown in the OAuth forms (bit + label). */
   readonly viewScopes: readonly { bit: number; label: string }[] = [

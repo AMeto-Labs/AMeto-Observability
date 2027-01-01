@@ -13,7 +13,7 @@ import { LucideAngularModule } from 'lucide-angular';
 import { ApiService } from '../../../core/services/api.service';
 import { AuthService } from '../../../core/services/auth.service';
 import {
-  ALL_VIEW_PERMISSIONS, UserDetailDto, UserRole, ViewPermission,
+  ALL_VIEW_PERMISSIONS, ROLE_HINTS, UserDetailDto, UserRole, ViewPermission,
 } from '../../../core/models/auth.model';
 import { PageHeaderComponent, SectionComponent } from '../../../shared/components/ui';
 
@@ -37,6 +37,8 @@ export class UserDetailComponent implements OnInit {
   readonly editing = signal(false);
   readonly editDisplayName = signal('');
   readonly editRole = signal<UserRole>('viewer');
+  /** Under the role: what the chosen one can do. */
+  readonly roleHints = ROLE_HINTS;
   readonly editPermissions = signal<number>(ALL_VIEW_PERMISSIONS);
   readonly saving = signal(false);
   readonly deleting = signal(false);
