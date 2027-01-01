@@ -194,6 +194,52 @@ public sealed class McpKeptQueryTests
         Assert.DoesNotContain(Card, shown);
     }
 
+    /// <summary>
+    /// What is shown in the place of a hidden value is not one. Written back, as an assistant that changes its own query does, it
+    /// would be looked for as that word, and the query with the value in it would be gone.
+    /// </summary>
+    [Theory]
+    [InlineData("select @t, Amount from events where Pin = 'V'")]
+    [InlineData("select @t from events where Pin in ['1', 'V']")]
+    [InlineData("select count(where Pin = 'V') as n, count(*) from events")]
+    [InlineData("select @t from events where @tr in (select @tr from events where Pin = 'V')")]
+    [InlineData("select @t from events where Other = 'somebody@example.com'")]
+    [InlineData("select @t from events where Note like 'by somebody@example.com%'")]
+    [InlineData("select count(*) as 'for somebody@example.com' from events")]
+    public void AQueryReadBack_IsNotKeptWithTheWordForAHiddenValueInIt(string query)
+    {
+        var    policy = Policy(Rule("Pin"));
+        string shown  = Show(Asked(query, policy, Profile()), policy, Profile());
+        Assert.Contains("(hidden)", shown);
+        var (error, kind) = Refusal(shown, policy, Profile());
+        Assert.Equal(RefusalKind.Input, kind);
+        Assert.StartsWith("(hidden) is not a value", error);
+    }
+
+    [Theory]
+    [InlineData("select count(hidden), max(hidden) from events where has(hidden) and length(hidden) > 5")]
+    [InlineData("select @t from events where State = 'hidden'")]
+    public void APropertyThatIsCalledHidden_IsAPropertyLikeAnyOther(string query) => Assert.Contains("hidden", Keep(query, Policy(), Profile()));
+
+    /// <summary>
+    /// A column with no name of its own is called by its text, and a token in that text becomes a value: the order by it would be
+    /// by nothing, or by another column that was given the name it had.
+    /// </summary>
+    [Theory]
+    [InlineData("select count(where Pin = 'TOKEN'), count(*) from events group by A order by ['count(where Pin = ''TOKEN'')']")]
+    [InlineData("select count(where Pin = 'TOKEN'), count(*) as 'count(where Pin = ''TOKEN'')' from events group by A order by ['count(where Pin = ''TOKEN'')']")]
+    public void AQueryThatWouldSaySomethingElse_IsNotKept(string query)
+    {
+        var policy = Policy(Rule("Pin"));
+        foreach (var profile in new[] { Profile(), Profile("pay") })
+        {
+            var (error, kind) = Refusal(query.Replace("TOKEN", policy.TokenOfText("7788", isNumber: false)), policy, profile);
+            Assert.Equal(RefusalKind.Input, kind);
+            Assert.Contains("cannot keep exactly as it was asked", error);
+        }
+        Keep(query.Replace("TOKEN", "7788"), policy, Profile());   // with nothing to change it is what it is
+    }
+
     /// <summary>Whether a query is too long is not a question about the values behind its tokens.</summary>
     [Fact]
     public void HowLongAValueIs_IsNotToldByARefusal()
@@ -205,7 +251,7 @@ public sealed class McpKeptQueryTests
             var kept = tokens.Select(token => KeptQuery.Keep(
                 $"select @t from events where Holder in [{string.Join(", ", Enumerable.Repeat($"'{token}'", n))}]", policy, null, _vault, Profile())).ToArray();
             Assert.Equal(kept[0].Error, kept[1].Error);
-            Assert.Equal(n <= 30, kept[0].Error is null);
+            Assert.Equal(n <= 29, kept[0].Error is null);   // in an address each is 256, two quotes of three characters, a comma of three and a space of three
         }
     }
 
@@ -328,5 +374,39 @@ public sealed class McpKeptQueryTests
         var (error, kind) = Refusal("select count(*)", Policy(), profile);
         Assert.Equal(RefusalKind.Input, kind);
         Assert.Contains("at most 8000", error);
+    }
+
+    /// <summary>The filter of a rule goes in no address, and may be as long in any letters.</summary>
+    [Fact]
+    public void ALongFilterOfARule_IsKept()
+    {
+        string names = string.Join(", ", Enumerable.Range(0, 150).Select(static n => $"'Магазин {n}'"));
+        Assert.Contains("too long to be kept", Refusal($"select count(*) where Merchant in [{names}]", Policy(), Profile()).Error);
+        var kept = KeptQuery.KeepFilter($"Merchant in [{names}]", Policy(), null, _vault, Profile());
+        Assert.Null(kept.Error);
+        Assert.StartsWith($"Merchant in [{names}]", kept.Text);   // and after it, that the calls of the AI are left out
+    }
+
+    /// <summary>
+    /// The page runs a query by an address, and the server takes a line of 8 192 bytes: the longest that is kept goes into one
+    /// with the times it is run for, in any letters.
+    /// </summary>
+    [Theory]
+    [InlineData("The northern branch of a bank")]
+    [InlineData("Магазин")]
+    [InlineData("商店")]
+    [InlineData("a b'c")]
+    public void TheLongestQueryKept_GoesIntoAnAddress(string name)
+    {
+        static string Query(string name, int names) =>
+            $"select count(*) from events where Merchant in [{string.Join(", ", Enumerable.Range(0, names).Select(n => $"'{name.Replace("'", "''")} {n}'"))}]";
+        int most = Enumerable.Range(1, 1_000).TakeWhile(n => KeptQuery.Keep(Query(name, n), Policy(), null, _vault, Profile()).Error is null).Last();
+
+        string kept = Keep(Query(name, most), Policy(), Profile());
+        string line = "GET /api/query?q=" + Uri.EscapeDataString(kept) +
+                      "&from=" + Uri.EscapeDataString("2027-01-01T00:00:00.000+05:00") + "&to=" + Uri.EscapeDataString("2027-01-01T00:00:00.000+05:00") + " HTTP/1.1\r\n";
+        Assert.True(line.Length <= 8_192, $"{line.Length}");
+        // Nor is less kept than goes: a call itself carries 4 000 characters.
+        Assert.True(line.Length > 7_900 || kept.Length > 3_900, $"{line.Length}, of {kept.Length} characters");
     }
 }

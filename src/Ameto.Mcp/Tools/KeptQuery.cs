@@ -22,8 +22,10 @@ namespace Ameto.Mcp.Tools;
 internal static class KeptQuery
 {
     /// <summary>
-    /// A longer one could not be run from the page, where it goes in an address. A token is counted as the longest value one
-    /// stands for: a refusal that came of the values would tell how long they are.
+    /// A longer one could not be run from the page: it goes in an address, whose line the server cuts off at 8 KB. So it is
+    /// counted as it stands there, where a quote takes three characters and a Cyrillic letter six. A token is counted as the
+    /// longest value one stands for: a refusal that came of the values would tell how long they are. A value of many letters
+    /// that are not Latin may take more, and then the page says that the query is too long to send.
     /// </summary>
     public const int MaxChars = 8_000;
 
@@ -47,6 +49,7 @@ internal static class KeptQuery
         text = text?.Trim();
         var judged = QueryGuard.Prepare(text, logs, vault, profile, SelectQuery.MaxLimit, traces: traces);
         if (judged.Statement is not { } runs) return Refused(judged.Error!, judged.Kind);
+        if (HoldsHidden(text!)) return Refused(HiddenIsNoValue, RefusalKind.Input);
 
         bool narrowed = false;
         FilterNode? Confined(FilterNode? condition)
@@ -78,7 +81,11 @@ internal static class KeptQuery
         try
         {
             if (Written(terms with { LeavesTokens = true }) is not { } asked) return NotExact;
-            if (TooLong(asked) is { } tooLong) return tooLong;
+            if (InAddress(asked) is > MaxChars and int length)
+                return Refused(
+                    $"The query is too long to be kept. People run it by an address, where a space, a quote or a bracket takes three characters and a letter that is not Latin six or more. Written so, " +
+                    $"with the services of this profile in it and each token counted as the {TokenVault.MaxValueLength} characters its value may have, it has {length} characters, and it may have at most {MaxChars}.",
+                    RefusalKind.Input);
             return Written(terms) is { } kept ? new Kept(kept, asked, runs.Reads) { Narrowed = narrowed } : NotExact;
         }
         catch (RefusedException refused)                                          { return Refused(refused.Message, refused.Kind); }
@@ -121,10 +128,27 @@ internal static class KeptQuery
     internal static readonly Kept NotExact =
         Refused("It holds something this server cannot keep exactly as it was asked. Write it more simply.", RefusalKind.Input);
 
+    /// <summary>A rule's filter that is too long; null for one that is not. A rule works where it is kept and goes in no address: its characters are counted as they are.</summary>
     internal static Kept? TooLong(string asked) =>
         asked.Length + Tokens(asked) * (TokenVault.MaxValueLength - MaskToken.Length) <= MaxChars ? null : Refused(
             $"It is too long to be kept: with the services of this profile written in, and each token counted as the {TokenVault.MaxValueLength} characters its value may have, " +
             $"it may have at most {MaxChars} characters.", RefusalKind.Input);
+
+    /// <summary>
+    /// What is said of a query written back as <see cref="Show"/> gave it. The word in it is no value: kept, it would be looked
+    /// for itself, and the query that had the value may be the one it replaces.
+    /// </summary>
+    internal const string HiddenIsNoValue =
+        $"{FilterMask.Hidden} is not a value: it stands where this profile may not read one. Kept like this, it would be looked for as that very word, and the value would be lost. " +
+        "Write in its place the value the person gave you, or the token (h:…) an answer shows for it; if you have neither, leave what is kept as it is.";
+
+    /// <summary>Whether a string in the query holds what stands for a hidden value. A property may be called that: <c>has(hidden)</c>.</summary>
+    private static bool HoldsHidden(string text) =>
+        new Lexer(text).Tokenise().Exists(static token => token.Kind == TokenKind.String && token.Raw.Contains(FilterMask.Hidden, StringComparison.Ordinal));
+
+    /// <summary>How long the query is in an address, each of its tokens as the longest value.</summary>
+    private static int InAddress(string asked) =>
+        Uri.EscapeDataString(asked).Length + Tokens(asked) * (TokenVault.MaxValueLength - Uri.EscapeDataString(MaskToken.Prefix).Length - (MaskToken.Length - MaskToken.Prefix.Length));
 
     private static int Tokens(string text)
     {

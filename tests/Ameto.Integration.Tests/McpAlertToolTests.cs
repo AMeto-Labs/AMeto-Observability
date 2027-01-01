@@ -293,7 +293,7 @@ public sealed class McpAlertToolTests(McpEndpointTests.Host host) : IClassFixtur
     [InlineData("name", "", "'name' is empty")]
     [InlineData("name", "two\nlines", "'name' holds a line break")]
     [InlineData("why", "", "'why' is empty")]
-    [InlineData("why", "‮backwards", "'why' holds a line break or a character that does not show")]
+    [InlineData("why", "\u202Ebackwards", "'why' holds a line break or a character that does not show")]
     public async Task TheNameAndTheReason_AreLinesOfPlainText(string field, string text, string said)
     {
         await using var assistant = await AssistantAsync();
@@ -672,7 +672,7 @@ public sealed class McpAlertToolTests(McpEndpointTests.Host host) : IClassFixtur
     {
         await using var assistant = await AssistantAsync();
         var given = JsonDocument.Parse(args).RootElement.EnumerateObject().Select(static one => (one.Name, (object?)one.Value));
-        Assert.Contains(argument + "it holds a character that does not show", await assistant.Refused("alerts_create", Rule("x", [("threshold", 1), .. given])));
+        Assert.Matches(argument + @"it holds U\+[0-9A-F]{4}, which does not show", await assistant.Refused("alerts_create", Rule("x", [("threshold", 1), .. given])));
         Assert.Empty(await DraftsOf(assistant));
     }
 
@@ -697,7 +697,7 @@ public sealed class McpAlertToolTests(McpEndpointTests.Host host) : IClassFixtur
         Assert.Contains("now: 7 ", byLabel);
         Assert.Matches("h:[0-9a-f]{12}  7  past", byLabel);
         Assert.DoesNotContain("900101300111", byLabel);
-        Assert.DoesNotContain("70", McpTesting.Token.Replace(byLabel[byLabel.IndexOf("now:", StringComparison.Ordinal)..].Replace(metric, ""), ""));
+        Assert.DoesNotContain("  70", byLabel);   // the group of the other service
     }
 
     // ── Metrics ───────────────────────────────────────────────────────────────

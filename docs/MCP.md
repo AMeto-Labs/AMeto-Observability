@@ -287,8 +287,13 @@ to say something else:
 The assistant reads its queries back with `queries_list`, its own and no other profile's, **by the rules of
 that moment**. A token it wrote the query with is that token again. Any other value that a rule or a detector
 hides stands as `(hidden)`, also one a rule hides since: it is not turned into a token, or a list of made-up
-values would come back as the tokens of them all. Where the profile sees less than it did — it is limited to
+values would come back as the tokens of them all. Saved back with that word in a string, a query is refused: it would
+look for the word, in the place of the query that had the value. The assistant writes the value or its token there. Where the profile sees less than it did — it is limited to
 services the query goes beyond, or lost the logs or the spans — the text is not shown.
+
+**What is kept shows what it holds.** A character that does not show — one that turns the direction of the
+writing, a blank letter, a soft hyphen — is refused in a name and in a query, but for the two that Persian and emoji
+are written with.
 
 A profile keeps at most 50 queries. One saved under a name it has used, in any case, takes the place of
 that query. A query outlives its profile and keeps its name. Each save is in
@@ -1229,7 +1234,7 @@ asked only about the spans the profile sees.
 | AI searches at once | 2 | A third call waits up to 10 s for a place, then is refused. |
 | Filter or query | 4 000 characters | Fixed. Parentheses nest at most 32 deep. |
 | Arguments of one call | 6 000 characters of JSON | Fixed. |
-| Saved queries of a profile | 50 | Fixed. A query has at most 8 000 characters with the services of the profile written in, and each token counted as 256. |
+| Saved queries of a profile | 50 | Fixed. A query has at most 8 000 characters as it stands in an address, where the page sends it and the server takes a line of 8 KB: a space, a quote or a bracket is three there, a Cyrillic letter six. The services of the profile count, and each token as 256. |
 | Drafts of a profile that wait for an admin | 20 | Fixed. One approved or rejected makes room. A name has at most 120 characters, the reason 500. |
 
 The filter and the arguments are what the record of calls keeps of a call, whole. A call is refused rather than

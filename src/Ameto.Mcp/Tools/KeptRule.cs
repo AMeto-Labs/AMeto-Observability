@@ -75,7 +75,7 @@ internal sealed class KeptRule
             }, RefusalKind.Scope);
 
         foreach (var (argument, value) in call.Args)
-            if (HoldsUnseen(value)) throw Wrong($"{Clip(argument)}: {SavedQueryTools.Unseen}");
+            if (UnseenIn(value) is { } unseen) throw Wrong($"{Clip(argument)}: it holds {unseen}, which does not show. The admin has to read the rule that will work: write it without.");
 
         string comparator = call.Str("comparator") switch
         {
@@ -266,12 +266,12 @@ internal sealed class KeptRule
         return true;
     }
 
-    private static bool HoldsUnseen(JsonElement value) => value.ValueKind switch
+    private static string? UnseenIn(JsonElement value) => value.ValueKind switch
     {
-        JsonValueKind.String => SavedQueryTools.HoldsUnseen(value.GetString()!, lines: true),
-        JsonValueKind.Array  => value.EnumerateArray().Any(HoldsUnseen),
-        JsonValueKind.Object => value.EnumerateObject().Any(static one => SavedQueryTools.HoldsUnseen(one.Name) || HoldsUnseen(one.Value)),
-        _                    => false,
+        JsonValueKind.String => SavedQueryTools.Unseen(value.GetString()!, lines: true),
+        JsonValueKind.Array  => value.EnumerateArray().Select(UnseenIn).FirstOrDefault(static one => one is not null),
+        JsonValueKind.Object => value.EnumerateObject().Select(static one => SavedQueryTools.Unseen(one.Name) ?? UnseenIn(one.Value)).FirstOrDefault(static one => one is not null),
+        _                    => null,
     };
 
     private static string Clip(string text) => text.Length <= 60 ? text : string.Concat(text.AsSpan(0, 60), "…");

@@ -22,7 +22,8 @@ internal sealed class SavedQueryTools(McpStore store, AiQueryStore queries)
     {
         string? query = call.Str("query");
         if (ReadName(call.Str("name"), "name", "query", AiQueryStore.MaxNameLength, out string name) is { } bad) return ToolResult.Refused(RefusalKind.Input, bad, query);
-        if (query is not null && HoldsUnseen(query, lines: true)) return ToolResult.Refused(RefusalKind.Input, "query: " + Unseen, query);
+        if (query is not null && Unseen(query, lines: true) is { } unseen)
+            return ToolResult.Refused(RefusalKind.Input, $"The query holds {unseen}, which does not show. People have to read the query that runs: write it without.", query);
 
         var kept = KeptQuery.Keep(query, call.Policy, TracesOf(call), store.Vault, call.Profile);
         if (kept.Text is not { } text) return ToolResult.Refused(kept.Kind, kept.Error!, query);
@@ -81,20 +82,30 @@ internal sealed class SavedQueryTools(McpStore store, AiQueryStore queries)
     internal static string? ReadName(string? given, string argument, string what, int most, out string text)
     {
         text = given ?? "";
-        return text.Length == 0    ? $"'{argument}' is empty: say in a few words what the {what} is for."
-             : text.Length > most  ? $"'{argument}' is {text.Length} characters long; it may have at most {most}."
-             : HoldsUnseen(text)   ? $"'{argument}' holds a line break or a character that does not show. Give it as one line of plain text."
+        return text.Length > most              ? $"'{argument}' is {text.Length} characters long; it may have at most {most}."
+             : Unseen(text) is { } unseen      ? $"'{argument}' holds a line break or a character that does not show ({unseen}). Give it as one line of plain text."
+             : text.EnumerateRunes().All(static c => Rune.IsWhiteSpace(c) || IsJoiner(c) || Rune.GetUnicodeCategory(c) is UnicodeCategory.NonSpacingMark)
+                                               ? $"'{argument}' is empty: say in a few words what the {what} is for."
+             : text.Contains(FilterMask.Hidden, StringComparison.Ordinal)
+                                               ? $"'{argument}' holds {FilterMask.Hidden}, which stands where this profile may not read a value. Write it as it was, or without that."
              : null;
     }
 
-    /// <summary>What is said of a filter or a query with such a character in it: whoever approves it or runs it would read another text than the one that works.</summary>
-    internal const string Unseen = "it holds a character that does not show, such as one that turns the direction of the writing. What is kept for people has to read as it is.";
-
-    /// <summary>Whether a text holds a control character or one of format, such as those that turn the direction of a line.</summary>
+    /// <summary>
+    /// The first character of a text that does not show, by its number: one of control or of format, such as those that turn the
+    /// direction of a line, or a letter that is blank. Null for none.
+    /// </summary>
     /// <param name="lines">It may have lines and tabs.</param>
-    internal static bool HoldsUnseen(string text, bool lines = false) => text.Any(c => !(lines && c is '\n' or '\r' or '\t') && IsUnseen(c));
+    internal static string? Unseen(string text, bool lines = false)
+    {
+        foreach (var c in text.EnumerateRunes())
+            if (!(lines && c.Value is '\n' or '\r' or '\t') && !IsJoiner(c)
+                && (Rune.GetUnicodeCategory(c) is UnicodeCategory.Control or UnicodeCategory.Format or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator
+                    || c.Value is 0x034F or 0x115F or 0x1160 or 0x17B4 or 0x17B5 or 0x2800 or 0x3164 or 0xFFA0))
+                return $"U+{c.Value:X4}";
+        return null;
+    }
 
-    private static bool IsUnseen(char c) => char.GetUnicodeCategory(c)
-        is UnicodeCategory.Control or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator
-        || c is >= '\u202A' and <= '\u202E' or >= '\u2066' and <= '\u2069' or '\u200E' or '\u200F' or '\u061C' or '\u200B' or '\uFEFF';
+    /// <summary>The two that join letters or keep them apart: Persian is written with one, and a family in emoji with the other.</summary>
+    private static bool IsJoiner(Rune c) => c.Value is 0x200C or 0x200D;
 }
