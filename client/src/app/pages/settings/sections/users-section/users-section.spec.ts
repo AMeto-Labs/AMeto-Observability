@@ -56,6 +56,15 @@ describe('Settings → Users: what the chosen role can do', () => {
       }
     });
 
+  it('every choice has a name for a screen reader', async () => {
+    const names: (string | null)[][] = [];
+    for (const tab of ['Local user', 'OAuth email', 'OAuth domain']) {
+      await openTab(tab);
+      names.push([...page().querySelectorAll('select')].map(s => s.getAttribute('aria-label')));
+    }
+    expect(names).toEqual([['Role'], ['Provider', 'Role'], ['Provider', 'Default role']]);
+  });
+
   it('each form has a role, and a line, of its own', async () => {
     fixture.componentInstance.newRole.set('admin');
     await fixture.whenStable();

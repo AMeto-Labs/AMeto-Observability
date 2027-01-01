@@ -22,6 +22,12 @@ export interface McpDetector {
 /** The stores a tool reads and a rule applies to. */
 export type McpSignal = 'logs' | 'traces' | 'metrics';
 
+/**
+ * What a built-in tool is listed under: the signal it reads, or — for one about what is kept here for people, and not about
+ * what was logged — a group of its own.
+ */
+export type McpToolGroup = McpSignal | 'queries';
+
 export interface McpBuiltInTool {
   name: string;
   title: string;
@@ -30,6 +36,10 @@ export interface McpBuiltInTool {
   takesFreeFilter: boolean;
   /** The store the tool reads. */
   signal: McpSignal;
+  /** What it is listed under; its signal when the server does not say. */
+  group?: McpToolGroup;
+  /** True for a tool that saves something for people: off in every profile until it is switched on there by itself. */
+  writes?: boolean;
   /** True for the tools a new profile is given: the log tools. */
   defaultOn: boolean;
   /** False when the server keeps nothing of the tool's signal (tracing switched off): offered to no profile. */
@@ -263,6 +273,8 @@ export interface McpCall {
   refusalKind: string | null;
   /** The filter as written; for a published tool, its template with the arguments bound in. */
   filter: string | null;
+  /** What the call saved for people: `query “Slow payments”`. Null for one that saved nothing. */
+  saved?: string | null;
   client: string | null;
   maskedBy: McpMaskedBy | null;
   /**

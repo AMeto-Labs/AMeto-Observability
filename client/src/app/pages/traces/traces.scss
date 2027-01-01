@@ -1173,6 +1173,21 @@
   flex-shrink: 0;
 }
 
+// The same logs on the Logs page, at the end of the tabs while theirs is open.
+.logs-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  padding: 0 12px;
+  color: var(--text-secondary);
+  font-size: var(--fs-xs);
+  text-decoration: none;
+  white-space: nowrap;
+
+  &:hover { color: var(--text-primary); }
+}
+
 .tab-btn {
   background: none;
   border: none;
@@ -1559,46 +1574,6 @@
   td {
     &.tag-key { color: var(--msg-key); font-family: var(--font-ui); white-space: nowrap; }
     &.tag-val { color: var(--msg-val); font-family: var(--font-code); word-break: break-all; }
-  }
-}
-
-// --svc-col is the shared row's SERVICE column (event-list-row.scss reads it, 140px when unset
-// — the Events page's width). These rows sit in half of a 200px panel, where 140px of service
-// name left the message a stub; a trace's logs come from a handful of services anyway.
-.logs-wrap {
-  --svc-col: 112px;
-  background: var(--bg-main);  /* the ground the colours of a log row are chosen on */
-  flex: 1;
-  overflow-y: auto;
-  display: flex;
-  flex-direction: column;
-}
-
-.logs-empty {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  color: var(--text-muted);
-  font-size: var(--fs-sm);
-  padding: 12px;
-}
-
-// Trace Logs tab: the Events page's own collapsed rows (app-event-list-row), at the height that
-// component pins for itself (--log-row-h, --log-row-h-touch) — so a log reads the same here as in the
-// Events list. Only the separator and the match tint are this page's.
-.tl-log-row {
-  display: block;
-  border-bottom: 1px solid color-mix(in srgb, var(--border) 40%, transparent);
-  border-left: 2px solid transparent;
-  cursor: pointer;
-
-  &:last-child { border-bottom: none; }
-
-  // Logs emitted under the currently selected span — highlighted within the
-  // full trace-log list.
-  &--match {
-    background: color-mix(in srgb, var(--accent) 7%, transparent);
-    border-left-color: var(--accent);
   }
 }
 

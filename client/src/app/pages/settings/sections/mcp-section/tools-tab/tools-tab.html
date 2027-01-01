@@ -27,15 +27,16 @@
               </span>
               <span class="m-cd m-el" role="cell" [class.m-dim]="!r.tool || !r.tool.enabled || r.notKept">{{ r.entry.name }}</span>
               <span class="m-mut m-el" role="cell" [class.m-dim]="!r.tool || r.notKept" [attr.title]="r.entry.description">{{ r.entry.description }}</span>
-              <span role="cell">
+              <span class="m-row tight" role="cell">
                 @if (r.entry.takesFreeFilter) { <span class="m-sig">filter</span> }
+                @if (r.entry.writes) { <span class="m-sig on">writes</span> }
               </span>
               <span class="m-num" role="cell" [class.m-mut]="r.tool" [class.m-dim]="!r.tool">{{ r.calls }}</span>
             </div>
           }
         </div>
       }
-      <span class="m-hint">filter — withdrawn by a profile's Free-form filters switch. later — comes with a later update: the server does not offer it yet.</span>
+      <span class="m-hint">filter — withdrawn by a profile's Free-form filters switch. later — comes with a later update: the server does not offer it yet.{{ writesNote() }}</span>
       @if (switchError(); as error) {
         <span class="m-err" role="alert">{{ error }}</span>
       }

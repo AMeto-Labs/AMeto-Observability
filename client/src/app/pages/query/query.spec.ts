@@ -5,7 +5,7 @@ import { LUCIDE_ICONS, LucideIconProvider, icons } from 'lucide-angular';
 import { of } from 'rxjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { QueryTableDto } from '../../core/models/query.model';
+import { AiQueryDto, QueryTableDto, SavedQueryDto } from '../../core/models/query.model';
 import { ViewPermission } from '../../core/models/auth.model';
 import { AuthService } from '../../core/services/auth.service';
 import { QueryService } from '../../core/services/query.service';
@@ -27,6 +27,10 @@ describe('the Query page', () => {
   let navigate: ReturnType<typeof vi.fn>;
   let may: ViewPermission;
   let address: Record<string, string>;
+  let admin: boolean;
+  let saved: SavedQueryDto[];
+  let fromAi: AiQueryDto[];
+  let api: Record<'run' | 'create' | 'deleteFromAi', ReturnType<typeof vi.fn>>;
   const phone = signal(false);
 
   const el   = () => fixture.nativeElement as HTMLElement;
@@ -44,13 +48,21 @@ describe('the Query page', () => {
     navigate = vi.fn(() => Promise.resolve(true));
     may      = ViewPermission.Logs | ViewPermission.Traces;
     address  = { q: TEXT, preset: '1d' };
+    admin    = false;
+    saved    = [];
+    fromAi   = [];
+    api      = {
+      run: vi.fn(() => of(ANSWER)),
+      create: vi.fn((name: string, query: string) => of({ id: 'mine', name, query, updatedAt: '' })),
+      deleteFromAi: vi.fn(() => of(undefined)),
+    };
     TestBed.configureTestingModule({
       providers: [
         provideZonelessChangeDetection(),
         { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider(icons) },
-        { provide: QueryService, useValue: { run: () => of(ANSWER), fields: () => of([]), saved: () => of([]) } },
+        { provide: QueryService, useFactory: () => ({ ...api, fields: () => of([]), saved: () => of(saved), fromAi: () => of(fromAi) }) },
         { provide: SearchHistoryService, useValue: { forScope: () => ({ load: vi.fn(), record: vi.fn(), remove: vi.fn(), recent: signal([]) }) } },
-        { provide: AuthService, useValue: { can: (scope: ViewPermission) => (may & scope) === scope, hasPermission: () => true } },
+        { provide: AuthService, useValue: { can: (scope: ViewPermission) => (may & scope) === scope, hasPermission: () => true, isAdmin: () => admin } },
         { provide: ViewportService, useValue: { phone, tablet: signal(false), coarse: phone } },
         { provide: Router, useValue: { navigate } },
         { provide: ActivatedRoute, useValue: { snapshot: { get queryParamMap() { return convertToParamMap(address); } } } },
@@ -121,6 +133,88 @@ describe('the Query page', () => {
     await tap(find('.q-card-head'));
     expect(button('Events of this trace')).toBeUndefined();
     expect(button('Open trace')).toBeDefined();
+  });
+
+  describe('the queries an AI saved', () => {
+    const at = new Date();
+    at.setHours(10, 42, 0, 0);
+    const AI: AiQueryDto[] = [
+      { id: 'a1', name: 'Slowest payments', query: 'select max(Elapsed) as Longest from events', profile: 'Payments bot', savedAt: at.toISOString() },
+      { id: 'a2', name: 'Errors by hour', query: "select count(*) from events where @l = 'Error'", profile: 'Support bot', savedAt: '2026-12-02T08:00:00Z' },
+    ];
+    const side  = () => Array.from(el().querySelectorAll<HTMLElement>('app-query-side section')).find(s => s.textContent!.trim().startsWith('From AI'));
+    const items = () => Array.from(side()!.querySelectorAll<HTMLElement>('.qs-item'));
+
+    it('are a list of their own, and are not there when there are none', async () => {
+      await open(false);
+      expect(side()).toBeUndefined();
+
+      fromAi = AI;
+      await open(false);
+      expect(items().map(i => i.textContent!.trim())).toEqual(['Slowest payments', 'Errors by hour']);
+      // It is everybody's list: who is no admin takes nothing out of it.
+      expect(side()!.querySelector('.qs-drop')).toBeNull();
+      expect(find('.q-from')).toBeNull();
+      expect(button('Save a copy')).toBeUndefined();
+    });
+
+    it('run when they are opened, say whose they are, and are saved as one\'s own', async () => {
+      fromAi = AI;
+      await open(false);
+      await tap(items()[0]);
+      expect(api.run.mock.lastCall![0]).toBe(AI[0].query);
+      expect(find('.q-name-text').textContent).toBe('Slowest payments');
+      expect(find('.q-from').textContent).toBe('from Payments bot · today 10:42');
+      expect(items()[0].classList).toContain('on');
+
+      await tap(button('Save a copy'));
+      const name = document.querySelector<HTMLInputElement>('#q-name')!;
+      expect(name.value).toBe('Slowest payments');
+      name.form!.requestSubmit();
+      await fixture.whenStable();
+      expect(api.create).toHaveBeenCalledWith('Slowest payments', AI[0].query);
+      // The copy is what is open now: what is saved next goes over it.
+      expect(find('.q-from')).toBeNull();
+      expect(items()[0].classList).not.toContain('on');
+      expect(button('Save a copy')).toBeUndefined();
+    });
+
+    it('open from a link as what they are, unless the user has the same query', async () => {
+      fromAi  = AI;
+      address = { q: AI[1].query };
+      await open(false);
+      expect(find('.q-from').textContent).toBe('from Support bot · 2 Dec 2026');
+
+      saved = [{ id: 's1', name: 'Mine', query: AI[1].query, updatedAt: '' }];
+      await open(false);
+      expect(find('.q-name-text').textContent).toBe('Mine');
+      expect(find('.q-from')).toBeNull();
+    });
+
+    it('are taken out of the list by an admin, and the text stays in the editor', async () => {
+      admin  = true;
+      fromAi = AI;
+      await open(false);
+      await tap(items()[0]);
+      await tap(side()!.querySelector<HTMLElement>('.qs-drop')!);
+      expect(api.deleteFromAi).toHaveBeenCalledWith('a1');
+      expect(items().map(i => i.textContent!.trim())).toEqual(['Errors by hour']);
+      expect(find('.q-notice').textContent).toBe('Removed “Slowest payments” for everybody. Its text is still in the editor.');
+      expect(find('.q-name-text').textContent).toBe('New query');
+      expect(el().querySelector<HTMLTextAreaElement>('app-query-editor textarea')!.value).toBe(AI[0].query);
+    });
+
+    it('are in the menu of a phone', async () => {
+      fromAi = AI;
+      await open(true);
+      await tap(find('.q-pick'));
+      const menu = document.querySelector<HTMLElement>('.q-menu')!;
+      expect(menu.querySelector('h3')!.textContent).toBe('From AI');
+      await tap(Array.from(menu.querySelectorAll<HTMLElement>('button')).find(b => b.textContent!.includes('Errors by hour'))!);
+      expect(find('.q-pick .q-name-text').textContent).toBe('Errors by hour');
+      await tap(find('.q-pick'));
+      expect(Array.from(document.querySelectorAll('.q-menu button')).some(b => b.textContent!.includes('Save a copy…'))).toBe(true);
+    });
   });
 
   it('goes from a value to the events of its trace', async () => {

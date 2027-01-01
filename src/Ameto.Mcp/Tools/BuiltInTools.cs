@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Ameto.Mcp.Masking;
 
 namespace Ameto.Mcp.Tools;
 
@@ -17,6 +18,18 @@ public sealed record ToolDefinition(string Name, string Title, string Descriptio
     /// log tools only: the tools of another signal are switched on by an admin, by name.
     /// </summary>
     public bool DefaultOn { get; init; }
+
+    /// <summary>
+    /// The group the tool stands in, in Settings: its signal's by name, or — for a tool about what is kept here for people, and
+    /// not about what was logged — one of its own.
+    /// </summary>
+    public string Group { get => field ?? McpSignalNames.Of(Signal); init; }
+
+    /// <summary>
+    /// True for a tool that saves something for people to find. Off in every profile, a new one too, until an admin switches it
+    /// on there by its name.
+    /// </summary>
+    public bool Writes { get; init; }
 }
 
 /// <summary>
@@ -37,6 +50,12 @@ public static class BuiltInTools
     public const string TracesSearch   = "traces_search";
     public const string TracesGet      = "traces_get";
     public const string TracesFields   = "traces_fields";
+
+    /// <summary>The group of the tools about the queries kept for people.</summary>
+    public const string QueriesGroup = "queries";
+
+    public const string QueriesList = "queries_list";
+    public const string QueriesSave = "queries_save";
 
     private const string TimeProperties = """
         "from": { "type": "string", "description": "Start of the window: ISO-8601, or relative such as -15m, -2h, -1d. Default: one hour before 'to'." },
@@ -182,6 +201,25 @@ public static class BuiltInTools
                 } }
                 """))
             { Signal = McpSignals.Traces },
+
+        new(QueriesList, "The queries this profile has saved",
+            $"The queries this profile has saved for the people who use Ameto ({QueriesSave}): each with its name, when it was saved and its text. " +
+            $"A token (h:…) it was saved with is that token again; any other value this profile may not read stands as {FilterMask.Hidden}, which is not the value: " +
+            "to save the query anew, write the value or its token there. Look here before saving one, so as not to keep the same query twice.",
+            Schema("""{ "type": "object", "properties": {} }"""))
+            { Signal = McpSignals.Logs, Group = QueriesGroup },
+
+        new(QueriesSave, "Save a query for people",
+            "Keeps a query under a name for the people who use Ameto: they find it on the Query page, in the list \"From AI\", open it and run it. " +
+            "Only when the person you work for asks to keep a query, or agrees to it — not for the steps of your own work. " +
+            "Run the query first and save the one that worked. A name this profile has used before replaces that query. Nobody is notified.",
+            Schema("""
+                { "type": "object", "required": ["name", "query"], "properties": {
+                    "name": { "type": "string", "maxLength": 120, "description": "What people will see in the list: a few words in their language that say what the query answers, e.g. Slow payments by merchant." },
+                    "query": { "type": "string", "description": "A whole query, as logs_query takes it: select <fields or picks> from events [where <filter>] [group by <fields>] [order by <column> [desc]] [limit <n>]. It names no time: whoever opens it picks the window. A token (h:…) in it is kept as the value it stands for, where a search would take the token." }
+                } }
+                """))
+            { Signal = McpSignals.Logs, Group = QueriesGroup, TakesFreeFilter = true, Writes = true },
     ];
 
     /// <summary>
@@ -291,15 +329,26 @@ public static class BuiltInTools
           too slow     a pattern that runs too long stops the search, and the answer names it: write it without a counted repetition after .* or inside another one
         """;
 
+    /// <summary>What a client is told, after the above, when it is offered <see cref="QueriesSave"/>.</summary>
+    public const string SaveQueryInstructions =
+        """
+        Saving: queries_save keeps a query for people, by name, on the Query page of Ameto. Save one when the person asks for it or agrees to it, after running it, and tell them the name you gave it. What you save, and every call, is recorded under this profile's name.
+        """;
+
     /// <summary>
     /// The server's instructions for a profile offered tools of <paramref name="offered"/>: the
     /// part of each signal it has a tool of, and no word of one it has none of.
     /// </summary>
     /// <param name="spanQueries">Whether it is offered <see cref="QueryOfSpans"/>.</param>
-    public static string InstructionsFor(McpSignals offered, bool spanQueries = false) =>
-        (offered & McpSignals.Traces) == 0 ? Instructions
-        : (offered & McpSignals.Logs) == 0 ? TraceInstructions
-        : string.Concat(Instructions, "\n\n", TraceInstructions, spanQueries ? "\n\n" + SpanQueryInstructions : "");
+    /// <param name="savesQueries">Whether it is offered <see cref="QueriesSave"/>.</param>
+    public static string InstructionsFor(McpSignals offered, bool spanQueries = false, bool savesQueries = false)
+    {
+        string signals =
+            (offered & McpSignals.Traces) == 0 ? Instructions
+            : (offered & McpSignals.Logs) == 0 ? TraceInstructions
+            : string.Concat(Instructions, "\n\n", TraceInstructions, spanQueries ? "\n\n" + SpanQueryInstructions : "");
+        return savesQueries ? string.Concat(signals, "\n\n", SaveQueryInstructions) : signals;
+    }
 
     public static ToolDefinition? Find(string name)
     {

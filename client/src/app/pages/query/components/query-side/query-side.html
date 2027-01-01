@@ -11,6 +11,22 @@
   }
 </section>
 
+@if (fromAi().length > 0) {
+  <section>
+    <h2 class="qs-title">From AI</h2>
+    @for (q of fromAi(); track q.id) {
+      <div class="qs-pair">
+        <button type="button" class="qs-item" [class.on]="q.id === openAiId()" [title]="'From ' + q.profile + '\n\n' + q.query" (click)="openFromAi.emit(q)">
+          <lucide-icon name="bot" [size]="13" /><span class="qs-text">{{ q.name }}</span>
+        </button>
+        @if (mayRemove()) {
+          <button type="button" class="qs-drop" [attr.aria-label]="'Remove “' + q.name + '” for everybody'" title="Remove for everybody" (click)="removeFromAi.emit(q)"><lucide-icon name="x" [size]="11" /></button>
+        }
+      </div>
+    }
+  </section>
+}
+
 @if (history().length > 0) {
   <section>
     <h2 class="qs-title">History</h2>

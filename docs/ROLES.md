@@ -9,6 +9,7 @@ holds every scope.
 |------|--------|---------|-------|
 | Logs, Query, Traces, Metrics, Stats | by view scope | by view scope | yes |
 | One's own saved queries | with the Logs or the Traces scope | with the Logs or the Traces scope | yes |
+| The queries the AI saved | see and copy those over what their scopes cover | see and copy those over what their scopes cover | yes, and delete |
 | One's own search history | yes | yes | yes |
 | Alerts: see the rules, what fires, the history, silences and maintenance | yes | yes | yes |
 | Alerts: acknowledge, silence, maintenance windows | no | yes | yes |
@@ -21,7 +22,8 @@ holds every scope.
 
 The server holds to the table, not the page: what a role may not do is answered `403`, whoever asks for it. The page then
 leaves out what the role does not have — the entry in the menu, the tab, the button — and the address of such a page leads
-to one the user has. In Settings a manager has Dashboards, Events and API Keys; an administrator has every tab.
+to one the user has. Stats shows a band for each signal among the user's scopes.
+In Settings a manager has Dashboards, Events and API Keys; an administrator has every tab.
 
 ## API keys of a manager
 

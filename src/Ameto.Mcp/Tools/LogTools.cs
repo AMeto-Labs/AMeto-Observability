@@ -49,6 +49,9 @@ internal sealed class ToolResult
     /// </summary>
     public string? Filter { get; init; }
 
+    /// <summary>What the call saved for people — <c>query “Slow payments”</c> — or null for one that saved nothing.</summary>
+    public string? Saved { get; init; }
+
     /// <summary>Why the call was refused; <see cref="RefusalKind.None"/> for a call that ran.</summary>
     public RefusalKind Refusal { get; init; }
 
@@ -73,6 +76,9 @@ internal sealed class ToolCall
 
     /// <summary>Whether <see cref="BuiltInTools.Query"/> may read spans in this call (<see cref="McpToolHost.MayQuerySpans"/>).</summary>
     public bool MayQuerySpans { get; init; }
+
+    /// <summary>Whether the profile reads the logs by any tool: what a query over events may be saved by (<see cref="McpToolHost.ReadsLogs"/>).</summary>
+    public bool ReadsLogs { get; init; }
 
     public MaskingPolicy Policy    => Snapshot.PolicyFor(Profile);
 

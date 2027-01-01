@@ -512,8 +512,9 @@ export class ApiService {
     return this.http.delete<void>(`/api/search-history?query=${encodeURIComponent(query)}&scope=${scope}`);
   }
 
+  /** The nodes of the cluster, the one that answers among them. Empty: the server runs without a cluster. */
   getNodes(): Observable<NodeDto[]> {
-    return this.http.get<NodeDto[]>('/api/nodes');
+    return this.http.get<NodeDto[]>('/api/replication/nodes');
   }
 
   getRetention(): Observable<RetentionDto> {
@@ -773,11 +774,12 @@ export class ApiService {
     return this.http.get<EventDto[]>(`/api/spans/${encodeURIComponent(spanId)}/logs${qs ? '?' + qs : ''}`);
   }
 
-  /** All logs correlated to a trace (filtered on @tr). Primary trace↔logs view. */
-  getTraceLogs(traceId: string, from?: string, to?: string): Observable<EventDto[]> {
+  /** The logs correlated to a trace (filtered on @tr), the earliest first, `count` at most: 2000 when it is not given. Primary trace↔logs view. */
+  getTraceLogs(traceId: string, from?: string, to?: string, count?: number): Observable<EventDto[]> {
     const p = new URLSearchParams();
     if (from) p.set('from', from);
     if (to) p.set('to', to);
+    if (count) p.set('count', String(count));
     const qs = p.toString();
     return this.http.get<EventDto[]>(`/api/traces/${encodeURIComponent(traceId)}/logs${qs ? '?' + qs : ''}`);
   }

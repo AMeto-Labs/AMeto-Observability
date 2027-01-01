@@ -137,8 +137,8 @@ public sealed record McpProfile
 
     /// <summary>
     /// False withdraws the tools that take a filter or a query written by the AI
-    /// (<c>logs_search</c>, <c>logs_aggregate</c>, <c>logs_query</c>, <c>traces_search</c>): a filter is a way to ask
-    /// about a hidden value.
+    /// (<c>logs_search</c>, <c>logs_aggregate</c>, <c>logs_query</c>, <c>traces_search</c>, <c>queries_save</c>): a filter is a
+    /// way to ask about a hidden value.
     /// </summary>
     public bool FreeFilters { get; init; } = true;
 

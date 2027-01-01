@@ -463,6 +463,7 @@
     &::-webkit-scrollbar { display: none; }
   }
   .tab-btn { padding: 8px 12px; flex-shrink: 0; }
+  .logs-link-text { display: none; }
 
   // ── Waterfall: one span per stacked row — label and duration, then the track ──
   .waterfall {
@@ -540,7 +541,7 @@
 
   // The span sheet covers the bottom of the waterfall; this keeps the last rows reachable.
   .has-span { --sheet-h: min(470px, 62vh); }
-  .has-span .wf-body { padding-bottom: var(--sheet-h); }
+  .has-span .wf-body { padding-bottom: var(--sheet-h); scroll-padding-bottom: var(--sheet-h); }
 
   // ── Span sheet: a drag handle, three KPIs, then the tabs. Under them a stack has to be readable, over the
   //    sheet some rows of the waterfall ──
@@ -646,9 +647,6 @@
 
   .stab { padding: 8px 12px; }
   .span-tab-bar::after { content: none; }   // the close button is over the sheet's title
-
-  // A 360px sheet cannot give the service column 112px and still show a message.
-  .logs-wrap { --svc-col: 84px; }
 
   // ── History: a full-width layer ───────────────────────────────────────────
   .history-panel {

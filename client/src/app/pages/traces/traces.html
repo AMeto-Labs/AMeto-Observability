@@ -591,6 +591,17 @@
                     (click)="setTraceTab('flamegraph')">Flamegraph</button>
             <button class="tab-btn" [class.active]="activeTraceTab === 'details'"
                     (click)="setTraceTab('details')">Details</button>
+            @if (canReadLogs()) {
+              <button class="tab-btn" [class.active]="activeTraceTab === 'logs'" (click)="setTraceTab('logs')">
+                Logs
+                @if (traceLogs().length; as n) { <span class="stab-count">{{ n }}{{ traceLogsCut() ? '+' : '' }}</span> }
+              </button>
+              @if (activeTraceTab === 'logs' && logsPage(); as page) {
+                <a class="logs-link" routerLink="/events" [queryParams]="page" title="Open in Logs" aria-label="Open in Logs">
+                  <lucide-icon name="external-link" [size]="13" /><span class="logs-link-text">Open in Logs</span>
+                </a>
+              }
+            }
           </div>
 
           <!-- ── No spans: one sentence, whichever tab is open ─────────────── -->
@@ -778,13 +789,13 @@
                             (click)="activeSpanTab = 'tags'">
                       Tags ({{ selectedSpanTags().length }})
                     </button>
-                    <button class="stab" [class.active]="activeSpanTab === 'logs'"
-                            (click)="openSpanLogs()">
-                      Logs
-                      @if (traceLogsLoaded() && spanLogCount()) {
-                        <span class="stab-count">{{ spanLogCount() }}</span>
-                      }
-                    </button>
+                    @if (canReadLogs()) {
+                      <button class="stab" [class.active]="activeSpanTab === 'logs'"
+                              (click)="openSpanLogs()">
+                        Logs
+                        @if (spanLogCount(); as n) { <span class="stab-count">{{ n }}</span> }
+                      </button>
+                    }
                   </div>
 
                   @if (moreTab(); as tab) {
@@ -822,7 +833,7 @@
                   }
 
                   @if (activeSpanTab === 'logs') {
-                    @if (traceLogsLoaded() && traceLogs().length) {
+                    @if (traceLogs().length) {
                       <div class="logs-toolbar">
                         <label class="logs-toggle">
                           <input type="checkbox"
@@ -831,30 +842,13 @@
                           Only this span
                           @if (spanLogCount()) { <span class="logs-toggle-count">{{ spanLogCount() }}</span> }
                         </label>
-                        <span class="logs-total">{{ visibleLogs().length }} / {{ traceLogs().length }} logs</span>
+                        <span class="logs-total">{{ visibleLogs().length }} / {{ traceLogs().length }}{{ traceLogsCut() ? '+' : '' }} logs</span>
                       </div>
                     }
-                    <div class="logs-wrap">
-                      @if (traceLogsLoading()) {
-                        <div class="logs-empty">
-                          <lucide-icon name="loader" [size]="14" class="spin" /> Loading logs…
-                        </div>
-                      } @else if (visibleLogs().length === 0) {
-                        <div class="logs-empty">
-                          @if (onlyThisSpan()) { No logs for this span }
-                          @else { No logs for this trace }
-                        </div>
-                      } @else {
-                        @for (log of visibleLogs(); track $index) {
-                          <app-event-list-row
-                            class="tl-log-row"
-                            [class.tl-log-row--match]="logMatchesSelectedSpan(log)"
-                            [event]="log"
-                            (selectRequested)="logModalEvent.set(log)"
-                            (filterSelected)="findInLogs($event)" />
-                        }
-                      }
-                    </div>
+                    <app-trace-logs [logs]="visibleLogs()" [cut]="traceLogsCut()" [outcome]="logsOutcome()" [reading]="logsReading()"
+                                    [none]="onlyThisSpan() ? 'No logs for this span' : 'No logs for this trace'" [page]="logsPage()"
+                                    [openSpan]="span.spanId" (again)="readLogsAgain()"
+                                    (logAsked)="logModalEvent.set($event)" (filterPicked)="findInLogs($event)" />
                   }
 
                 </div>
@@ -866,6 +860,13 @@
           } @else if (activeTraceTab === 'flamegraph') {
             <app-flame-graph class="fg-host" [traceId]="selectedTraceId()" [reads]="traceReads()" (gap)="graphGap.set($event)"
                              [extent]="extentLabel()" />
+
+          <!-- ── Logs of the whole trace ──────────────────────────────────── -->
+          } @else if (activeTraceTab === 'logs') {
+            <app-trace-logs [logs]="traceLogs()" [cut]="traceLogsCut()" [outcome]="logsOutcome()" [reading]="logsReading()"
+                            none="No logs for this trace" [page]="logsPage()"
+                            [spans]="traceSpans()" [openSpan]="selectedSpan()?.spanId ?? null" (again)="readLogsAgain()"
+                            (logAsked)="logModalEvent.set($event)" (filterPicked)="findInLogs($event)" (spanAsked)="showOnTimeline($event)" />
 
           <!-- ── Details tab ──────────────────────────────────────────────── -->
           } @else {
@@ -933,7 +934,7 @@
     [x]="m.x" [y]="m.y" [propKey]="m.key" [propValue]="m.value"
     [findable]="!!m.tqlKey"
     [seekable]="m.seekMs != null"
-    [crossLabel]="m.logKey ? 'Find in logs' : null"
+    [crossLabel]="m.logKey && canReadLogs() ? 'Find in logs' : null"
     (copyValue)="attrCopy('value')"
     (copyKey)="attrCopy('key')"
     (copyCondition)="attrCopyCondition($event)"

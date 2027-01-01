@@ -32,6 +32,7 @@
   cursor: pointer;
   &:hover { background: var(--bg-hover); }
 }
+.q-from { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-muted); font-size: var(--fs-xs); }
 .q-notice { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-secondary); font-size: var(--fs-xs); }
 .q-ctl { flex: none; color: var(--text-primary); }
 .q-ctl.primary { background: var(--accent); border-color: var(--accent); color: var(--text-on-accent); font-weight: var(--fw-medium); }
@@ -135,6 +136,14 @@ app-empty-state { flex: 1; }
   /* The menu lies over the page, not in it: the page's own phone rules do not reach it. */
   &.phone button { height: 44px; }
   hr { margin: 4px 0; border: 0; border-top: 1px solid var(--border); }
+  h3 {
+    margin: 6px 10px 2px;
+    color: var(--text-muted);
+    font-size: var(--fs-2xs);
+    font-weight: var(--fw-semibold);
+    letter-spacing: var(--ls-caps);
+    text-transform: uppercase;
+  }
   button {
     display: flex;
     align-items: center;

@@ -12,7 +12,7 @@ A high-performance, self-hosted observability server — **logs, traces and metr
 - **Page index** — small per-page filters skip the pages a search cannot match, without decompressing them
 - **Alert rules** — threshold-based signals with webhook / SMTP / chat dispatch; a log rule takes a Logs page filter (or a `select … group by` straight from the Logs page's Alert button), watches a count or a property's sum / average / min / max, can raise a separate alert per group, and is checked against the last hours of history before it is saved; a trace rule takes a TraceQL filter from the Traces page and watches a span count, error rate, percentile, max or mean duration, per service, route or any span attribute — in a window of more than 10 000 spans, those of its newest 10 000, as the alert says — or counts the traces that the page lists for a search by its fields, every one of them; a metric rule filters by labels and can alert per label value ([docs/API.md](docs/API.md#alerts))
 - **Symmetric replication** — each node replicates its own flushed segments to all peers, no leader election
-- **AI access (MCP)** — a Model Context Protocol endpoint with read-only log tools for AI assistants; confidential values are replaced by tokens before an answer leaves the server, and every call is recorded; set up under Settings → AI / MCP ([docs/MCP.md](docs/MCP.md))
+- **AI access (MCP)** — a Model Context Protocol endpoint with read-only log and trace tools for AI assistants, which may also save queries for people where an admin allows it; confidential values are replaced by tokens before an answer leaves the server, and every call is recorded; set up under Settings → AI / MCP ([docs/MCP.md](docs/MCP.md))
 - **Auth** — JWT + API keys, optional OAuth providers
 - **Angular SPA** — live tail, log search, trace explorer, metric charts, retention settings, diagnostics
 - **Single binary** per node, no external dependencies
@@ -24,7 +24,7 @@ A high-performance, self-hosted observability server — **logs, traces and metr
 | Runtime | .NET 11, C# 15 |
 | HTTP server | Kestrel (HTTP/1.1 + HTTP/2) |
 | Configuration | YAML (`config.yml`) via `NetEscapades.Configuration.Yaml` |
-| Auth | JWT Bearer (8 h lifetime) + API-key cache for ingest hot path + OAuth |
+| Auth | JWT Bearer (15 min, renewed under a session of 30 days from its last use) + API-key cache for ingest hot path + OAuth |
 | Auth storage | SQLite (`Microsoft.Data.Sqlite`) |
 | Ingest protocols | Seq-compatible CLEF (MessagePack) + OTLP (Google.Protobuf) |
 | Wire format | MessagePack (`application/x-msgpack`) |
@@ -49,14 +49,9 @@ dotnet run -c Release
 The server starts on `http://localhost:5341` by default.
 Configuration lives in `src/Ameto.Server/config.yml` (see [docs/CONFIGURATION.md](docs/CONFIGURATION.md)).
 
-On first start a seed admin account is created automatically:
+The first start creates the account `admin` with a random password and writes it once to the log, in a line with `RANDOM password`: look for it in the console. [install/README.md](install/README.md#the-first-sign-in) says where it is for a service or a container, and how to choose the password yourself.
 
-| Field | Value |
-|-------|-------|
-| Username | `admin` |
-| Password | `123123` |
-
-Change the password immediately via **Settings → Users**. The others you add there are viewers, managers or administrators: [docs/ROLES.md](docs/ROLES.md) says what each may do.
+Sign in and change the password under **Settings → Users**. The others you add there are viewers, managers or administrators: [docs/ROLES.md](docs/ROLES.md) says what each may do.
 
 ### 3. Send data
 
