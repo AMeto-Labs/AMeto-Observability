@@ -45,15 +45,20 @@ export class SettingsComponent implements OnInit {
   private readonly route = inject(ActivatedRoute);
   private readonly router = inject(Router);
   private readonly destroyRef = inject(DestroyRef);
-  readonly authService = inject(AuthService);
+  private readonly auth = inject(AuthService);
   private readonly dirtyService = inject(SettingsDirtyService);
 
-  /** Tabs visible to the current user (admin-only ones filtered out). */
-  readonly availableTabs = computed(() =>
-    SETTINGS_TABS.filter(t => !t.adminOnly || this.authService.isAdmin()),
-  );
+  /** The tabs of the current user's role. */
+  readonly availableTabs = computed(() => SETTINGS_TABS.filter(t => this.auth.atLeast(t.role)));
 
-  readonly activeTab = signal<SettingsTabId>(this.availableTabs()[0]?.id ?? 'dashboards');
+  /** The tab asked for, by a click or by the address, whether or not the user has it. */
+  private readonly requestedTab = signal<SettingsTabId | null>(null);
+
+  /** The tab shown: the one asked for, or the user's first when that one is not theirs. */
+  readonly activeTab = computed(() => {
+    const requested = this.requestedTab();
+    return requested && this.has(requested) ? requested : this.availableTabs()[0]?.id;
+  });
 
   /** Aggregated dirty flag, exposed for the canDeactivate route guard. */
   readonly isDirty = this.dirtyService.dirty;
@@ -66,15 +71,13 @@ export class SettingsComponent implements OnInit {
       .pipe(takeUntilDestroyed(this.destroyRef))
       .subscribe(params => {
         const requested = params.get('tab') as SettingsTabId | null;
-        if (requested && this.isTabAvailable(requested) && requested !== this.activeTab()) {
-          this.activeTab.set(requested);
-        }
+        if (requested) this.requestedTab.set(requested);
       });
   }
 
   selectTab(id: SettingsTabId): void {
     if (this.activeTab() === id) return;
-    this.activeTab.set(id);
+    this.requestedTab.set(id);
     // Persist the active tab into the URL query string (no reload).
     void this.router.navigate([], {
       relativeTo: this.route,
@@ -83,7 +86,8 @@ export class SettingsComponent implements OnInit {
     });
   }
 
-  private isTabAvailable(id: SettingsTabId): boolean {
+  /** Whether the tab is the user's. A section that is not is not mounted, so it asks the server for nothing. */
+  has(id: SettingsTabId): boolean {
     return this.availableTabs().some(t => t.id === id);
   }
 

@@ -1215,7 +1215,7 @@ ordinary events, and trace calls stay in it. Three things to know:
 
 ## Settings API
 
-Under `/api/mcp`. Reading needs the `manager` role, every change `admin`.
+Under `/api/mcp`, for the `admin` role: reading as well as every change ([ROLES.md](ROLES.md)).
 
 | Endpoint | |
 |----------|---|

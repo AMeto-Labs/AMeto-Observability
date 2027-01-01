@@ -308,6 +308,8 @@ internal static class AuthEndpoints
         }).RequireAuthorization();
 
         // ── API keys: list (manager+) ─────────────────────────────────────────
+        // Every key, also one that covers more than the manager sees: the list holds no secret, and
+        // whoever is on duty has to see which keys there are. Such a key can be looked at only.
         app.MapGet("/api/auth/keys", (AuthStore store) =>
             Results.Ok(store.ListApiKeys().Select(k => new
             {
@@ -319,7 +321,7 @@ internal static class AuthEndpoints
             })))
             .RequireAuthorization(AuthServiceExtensions.PolicyManager);
 
-        // ── API keys: create (manager+) ───────────────────────────────────────
+        // ── API keys: create (manager+, within their own scopes) ──────────────
         app.MapPost("/api/auth/keys", (
             HttpContext ctx, CreateApiKeyRequest req, AuthStore store, ApiKeyCache cache) =>
         {
@@ -331,6 +333,9 @@ internal static class AuthEndpoints
             // key with no scope is useless, and read is opt-in so it stays off unless asked).
             var permissions = (ApiKeyPermissions)(req.Permissions ?? 0) & ApiKeyPermissions.All;
             if (permissions == ApiKeyPermissions.None) permissions = ApiKeyPermissions.Ingest;
+            // After the default, so that rights left out of the request are held to the same measure.
+            if (ApiKeyScopes.Refusal(ApiKeyScopes.Of(ctx.User, store), permissions, stored: false) is { } refused)
+                return refused;
             var rec = store.CreateApiKey(
                 req.Name.Trim(), req.Description?.Trim() ?? string.Empty,
                 permissions, createdBy, req.Key?.Trim());
@@ -344,11 +349,18 @@ internal static class AuthEndpoints
             });
         }).RequireAuthorization(AuthServiceExtensions.PolicyManager);
 
-        // ── API keys: update name / description / permissions (manager+) ──────
-        app.MapPatch("/api/auth/keys/{id}", (string id, UpdateApiKeyRequest req, AuthStore store, ApiKeyCache cache) =>
+        // ── API keys: update name / description / permissions ──────────────────
+        // (manager+, a key within their own scopes, to rights within them). A key that covers more
+        // is refused whole, a narrower set of rights included: it may be one the manager made before
+        // they lost a scope, and what is taken from it is taken from whoever uses it.
+        app.MapPatch("/api/auth/keys/{id}", (
+            HttpContext ctx, string id, UpdateApiKeyRequest req, AuthStore store, ApiKeyCache cache) =>
         {
             var existing = store.ListApiKeys().FirstOrDefault(k => k.Id == id);
             if (existing is null) return Results.NotFound();
+
+            var own = ApiKeyScopes.Of(ctx.User, store);
+            if (ApiKeyScopes.Refusal(own, existing.Permissions, stored: true) is { } notTheirs) return notTheirs;
 
             var name = string.IsNullOrWhiteSpace(req.Name) ? existing.Name : req.Name.Trim();
             var desc = req.Description?.Trim() ?? existing.Description;
@@ -356,15 +368,21 @@ internal static class AuthEndpoints
                 ? (ApiKeyPermissions)p & ApiKeyPermissions.All
                 : existing.Permissions;
             if (permissions == ApiKeyPermissions.None) permissions = existing.Permissions;
+            if (ApiKeyScopes.Refusal(own, permissions, stored: false) is { } refused) return refused;
 
             if (!store.UpdateApiKey(id, name, desc, permissions)) return Results.NotFound();
             cache.Invalidate();
             return Results.NoContent();
         }).RequireAuthorization(AuthServiceExtensions.PolicyManager);
 
-        // ── API keys: delete (manager+) ───────────────────────────────────────
-        app.MapDelete("/api/auth/keys/{id}", (string id, AuthStore store, ApiKeyCache cache) =>
+        // ── API keys: delete (manager+, a key within their own scopes) ────────
+        app.MapDelete("/api/auth/keys/{id}", (HttpContext ctx, string id, AuthStore store, ApiKeyCache cache) =>
         {
+            var existing = store.ListApiKeys().FirstOrDefault(k => k.Id == id);
+            if (existing is null) return Results.NotFound();
+            if (ApiKeyScopes.Refusal(ApiKeyScopes.Of(ctx.User, store), existing.Permissions, stored: true) is { } refused)
+                return refused;
+
             var deleted = store.DeleteApiKey(id);
             if (deleted) cache.Invalidate();
             return deleted ? Results.NoContent() : Results.NotFound();

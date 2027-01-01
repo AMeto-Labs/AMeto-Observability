@@ -17,17 +17,25 @@
       }
     </nav>
 
-    <!-- Tab panels. All sections stay mounted (toggled via [hidden]) so
-         in-progress form input is never lost when switching tabs. -->
+    <!-- Tab panels. The sections of the user's tabs stay mounted (toggled via [hidden]) so
+         in-progress form input is never lost when switching tabs; the others are not here. -->
     <div class="settings-content">
-      <app-dashboards-section [hidden]="activeTab() !== 'dashboards'" />
-      <app-events-section [hidden]="activeTab() !== 'events'" />
-      <app-retention-section [hidden]="activeTab() !== 'retention'" />
-      @if (authService.isAdmin()) {
+      @if (has('dashboards')) {
+        <app-dashboards-section [hidden]="activeTab() !== 'dashboards'" />
+      }
+      @if (has('events')) {
+        <app-events-section [hidden]="activeTab() !== 'events'" />
+      }
+      @if (has('retention')) {
+        <app-retention-section [hidden]="activeTab() !== 'retention'" />
+      }
+      @if (has('users')) {
         <app-users-section [hidden]="activeTab() !== 'users'" />
       }
-      <app-api-keys-section [hidden]="activeTab() !== 'api-keys'" />
-      @if (authService.isAdmin()) {
+      @if (has('api-keys')) {
+        <app-api-keys-section [hidden]="activeTab() !== 'api-keys'" />
+      }
+      @if (has('ai-mcp')) {
         <!-- Loaded — code and data — the first time its tab is opened, and kept mounted from
              then on like the sections around it. Until its code is here the tab says so, and
              when the code cannot be fetched (the network, a deploy that replaced the file)
@@ -40,6 +48,8 @@
         } @error {
           <span class="section-load-error" role="alert" [hidden]="activeTab() !== 'ai-mcp'">The AI / MCP section could not be loaded: reload the page to try again.</span>
         }
+      }
+      @if (has('updates')) {
         <app-updates-section [hidden]="activeTab() !== 'updates'" />
       }
     </div>

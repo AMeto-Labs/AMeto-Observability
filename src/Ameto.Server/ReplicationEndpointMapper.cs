@@ -2,6 +2,7 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.Options;
 using Ameto.Replication;
+using Ameto.Server.Auth;
 using Ameto.Storage;
 
 namespace Ameto.Server;
@@ -10,7 +11,7 @@ public static class ReplicationEndpointMapper
 {
     /// <summary>
     /// Maps replication endpoints (only registered when Replication.Enabled = true):
-    ///   GET  /api/replication/nodes                          — list known peers + health
+    ///   GET  /api/replication/nodes                          — list known peers + health (manager)
     ///   POST /api/replication/ping                           — peer probe (bidirectional presence)
     ///   POST /api/replication/segments/{nodeId}/{segmentId}  — receive a replicated .seg file
     /// </summary>
@@ -19,7 +20,7 @@ public static class ReplicationEndpointMapper
         var opts = app.Services.GetService<IOptions<ReplicationOptions>>()?.Value;
         if (opts is null || !opts.Enabled) return;
 
-        // ── Node list (authenticated — management use) ────────────────────────
+        // ── Node list (manager+: the state of the servers, and their addresses) ─
         app.MapGet("/api/replication/nodes", (NodeRegistry registry) =>
             Results.Ok(registry.GetAll().Select(n => new
             {
@@ -27,7 +28,7 @@ public static class ReplicationEndpointMapper
                 address     = n.BaseAddress,
                 lastSeenUtc = n.LastSeen,
                 healthy     = n.IsHealthy,
-            }))).RequireAuthorization();
+            }))).RequireAuthorization(AuthServiceExtensions.PolicyManager);
 
         // ── Peer probe — authenticated by the replication shared secret ───────
         // Caller announces itself; this node replies with its own identity.

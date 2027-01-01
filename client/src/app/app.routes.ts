@@ -1,6 +1,7 @@
 import { Routes } from '@angular/router';
 import { authGuard } from './core/guards/auth.guard';
 import { permGuard } from './core/guards/perm.guard';
+import { roleGuard } from './core/guards/role.guard';
 import { settingsDeactivateGuard } from './core/guards/settings-deactivate.guard';
 import { mayLeaveGuard } from './core/guards/may-leave.guard';
 import { ViewPermission } from './core/models/auth.model';
@@ -53,10 +54,13 @@ export const routes: Routes = [
       },
       {
         path: 'nodes',
+        canActivate: [roleGuard('manager')],
         loadComponent: () => import('./pages/nodes/nodes').then(m => m.NodesComponent),
       },
       {
+        // A viewer has none of it; a manager has the page and not every tab of it.
         path: 'settings',
+        canActivate: [roleGuard('manager')],
         children: [
           {
             path: '',
@@ -65,6 +69,7 @@ export const routes: Routes = [
           },
           {
             path: 'users/:id',
+            canActivate: [roleGuard('admin', '/settings')],
             loadComponent: () => import('./pages/settings/user-detail/user-detail').then(m => m.UserDetailComponent),
           },
         ],

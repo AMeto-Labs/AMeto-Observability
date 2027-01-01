@@ -1,3 +1,15 @@
+## Upgrading from 1.1.0 or earlier
+
+**What each role may do is now one table:**
+[docs/ROLES.md](https://github.com/AMeto-Labs/AMeto-Observability/blob/main/docs/ROLES.md). After the upgrade
+
+- a **viewer** has no Settings and no server state;
+- a **manager** has no AI / MCP administration and does not read the retention policy or the storage limit. They give API
+  keys within their own view scopes only, and a key that covers more is an administrator's to change or delete.
+
+A script that reads `GET /api/diagnostics` needs a manager's account, and one that reads `GET /api/retention`,
+`GET /api/storage-limit` or `/api/mcp` an administrator's. API keys that exist go on working with the rights they have.
+
 ## Upgrading from 1.0.7.179 or earlier
 
 **Traces recorded by those releases are set aside, not read or converted**: trace files have a new format. The first

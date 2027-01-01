@@ -260,15 +260,16 @@ internal static class AuthServiceExtensions
         // ── Authorization policies ─────────────────────────────────────────────
         services.AddAuthorization(o =>
         {
+            // Who may do what is one table: docs/ROLES.md.
             // Admin: full access
             o.AddPolicy(PolicyAdmin, p =>
                 p.RequireAuthenticatedUser().RequireRole("admin"));
 
-            // Manager: API keys management + all read access
+            // Manager: the alert operations, the server state, and API keys within their own scopes
             o.AddPolicy(PolicyManager, p =>
                 p.RequireAuthenticatedUser().RequireRole("admin", "manager"));
 
-            // Viewer: read-only (default for most endpoints)
+            // Viewer: any signed-in user — the alerts as they stand, and what is the user's own
             o.AddPolicy(PolicyViewer, p =>
                 p.RequireAuthenticatedUser().RequireRole("admin", "manager", "viewer"));
 
