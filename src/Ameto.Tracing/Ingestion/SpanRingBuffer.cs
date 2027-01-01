@@ -148,7 +148,6 @@ internal sealed unsafe class SpanRingBuffer : IDisposable
         public SpanRingBuffer? Owner;
         public int             Chunk;   // -1 = none
         public int             Used;
-        public bool            PendingWake;
         public bool            IsTurnedAway;           // the batch began while the ring was held up
         public bool            LastRefusalNeverFits;   // the last refusal was a span heavier than the whole ring (#138)
     }
@@ -303,13 +302,6 @@ internal sealed unsafe class SpanRingBuffer : IDisposable
         in SpanHeader fields,
         ReadOnlySpan<byte> nameUtf8, int serviceIdx, ReadOnlySpan<byte> serviceUtf8,
         ReadOnlySpan<byte> attributes, ReadOnlySpan<byte> more)
-        => TryEnqueueRaw(in fields, nameUtf8, serviceIdx, serviceUtf8, attributes, more, batchWake: false);
-
-    // Only the synchronous OTLP sink opts in: both parsers close their batch in a finally.
-    internal bool TryEnqueueRaw(
-        in SpanHeader fields,
-        ReadOnlySpan<byte> nameUtf8, int serviceIdx, ReadOnlySpan<byte> serviceUtf8,
-        ReadOnlySpan<byte> attributes, ReadOnlySpan<byte> more, bool batchWake)
     {
         ref var st = ref Bind();
         if (st.Owner != this) return false;                              // disposed
@@ -413,27 +405,19 @@ internal sealed unsafe class SpanRingBuffer : IDisposable
             slot->Header.PayloadArenaOffset = TombstoneOffset;
             Volatile.Write(ref slot->Sequence, pos + 1 - (pos & _mask));
             GiveBack(ref st, payload, offset, park);
-            WakeDrainer(); // the tombstone may unblock already published slots
             throw;
         }
 
         Volatile.Write(ref slot->Sequence, pos + 1 - (pos & _mask));
 
-        // Use the shared slot sequence so concurrent producers also make progress in a
-        // long batch. Signal at least once per 64 slots, or twice per smaller ring.
-        st.PendingWake = batchWake && ((pos + 1) & Math.Min(63L, _mask >> 1)) != 0;
-        if (!st.PendingWake) WakeDrainer();
-        return true;
-    }
-
-    private void WakeDrainer()
-    {
+        // Wake the drainer if it is parked. Cheap when already signaled.
         if (_signal.CurrentCount == 0)
         {
             try { _signal.Release(); }
             catch (SemaphoreFullException) { }
             catch (ObjectDisposedException) { }
         }
+        return true;
     }
 
     /// <summary>
@@ -476,7 +460,6 @@ internal sealed unsafe class SpanRingBuffer : IDisposable
 
     private void CloseBatch(ref ProducerState st)
     {
-        if (st.PendingWake) WakeDrainer();
         if (st.Chunk >= 0) ReleaseChunk(st.Chunk);
         st = new ProducerState { Chunk = -1 };
         Interlocked.Decrement(ref _producersInside);

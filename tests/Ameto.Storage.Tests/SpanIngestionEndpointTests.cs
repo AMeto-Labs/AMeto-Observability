@@ -38,35 +38,6 @@ public sealed class SpanIngestionEndpointTests
         StartTimeUnixNano = 1_000 + i, DurationNanos = 1, Name = "n", ServiceName = "s",
     };
 
-    [Fact]
-    public async Task Raw_sink_wakes_during_long_batches_and_on_the_final_partial_batch()
-    {
-        using var ring = new SpanRingBuffer(256);
-        var sink = new SpanIngestionEndpoint(ring, new CapturingLogger(), new StepClock());
-        int svc = sink.InternService("s"u8);
-        bool Write() => sink.TryIngestRaw(default, default, default, 1000, 1, "n"u8, svc,
-            "s"u8, default, default, 0, default, 0, default);
-
-        var first = ring.WaitForItemsAsync(Timeout.Infinite, default);
-        Task last;
-        try
-        {
-            Assert.True(Write());
-            Assert.False(first.IsCompleted);
-            for (int i = 1; i < 64; i++) Assert.True(Write());
-            // Keep the producer on this thread until EndBatch.
-            last = ring.WaitForItemsAsync(Timeout.Infinite, default);
-            Assert.True(Write());
-        }
-        finally { sink.EndBatch(); }
-
-        await Task.WhenAll(first, last).WaitAsync(TimeSpan.FromSeconds(5));
-        var headers = new SpanHeader[65];
-        int count = ring.TryDequeueMany(headers, new byte[]?[65]);
-        ring.Release(headers.AsSpan(0, count));
-        Assert.Equal(65, count);
-    }
-
     private static SpanIngestItem[] Spans(int n)
     {
         var a = new SpanIngestItem[n];

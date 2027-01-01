@@ -1,6 +1,7 @@
 using System.Buffers;
 using MessagePack;
 using Ameto.Core;
+using Ameto.Testing;
 using Xunit;
 
 namespace Ameto.Storage.Tests;
@@ -233,6 +234,20 @@ public sealed class SegmentSortOrderTests
                 prevIdx = order[k];
             }
         }
+    }
+
+    [Fact]
+    public void OrderForSplit_OrderedTier_AllocatesNothing()
+    {
+        var pool = new StringInternPool();
+        using var hot = BuildTier(MakeRows(5_000, seed: 21, tiedTimestamps: true), pool);
+        Assert.Null(SegmentWriter.OrderForSplit(hot)); // Warm up before measuring.
+
+        int[]? order = null;
+        var bytes = AllocationWindows.Measure(below: 1, _ => order = SegmentWriter.OrderForSplit(hot));
+
+        Assert.Null(order);
+        Assert.True(bytes.Fewest == 0, $"Expected no allocation for an ordered tier, measured {bytes}.");
     }
 
     /// <summary>
