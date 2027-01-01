@@ -6,7 +6,6 @@ import { LUCIDE_ICONS, LucideIconProvider, icons } from 'lucide-angular';
 import { describe, it, expect, beforeEach } from 'vitest';
 
 import { SettingsDirtyService } from './settings-dirty.service';
-import { EventsSectionComponent } from './sections/events-section/events-section';
 import { RetentionSectionComponent } from './sections/retention-section/retention-section';
 import { UsersSectionComponent } from './sections/users-section/users-section';
 import { ApiKeysSectionComponent } from './sections/api-keys-section/api-keys-section';
@@ -54,12 +53,6 @@ describe('Settings — a section that was never touched is not dirty', () => {
       ],
     });
     dirty = TestBed.inject(SettingsDirtyService);
-  });
-
-  it('events section: mounting reports nothing dirty', async () => {
-    const f = TestBed.createComponent(EventsSectionComponent);
-    await f.whenStable();
-    expect(dirty.dirtyTabsList()).toEqual([]);
   });
 
   it('retention section: mounting, then the GET landing, reports nothing dirty', async () => {

@@ -23,7 +23,7 @@ holds every scope.
 The server holds to the table, not the page: what a role may not do is answered `403`, whoever asks for it. The page then
 leaves out what the role does not have — the entry in the menu, the tab, the button — and the address of such a page leads
 to one the user has. Stats shows a band for each signal among the user's scopes.
-In Settings a manager has Dashboards, Events and API Keys; an administrator has every tab.
+In Settings a manager has Dashboards and API Keys; an administrator has every tab.
 
 ## API keys of a manager
 

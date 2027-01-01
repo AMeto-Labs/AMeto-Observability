@@ -18,7 +18,6 @@ import { firstPageOf } from '../../core/guards/perm.guard';
 import { SettingsDirtyService } from './settings-dirty.service';
 import { SETTINGS_TABS, SettingsTabId } from './settings-tab';
 import { DashboardsSectionComponent } from './sections/dashboards-section/dashboards-section';
-import { EventsSectionComponent } from './sections/events-section/events-section';
 import { RetentionSectionComponent } from './sections/retention-section/retention-section';
 import { UsersSectionComponent } from './sections/users-section/users-section';
 import { ApiKeysSectionComponent } from './sections/api-keys-section/api-keys-section';
@@ -31,7 +30,6 @@ import { McpSectionComponent } from './sections/mcp-section/mcp-section';
     LucideAngularModule,
     PageHeaderComponent,
     DashboardsSectionComponent,
-    EventsSectionComponent,
     RetentionSectionComponent,
     UsersSectionComponent,
     ApiKeysSectionComponent,
