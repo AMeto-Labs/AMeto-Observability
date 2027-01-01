@@ -822,8 +822,8 @@ export class EventsComponent implements OnInit {
   readonly tickedMost = computed(() => this.store.ticked().size >= EXPORT_MAX);
   /** How many are, and that no more can be where that is so. */
   readonly tickedNote = computed(() => {
-    const n = this.store.ticked().size;
-    return !this.tickedMost() ? `${n} selected` : `${n.toLocaleString('en-US')} selected, the most an export takes`;
+    const n = this.store.ticked().size.toLocaleString('en-US');
+    return !this.tickedMost() ? `${n} selected` : `${n} selected, the most an export takes`;
   });
 
   /** Download the ticked events in the chosen format. */

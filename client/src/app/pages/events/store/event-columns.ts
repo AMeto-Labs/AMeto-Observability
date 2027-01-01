@@ -106,5 +106,8 @@ export function columnValue(event: EventDto, column: ColumnLayout['extra'][numbe
   if (value && typeof value === 'object') return '{…}';
   if (typeof value === 'number' || typeof value === 'boolean') return value;
   const text = String(value);
-  return text.length > CELL_TEXT_MAX ? text.slice(0, CELL_TEXT_MAX) + '…' : text;
+  if (text.length <= CELL_TEXT_MAX) return text;
+  // A character of two halves that lies across the end is left out whole.
+  const last = text.charCodeAt(CELL_TEXT_MAX - 1);
+  return text.slice(0, last >= 0xd800 && last <= 0xdbff ? CELL_TEXT_MAX - 1 : CELL_TEXT_MAX) + '…';
 }
