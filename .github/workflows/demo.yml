@@ -5,8 +5,10 @@ name: Demo build
 # Actions → "Demo build" → Run workflow → the branch release/v1.1.0, or
 #   gh workflow run demo.yml --ref release/v1.1.0
 #
-# It publishes the branch as v1.1.0-rc.1 (the next run is rc.2): the Docker image under that tag
-# and the moving tag `rc`, and a GitHub pre-release with the Linux archive. It runs no tests.
+# It publishes the branch as v1.1.0-rc.N: the Docker image under that tag and the moving tag `rc`, and
+# a GitHub pre-release with the Linux archive. It runs no tests. N is the number of the run of this
+# workflow: it goes up by one each time and does not start again for the next release, so that two
+# commits never share a tag, whatever failed between them.
 # `latest` stays where it is, and no server is offered the build as an update: the update checker
 # reads the latest full release.
 on:
@@ -15,10 +17,9 @@ on:
 permissions:
   contents: read
 
-# The number of a build is read from the tags, and its tag appears when it is published: a second
-# run of the same branch waits for the first.
+# One at a time, for `rc` is whatever was pushed last. Of several that wait, the newest is built.
 concurrency:
-  group: demo-${{ github.ref }}
+  group: demo
   cancel-in-progress: false
 
 jobs:
@@ -38,9 +39,7 @@ jobs:
         run: |
           set -euo pipefail
           found=$(bash .github/scripts/release-version.sh "$BRANCH")
-          release=$(sed -n 's/^version=//p' <<< "$found")
-          last=$(git ls-remote --tags --refs origin "refs/tags/${release}-rc.*" | sed 's/.*-rc\.//' | grep -E '^[0-9]+$' | sort -n | tail -1 || true)
-          version="${release}-rc.$(( ${last:-0} + 1 ))"
+          version="$(sed -n 's/^version=//p' <<< "$found")-rc.$GITHUB_RUN_NUMBER"
           {
             echo "version=$version"
             sed -n '/^previous=/p' <<< "$found"
