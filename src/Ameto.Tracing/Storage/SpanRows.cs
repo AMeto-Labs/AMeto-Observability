@@ -252,6 +252,15 @@ internal sealed class SpanRows
     /// <summary>What a span has besides its attributes, byte for byte as it came; empty when it has nothing (<see cref="SpanMore"/>).</summary>
     public ReadOnlySpan<byte> MoreOf(in SpanRow span) => span.TailLength >= 0 ? default : SpanTail.More(TailOf(in span), span.TailLength);
 
+    /// <summary>The same as memory of these spans: for a filter, which finds its values in it.</summary>
+    public ReadOnlyMemory<byte> MoreMemoryOf(in SpanRow span)
+    {
+        if (span.TailLength >= 0) return default;
+        int bytes = SpanTail.Bytes(span.TailLength);
+        var tail  = bytes > LongFrom ? _long[span.Place].AsMemory() : _bytes[span.Place >> 16].AsMemory((int)(span.Place & 0xFFFF), bytes);
+        return SpanTail.More(tail, span.TailLength);
+    }
+
     private ReadOnlySpan<byte> TailOf(in SpanRow span) => SpanTail.Bytes(span.TailLength) switch
     {
         0                   => default,
@@ -397,12 +406,14 @@ internal sealed class SpanDraft : IDisposable
     private readonly PooledBytes _map  = new(0);
 
     /// <param name="attributes">Without them the record says it has none, and putting them together is spared.</param>
-    public SpanRecord Of(SpanRows rows, in SpanRow span, bool attributes)
+    /// <param name="more">Whether it is to say what the span has besides them (<see cref="SpanRecord.MoreBytes"/>).</param>
+    public SpanRecord Of(SpanRows rows, in SpanRow span, bool attributes, bool more)
     {
         _map.Clear();
         if (attributes) rows.WriteMap(in span, _map);
         _span.Redraft(span.TraceId, span.SpanId, span.ParentSpanId, span.StartTimeUnixNano, span.DurationNanos,
-                      span.Name, span.Resource.Service, span.Kind, span.Status, span.HttpStatusCode, _map.WrittenMemory);
+                      span.Name, span.Resource.Service, span.Kind, span.Status, span.HttpStatusCode, _map.WrittenMemory,
+                      more ? rows.MoreMemoryOf(in span) : default);
         return _span;
     }
 

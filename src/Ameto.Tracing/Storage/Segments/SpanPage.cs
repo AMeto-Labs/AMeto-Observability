@@ -369,11 +369,27 @@ internal sealed class SpanPage : ColumnPage
     /// What the span has besides its attributes (<see cref="SpanMore"/>), byte for byte as it was stored; empty when it has nothing. Good
     /// while the page is open.
     /// </summary>
-    public ReadOnlySpan<byte> More(int row)
+    public ReadOnlySpan<byte> More(int row) => MoreMemory(row).Span;
+
+    /// <inheritdoc cref="More"/>
+    public ReadOnlyMemory<byte> MoreMemory(int row) =>
+        TryLoadFlags(ChunkKind.MorePresence, _hasMore) && _hasMore.Get(row) ? MoreAt(MoreSlotOf(row)) : default;
+
+    /// <summary>The rows that have something besides their attributes, a bit a row; empty when none of the page has.</summary>
+    public ReadOnlySpan<ulong> RowsWithMore => TryLoadFlags(ChunkKind.MorePresence, _hasMore) ? _hasMore.Words.Span : default;
+
+    /// <summary>How many different ones there are, or one for each row that has it when the page does not tell them apart.</summary>
+    public int MoreSlots => Mores().Slots;
+
+    /// <summary>Which of them a row of <see cref="RowsWithMore"/> has.</summary>
+    public int MoreSlotOf(int row) => Mores().SlotOf(_hasMore.Rank(row));
+
+    public ReadOnlyMemory<byte> MoreAt(int slot) => Mores().SlotMemory(slot);
+
+    private Strings Mores()
     {
-        if (!TryLoadFlags(ChunkKind.MorePresence, _hasMore) || !_hasMore.Get(row)) return default;
         if (!_more.Loaded) LoadStrings(ChunkKind.More, _hasMore.SetCount, _more);
-        return _more.Get(_hasMore.Rank(row));
+        return _more;
     }
 
     // ── Whole spans ─────────────────────────────────────────────────────
@@ -438,14 +454,15 @@ internal sealed class SpanPage : ColumnPage
     /// Fills <paramref name="draft"/> in as the span in <paramref name="row"/>, its map in <paramref name="map"/>:
     /// for a question only a span can be asked. Both are the caller's, for one row after another.
     /// </summary>
-    public void Redraft(SpanRecord draft, int row, int trace, PooledBytes map, SpanStringPools? pools, NarrowMaps? maps)
+    /// <param name="more">Whether it is to say what the span has besides its attributes (<see cref="SpanRecord.MoreBytes"/>), which is unpacked then.</param>
+    public void Redraft(SpanRecord draft, int row, int trace, PooledBytes map, SpanStringPools? pools, NarrowMaps? maps, bool more = false)
     {
         map.Clear();
         if (maps is null) WriteAttributes(row, map);
         else maps.Write(row, map);
         draft.Redraft(TraceIds[trace], new SpanId(Ids[row]), new SpanId(ParentIds[row]), Starts[row], Durations[row],
                       NameAt(SlotsOf(NameText)[row], pools), ServiceAt(SlotsOf(ServiceText)[row], pools),
-                      (SpanKind)Kinds[row], (SpanStatusCode)Statuses[row], (short)HttpStatuses[row], map.WrittenMemory);
+                      (SpanKind)Kinds[row], (SpanStatusCode)Statuses[row], (short)HttpStatuses[row], map.WrittenMemory, more ? MoreMemory(row) : default);
     }
 
     private static void BigEndian(ReadOnlySpan<byte> bytes, Span<ulong> into)

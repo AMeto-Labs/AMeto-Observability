@@ -47,7 +47,7 @@ internal static class SpanQuestions
         var    op      = (TraceQLOp)rng.Next(6);
         var    equal   = rng.Next(4) == 0 ? TraceQLOp.Neq : TraceQLOp.Eq;
         string service = new[] { "orders", "PAYMENTS", "gateway", "Склад", "mail", "nobody" }[rng.Next(6)];
-        return rng.Next(15) switch
+        return rng.Next(19) switch
         {
             0 or 1 => TruePredicate.Instance,
             2 or 3 => new ServicePredicate(equal, service),
@@ -61,6 +61,10 @@ internal static class SpanQuestions
             11     => new AttributePredicate("url.path", equal, TraceQLValue.FromString("/orders/" + rng.Next(30))),
             12     => new AttributePredicate("host.name", equal, TraceQLValue.FromString("node-" + rng.Next(3))),
             13     => new AttributePresencePredicate("cached", rng.Next(2) == 0),
+            14     => new SpanMorePredicate(SpanMoreField.StatusText, new AttributePresencePredicate("statusMessage", rng.Next(2) == 0)),
+            15     => new SpanMorePredicate(SpanMoreField.EventName, new AttributePredicate("event:name", equal, TraceQLValue.FromString(rng.Next(2) == 0 ? "EXCEPTION" : "retry.scheduled"))),
+            16     => new SpanMorePredicate(SpanMoreField.EventAttribute, new AttributePredicate("key." + rng.Next(3), op, TraceQLValue.FromNumber(rng.Next(50_000)))),
+            17     => new SpanMorePredicate(SpanMoreField.EventAttribute, new RegexPredicate(RegexTarget.Attribute, "exception.message", "The bank.*", rng.Next(3) == 0)),
             _      => new RegexPredicate(RegexTarget.Name, null, rng.Next(2) == 0 ? "S.*" : ".*/.*", rng.Next(3) == 0),
         };
     }

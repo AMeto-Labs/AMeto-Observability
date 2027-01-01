@@ -270,6 +270,13 @@ internal static class TraceGuard
                 case RootSpanPredicate:
                     return services.Count == 0 ? node : Refuse(Prepared.OutOfScope(RootTestLimited));
 
+                // A span's events and the text of its status are in no answer here, so what a rule hides of them is not decided:
+                // a filter on one would say of a value what no answer says.
+                case SpanMorePredicate more:
+                    return Refuse(Prepared.Unreadable(
+                        $"{more.Name} is not available here: no tool shows a span's events or the text of its status yet. " +
+                        "{ status = error } finds the spans that failed."));
+
                 default:
                     return Refuse(Prepared.Unreadable(
                         $"{node.GetType().Name} is not available here. A filter may compare attributes (.key) with =, !=, <, <=, >, >=, " +

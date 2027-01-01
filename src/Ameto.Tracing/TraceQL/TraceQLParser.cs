@@ -12,13 +12,14 @@ namespace Ameto.Tracing.TraceQL;
 ///   unary      ::= '!' unary | primary
 ///   primary    ::= '(' expr ')' | attr_pred | intrinsic_pred
 ///   attr_pred  ::= ATTR op scalar        -- .key op value; .http.status_code, .http.response.status_code: the span's own field
-///   intrinsic  ::= IDENT op scalar       -- duration/status/service/name/kind/nestedSetParent; any other word, an attribute
+///   intrinsic  ::= IDENT op scalar       -- duration/status/service/name/kind/nestedSetParent, statusMessage/event:name/event.key; any other word, an attribute
 ///   op         ::= '=' | '!=' | '<' | '<=' | '>' | '>=' | '=~' | '!~'
 ///   scalar     ::= STRING | NUMBER | DURATION | IDENT
 /// </code>
 /// <para><c>=~</c> and <c>!~</c> take a regular expression (<see cref="RegexPredicate"/>) when the
 /// value is a quoted string with a metacharacter in it, and mean <c>=</c> and <c>!=</c> otherwise —
-/// see <c>IsPattern</c>. <c>nestedSetParent</c> is the root test (<see cref="RootSpanPredicate"/>).</para>
+/// see <c>IsPattern</c>. <c>nestedSetParent</c> is the root test (<see cref="RootSpanPredicate"/>), and the text of a
+/// span's status and its events are asked by <see cref="SpanMorePredicate"/>.</para>
 /// </summary>
 public static class TraceQLParser
 {
@@ -58,6 +59,29 @@ public static class TraceQLParser
         var pred = p.ParseExpr();
         p.Expect(TokenKind.RBrace);
         return pred;
+    }
+
+    /// <summary>
+    /// The names of what a span has besides its attributes, in any case: <c>statusMessage</c>, <c>event:name</c>, and <c>event.</c> with the
+    /// key of an event's attribute behind it, whose case is its own. <c>event.name</c> is the event's name as well, as <c>span.name</c> is the
+    /// span's.
+    /// </summary>
+    /// <param name="key">The key of the attribute; for the others what a filter calls them.</param>
+    /// <returns>False for any other word.</returns>
+    /// <exception cref="TraceQLException">It names something of an event that cannot be asked for.</exception>
+    internal static bool TryReadMoreField(string word, out SpanMoreField field, out string key)
+    {
+        string lower = word.ToLowerInvariant();
+        (field, key) = lower switch
+        {
+            "statusmessage"              => (SpanMoreField.StatusText, "statusMessage"),
+            "event:name" or "event.name" => (SpanMoreField.EventName, "event:name"),
+            _ when lower.StartsWith("event.", StringComparison.Ordinal) => (SpanMoreField.EventAttribute, word["event.".Length..]),
+            _ when lower.StartsWith("event:", StringComparison.Ordinal) => throw new TraceQLException(
+                $"'{word}' cannot be asked of an event: event:name is its name, and an attribute of it is written with a dot, as in event.exception.type"),
+            _                            => (default, string.Empty),
+        };
+        return key.Length > 0;
     }
 
     // ── Internal parser state ──────────────────────────────────────────────────
@@ -297,6 +321,18 @@ public static class TraceQLParser
         /// </summary>
         private static SpanPredicate? TryBuildPresence(string key, TraceQLOp op, TraceQLValue val)
         {
+            if (PresenceAsked(key, op, val) is not { } present) return null;
+
+            // The promoted field is its own storage, so presence has to be read from the same place
+            // HttpStatusCodePredicate reads absence — see HttpStatusPresencePredicate.
+            return key is "http.status_code" or "http.response.status_code"
+                ? new HttpStatusPresencePredicate(present)
+                : new AttributePresencePredicate(key, present);
+        }
+
+        /// <summary>Whether <paramref name="key"/> is to be there, for <c>!= nil</c>, or not, for <c>= nil</c>; null when the value is not nil.</summary>
+        private static bool? PresenceAsked(string key, TraceQLOp op, TraceQLValue val)
+        {
             if (!val.IsIdent || !string.Equals(val.StringVal, "nil", StringComparison.OrdinalIgnoreCase))
                 return null;
 
@@ -305,13 +341,7 @@ public static class TraceQLParser
                     $"nil supports only = and != (got {op}); ask '{key} = nil' for absent or "
                   + $"'{key} != nil' for present");
 
-            bool present = op == TraceQLOp.Neq;
-
-            // The promoted field is its own storage, so presence has to be read from the same place
-            // HttpStatusCodePredicate reads absence — see HttpStatusPresencePredicate.
-            return key is "http.status_code" or "http.response.status_code"
-                ? new HttpStatusPresencePredicate(present)
-                : new AttributePresencePredicate(key, present);
+            return op == TraceQLOp.Neq;
         }
 
         /// <param name="literal">The value as it was written: what a duration is read from, and what a refusal quotes.</param>
@@ -323,6 +353,10 @@ public static class TraceQLParser
             if (lower == "nestedsetparent") return BuildRootPredicate(op, negated, val);
 
             if (negated is not null) RefuseBackspace(val);
+            if (TryReadMoreField(name, out var field, out string key))
+                return new SpanMorePredicate(field, negated is { } not && IsPattern(val) ? new RegexPredicate(RegexTarget.Attribute, key, val.StringVal!, not)
+                                                  : PresenceAsked(name, op, val) is { } present ? new AttributePresencePredicate(key, present)
+                                                  : new AttributePredicate(key, op, val));
             if (negated is { } neg && IsPattern(val))
             {
                 return lower switch

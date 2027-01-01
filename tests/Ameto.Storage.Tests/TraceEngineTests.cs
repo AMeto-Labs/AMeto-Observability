@@ -61,6 +61,7 @@ public sealed class TraceEngineTests(ITestOutputHelper log) : IDisposable
     {
         TraceId = s.TraceId, SpanId = s.SpanId, ParentSpanId = s.ParentSpanId, StartTimeUnixNano = s.StartTimeUnixNano, DurationNanos = s.DurationNanos, Name = s.Name,
         ServiceName = s.ServiceName, Kind = s.Kind, Status = s.Status, HttpStatusCode = s.HttpStatusCode, AttributesBytes = s.AttributesBytes.ToArray(),
+        MoreBytes = s.MoreBytes.ToArray(),
     };
 
     private static DateTimeOffset At(long nano) =>
@@ -187,7 +188,8 @@ public sealed class TraceEngineTests(ITestOutputHelper log) : IDisposable
     {
         var rng    = new Random(9);
         var engine = Start(NewDirectory(), Clock(dayIsOver: false), new PageSize(8, 8000));
-        var spans  = new RandomSpans(9).Next(1000, RandomSpans.Noon, 900).GroupBy(static s => s.TraceId).Where(static t => t.Count() < 8).SelectMany(static t => t).ToList();
+        // Each on a page of its own, so without events: of one that is on two the file has an outline, and for its calls alone so many pages are not read.
+        var spans  = new RandomSpans(9, more: false).Next(1000, RandomSpans.Noon, 900).GroupBy(static s => s.TraceId).Where(static t => t.Count() < 8).SelectMany(static t => t).ToList();
         Assert.Equal(spans.Count, engine.WriteSpans([.. spans.Select(Item)]));
         engine.FlushHotTier();
         Assert.True(Assert.Single(engine.ColdSegmentsForTest).Pages.Length > 2 * TraceJoin.MostPages);

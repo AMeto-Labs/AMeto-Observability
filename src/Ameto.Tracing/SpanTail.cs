@@ -30,6 +30,10 @@ internal static class SpanTail
     public static ReadOnlySpan<byte> More(ReadOnlySpan<byte> bytes, int length) =>
         length >= 0 ? default : bytes[^(LengthBytes + MoreIn(bytes))..^LengthBytes];
 
+    /// <summary>The same of bytes that are memory: for a reader that hands parts of it on.</summary>
+    public static ReadOnlyMemory<byte> More(ReadOnlyMemory<byte> bytes, int length) =>
+        length >= 0 ? default : bytes[^(LengthBytes + MoreIn(bytes.Span))..^LengthBytes];
+
     /// <summary>Writes what there is besides the attributes, and its length, into what is left behind them. Nothing when there is nothing.</summary>
     public static void Write(ReadOnlySpan<byte> more, Span<byte> to)
     {

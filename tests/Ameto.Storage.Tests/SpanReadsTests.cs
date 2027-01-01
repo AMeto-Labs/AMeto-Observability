@@ -108,6 +108,7 @@ public sealed class SpanReadsTests(ITestOutputHelper log) : IDisposable
     {
         TraceId = s.TraceId, SpanId = s.SpanId, ParentSpanId = s.ParentSpanId, StartTimeUnixNano = start, DurationNanos = s.DurationNanos, Name = s.Name,
         ServiceName = s.ServiceName, Kind = s.Kind, Status = s.Status, HttpStatusCode = s.HttpStatusCode, AttributesBytes = s.AttributesBytes, ResourceBytes = s.ResourceBytes,
+        MoreBytes = s.MoreBytes,
     };
 
     private static (long From, long To) Window(Random rng, Store store) => SpanQuestions.Window(rng, store.Spans);

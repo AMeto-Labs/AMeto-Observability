@@ -633,7 +633,8 @@ public sealed class SpanGroupKey
     /// the promoted field the filter compares for them;</item>
     /// <item><c>.key</c>, or any other bare word → <see cref="SpanGroupField.Attribute"/>: the parser reads an
     /// unknown intrinsic as an attribute, and so does this;</item>
-    /// <item><c>duration</c> is refused: it is what a measure reads, not a group.</item>
+    /// <item><c>duration</c> is refused: it is what a measure reads, not a group; and so are the span's events and the text of its
+    /// status, which only a filter asks for.</item>
     /// </list>
     /// </summary>
     /// <exception cref="TraceQLException">The text is not one key.</exception>
@@ -658,6 +659,9 @@ public sealed class SpanGroupKey
                 ? new SpanGroupKey(SpanGroupField.HttpStatus, null, trimmed)
                 : new SpanGroupKey(SpanGroupField.Attribute, token.Text, trimmed);
         }
+
+        if (TraceQLParser.TryReadMoreField(token.Text, out _, out _))
+            throw new TraceQLException($"Spans are not grouped by '{trimmed}': a filter can ask for it, and a key is a field or an attribute of the span.");
 
         return token.Text.ToLowerInvariant() switch
         {

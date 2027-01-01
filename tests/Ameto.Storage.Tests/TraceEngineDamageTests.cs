@@ -87,6 +87,7 @@ public sealed class TraceEngineDamageTests : IDisposable
                 {
                     TraceId = s.TraceId, SpanId = s.SpanId, ParentSpanId = s.ParentSpanId, StartTimeUnixNano = from, DurationNanos = to - from, Name = s.Name, ServiceName = s.ServiceName,
                     Kind = s.Kind, Status = s.Status, HttpStatusCode = s.HttpStatusCode, AttributesBytes = s.AttributesBytes, ResourceBytes = s.ResourceBytes,
+                    MoreBytes = s.MoreBytes,
                 });
         }
         return [.. made.OrderBy(static s => s.StartTimeUnixNano + s.DurationNanos)];
@@ -173,6 +174,7 @@ public sealed class TraceEngineDamageTests : IDisposable
                 {
                     TraceId = s.TraceId, SpanId = s.SpanId, ParentSpanId = s.ParentSpanId, StartTimeUnixNano = s.StartTimeUnixNano, DurationNanos = s.DurationNanos, Name = s.Name,
                     ServiceName = s.ServiceName, Kind = s.Kind, Status = s.Status, AttributesBytes = s.AttributesBytes.ToArray(), HttpStatusCode = s.HttpStatusCode,
+                    MoreBytes = s.MoreBytes.ToArray(),
                 }));
             return engine;
         }

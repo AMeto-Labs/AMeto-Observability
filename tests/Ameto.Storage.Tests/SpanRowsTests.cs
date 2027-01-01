@@ -124,8 +124,12 @@ public sealed class SpanRowsTests(ITestOutputHelper output)
             map.Clear();
             run.Rows.WriteMap(in row, map);
             Assert.True(bytes.AsSpan().SequenceEqual(map.Written), $"span {at}");
-            Assert.Equal(SpanQuestions.Text(record), SpanQuestions.Text(draft.Of(run.Rows, in row, attributes: true)));
-            Assert.Equal(SpanQuestions.Text(run.Rows.RecordOf(in row, attributes: false)), SpanQuestions.Text(draft.Of(run.Rows, in row, attributes: false)));
+            var asked = draft.Of(run.Rows, in row, attributes: true, more: true);
+            Assert.Equal(SpanQuestions.Text(record), SpanQuestions.Text(asked));
+            Assert.True(more.AsSpan().SequenceEqual(asked.MoreBytes.Span), $"span {at}");
+            asked = draft.Of(run.Rows, in row, attributes: false, more: false);
+            Assert.Equal(SpanQuestions.Text(run.Rows.RecordOf(in row, attributes: false)), SpanQuestions.Text(asked));
+            Assert.True(asked.MoreBytes.IsEmpty);
             Assert.True(run.Rows.RecordOf(in row, attributes: false).AttributesBytes.IsEmpty);
             at++;
         }
@@ -524,9 +528,9 @@ public sealed class SpanRowsTests(ITestOutputHelper output)
         }
     }
 
-    // ── A filter that does not look at attributes ─────────────────────────────
+    // ── A filter that does not look at attributes, or at what there is beside them ─────
 
-    /// <summary>For a span in memory a filter is given the attributes only when it says it may look at them, and answers as if it had them.</summary>
+    /// <summary>For a span in memory a filter is given the attributes, and its events, only when it says it may look at them, and answers as if it had them.</summary>
     [Theory]
     [InlineData(1)]
     [InlineData(2)]
@@ -536,22 +540,24 @@ public sealed class SpanRowsTests(ITestOutputHelper output)
         var spans = new RandomSpans(seed).Next(60, RandomSpans.Noon, 60).InMemory();
         using var whole = new SpanDraft();
         using var bare  = new SpanDraft();
-        int looking = 0, not = 0, selected = 0;
+        int selected = 0;
+        var filters  = new int[4];
         for (int i = 0; i < 3_000; i++)
         {
-            var filter    = SpanQuestions.Filter(rng, rng.Next(4));
-            var evaluator = new SpanPredicateEvaluator(filter);
-            if (evaluator.LooksAtAttributes) { looking++; continue; }
-            not++;
+            var  filter     = SpanQuestions.Filter(rng, rng.Next(4));
+            var  evaluator  = new SpanPredicateEvaluator(filter);
+            bool attributes = evaluator.LooksAtAttributes, more = evaluator.LooksAtMore;
+            filters[(attributes ? 1 : 0) + (more ? 2 : 0)]++;
+            if (attributes && more) continue;
             for (int k = 0; k < 20; k++)
             {
                 int at  = rng.Next(spans.Count);
-                var its = evaluator.Evaluate(whole.Of(spans.Rows, in spans[at], attributes: true));
-                Assert.Equal(its, evaluator.Evaluate(bare.Of(spans.Rows, in spans[at], attributes: false)));
+                var its = evaluator.Evaluate(whole.Of(spans.Rows, in spans[at], attributes: true, more: true));
+                Assert.Equal(its, evaluator.Evaluate(bare.Of(spans.Rows, in spans[at], attributes, more)));
                 if (its == true) selected++;
             }
         }
-        Assert.True(looking > 500 && not > 500 && selected > 1_000, $"{looking} look at them and {not} do not, {selected} spans selected");
+        Assert.True(filters.Min() > 200 && selected > 1_000, $"{string.Join(", ", filters)} filters look at neither, at the attributes, at the events, at both; {selected} spans selected");
     }
 
     /// <summary>And it does not say so without need: the attributes of each span in memory would be put together for it.</summary>

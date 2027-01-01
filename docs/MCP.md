@@ -354,6 +354,8 @@ substring match. `nestedSetParent < 0` asks for root spans and `nestedSetParent 
 to a profile that sees every service. A filter is at most 4 000 characters. A filter may compare
 attributes, `name`, `service`, `kind`, `status` and `duration`; a kind of condition the guard does not
 know is refused by name (see [What a filter may ask about a hidden field](#what-a-filter-may-ask-about-a-hidden-field)).
+`event.exception.type`, `event:name` and `statusMessage`, which the Traces page takes, are refused as well:
+no tool shows a span's events or the text of its status yet.
 
 **A pattern that runs too long stops the call.** A regular expression that runs longer than
 250 ms on one value, or a call's matches that run longer than 5 s all together — those of its

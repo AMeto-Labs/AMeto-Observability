@@ -442,7 +442,7 @@ internal sealed class SpanStringPools
 /// </summary>
 public sealed class SpanRecord
 {
-    private ReadOnlyMemory<byte> _attributesBytes;
+    private ReadOnlyMemory<byte> _attributesBytes, _more;
     private IReadOnlyDictionary<string, object?>? _attributes;
     private volatile bool _decoded;
 
@@ -480,9 +480,10 @@ public sealed class SpanRecord
 
     /// <summary>
     /// The span's status text, its events and its links (<see cref="SpanMore"/>), of a span that was read BY THE ID of its trace: those
-    /// are what the reader of one trace looks at. Empty when it has none, and of a span out of any other read, which then does not carry them.
+    /// are what the reader of one trace looks at; and of a draft, for a filter that asks about them. Empty when it has none, and of a
+    /// span out of any other read, which then does not carry them.
     /// </summary>
-    internal ReadOnlyMemory<byte> MoreBytes { get; init; }
+    internal ReadOnlyMemory<byte> MoreBytes { get => _more; init => _more = value; }
 
     /// <summary>
     /// THE DRAFT A SPAN SCAN ASKS ITS FILTER ABOUT (Д1): this one instance, filled in again for every
@@ -493,7 +494,7 @@ public sealed class SpanRecord
     /// </summary>
     internal void Redraft(TraceId traceId, SpanId spanId, SpanId parentSpanId, long start, long duration,
                           string name, string service, SpanKind kind, SpanStatusCode status, short httpStatusCode,
-                          ReadOnlyMemory<byte> attributesBytes)
+                          ReadOnlyMemory<byte> attributesBytes, ReadOnlyMemory<byte> more)
     {
         _traceId         = traceId;
         _spanId          = spanId;
@@ -506,6 +507,7 @@ public sealed class SpanRecord
         _status          = status;
         _httpStatusCode  = httpStatusCode;
         _attributesBytes = attributesBytes;
+        _more            = more;
         _attributes      = null;
         _decoded         = false;   // the last row's decoded map is not this row's
     }

@@ -69,6 +69,12 @@ public abstract class SpanPredicate
     /// of them. A predicate the store knows, as all of TraceQL's are, is not asked: the store reads for it what it needs.
     /// </summary>
     public virtual SpanAttributeKeys? AttributesRead => null;
+
+    /// <summary>
+    /// Whether <see cref="Evaluate"/> looks at what a span has besides its attributes, its events and the text of its status
+    /// (<see cref="SpanRecord.MoreBytes"/>). A store that asks such a one puts it into the span; of any other it does not.
+    /// </summary>
+    internal virtual bool ReadsMore => false;
 }
 
 /// <summary>Always-true placeholder (empty filter body <c>{ }</c>).</summary>

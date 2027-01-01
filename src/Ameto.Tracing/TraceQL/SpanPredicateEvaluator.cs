@@ -108,8 +108,9 @@ internal sealed class SpanPredicateEvaluator
     private SpanPredicateEvaluator(SpanPredicate predicate, bool share, TraceQLMatchBudget? budget)
     {
         _predicate = predicate;
-        _budget    = HoldsPattern(predicate) ? budget ?? new TraceQLMatchBudget() : null;
-        LooksAtAttributes = MayLookAtAttributes(predicate);
+        _budget    = AnyPart(predicate, HoldsPattern) ? budget ?? new TraceQLMatchBudget() : null;
+        LooksAtAttributes = AnyPart(predicate, MayLookAtAttributes);
+        LooksAtMore       = AnyPart(predicate, static part => part.ReadsMore);
         if (!share) return;
 
         List<byte[]>?            keys  = null;
@@ -314,11 +315,17 @@ internal sealed class SpanPredicateEvaluator
     /// </summary>
     public bool LooksAtAttributes { get; }
 
-    /// <summary>Whether anything under the connectives does. What this type does not know says so itself (<see cref="SpanPredicate.AttributesRead"/>).</summary>
-    private static bool MayLookAtAttributes(SpanPredicate predicate)
+    /// <summary>Whether it looks at what a span has besides them (<see cref="SpanPredicate.ReadsMore"/>). It has to be given that then.</summary>
+    public bool LooksAtMore { get; }
+
+    /// <summary>
+    /// Whether a part of the filter is one, anywhere under its connectives — walked with an explicit stack,
+    /// as <see cref="Gather"/> walks a chain, so a chain of any length costs one frame.
+    /// </summary>
+    private static bool AnyPart(SpanPredicate filter, Func<SpanPredicate, bool> isOne)
     {
         var pending = new Stack<SpanPredicate>();
-        pending.Push(predicate);
+        pending.Push(filter);
         while (pending.TryPop(out var node))
         {
             switch (node)
@@ -326,38 +333,24 @@ internal sealed class SpanPredicateEvaluator
                 case AndPredicate a: pending.Push(a.Right); pending.Push(a.Left); break;
                 case OrPredicate  o: pending.Push(o.Right); pending.Push(o.Left); break;
                 case NotPredicate n: pending.Push(n.Inner); break;
-                case TruePredicate or DurationPredicate or StatusPredicate or KindPredicate or ServicePredicate or NamePredicate
-                  or RootSpanPredicate or HttpStatusCodePredicate or HttpStatusPresencePredicate
-                  or RegexPredicate { Target: RegexTarget.Name or RegexTarget.Service }: break;
                 default:
-                    if (node.AttributesRead is not { Utf8.Length: 0 }) return true;
+                    if (isOne(node)) return true;
                     break;
             }
         }
         return false;
     }
 
-    /// <summary>
-    /// Whether <paramref name="predicate"/> holds a regular expression anywhere under its connectives —
-    /// walked with an explicit stack, as <see cref="Gather"/> walks a chain, so a chain of any length
-    /// costs one frame.
-    /// </summary>
-    private static bool HoldsPattern(SpanPredicate predicate)
+    /// <summary>What this type does not know says itself what it looks at (<see cref="SpanPredicate.AttributesRead"/>).</summary>
+    private static bool MayLookAtAttributes(SpanPredicate part) => part switch
     {
-        var pending = new Stack<SpanPredicate>();
-        pending.Push(predicate);
-        while (pending.TryPop(out var node))
-        {
-            switch (node)
-            {
-                case RegexPredicate: return true;
-                case AndPredicate a: pending.Push(a.Right); pending.Push(a.Left); break;
-                case OrPredicate  o: pending.Push(o.Right); pending.Push(o.Left); break;
-                case NotPredicate n: pending.Push(n.Inner); break;
-            }
-        }
-        return false;
-    }
+        TruePredicate or DurationPredicate or StatusPredicate or KindPredicate or ServicePredicate or NamePredicate
+          or RootSpanPredicate or HttpStatusCodePredicate or HttpStatusPresencePredicate
+          or RegexPredicate { Target: RegexTarget.Name or RegexTarget.Service } => false,
+        _ => part.AttributesRead is not { Utf8.Length: 0 },
+    };
+
+    private static bool HoldsPattern(SpanPredicate part) => part is RegexPredicate or SpanMorePredicate { Asked: RegexPredicate };
 
     private static int SlotOf(byte[] keyUtf8, ref List<byte[]>? keys, ref Dictionary<byte[], int>? slots)
     {

@@ -28,6 +28,10 @@ namespace Ameto.Tracing.Storage.Segments;
 /// reader that can find more than TraceQL asks for these first (<see cref="SpanPageIndex.Disowns"/>),
 /// and takes no "no" where it finds one.</para>
 ///
+/// <para>WHAT A SPAN HAS BESIDES ITS ATTRIBUTES (<see cref="SpanMore"/>) is filed in the same way, under names of its own: the text of
+/// its status, the names of its events, and an attribute of them under its key (<see cref="EventKey"/>). A long text there has the
+/// mark for no entry instead (<see cref="SpanPageIndex.LongestFiled"/>): a stack trace is no value anybody asks for whole.</para>
+///
 /// <para>PART OF THE FORMAT. Whatever changes a number here for the same value is a new version of
 /// the page index (<see cref="SpanPageIndex.Version"/>).</para>
 /// </summary>
@@ -41,6 +45,10 @@ internal static class SpanTerms
     public static readonly ulong Status  = Own("status"u8);
     public static readonly ulong Http    = Own("http"u8);
 
+    // And what it may have besides them: the bare entry of each says that some span of the page has one.
+    public static readonly ulong StatusText = Own("status text"u8);
+    public static readonly ulong EventName  = Own("event name"u8);
+
     /// <summary>
     /// A mark: under any key there may be a value with no entry. A map of the page does not read to its end, or there are more
     /// keys to mark than <see cref="SpanPageIndex.MostMarks"/>.
@@ -48,14 +56,20 @@ internal static class SpanTerms
     public static readonly ulong Unread = Own("unread"u8);
 
     private const ulong OwnSeed = 0x7370616E636F6C31UL, KeySeed = 0x7370616E61747431UL, TextSeed = 0x7370616E74787431UL, NumberSeed = 0x7370616E6E756D31UL;
-    private const ulong UnfiledSeed = 0x7370616E756E6631UL, TextsSeed = 0x7370616E74787331UL;
+    private const ulong UnfiledSeed = 0x7370616E756E6631UL, TextsSeed = 0x7370616E74787331UL, EventSeed = 0x7370616E65767431UL;
 
     private static ulong Own(ReadOnlySpan<byte> column) => FilterBits.Hash(column, OwnSeed);
 
     /// <summary>An attribute's key, which is also the entry that says some span of the page has it.</summary>
     public static ulong Key(ReadOnlySpan<byte> keyUtf8) => FilterBits.Hash(keyUtf8, KeySeed);
 
-    /// <summary>A mark: under this key the page has a value with no entry of its own, a list, a nested map, bytes, an integer past a <c>long</c>.</summary>
+    /// <summary>The same of an attribute of the spans' events.</summary>
+    public static ulong EventKey(ReadOnlySpan<byte> keyUtf8) => FilterBits.Hash(keyUtf8, EventSeed);
+
+    /// <summary>
+    /// A mark: under this key the page has a value with no entry of its own, a list, a nested map, bytes, an integer past a <c>long</c>; or,
+    /// of what spans have besides their attributes, a long text.
+    /// </summary>
     public static ulong Unfiled(ulong bucket) => FilterBits.Term(bucket, UnfiledSeed);
 
     /// <summary>
@@ -199,6 +213,7 @@ internal sealed class SpanPageIndexBuilder : IDisposable
         page.Attributes.Visit(ref walk);
         walk.EndName();
         AddStatuses(page.HttpStatuses);
+        foreach (var more in page.More) AddMore(more);
 
         int length = WriteTo(table, output);
         Clear();
@@ -253,6 +268,31 @@ internal sealed class SpanPageIndexBuilder : IDisposable
             Add(bucket);
             if (AddValue(bucket, in value, out _)) _shared.Add(bucket);
             if (value.Kind == SpanAttrKind.Utf8String) _sharedTexts.Add(bucket);
+        }
+    }
+
+    /// <summary>What a span has besides its attributes, as a filter finds it. One whose bytes do not read has nothing, to a filter as well.</summary>
+    private void AddMore(ReadOnlySpan<byte> more)
+    {
+        var reader = SpanMoreReader.OfThisThread;
+        if (!reader.TryRead(more)) return;
+        _map.Clear();
+        _map.Write(more);
+        var bytes = _map.WrittenMemory;
+
+        if (!reader.StatusText.IsEmpty) AddOf(SpanTerms.StatusText, new() { Kind = SpanAttrKind.Utf8String, Utf8 = reader.StatusText.In(bytes) });
+        foreach (ref readonly var e in reader.Events)
+        {
+            AddOf(SpanTerms.EventName, new() { Kind = SpanAttrKind.Utf8String, Utf8 = e.Name.In(bytes) });
+            var pairs = new SpanAttributeBlob.Pairs(e.Attributes.In(bytes));
+            while (pairs.TryNext(out var key, out var value)) AddOf(SpanTerms.EventKey(key), in value);
+        }
+
+        void AddOf(ulong bucket, in SpanAttrValue value)
+        {
+            Add(bucket);
+            if (value.Kind == SpanAttrKind.Utf8String && value.Utf8.Length > SpanPageIndex.LongestFiled) Disown(SpanTerms.Unfiled(bucket));
+            else AddValue(bucket, in value, out _);
         }
     }
 
@@ -426,6 +466,7 @@ internal sealed class SpanPageIndexBuilder : IDisposable
             table.OpaqueChunk(ChunkKind.TableColumn, SpanPageIndex.RangeBounds, _rangeBounds.Count, MemoryMarshal.AsBytes(_rangeBounds.Span));
         }
         if (_marks.Count > 0) table.OpaqueChunk(ChunkKind.TableColumn, SpanPageIndex.Marks, _marks.Count, MemoryMarshal.AsBytes(_marks.Span));
+        table.IntChunk(ChunkKind.TableColumn, SpanPageIndex.More, [SpanPageIndex.MoreVersion], tryDelta: false);
         return table.Finish(1, 0, 0, output);
     }
 
@@ -474,8 +515,17 @@ internal sealed class SpanPageIndex : IDisposable
     /// <summary>A page with more marks than this has the one that stands for them all: a list in it as long as the page would be read for nothing.</summary>
     public const int MostMarks = 256;
 
+    /// <summary>The longest text, in bytes, that has an entry among what spans have besides their attributes.</summary>
+    public const int LongestFiled = 1024;
+
+    /// <summary>
+    /// The same as <see cref="Version"/> of what spans have besides their attributes, which was not filed at first: an index that does not
+    /// say so answers nothing about it.
+    /// </summary>
+    public const int MoreVersion = 1;
+
     // The columns of its table.
-    public const int About = 0, Filter = 1, RangeKeys = 2, RangeBounds = 3, Marks = 4;
+    public const int About = 0, Filter = 1, RangeKeys = 2, RangeBounds = 3, Marks = 4, More = 5;
 
     private readonly SpanTable      _table  = new();
     private readonly PooledBytes    _filter = new(), _keys = new(), _bounds = new(), _marks = new();
@@ -500,9 +550,13 @@ internal sealed class SpanPageIndex : IDisposable
         _marks.Clear();
         if (_table.Count(Marks) is > 0 and var marks) _table.Fixed(Marks, marks, sizeof(ulong), _marks);
         _disownsAll = !_known || HasMark(SpanTerms.Unread);
+        KnowsMore   = _known && _table.Count(More) > 0 && _table.One(More) == MoreVersion;
     }
 
     private bool HasMark(ulong mark) => MemoryMarshal.Cast<byte, ulong>(_marks.Written).Contains(mark);
+
+    /// <summary>Whether what the spans have besides their attributes is filed. Where it is not, the index has no "no" for a question about it.</summary>
+    public bool KnowsMore { get; private set; }
 
     /// <summary>
     /// Whether the texts of the page were folded with the table this build folds a question with.

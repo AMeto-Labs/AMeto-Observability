@@ -17,7 +17,7 @@ namespace Ameto.Storage.Tests;
 /// A filter asked of a page's columns must select the rows <see cref="SpanPredicateEvaluator"/>
 /// selects of the same spans, and neither the table of the pages nor a page's index may say "no" of
 /// a page that has one. These tests put the two side by side over spans and filters made at random:
-/// attribute maps as decoders write them and as nobody should, every comparison, every connective.
+/// attribute maps and events as decoders write them and as nobody should, every comparison, every connective.
 /// </summary>
 public sealed class SpanColumnFilterTests(ITestOutputHelper log)
 {
@@ -66,11 +66,11 @@ public sealed class SpanColumnFilterTests(ITestOutputHelper log)
     }
 
     private static SpanRecord Span(ulong id, (byte[] Map, int ResourceBytes) attributes = default, string name = "GET /orders", string service = "orders",
-                                   long duration = 1_000_000, SpanStatusCode status = SpanStatusCode.Unset, SpanKind kind = SpanKind.Server, short http = 0, ulong parent = 0, ulong trace = 1) => new()
+                                   long duration = 1_000_000, SpanStatusCode status = SpanStatusCode.Unset, SpanKind kind = SpanKind.Server, short http = 0, ulong parent = 0, ulong trace = 1, byte[]? more = null) => new()
     {
         TraceId = new TraceId(trace, trace), SpanId = new SpanId(id), ParentSpanId = new SpanId(parent), StartTimeUnixNano = RandomSpans.Noon + (long)id * 1000,
         DurationNanos = duration, Name = name, ServiceName = service, Kind = kind, Status = status, HttpStatusCode = http,
-        AttributesBytes = attributes.Map, ResourceBytes = attributes.ResourceBytes,
+        AttributesBytes = attributes.Map, ResourceBytes = attributes.ResourceBytes, MoreBytes = more,
     };
 
     /// <summary>The rows the filter keeps of <paramref name="rows"/>, or of all.</summary>
@@ -121,7 +121,7 @@ public sealed class SpanColumnFilterTests(ITestOutputHelper log)
     private sealed class Maps(Random rng, bool clean)
     {
         private readonly ArrayBufferWriter<byte> _bytes = new();
-        private readonly List<byte[]> _resources = [];
+        private readonly List<byte[]> _resources = [], _mores = [];
 
         private void Raw(params ReadOnlySpan<byte> bytes) => _bytes.Write(bytes);
 
@@ -215,6 +215,26 @@ public sealed class SpanColumnFilterTests(ITestOutputHelper log)
             return (map, known);
         }
 
+        /// <summary>A status text and some events, whose maps are like the spans'; the same again as often as not.</summary>
+        public byte[] NextMore()
+        {
+            if (_mores.Count > 0 && rng.Next(2) == 0) return _mores[rng.Next(_mores.Count)];
+            if (!clean && rng.Next(15) == 0) return rng.Next(3) switch { 0 => [0xC1], 1 => [0x92, 0xC0], _ => [0x91, 0x05] };      // not laid out as it should be
+            var parts  = new List<byte> { 0x92 };
+            byte[] text = Encoding.UTF8.GetBytes(Texts[rng.Next(Texts.Length)]);
+            parts.AddRange(rng.Next(2) == 0 ? [0xC0] : [(byte)(0xA0 | text.Length), .. text]);
+            int events = rng.Next(4);
+            parts.Add((byte)(0x90 | events));
+            for (; events > 0; events--)
+            {
+                byte[] name = Encoding.UTF8.GetBytes(Names[rng.Next(Names.Length)]);
+                int    own  = rng.Next(4);
+                parts.AddRange([0x93, 5, (byte)(0xA0 | name.Length), .. name, (byte)(0x80 | own), .. Pairs(own)]);
+            }
+            _mores.Add([.. parts]);
+            return _mores[^1];
+        }
+
         private static int CountOf(byte[] pairs)
         {
             int count = 0;
@@ -248,13 +268,14 @@ public sealed class SpanColumnFilterTests(ITestOutputHelper log)
         var spans = new SpanRecord[count];
         int  kinds = rng.Next(1, 7), names = rng.Next(1, Names.Length + 1), services = rng.Next(1, Services.Length + 1);
         bool http = rng.Next(3) != 0, errors = rng.Next(3) != 0, roots = rng.Next(4) != 0;
+        int  none = rng.Next(4) switch { 0 => 1, 1 => 0, _ => 3 };                       // of the spans one in so many has events, or no span
         ulong trace = 1;
         for (int i = 0; i < count; i++)
         {
             if (rng.Next(5) == 0) trace++;
             spans[i] = Span((ulong)i + 1, maps.Next(), Names[rng.Next(names)], Services[rng.Next(services)], Lengths[rng.Next(rng.Next(Lengths.Length) + 1)],
                             (SpanStatusCode)rng.Next(errors ? 3 : 2), (SpanKind)rng.Next(kinds), http && rng.Next(2) == 0 ? new short[] { 200, 204, 404, 500, -1, short.MaxValue }[rng.Next(6)] : (short)0,
-                            roots && rng.Next(3) == 0 ? 0UL : (ulong)rng.Next(1, count + 9), trace);
+                            roots && rng.Next(3) == 0 ? 0UL : (ulong)rng.Next(1, count + 9), trace, none > 0 && rng.Next(none) == 0 ? maps.NextMore() : null);
         }
         return spans;
     }
@@ -285,7 +306,15 @@ public sealed class SpanColumnFilterTests(ITestOutputHelper log)
 
     private static TraceQLOp Op(Random rng) => rng.Next(40) == 0 ? (TraceQLOp)17 : (TraceQLOp)rng.Next(6);
 
-    private static (SpanPredicate, string) Leaf(Random rng)
+    /// <summary>A question about one value, and the same about the values that events have under its name, the events' names, or the status texts.</summary>
+    private static (SpanPredicate, string) OfMore(Random rng, (SpanPredicate Asked, string Said) one) =>
+        one.Asked is AttributePredicate or AttributePresencePredicate or RegexPredicate { Target: RegexTarget.Attribute } && rng.Next(3) == 0
+            ? (SpanMoreField)rng.Next(3) is var field ? (new SpanMorePredicate(field, one.Asked), $"{field}: {one.Said}") : default
+            : one;
+
+    private static (SpanPredicate, string) Leaf(Random rng) => OfMore(rng, LeafOfASpan(rng));
+
+    private static (SpanPredicate, string) LeafOfASpan(Random rng)
     {
         var    op  = Op(rng);
         string key = rng.Next(12) == 0 ? "nowhere" : Keys[rng.Next(Keys.Length)];
@@ -685,6 +714,123 @@ public sealed class SpanColumnFilterTests(ITestOutputHelper log)
         Assert.False(filter.May(in page.Entry, page.Index));
         Assert.True(index.Disowns(SpanTerms.Unread) && index.Disowns(SpanTerms.Unfiled(5)));
         Assert.False(page.Index.Disowns(SpanTerms.Unread) || page.Index.Disowns(SpanTerms.Unfiled(5)));
+    }
+
+    // ── What an index has of the events ─────────────────────────────────────
+
+    private static SpanPredicate Ql(string filter) => TraceQLParser.Parse($"{{ {filter} }}");
+
+    private static byte[] More(string? status, params SpanMoreSample.Event[] events) => new SpanMoreSample { Status = status, Events = [.. events] }.Bytes();
+
+    [Fact]
+    public void An_index_rules_a_page_out_by_what_no_event_of_its_spans_has()
+    {
+        string trace = new('x', SpanPageIndex.LongestFiled - 1);
+        using var page = new OnePage([.. Enumerable.Range(1, 300).Select(i => Span((ulong)i, One("place", "Yard"), more: i % 50 != 0 ? null : More(i == 50 ? null : "No answer " + i,
+            new(1, "exception", ("exception.type", "Timeout"), ("attempt", i), ("place", "deep")),
+            new(2, "Retry",     ("wait", "0.50"), ("last", true), ("hosts", new object?[] { "a" }), ("exception.stacktrace", trace + (i == 50 ? "y" : "yz"))))))]);
+
+        foreach (string absent in new[]
+        {
+            "event.nobody = 1", "event.nobody != nil", "event.nobody =~ \".*\"", "event.nobody !~ \"a.*\"", "!(event.nobody = 1)", "event.exception.type = Other", "!(event.exception.type != Other)", "event.exception.type =~ Other",
+            "event.attempt = 51", "event.attempt = \"51\"", "event.wait = 0.6", "event.last = false", "event:name = timeout", "event:name = log", "statusMessage = \"No answer 50\"", "statusMessage = exception",
+            "event.place = Yard", ".place = deep", "event.hosts = a && event.nobody = 1", "status = unset && event.nobody = 1", "event.nobody = 1 || event:name = log",
+        })
+        {
+            Assert.True(RulesOut(page, Ql(absent)), absent);
+            AssertAnswers(page, Ql(absent), absent);
+        }
+
+        foreach (string there in new[]
+        {
+            "event.exception.type = TIMEOUT", "event.exception.type != Timeout", "event.exception.type =~ \"T.*\"", "event.attempt = 100", "event.attempt = \"0100\"", "event.attempt > 1000", "event.wait = 0.5", "event.last = True",
+            "event:name = Exception", "event:name = retry", "event:name != nil", "statusMessage = \"no answer 100\"", "statusMessage != nil", "event.place = DEEP",
+            "event.hosts = a",                                                         // a list is no value, and the index says only that it has one
+            $"event.exception.stacktrace = \"{trace}y\"",
+            $"event.exception.stacktrace = other",                                      // a long text has no entry
+        })
+        {
+            Assert.False(RulesOut(page, Ql(there)), there);
+            AssertAnswers(page, Ql(there), there);
+        }
+
+        // The spans without events are an answer to these, and the index is not asked.
+        foreach (string none in new[] { "event.attempt = nil", "event:name = nil", "statusMessage = nil", "!(event:name != nil)" })
+        {
+            using var filter = new SpanColumnFilter(Ql(none));
+            Assert.False(filter.AsksIndex);
+            Assert.True(filter.May(in page.Entry, page.Index));
+            AssertAnswers(page, Ql(none), none);
+        }
+    }
+
+    /// <summary>A page whose spans have none of it is not read for it, and one whose index was made before it was filed always is.</summary>
+    [Fact]
+    public void An_index_says_whether_it_has_anything_of_the_events()
+    {
+        using var without = new OnePage(Span(1, One("a", "x")));
+        using var with    = new OnePage(Span(1, One("a", "x"), more: More("no answer", new SpanMoreSample.Event(1, "log", ("a", "x")))));
+        Assert.True(without.Index.KnowsMore && with.Index.KnowsMore);
+        foreach (string filter in new[] { "event.a = x", "event:name = log", "statusMessage = \"no answer\"", "event.a != nil" })
+        {
+            Assert.True(RulesOut(without, Ql(filter)), filter);
+            Assert.False(RulesOut(with, Ql(filter)), filter);
+        }
+
+        foreach (int version in new[] { 0, SpanPageIndex.MoreVersion + 1 })                    // 0: it has not the column
+        {
+            using var older = new SpanPageIndex();
+            older.Open(WithMoreOf(without.IndexBytes, version));
+            Assert.False(older.KnowsMore);
+            using var events = new SpanColumnFilter(Ql("event.a = x"));
+            using var spans  = new SpanColumnFilter(Ql(".a = y"));
+            Assert.True(events.May(in without.Entry, older));
+            Assert.False(spans.May(in without.Entry, older));                                  // of the attributes it says what it said
+            older.Open(with.IndexBytes);
+            Assert.True(older.KnowsMore);
+            older.Open(WithMoreOf(with.IndexBytes, version));
+            Assert.False(older.KnowsMore);
+        }
+    }
+
+    /// <summary>The same index, which says another thing of whether the events are filed, or nothing.</summary>
+    private static byte[] WithMoreOf(byte[] index, int version)
+    {
+        using var table = new SpanTable();
+        using var ints  = new Pooled<long>();
+        using var fixeds = new PooledBytes();
+        using var write = new PageAssembler(1);
+        using var bytes = new PooledBytes();
+        table.Open(index);
+        write.Begin();
+        write.IntChunk(ChunkKind.TableColumn, SpanPageIndex.About, table.Ints(SpanPageIndex.About, 2, ints), tryDelta: false);
+        int length = table.Count(SpanPageIndex.Filter);
+        table.Fixed(SpanPageIndex.Filter, length, 1, fixeds);
+        write.OpaqueChunk(ChunkKind.TableColumn, SpanPageIndex.Filter, length, fixeds.Written);
+        if (version > 0) write.IntChunk(ChunkKind.TableColumn, SpanPageIndex.More, [version], tryDelta: false);
+        write.Finish(1, 0, 0, bytes);
+        return bytes.Written.ToArray();
+    }
+
+    /// <summary>What many spans have alike is asked once, and of a page that has nothing of it nothing is unpacked.</summary>
+    [Fact]
+    public void Events_that_spans_have_alike_are_asked_once()
+    {
+        using var page = new OnePage([.. Enumerable.Range(1, 500).Select(i => Span((ulong)i, duration: i, more: i % 2 == 0 ? null : More(null, new SpanMoreSample.Event(1, "exception", ("exception.type", "Error" + i % 5)))))]);
+        Assert.Equal(5, Matches("event.exception.type =~ \"Error[12]\""));
+        Assert.Equal(5, Matches("event:name =~ \"ex.*\""));                                  // one a distinct piece of it, whatever is the same in two
+        Assert.Equal(1, Matches("duration = 7ns && event.exception.type =~ \"Error[12]\""));
+        Assert.Equal(0, Matches("duration = 8ns && event.exception.type =~ \"Error[12]\""));
+        Assert.Equal(0, Matches("event.other =~ \"Error[12]\""));
+
+        long Matches(string filter)
+        {
+            var predicate = Ql(filter);
+            var budget    = new TraceQLMatchBudget(TimeSpan.FromMinutes(1), TimeProvider.System);
+            using var columns = new SpanColumnFilter(predicate, budget);
+            Assert.Equal(Selected(predicate, page.Spans), Kept(columns, page.Page));
+            return budget.MatchesForTest;
+        }
     }
 
     /// <summary>One value of a map that cannot be read hides itself and nothing beside it.</summary>
