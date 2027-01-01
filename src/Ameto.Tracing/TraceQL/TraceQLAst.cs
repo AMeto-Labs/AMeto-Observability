@@ -72,7 +72,8 @@ public abstract class SpanPredicate
 
     /// <summary>
     /// Whether <see cref="Evaluate"/> looks at what a span has besides its attributes, its events and the text of its status
-    /// (<see cref="SpanRecord.MoreBytes"/>). A store that asks such a one puts it into the span; of any other it does not.
+    /// (<see cref="SpanRecord.MoreBytes"/>): who asks it of spans puts that into them for such a one alone. Of the pages of a file
+    /// it is not asked so, they know <see cref="SpanMorePredicate"/>, the only one there is.
     /// </summary>
     internal virtual bool ReadsMore => false;
 }

@@ -402,6 +402,9 @@ internal sealed class SpanColumnFilter : IDisposable
 
         /// <summary>False when no value the page has under the name gives the answer.</summary>
         public virtual bool May(SpanPageIndex index) => true;
+
+        /// <summary>Whether a text that is too long to have an entry (<see cref="SpanPageIndex.LongestFiled"/>) may give the answer.</summary>
+        public virtual bool MayBeLong => true;
     }
 
     private sealed class Compared : Question
@@ -430,6 +433,10 @@ internal sealed class SpanColumnFilter : IDisposable
             if (value.IsNumber) _number = value.Number;
             _asksRange = number && !equal;
             _asksEntry = equal && (number || !value.IsNumber);
+
+            // Texts equal but for their case have as many UTF-16 units, and a unit is three bytes at the most. A number may have any
+            // number of zeros before it.
+            MayBeLong  = !_asksEntry || number || value.StringVal?.Length > SpanPageIndex.LongestFiled / 3;
             if (number) _entry = SpanTerms.Number(bucket, _number);
             else if (_asksEntry)
             {
@@ -449,6 +456,8 @@ internal sealed class SpanColumnFilter : IDisposable
         public override bool Keeps(in SpanAttrValue value) => AttributePredicate.CompareAttr(in value, _op, in _value) == _wanted;
 
         public override bool AsksValues => _asksEntry || _asksRange;
+
+        public override bool MayBeLong { get; }
 
         public override bool May(SpanPageIndex index)
         {
@@ -633,7 +642,7 @@ internal sealed class SpanColumnFilter : IDisposable
 
         public override bool May(in PageEntry page, SpanPageIndex? index) =>
             _ofNone || index is not { KnowsMore: true }
-            || (index.MayHold(_bucket) && (_question is null || _question.May(index) || index.Disowns(SpanTerms.Unfiled(_bucket))));
+            || (index.MayHold(_bucket) && (_question is null || _question.May(index) || (_question.MayBeLong && index.Disowns(SpanTerms.Unfiled(_bucket)))));
 
         public override void Narrow(SpanColumnFilter of, SpanPage page, Span<ulong> rows)
         {

@@ -737,6 +737,8 @@ public sealed class SpanColumnFilterTests(ITestOutputHelper log)
             "event.nobody = 1", "event.nobody != nil", "event.nobody =~ \".*\"", "event.nobody !~ \"a.*\"", "!(event.nobody = 1)", "event.exception.type = Other", "!(event.exception.type != Other)", "event.exception.type =~ Other",
             "event.attempt = 51", "event.attempt = \"51\"", "event.wait = 0.6", "event.last = false", "event:name = timeout", "event:name = log", "statusMessage = \"No answer 50\"", "statusMessage = exception",
             "event.place = Yard", ".place = deep", "event.hosts = a && event.nobody = 1", "status = unset && event.nobody = 1", "event.nobody = 1 || event:name = log",
+            "event.exception.stacktrace = other",                                       // though some are too long to be there: this one is not
+            "event.hosts = a",                                                         // a list is no value
         })
         {
             Assert.True(RulesOut(page, Ql(absent)), absent);
@@ -747,9 +749,9 @@ public sealed class SpanColumnFilterTests(ITestOutputHelper log)
         {
             "event.exception.type = TIMEOUT", "event.exception.type != Timeout", "event.exception.type =~ \"T.*\"", "event.attempt = 100", "event.attempt = \"0100\"", "event.attempt > 1000", "event.wait = 0.5", "event.last = True",
             "event:name = Exception", "event:name = retry", "event:name != nil", "statusMessage = \"no answer 100\"", "statusMessage != nil", "event.place = DEEP",
-            "event.hosts = a",                                                         // a list is no value, and the index says only that it has one
+            "event.hosts = 5",                                                         // and that it is a list, the index does not say
             $"event.exception.stacktrace = \"{trace}y\"",
-            $"event.exception.stacktrace = other",                                      // a long text has no entry
+            $"event.exception.stacktrace = \"{trace}zz\"",                              // a long text has no entry
         })
         {
             Assert.False(RulesOut(page, Ql(there)), there);
@@ -771,11 +773,51 @@ public sealed class SpanColumnFilterTests(ITestOutputHelper log)
     [InlineData(1, false)]
     public void A_text_of_an_event_is_filed_up_to_a_kilobyte(int longer, bool filed)
     {
-        string text = new('x', SpanPageIndex.LongestFiled + longer);
-        using var page = new OnePage(Span(1, One("a", "x"), more: More(null, new SpanMoreSample.Event(1, "exception", ("exception.stacktrace", text)))));
-        Assert.Equal(filed, RulesOut(page, Ql("event.exception.stacktrace = other")));
-        Assert.False(RulesOut(page, Ql($"event.exception.stacktrace = {text}")));
-        AssertAnswers(page, Ql($"event.exception.stacktrace = {text}"), "the text itself");
+        string text = new('x', SpanPageIndex.LongestFiled + longer), other = new('y', text.Length);
+        using var page = new OnePage(Span(1, One("a", "x"), more: More(text, new SpanMoreSample.Event(1, "exception", ("exception.stacktrace", text)))));
+        foreach (string name in new[] { "event.exception.stacktrace", "statusMessage" })
+        {
+            Assert.Equal(filed, RulesOut(page, Ql($"{name} = {other}")));
+            Assert.Equal(filed, RulesOut(page, Ql($"!({name} != {other})")));
+            Assert.Equal(filed, RulesOut(page, Ql($"{name} = 5")));
+            Assert.Equal(filed, RulesOut(page, Ql($"{name} = \"5\"")));
+            Assert.True(RulesOut(page, Ql($"{name} = other")));                                // a short one is equal to no long one
+            foreach (string there in new[] { $"{name} = {text}", $"{name} != other", $"{name} !~ \"y.*\"", $"{name} > other" })
+            {
+                Assert.False(RulesOut(page, Ql(there)), there);
+                AssertAnswers(page, Ql(there), there);
+            }
+        }
+    }
+
+    /// <summary>A long text may read as a small number, and is found by it.</summary>
+    [Fact]
+    public void A_number_with_a_thousand_zeros_is_found()
+    {
+        using var page = new OnePage(Span(1, One("a", "x"), more: More(new string('0', SpanPageIndex.LongestFiled) + "5")));
+        foreach (string there in new[] { "statusMessage = 5", "statusMessage > 4" })
+        {
+            Assert.Single(Selected(Ql(there), page.Spans));
+            Assert.False(RulesOut(page, Ql(there)), there);
+            AssertAnswers(page, Ql(there), there);
+        }
+    }
+
+    /// <summary>
+    /// Whether a question may be about a text that has no entry is told by its letters and not by its bytes: one in letters of two bytes may be
+    /// equal, but for the case, to one in letters of three.
+    /// </summary>
+    [Theory]
+    [InlineData(SpanPageIndex.LongestFiled / 3, true)]
+    [InlineData(SpanPageIndex.LongestFiled / 3 + 1, false)]
+    public void A_question_is_as_long_as_its_letters_may_be_in_another_case(int letters, bool filed)
+    {
+        string text = new('ⱥ', letters), asked = new('Ⱥ', letters), other = new('Ⱦ', letters);
+        Assert.Equal((3 * letters, 2 * letters), (Encoding.UTF8.GetByteCount(text), Encoding.UTF8.GetByteCount(asked)));
+        using var page = new OnePage(Span(1, One("a", "x"), more: More(text)));
+        Assert.Single(Selected(Ql($"statusMessage = \"{asked}\""), page.Spans));
+        Assert.False(RulesOut(page, Ql($"statusMessage = \"{asked}\"")));
+        Assert.Equal(filed, RulesOut(page, Ql($"statusMessage = \"{other}\"")));
     }
 
     /// <summary>A page whose spans have none of it is not read for it, and one whose index was made before it was filed always is.</summary>
@@ -807,8 +849,8 @@ public sealed class SpanColumnFilterTests(ITestOutputHelper log)
         }
     }
 
-    /// <summary>The same index, which says another thing of whether the events are filed, or nothing.</summary>
-    private static byte[] WithMoreOf(byte[] index, int version)
+    /// <summary>The same index, which says another thing of whether the events are filed, or nothing for 0.</summary>
+    internal static byte[] WithMoreOf(byte[] index, int version)
     {
         using var table = new SpanTable();
         using var ints  = new Pooled<long>();
@@ -821,6 +863,13 @@ public sealed class SpanColumnFilterTests(ITestOutputHelper log)
         int length = table.Count(SpanPageIndex.Filter);
         table.Fixed(SpanPageIndex.Filter, length, 1, fixeds);
         write.OpaqueChunk(ChunkKind.TableColumn, SpanPageIndex.Filter, length, fixeds.Written);
+        foreach (int column in new[] { SpanPageIndex.RangeKeys, SpanPageIndex.RangeBounds, SpanPageIndex.Marks })
+        {
+            length = table.Count(column);
+            if (length == 0) continue;
+            table.Fixed(column, length, sizeof(ulong), fixeds);
+            write.OpaqueChunk(ChunkKind.TableColumn, column, length, fixeds.Written);
+        }
         if (version > 0) write.IntChunk(ChunkKind.TableColumn, SpanPageIndex.More, [version], tryDelta: false);
         write.Finish(1, 0, 0, bytes);
         return bytes.Written.ToArray();

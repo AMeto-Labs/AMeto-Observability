@@ -1403,6 +1403,62 @@ public sealed class SpanReadsTests(ITestOutputHelper log) : IDisposable
         }
     }
 
+    /// <summary>
+    /// A file from before the events were filed has indexes that say nothing of them: its pages are read for a question about them, and the spans found
+    /// that have what it asks for. So they are once a merge has taken such pages over as they lie.
+    /// </summary>
+    [Fact]
+    public void Pages_whose_indexes_know_nothing_of_the_events_are_read_for_them()
+    {
+        var rng   = new Random(7);
+        var size  = new PageSize(12, 4000);
+        var store = NewStore(rng, traces: 80, size);
+        for (int file = 0; file < store.Files.Count; file++)
+            if (file % 3 != 0) ForgetEvents(store, file);
+        AssertFound();
+        for (int i = 0; i < 6; i++) Merge(store, rng, size);
+        AssertFound();
+
+        void AssertFound()
+        {
+            var (ofOthers, all) = (0, 0);
+            Read(read =>
+            {
+                foreach (var file in store.Files)
+                    for (int page = 0; page < file.Pages.Length; page++, all++) ofOthers += file.OpenIndex(page, read).KnowsMore ? 0 : 1;
+            });
+            Assert.InRange(ofOthers, 5, all - 5);
+            foreach (string filter in new[]
+            {
+                "event:name = exception", "event:name != nil", "event:name = nil", "event:name = nobody", "event.key.1 > 20000", "event.exception.message =~ \"The bank.*\"", "statusMessage != nil", "event.nobody = 1",
+                "event:name = exception && status = error", "!(event:name = exception)", "event:name = exception || duration > 1s",
+            })
+            {
+                var predicate = TraceQLParser.Parse($"{{ {filter} }}");
+                var evaluator = new SpanPredicateEvaluator(predicate);
+                var (came, _) = Scan(store, new SpanScan { FromNano = long.MinValue, ToNano = long.MaxValue, Predicate = predicate, Limit = 100_000 });
+                Assert.Equal(Texts(store.Distinct.Where(s => evaluator.Evaluate(s) == true)), Texts(came));
+            }
+        }
+    }
+
+    /// <summary>Puts in place of one file of the store the same with indexes that say of the events what another build would.</summary>
+    private void ForgetEvents(Store store, int file)
+    {
+        var    whole = store.Files[file];
+        byte[] bytes = File.ReadAllBytes(whole.FilePath);
+        foreach (var page in whole.Pages)
+        {
+            int    at    = (int)page.IndexOffset;
+            byte[] index = SpanColumnFilterTests.WithMoreOf(bytes[at..(at + page.IndexLength)], SpanPageIndex.MoreVersion + 1);
+            Assert.Equal(page.IndexLength, index.Length);
+            index.CopyTo(bytes, at);
+        }
+        string path = Path.Combine(_dir, $"{_named++}.trc");
+        File.WriteAllBytes(path, bytes);
+        store.Files[file] = Open(path);
+    }
+
     [Fact]
     public void Figures_that_cannot_be_read_are_not_counted_in_part()
     {

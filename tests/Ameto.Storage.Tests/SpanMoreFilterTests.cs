@@ -109,7 +109,7 @@ public sealed class SpanMoreFilterTests
         bool? answer  = predicate.Evaluate(Span(more));
         Assert.Equal(answer, new SpanPredicateEvaluator(predicate).Evaluate(Span(more)));
         Assert.Equal(answer is null ? null : !answer, new SpanPredicateEvaluator(new NotPredicate(predicate)).Evaluate(Span(more)));
-        if (!filter.Contains('x')) Assert.Equal(answer, new SpanPredicateEvaluator(predicate).Evaluate(Span(more, attributes: false)));
+        if (!filter.StartsWith(".x ")) Assert.Equal(answer, new SpanPredicateEvaluator(predicate).Evaluate(Span(more, attributes: false)));
         return answer;
     }
 
