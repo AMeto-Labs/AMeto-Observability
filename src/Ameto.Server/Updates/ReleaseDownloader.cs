@@ -39,6 +39,9 @@ internal sealed class ReleaseDownloader
 
     internal TimeSpan ClientTimeout => _http.Timeout;
 
+    /// <summary>What is free beside a path; negative when unknown.</summary>
+    internal Func<string, long> FreeBytes { get; init; } = InPlaceUpdate.FreeBytes;
+
     /// <summary>The whole of a small text file.</summary>
     /// <exception cref="HttpRequestException">It could not be downloaded; the message names the file and the reason.</exception>
     public Task<string> ReadTextAsync(ReleaseAsset file, CancellationToken ct) =>
@@ -46,6 +49,7 @@ internal sealed class ReleaseDownloader
 
     /// <summary>Saves a file to <paramref name="path"/>, telling the bytes received and the total (0 while unknown).</summary>
     /// <exception cref="HttpRequestException">It could not be downloaded; the message names the file and the reason.</exception>
+    /// <exception cref="IOException">It could not be written, or there is no room for it: said before the first byte is.</exception>
     public Task SaveAsync(ReleaseAsset file, string path, Action<long, long> progress, CancellationToken ct) =>
         WithRetriesAsync(file, async (alive, token) =>
         {
@@ -55,6 +59,9 @@ internal sealed class ReleaseDownloader
             long total = res.Content.Headers.ContentLength ?? 0;
             long done  = 0;
             progress(0, total);
+
+            File.Delete(path);      // of an earlier download: its room counts
+            InPlaceUpdate.RequireRoom(Path.GetDirectoryName(Path.GetFullPath(path))!, total, FreeBytes);
 
             await using var src = await res.Content.ReadAsStreamAsync(token).ConfigureAwait(false);
             await using var dst = File.Create(path);
