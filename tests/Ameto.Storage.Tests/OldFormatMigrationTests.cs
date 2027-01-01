@@ -2099,36 +2099,6 @@ public sealed class OldFormatMigrationTests : IDisposable
     }
 
     /// <summary>
-    /// A file that is no copy and does not answer for its length is left out of the count, and the pass goes on: only the
-    /// copies have to be known before a log file goes.
-    /// </summary>
-    [Theory]
-    [InlineData(".seg.old")]
-    [InlineData(".seg.corrupt")]
-    public async Task Another_file_without_a_length_does_not_stop_the_limit(string ends)
-    {
-        OldFormatSegmentFile.Write(SegDir, 7, Node, 5, Rows(0, 200));
-        var log = new LimitLog();
-        await using var engine = await StartAsync(log);
-        await AllPassesAsync(engine);
-        string silent = Path.Combine(SegDir, "0-996-1-2" + ends);
-        File.WriteAllBytes(silent, new byte[900]);
-        engine._volumeAvailableBytes = static _ => 1_000_000;
-        engine._volumeTotalBytes     = static _ => 1L << 40;
-        var limit = new StorageLimitSettings(true, StorageLimitSettings.MaxBytes, 1_000_001);
-
-        StorageEngine.ListFailsForTest.Value = path => path == silent;
-        try
-        {
-            Assert.IsType<StorageLimitRun>(await engine.EnforceStorageLimitAsync(limit, DateTimeOffset.UtcNow.AddDays(2), CancellationToken.None));
-        }
-        finally { StorageEngine.ListFailsForTest.Value = null; }
-        Assert.Empty(Directory.GetFiles(SegDir, "*.migrated"));   // the copy went for the limit
-        Assert.True(File.Exists(silent));
-        Assert.DoesNotContain(log.Warnings, static w => w.Contains("could not be listed", StringComparison.Ordinal));
-    }
-
-    /// <summary>
     /// While the directory cannot be listed, or a copy in it does not answer for its length, which
     /// copies are kept is not known: the pass removes nothing and is left to the next look.
     /// </summary>

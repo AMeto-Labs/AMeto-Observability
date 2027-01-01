@@ -1496,10 +1496,10 @@ public static class EndpointMapper
     /// The filter a live tail reads by, poll after poll. It is compiled once, but for one that compares
     /// <c>@t</c> to a literal: a time without a date is of the day it is read on, so each poll compiles that one.
     ///
-    /// <para>A poll counts for itself what it left undecided. The repeats of a pattern that ran out of time it shares
+    /// <para>A poll counts for itself what it left undecided. Of a filter that is kept, the repeats of a pattern that ran out of time it shares
     /// with the polls before it, back to the last that gave a row: a tail starts after the last row it gave, so until
     /// it gives another it reads the same events at every poll, and a value the pattern is slow on would be read
-    /// three times at each.</para>
+    /// three times at each. One that is compiled anew has new repeats.</para>
     /// </summary>
     internal sealed class TailFilters
     {
