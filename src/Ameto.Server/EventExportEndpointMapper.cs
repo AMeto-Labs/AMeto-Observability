@@ -31,15 +31,6 @@ public static class EventExportEndpointMapper
     /// <summary>How much of an export is written before it is sent on.</summary>
     private const int SendBytes = 64 * 1024;
 
-    /// <summary>
-    /// How many exports are found and sent at once. An export gives its search slot back before it is
-    /// sent, so that a slow download holds no search up, and the slots no longer bound how many
-    /// selections are in memory: this does, and never by more than there are slots (<see cref="QueryGuard.Limit"/>).
-    /// </summary>
-    internal const int MaxAtOnce = 4;
-
-    private static int _exports;
-
     private static readonly JsonWriterOptions PropsJson = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     public static void MapEventExportEndpoints(this WebApplication app)
@@ -85,9 +76,9 @@ public static class EventExportEndpointMapper
                 wanted[raw] = MillisecondOf(at);
             }
 
+            if (!guard.TryEnterExport()) return EndpointMapper.Refused(ctx);
             try
             {
-                if (Interlocked.Increment(ref _exports) > Math.Min(MaxAtOnce, guard.Limit)) return EndpointMapper.Refused(ctx);
                 var (found, refused) = await ReadAsync(ctx, executor, storage, guard, wanted);
                 if (found is null) return refused!;
 
@@ -109,7 +100,7 @@ public static class EventExportEndpointMapper
                 }
                 return Results.Empty;
             }
-            finally { Interlocked.Decrement(ref _exports); }
+            finally { guard.LeaveExport(); }
         }).RequireAuthorization(AuthServiceExtensions.PolicyViewLogs);
     }
 

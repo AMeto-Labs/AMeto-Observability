@@ -183,6 +183,9 @@ public sealed class LogGroupScan
     /// <summary>True when the run stopped before a bar because <see cref="MaxScanned"/> events were counted.</summary>
     public bool HitScanLimit { get; private set; }
 
+    /// <summary>Why events may be missing from the bars that were counted, or null (<see cref="CompiledFilter.PartialReason"/>).</summary>
+    public string? FilterReason => _filter.PartialReason;
+
     /// <summary>
     /// The oldest bar that was counted: every bar from it on is whole, and none before it is in the
     /// answer. 0 when the whole range was counted; <see cref="Bars"/> while no bar was.

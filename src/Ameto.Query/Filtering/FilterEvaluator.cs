@@ -62,6 +62,29 @@ public static class FilterEvaluator
     }
 
     /// <summary>
+    /// As <see cref="Matches"/>, for a filter with a pattern that may run out of time: null where the answer hangs on a
+    /// value nothing was learned of. A <c>not</c> of such a value is as unknown as the value, an <c>and</c> with a side
+    /// that is false is false and an <c>or</c> with a side that is true is true, whatever the other side is. Only the
+    /// chain's own nodes and the two pattern predicates are read here: every other predicate always has an answer.
+    /// </summary>
+    internal static bool? Decide(FilterNode filter, LogEvent ev, RegexTries tries)
+    {
+        switch (filter)
+        {
+            case AndNode and:
+                bool? left = Decide(and.Left, ev, tries);
+                return left == false ? false : left & Decide(and.Right, ev, tries);
+            case OrNode or:
+                bool? either = Decide(or.Left, ev, tries);
+                return either == true ? true : either | Decide(or.Right, ev, tries);
+            case NotNode not:                  return !Decide(not.Operand, ev, tries);
+            case RegexMatchNode match:         return DecideRegexMatch(match, ev, tries);
+            case RegexExtractCompareNode part: return DecideRegexExtract(part, ev, tries);
+            default:                           return Matches(filter, ev);
+        }
+    }
+
+    /// <summary>
     /// The function predicates — everything the tagged switch above does not shortcut. Kept as
     /// a type switch on purpose: these are dozens of one-off shapes, each already an order of
     /// magnitude more expensive than the dispatch that finds it, and one list of them is easier
@@ -122,7 +145,7 @@ public static class FilterEvaluator
             FromBase64CompareNode fb64    => EvalFromBase64Compare(fb64, ev),
             ToBase64CompareNode tb64      => EvalToBase64Compare(tb64, ev),
             RegexMatchNode rxm            => EvalRegexMatch(rxm, ev),
-            RegexExtractCompareNode rxe   => EvalRegexExtract(rxe, ev),
+            RegexExtractCompareNode rxe   => DecideRegexExtract(rxe, ev, tries: null) == true,
             InNode inNode                 => EvalIn(inNode, ev),
             InSetNode set                 => set.Matches(ev),
             // Answered before the scan, never during it: see FilterScan.
@@ -2151,45 +2174,68 @@ public static class FilterEvaluator
 
     private static bool EvalRegexMatch(RegexMatchNode node, LogEvent ev) =>
         node.AnyElement
-            ? AnyElement(ev, node.Property, node, static (value, n) => RegexAgainst(value, n.Compiled))
-            : RegexAgainst(GetValue(ev, node.Property), node.Compiled);
+            ? AnyElement(ev, node.Property, node, static (value, n) => RegexAgainst(value, n.Compiled, tries: null) == true)
+            : RegexAgainst(GetValue(ev, node.Property), node.Compiled, tries: null) == true;
 
-    private static bool RegexAgainst(object? val, Regex compiled)
+    /// <summary>
+    /// <see cref="EvalRegexMatch"/> for a pattern that may run out of time. Of several elements one that matches decides,
+    /// though another ran out; with none, one that ran out leaves the row undecided.
+    /// </summary>
+    private static bool? DecideRegexMatch(RegexMatchNode node, LogEvent ev, RegexTries tries)
     {
-        if (val is IList list && val is not byte[] && val is not string)
+        if (!node.AnyElement) return RegexAgainst(GetValue(ev, node.Property), node.Compiled, tries);
+
+        var elements = new ElementsRead(node.Compiled, tries);
+        return AnyElement(ev, node.Property, elements, static (value, read) => read.Matches(value)) ? true
+             : elements.RanOut ? null : false;
+    }
+
+    /// <summary>The elements of a <c>[%]</c> as they are read, and whether the pattern ran out of time on one.</summary>
+    private sealed class ElementsRead(Regex pattern, RegexTries tries)
+    {
+        public bool RanOut { get; private set; }
+
+        public bool Matches(object? value)
         {
-            for (int i = 0; i < list.Count; i++)
-                if (Text(list[i]) is { } s && IsMatch(compiled, s)) return true;
-            return false;
+            bool? matches = RegexAgainst(value, pattern, tries);
+            RanOut |= matches is null;
+            return matches == true;
         }
-        return Text(val) is { } sv && IsMatch(compiled, sv);
     }
 
     /// <summary>
-    /// One value against a pre-compiled pattern. A timeout can only come from the
-    /// backtracking fallback — the linear engine is compiled without one precisely so that
-    /// a big value on a loaded box cannot go missing — and there it means this ONE value
-    /// defeated a pattern that is capable of catastrophic backtracking. Answering "no
-    /// match" for it keeps the query alive instead of killing it halfway through a stream.
+    /// A value, or any of a list, against a pattern; null where the pattern ran out of time and nothing else matched. Only
+    /// the backtracking fallback can run out: the linear engine is compiled without a clock precisely so that a big value
+    /// on a loaded box cannot go missing.
     /// </summary>
-    private static bool IsMatch(Regex rx, string input)
+    private static bool? RegexAgainst(object? val, Regex compiled, RegexTries? tries)
     {
-        try { return rx.IsMatch(input); }
-        catch (RegexMatchTimeoutException) { return false; }
+        if (val is IList list && val is not byte[])
+        {
+            bool? any = false;
+            for (int i = 0; i < list.Count && any != true; i++)
+                if (Text(list[i]) is { } s) any |= RegexTries.IsMatch(compiled, s, tries);
+            return any;
+        }
+        return Text(val) is { } sv ? RegexTries.IsMatch(compiled, sv, tries) : false;
     }
 
-    private static bool EvalRegexExtract(RegexExtractCompareNode node, LogEvent ev)
+    /// <summary>The group a pattern finds in a value, or in any of a list, compared; null as <see cref="RegexAgainst"/>.</summary>
+    private static bool? DecideRegexExtract(RegexExtractCompareNode node, LogEvent ev, RegexTries? tries)
     {
         object? val = GetValue(ev, node.Property);
-        return MatchAny(val, e =>
-        {
-            if (Text(e) is not { } s) return false;
-            Match m;
-            try { m = node.Compiled.Match(s); }
-            catch (RegexMatchTimeoutException) { return false; }
-            if (!m.Success || node.Group >= m.Groups.Count) return false;
-            return Compare(m.Groups[node.Group].Value, node.Value, node.Op);
-        });
+        if (val is not IList list || val is byte[]) return ExtractHolds(node, val, tries);
+
+        bool? any = false;
+        for (int i = 0; i < list.Count && any != true; i++) any |= ExtractHolds(node, list[i], tries);
+        return any;
+    }
+
+    private static bool? ExtractHolds(RegexExtractCompareNode node, object? value, RegexTries? tries)
+    {
+        if (Text(value) is not { } s) return false;
+        if (RegexTries.Match(node.Compiled, s, tries) is not { } m) return null;
+        return m.Success && node.Group < m.Groups.Count && Compare(m.Groups[node.Group].Value, node.Value, node.Op);
     }
 
     private static string GetTypeName(object? value)

@@ -58,7 +58,10 @@ public sealed class GroupExecutor(
     {
         using var fields = new SelectFieldReader();
         var  state     = new State(query, scanBudget, stateBudget);
-        var  row       = new EventRow(query, fields);
+        // Each column's condition for this run, and all of them of one query with the filter of the scan.
+        var  repeats   = (executor as FilterScan)?.Repeats ?? new RegexRepeats();
+        CompiledFilter?[] conditions = [.. query.Values.Select(v => v.Where?.ForOneRead(repeats))];
+        var  row       = new EventRow(query, conditions, fields);
         bool cancelled = false;
 
         var request = new QueryRequest
@@ -95,8 +98,9 @@ public sealed class GroupExecutor(
             state.HitScanCap ? string.Create(CultureInfo.InvariantCulture, $"more than {scanBudget:N0} {QuerySources.NameOf(query.Source)} matched — narrow the window or the filter") :
             state.HitMemory ? string.Create(CultureInfo.InvariantCulture, $"the groups take more than {stateBudget / (1024 * 1024d):0.#} MB — select smaller values, or narrow the window or the filter") :
             state.Groups.HitCap ? string.Create(CultureInfo.InvariantCulture, $"more than {AggregationParser.MaxGroups:N0} distinct groups — group by something coarser") :
-            state.ListIsCut ? $"list() shows the first {MaxListed} values of a group, and a group here has more" :
-            null;
+            // A column's own condition may have left some of its values undecided; the query's filter is the caller's to ask.
+            conditions.Select(static c => c?.PartialReason).FirstOrDefault(static r => r is not null)
+            ?? (state.ListIsCut ? $"list() shows the first {MaxListed} values of a group, and a group here has more" : null);
 
         return new GroupResult
         {
@@ -293,7 +297,7 @@ public sealed class GroupExecutor(
         public abstract SortKey Measure(int column, bool ordered);
     }
 
-    private sealed class EventRow(GroupQuery query, SelectFieldReader fields) : GroupRow
+    private sealed class EventRow(GroupQuery query, CompiledFilter?[] conditions, SelectFieldReader fields) : GroupRow
     {
         private LogEvent _event = null!;
         private object?  _cell;
@@ -331,7 +335,7 @@ public sealed class GroupExecutor(
             }
         }
 
-        public override bool IsAsked(int column) => query.Values[column].Where is not { } where || where.Matches(_event);
+        public override bool IsAsked(int column) => conditions[column] is not { } where || where.Matches(_event);
 
         public override bool Has(int column) => fields.Has(query.Values[column].Field!);
 
