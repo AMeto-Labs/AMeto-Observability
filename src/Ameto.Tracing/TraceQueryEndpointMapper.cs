@@ -369,8 +369,8 @@ public static class TraceQueryEndpointMapper
     /// flushed (<c>TraceDetailAllocProbe.A_trace_detail_or_compare_does_not_inflate_the_hot_tier_it_read</c>).</para>
     ///
     /// <para>THE BYTES ARE THE OLD BYTES, pinned by <c>TraceDetailShapeTests</c>: the same property
-    /// names and order, every attribute value still the STRING <c>ToString()</c> gave it under the
-    /// request's culture, and the host's JSON encoder (see <see cref="TraceDetailJson.WriterOptions"/>).
+    /// names and order, every attribute value still a STRING, its <c>ToString()</c> — a number's in
+    /// the invariant culture, as a query writes it — and the host's JSON encoder (see <see cref="TraceDetailJson.WriterOptions"/>).
     /// </para>
     ///
     /// <para>STREAMED, and nothing is written before the first span arrives: the provider does all
@@ -1592,7 +1592,7 @@ public sealed class SpanDto
         Kind              = s.Kind.ToString(),
         Status            = s.Status.ToString(),
         HttpStatusCode    = s.HttpStatusCode,
-        Attributes        = s.Attributes?.ToDictionary(kv => kv.Key, kv => kv.Value?.ToString() ?? string.Empty) ?? [],
+        Attributes        = s.Attributes?.ToDictionary(kv => kv.Key, kv => kv.Value is null ? string.Empty : SpanAttributeBlob.InvariantText(kv.Value)) ?? [],
     };
 }
 
@@ -1792,7 +1792,7 @@ internal static class TraceDetailJson
 
     /// <summary>
     /// The attribute map as the DTO's <c>Dictionary&lt;string,string&gt;</c> serialised: the map
-    /// <see cref="SpanAttributeBlob.Decode"/> builds, each value as <c>ToString()</c> of the box it
+    /// <see cref="SpanAttributeBlob.Decode"/> builds, each value as the invariant text of the box it
     /// decodes to, <c>""</c> for null, and <c>{}</c> when there is no map or it will not decode.
     ///
     /// <para>READ FROM THE BYTES, NEVER FROM <see cref="SpanRecord.Attributes"/> for a record that
@@ -1815,7 +1815,7 @@ internal static class TraceDetailJson
 
     /// <summary>
     /// THE REFERENCE PATH, and the one every shape the fast path declines takes: the dictionary,
-    /// in its own order, each value through <c>ToString()</c>. Exact by construction — it is the
+    /// in its own order, each value as its text (<see cref="SpanAttributeBlob.InvariantText"/>). Exact by construction — it is the
     /// old code minus the copy <c>ToDictionary</c> made of a map it then only enumerated.
     /// </summary>
     private static void WriteDecoded(Utf8JsonWriter w, IReadOnlyDictionary<string, object?>? attrs)
@@ -1823,7 +1823,7 @@ internal static class TraceDetailJson
         w.WriteStartObject();
         if (attrs is not null)
             foreach (var kv in attrs)
-                w.WriteString(kv.Key, kv.Value?.ToString() ?? string.Empty);
+                w.WriteString(kv.Key, kv.Value is null ? string.Empty : SpanAttributeBlob.InvariantText(kv.Value));
         w.WriteEndObject();
     }
 
@@ -1876,10 +1876,9 @@ internal static class TraceDetailJson
     ///
     /// <para>What it then writes: each key once, at the position of its FIRST copy, with the value of
     /// its LAST — which is where a dictionary indexer leaves them — and each value as the text
-    /// <c>ToString()</c> gives its box: a string as decoded (an ill-formed one through the decoder,
+    /// <see cref="SpanAttributeBlob.InvariantText"/> gives its box: a string as decoded (an ill-formed one through the decoder,
     /// so its U+FFFD land where they did), an integer and a double through
-    /// <see cref="IUtf8SpanFormattable"/> with the CURRENT culture — the same call
-    /// <c>long.ToString()</c> and <c>double.ToString()</c> make — a bool as <c>True</c> /
+    /// <see cref="IUtf8SpanFormattable"/> with the invariant culture, a bool as <c>True</c> /
     /// <c>False</c>, and nil, arrays, maps, binary and extensions as <c>""</c>. Trailing bytes after
     /// the map are ignored, as Decode ignores them.</para>
     /// </summary>
@@ -2062,17 +2061,15 @@ internal static class TraceDetailJson
     }
 
     /// <summary>
-    /// <c>value.ToString()</c> as UTF-8 on the stack: <c>TryFormat</c> with no format and no
-    /// provider is the call <c>ToString()</c> makes — the current culture's NumberFormatInfo — so
-    /// "0,375" on a ru-KZ host stays "0,375" (issue #86 is a decision for the client, not for this
-    /// writer). A culture whose symbols do not fit the buffer takes <c>ToString()</c> itself.
+    /// A number, as UTF-8 on the stack, the way a query writes it, whatever the language of the host: what is shown of a span is what
+    /// the page's menu then searches for. On a ru-KZ host it was "0,375", which no query finds.
     /// </summary>
     private static void WriteFormatted<T>(Utf8JsonWriter w, ReadOnlySpan<byte> key, T value)
         where T : struct, IUtf8SpanFormattable
     {
-        Span<byte> text = stackalloc byte[128];
-        if (value.TryFormat(text, out int n, default, provider: null)) w.WriteString(key, text[..n]);
-        else                                                           w.WriteString(key, value.ToString());
+        Span<byte> text = stackalloc byte[32];   // the longest has 24 signs: -1.7976931348623157E+308
+        value.TryFormat(text, out int n, default, System.Globalization.CultureInfo.InvariantCulture);
+        w.WriteString(key, text[..n]);
     }
 }
 
