@@ -180,6 +180,31 @@ public sealed class ColumnPageOwnerTests
         Assert.Equal("many", Encoding.UTF8.GetString(reader.TextBytes(adults)));
     }
 
+    /// <summary>A row by itself is read out of the columns of the names asked for: what the others hold is not looked at, here one that cannot be read.</summary>
+    [Fact]
+    public void The_pairs_of_a_row_are_read_without_the_columns_of_the_other_names()
+    {
+        var visits = new Visit[40];
+        for (int i = 0; i < visits.Length; i++)
+            visits[i] = new Visit(i, "gate", Map(("guide", "Ann"), ("note", $"note {i} {new string('x', 400)}"), ("adults", i)));
+        using var properties = new PropertyColumnsBuilder();
+        using var reader     = new VisitReader();
+        using var row        = new PooledBytes();
+        byte[] page = WritePage(properties, visits);
+        page[page.AsSpan().IndexOf("note 17"u8)] ^= 1;
+        reader.Open(page);
+
+        byte[][] names = ["adults"u8.ToArray(), "guide"u8.ToArray(), "nobody"u8.ToArray()];
+        for (int i = 0; i < visits.Length; i++)
+        {
+            row.Clear();
+            Assert.Equal(2, reader.WritePairs(i, names, row));
+            Assert.Equal(Convert.ToHexString(Map(("guide", "Ann"), ("adults", i)).AsSpan(1)), Convert.ToHexString(row.Written));
+        }
+        Assert.Throws<InvalidDataException>(() => reader.WritePairs(3, ["note"u8.ToArray()], row));
+        Assert.Throws<InvalidDataException>(() => reader.WriteProperties(3, row));
+    }
+
     [Fact]
     public void A_column_of_text_answers_only_for_the_page_it_was_unpacked_from()
     {

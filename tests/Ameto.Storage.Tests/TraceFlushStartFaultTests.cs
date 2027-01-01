@@ -20,10 +20,9 @@ namespace Ameto.Storage.Tests;
 /// the hold that crossed the threshold — the drainer released the other 384 of its 512 spans unwritten.
 ///
 /// <para>Each fault point is a seam that throws where the real failure would: building the name pool
-/// (<see cref="SpanStringPools._beforeNewNamePoolForTest"/>), opening the log's window
-/// (<see cref="SpanWriteAheadLog._beforeBeginFlushForTest"/> — BeginFlush's own "already open"
-/// throws from the same place), and starting the task
-/// (<see cref="TraceStorageEngine._beforeFlushTaskStartForTest"/>). No timers: every fact drives the
+/// (<see cref="SpanStringPools._beforeNewNamePoolForTest"/>), and starting the task
+/// (<see cref="TraceStorageEngine._beforeFlushTaskStartForTest"/>). Between the two the log goes on in its next
+/// file, which cannot fail (<see cref="SpanLog.Cut"/>). No timers: every fact drives the
 /// engine synchronously to the fault and reads the state it left.</para>
 /// </summary>
 public sealed class TraceFlushStartFaultTests : IDisposable
@@ -45,7 +44,7 @@ public sealed class TraceFlushStartFaultTests : IDisposable
         try { Directory.Delete(_root, recursive: true); } catch { /* best-effort */ }
     }
 
-    public enum FaultPoint { NamePool, BeginFlush, TaskStart }
+    public enum FaultPoint { NamePool, TaskStart }
 
     /// <summary>What the seams throw — distinct from anything the engine could throw on its own.</summary>
     private sealed class InjectedFault(FaultPoint point) : Exception($"injected at {point}");
@@ -69,7 +68,6 @@ public sealed class TraceFlushStartFaultTests : IDisposable
         switch (point)
         {
             case FaultPoint.NamePool:   engine.PoolsForTest._beforeNewNamePoolForTest = fault; break;
-            case FaultPoint.BeginFlush: engine.WalForTest._beforeBeginFlushForTest    = fault; break;
             case FaultPoint.TaskStart:  engine._beforeFlushTaskStartForTest            = fault; break;
         }
     }
@@ -109,7 +107,6 @@ public sealed class TraceFlushStartFaultTests : IDisposable
     /// </summary>
     [Theory]
     [InlineData(FaultPoint.NamePool)]
-    [InlineData(FaultPoint.BeginFlush)]
     [InlineData(FaultPoint.TaskStart)]
     public async Task A_flush_start_that_throws_leaves_the_tier_the_log_and_the_slot_as_they_were(FaultPoint point)
     {
@@ -146,17 +143,16 @@ public sealed class TraceFlushStartFaultTests : IDisposable
 
     /// <summary>
     /// The write path, under the failure that made the wedge cost data: EVERY start throws, and the
-    /// tier's byte budget is one byte, so every 128-span hold of a drained 512-span batch crosses the
-    /// threshold and tries. The batch must be stored whole — its spans are already in the log and the
+    /// tier's byte budget is one byte, so each of the four frames a drained 512-span batch is logged in
+    /// crosses the threshold and tries. The batch must be stored whole — its spans are already in the log and the
     /// tier when the start is tried — and the four failures said once (rate-limited), not four times.
     /// Once the fault clears, one flush carries all 512.
     ///
-    /// <para>Reverted (the call site not catching): <c>DrainOnce</c> throws out of the first hold,
+    /// <para>Reverted (the call site not catching): <c>DrainOnce</c> throws out of the first frame's last hold,
     /// 128 spans are in the tier and the drainer has released the other 384.</para>
     /// </summary>
     [Theory]
     [InlineData(FaultPoint.NamePool)]
-    [InlineData(FaultPoint.BeginFlush)]
     [InlineData(FaultPoint.TaskStart)]
     public async Task A_drained_batch_is_stored_whole_when_every_flush_start_throws(FaultPoint point)
     {
@@ -170,6 +166,9 @@ public sealed class TraceFlushStartFaultTests : IDisposable
         bool faulty = true;
         Arm(engine, point, () => faulty);
 
+        const int FrameSpans = 128;
+        byte[] endsAFrame = [0x81, 0xA1, (byte)'k', 0xC6, 0, 0, 0, 0, .. new byte[SpanLog.EnoughBytes]];   // { "k": bin 32 }
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(endsAFrame.AsSpan(4), SpanLog.EnoughBytes);
         for (int i = 0; i < BatchSpans; i++)
         {
             var h = new SpanHeader
@@ -180,7 +179,7 @@ public sealed class TraceFlushStartFaultTests : IDisposable
                 DurationNanos     = 1_000_000,
                 Kind              = SpanKind.Server,
             };
-            Assert.True(ring.TryEnqueueRaw(in h, "GET /api/pay"u8, -1, "gateway"u8, []));
+            Assert.True(ring.TryEnqueueRaw(in h, "GET /api/pay"u8, -1, "gateway"u8, i % FrameSpans == FrameSpans - 1 ? endsAFrame : []));
         }
         ring.EndBatch();
 
@@ -190,8 +189,8 @@ public sealed class TraceFlushStartFaultTests : IDisposable
         Assert.Equal(BatchSpans, taken);
         Assert.Equal(BatchSpans, engine.HotSpansForTest.Count);
         Assert.Equal(0, engine.HeavyPhasesInFlight);
-        Assert.Equal(BatchSpans / TraceStorageEngine.MaxSpansPerWriteHold, engine.FlushStartFailuresForTest);
-        Assert.Equal(1, log.StartFailures);                              // said once, not per hold
+        Assert.Equal(BatchSpans / FrameSpans, engine.FlushStartFailuresForTest);
+        Assert.Equal(1, log.StartFailures);                              // said once, not per frame
         Assert.Equal(0, engine.ColdSegmentCountForTest);
 
         faulty = false;

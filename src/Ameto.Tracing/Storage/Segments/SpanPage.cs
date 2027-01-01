@@ -394,6 +394,29 @@ internal sealed class SpanPage : ColumnPage
         };
     }
 
+    /// <summary>Adds the span in <paramref name="row"/> to spans in memory.</summary>
+    public void CopyTo(SpanRows spans, int row, int trace, SpanStringPools? pools)
+    {
+        var span = new SpanHeader
+        {
+            TraceId           = TraceIds[trace],
+            SpanId            = new SpanId(Ids[row]),
+            ParentSpanId      = new SpanId(ParentIds[row]),
+            StartTimeUnixNano = Starts[row],
+            DurationNanos     = Durations[row],
+            Kind              = (SpanKind)Kinds[row],
+            Status            = (SpanStatusCode)Statuses[row],
+            HttpStatusCode    = (short)HttpStatuses[row],
+        };
+        string name = NameAt(SlotsOf(NameText)[row], pools), service = ServiceAt(SlotsOf(ServiceText)[row], pools);
+
+        // After all else: the columns above are read by way of the same bytes.
+        _bytes.Clear();
+        int shared   = WriteAttributes(row, _bytes);
+        var resource = spans.MakeRoom(service, isServicePooled: true, _bytes.Written, shared);
+        spans.Add(in span, name, isNamePooled: true, resource, _bytes.Written);
+    }
+
     /// <summary>
     /// Fills <paramref name="draft"/> in as the span in <paramref name="row"/>, its map in <paramref name="map"/>:
     /// for a question only a span can be asked. Both are the caller's, for one row after another.

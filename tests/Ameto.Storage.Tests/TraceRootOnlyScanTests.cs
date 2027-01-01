@@ -101,13 +101,7 @@ public sealed class TraceRootOnlyScanTests : IDisposable
         return engine;
     }
 
-    /// <summary>Live hot-tier span count — the tier has no public size.</summary>
-    private static int HotCount(TraceStorageEngine engine)
-    {
-        var f = typeof(TraceStorageEngine).GetField("_hotSpans",
-            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
-        return ((System.Collections.ICollection)f.GetValue(engine)!).Count;
-    }
+    private static int HotCount(TraceStorageEngine engine) => engine.HotSpansForTest.Count;
 
     private static async Task<List<SpanRecord>> Read(ITraceProvider store, bool rootOnly, int limit = 100_000, string? service = null)
     {

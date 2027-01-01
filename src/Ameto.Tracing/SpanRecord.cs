@@ -195,8 +195,14 @@ public struct SpanHeader
     /// <summary>UTF-8 bytes of the span name — the first bytes of the payload.</summary>
     public int     NameByteLength;          // 4 bytes
 
-    /// <summary>The service's index in the service intern pool, or -1 when it has none (a full pool, an empty name).</summary>
-    public int     ServiceNamePoolIndex;    // 4 bytes
+    /// <summary>The service's index in the service intern pool, or -1 when it has none (a full pool, an empty name) or it is past what fits here.</summary>
+    public short   ServiceNamePoolIndex;    // 2 bytes
+
+    /// <summary>
+    /// How many of the attributes' bytes, behind the head of the map, are the pairs of the RESOURCE that sent the span: the
+    /// decoders write them first, the span's own after them. 0 when nobody has said, which costs room and changes no answer.
+    /// </summary>
+    public ushort  ResourceByteLength;      // 2 bytes
 
     /// <summary>Where the payload (name, service, attributes) starts in the ring's arena; -1 when there is none; <c>-2 - n</c> when it is parked apart in place n (larger than a chunk).</summary>
     public int     PayloadArenaOffset;      // 4 bytes
@@ -216,6 +222,12 @@ public struct SpanHeader
     /// <summary>The whole payload: name, service and attributes.</summary>
     public readonly int PayloadByteLength => NameByteLength + ServiceByteLength + AttributesByteLength;
 
+    /// <summary>A resource's length as <see cref="ResourceByteLength"/> says it: one that is longer than that can be is not said.</summary>
+    internal static ushort ResourceLength(int bytes) => bytes is > 0 and <= ushort.MaxValue ? (ushort)bytes : (ushort)0;
+
+    /// <summary>A service's place in the pool as <see cref="ServiceNamePoolIndex"/> says it.</summary>
+    internal static short ServiceIndex(int index) => index is >= 0 and <= short.MaxValue ? (short)index : (short)-1;
+
     public static int SizeOf => Unsafe.SizeOf<SpanHeader>();
 }
 
@@ -233,7 +245,7 @@ internal enum SpanPoolKind : byte { Names, Services }
 /// whole life, gen2 garbage at every flush (<c>TraceSpanInternProbe</c>: 197 → 140 B/span for a
 /// record and its strings). A service name is one string per resource block, but a DIFFERENT
 /// object per request, so a tier spanning ten thousand requests held ten thousand
-/// <c>"Wallet.API"</c>s.</para>
+/// <c>"Ledger.API"</c>s.</para>
 ///
 /// <para><b>Only the shared INSTANCE is kept, never an index.</b> The tier stores the canonical
 /// string reference the pool hands back; no pool index is ever stored where it could outlive the
@@ -254,7 +266,7 @@ internal enum SpanPoolKind : byte { Names, Services }
 /// (<see cref="Ameto.Core.TextSights"/>) — for a service, a minute after its first sight at the soonest, so
 /// one request and its retries are one sight however many of its blocks name it. A name that keeps coming
 /// gets its place; names that each come once never take the second half. What a name turned away costs is
-/// its own string beside its span, gone with the tier; for a service, one a run of its spans.</para>
+/// its own string beside its span, gone with the tier; for a service, one for all spans of a resource.</para>
 ///
 /// <para><b>A full pool never drops a span.</b> <see cref="StringInternPool"/> answers −1 once it
 /// has reached its cap, or turns the text away; the span then keeps its own string — the argument itself, or a fresh one
@@ -341,6 +353,9 @@ internal sealed class SpanStringPools
     /// old spans, which looks a name up in it and adds none.
     /// </summary>
     internal Ameto.Core.StringInternPool Names => _names;
+
+    /// <summary>What the names of the tier weigh, about: nobody looks at those of ordinary spans, and a few thousand that are SQL statements are more than all the spans.</summary>
+    internal long NameBytes => _names.PooledChars * sizeof(char);
 
     /// <summary>Names the pool did not take, since the process started. Each kept its own string.</summary>
     public long UnpooledNames => Interlocked.Read(ref _unpooledNames);
@@ -455,9 +470,8 @@ public sealed class SpanRecord
 
     /// <summary>
     /// How many of the <see cref="AttributesBytes"/> behind the map's header are the attributes of the
-    /// RESOURCE that sent the span: the decoders write them first, the span's own after them. 0 when
-    /// nobody knows, which costs a file some room and changes no answer. All spans of one sender have
-    /// these bytes alike, and a file keeps them once.
+    /// RESOURCE that sent the span (<see cref="SpanHeader.ResourceByteLength"/>). All spans of one sender
+    /// have these bytes alike, and a file keeps them once.
     /// </summary>
     internal int ResourceBytes { get; init; }
 
@@ -465,8 +479,8 @@ public sealed class SpanRecord
     /// THE DRAFT A SPAN SCAN ASKS ITS FILTER ABOUT (Д1): this one instance, filled in again for every
     /// row whose filter cannot be asked of columns alone — so a row the
     /// filter turns away costs no record. A row the scan keeps is
-    /// read into a record of its own; the draft itself never leaves
-    /// the filter, because its next row overwrites it and its map is a pooled buffer's.
+    /// read into a record of its own. The draft is for the filter, and for a reader that keeps no span
+    /// (<see cref="SpanTake"/>), during the one call: the next row overwrites it, and its map is a pooled buffer's.
     /// </summary>
     internal void Redraft(TraceId traceId, SpanId spanId, SpanId parentSpanId, long start, long duration,
                           string name, string service, SpanKind kind, SpanStatusCode status, short httpStatusCode,
@@ -488,13 +502,12 @@ public sealed class SpanRecord
     }
 
     /// <summary>
-    /// THE ATTRIBUTES AS THEY ARRIVED — one msgpack map, the bytes the OTLP mapper produced or the
-    /// bytes that sit in the <c>.trc</c> block, and the form the hot tier keeps them in.
+    /// THE ATTRIBUTES AS THEY ARRIVED — one msgpack map, the bytes the OTLP mapper produced, put together again
+    /// from what a page or the memory has of them; of a reader that names what it looks at, those alone.
     ///
     /// <para>375 bytes for an ordinary eight-attribute OTel span, against the ~987 bytes the
     /// <see cref="Attributes"/> dictionary weighs for the same span — a <c>Dictionary</c>, eight
-    /// key strings and eight boxed values, which the ingest path used to build under the engine's
-    /// exclusive write lock, for a map the ingest path never reads. Empty when the span carries no
+    /// key strings and eight boxed values. Empty when the span carries no
     /// attributes, and empty on a record built from a dictionary directly.</para>
     /// </summary>
     public ReadOnlyMemory<byte> AttributesBytes
@@ -603,6 +616,9 @@ internal static class HttpSemconvKeys
     internal static readonly string[] MethodKeys = ["http.request.method", "http.method"];
     internal static readonly string[] PathKeys   = ["url.path", "http.target", "http.route", "url.full", "http.url"];
 
+    /// <summary>All of them: the attributes a reader looks at that makes rows of traces (<see cref="SpanScan.AttributesRead"/>).</summary>
+    internal static readonly SpanAttributeKeys? OfARow = SpanAttributeKeys.Of([.. MethodKeys, .. PathKeys]);
+
     /// <summary>
     /// THE DICTIONARY READING OF ONE OF THOSE LISTS: the first key that is present with a
     /// non-null value, as the text a boxed <c>ToString()</c> produces. Empty when no key of the
@@ -659,14 +675,10 @@ internal static class HttpSemconvKeys
     /// A ROOT SPAN'S HTTP METHOD AND PATH, READ OUT OF THE BLOB — the one way both readers of a
     /// trace row get them.
     ///
-    /// <para>Reaching them through <see cref="SpanRecord.Attributes"/> makes the ask the FIRST
-    /// touch of the record's blob, so the lazy decode runs right there: a <c>Dictionary</c>, a key
+    /// <para>Reaching them through <see cref="SpanRecord.Attributes"/> would be the FIRST
+    /// touch of the record's blob, and decode it: a <c>Dictionary</c>, a key
     /// string and a box per attribute — ~987 B against the blob's 375 B for an ordinary
-    /// eight-attribute span — and MEMOISED on the record, so a hot-tier span that has been listed
-    /// once stays that much heavier until its tier flushes. The trace list was rewritten off that
-    /// path in this round; <c>TraceQLExecutor.BuildRow</c> was still on it, over the very same
-    /// records of the very same tier, so every TraceQL page put back what the trace list had
-    /// stopped putting there.</para>
+    /// eight-attribute span — for two texts.</para>
     ///
     /// <para>ONE WALK, BOTH QUESTIONS: <see cref="HttpKeysUtf8"/> is the two lists end to end, so
     /// the map is read once and the method answer is picked from the leading ranks and the path
@@ -677,13 +689,7 @@ internal static class HttpSemconvKeys
     /// same first-key-present-with-a-non-null-value rule (msgpack nil, arrays and nested maps box
     /// to <c>null</c> on the dictionary path and are skipped here too), the same last-copy-of-a-key
     /// wins, and the same <c>ToString()</c> text for every value shape a dictionary can hold. A
-    /// record built from a dictionary rather than from bytes — every test fixture, and the cold
-    /// summary rows — takes the dictionary path below, unchanged.</para>
-    ///
-    /// <para>WHAT IT COSTS, because it is not free: the decode was memoised and this walk is not,
-    /// so a second page over the same records pays it again. The trade is the round's stated
-    /// order — resident memory first, and the 512 MB stand died of the live set, not of a
-    /// millisecond.</para>
+    /// record built from a dictionary rather than from bytes, as tests have them, takes the dictionary path below.</para>
     /// </summary>
     internal static void Resolve(SpanRecord s, out string method, out string path)
     {
@@ -692,12 +698,16 @@ internal static class HttpSemconvKeys
         {
             method = GetAttr(s.Attributes, MethodKeys);
             path   = GetAttr(s.Attributes, PathKeys);
-            return;
         }
+        else Resolve(blob, out method, out path);
+    }
 
+    /// <summary>The same of a map that nobody has made a record of.</summary>
+    internal static void Resolve(ReadOnlyMemory<byte> blob, out string method, out string path)
+    {
         AttrSlots slots = default;
         Span<SpanAttrValue> found = slots;
-        int mask = SpanAttributeBlob.FindValues(blob, HttpKeysUtf8, found);
+        int mask = blob.IsEmpty ? 0 : SpanAttributeBlob.FindValues(blob, HttpKeysUtf8, found);
 
         method = AttrText(found, mask, 0, MethodKeys.Length);
         path   = AttrText(found, mask, MethodKeys.Length, HttpKeysUtf8.Length);

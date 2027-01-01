@@ -1,6 +1,7 @@
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
+using Ameto.Columnar;
 using Ameto.Core;
 using Ameto.Tracing.Storage.Segments;
 using Ameto.Tracing.TraceQL;
@@ -75,23 +76,23 @@ public sealed partial class TraceStorageEngine
         if (!_store.Loaded.IsCompleted) report.Missed(TraceReadGaps.Retry);
 
         var found = new EarliestSpans(maxSpans);
-        List<SpanRecord>? flushing;
-        SegmentList list;
+        UnflushedRuns unflushed;
+        SegmentList   list;
         _lock.EnterReadLock();
         try
         {
-            if (_traceIdx.TryGetValue(id, out var places))
-                foreach (int place in places) Offer(_hotSpans[place]);
-            flushing = _flushingSpans;
-            list     = _store.Hold();
+            unflushed = new UnflushedRuns(_flushing, _live);
+            list      = _store.Hold();
         }
         finally { _lock.ExitReadLock(); }
 
         try
         {
-            if (flushing is not null)
-                foreach (var span in CollectionsMarshal.AsSpan(flushing))
-                    if (span.TraceId.Equals(id)) Offer(span);
+            using (var places = new Pooled<int>())
+            {
+                Offer(unflushed.Hot, places);
+                Offer(unflushed.Flushing, places);
+            }
 
             var read = SpanReadSession.Rent();
             try
@@ -117,9 +118,14 @@ public sealed partial class TraceStorageEngine
         if (lost.Overlaps(first, last)) report.Missed(TraceReadGaps.Unreadable);
         return spans;
 
-        void Offer(SpanRecord span)
+        void Offer(SpanTierView tier, Pooled<int> places)
         {
-            if (found.Takes(span.SpanId, span.StartTimeUnixNano, span.DurationNanos)) found.Add(span);
+            tier.Find(id, places);
+            foreach (int at in places.Span)
+            {
+                ref readonly var span = ref tier.Spans[at];
+                if (found.Takes(span.SpanId, span.StartTimeUnixNano, span.DurationNanos)) found.Add(tier.Spans.Rows.RecordOf(in span));
+            }
         }
     }
 
@@ -197,6 +203,8 @@ public sealed partial class TraceStorageEngine
     private sealed class NameHasPredicate(string part) : SpanPredicate
     {
         public override bool? Evaluate(SpanRecord span) => span.Name.Contains(part, StringComparison.OrdinalIgnoreCase);
+
+        public override SpanAttributeKeys? AttributesRead => SpanAttributeKeys.None;
     }
 
     // ── The list of traces ────────────────────────────────────────────────────
@@ -252,9 +260,9 @@ public sealed partial class TraceStorageEngine
     /// <summary>The spans of a view that no file has yet, with what the files have of their traces.</summary>
     private UnflushedSpans UnflushedOf(in StoreView view, SpanReadSession read, CancellationToken ct)
     {
-        var unflushed = new UnflushedSpans(view.Runs.HotTraces);
-        unflushed.Add(view.Runs.Flushing);
-        unflushed.Add(view.Runs.Hot);
+        var unflushed = new UnflushedSpans(view.Runs.Traces);
+        unflushed.Add(view.Runs.Flushing.Spans);
+        unflushed.Add(view.Runs.Hot.Spans);
         unflushed.Join(view.List.Older, view.Files, read, _pools, Met, ct);
         return unflushed;
     }
@@ -327,8 +335,8 @@ public sealed partial class TraceStorageEngine
                 (file, fault) => { _store.Met(file, fault); lost = true; }, ct);
         }
         finally { SpanReadSession.Return(read); }
-        UnflushedSpans.AddFigures(view.Runs.Flushing, from, to, figures);
-        UnflushedSpans.AddFigures(view.Runs.Hot,      from, to, figures);
+        UnflushedSpans.AddFigures(view.Runs.Flushing.Spans, from, to, figures);
+        UnflushedSpans.AddFigures(view.Runs.Hot.Spans,      from, to, figures);
 
         var services = new ServiceFigures(figures, withCalls: false);
         var rows     = new List<ServiceSegmentStats>(services.Count);
@@ -386,9 +394,9 @@ public sealed partial class TraceStorageEngine
         try
         {
             WindowRead.AddFigures(view.Files, from, to, withCalls: true, figures, read, Met, ct);
-            UnflushedSpans.AddFigures(view.Runs.Flushing, from, to, figures);
-            UnflushedSpans.AddFigures(view.Runs.Hot,      from, to, figures);
-            UnflushedOf(view, read, ct).AddCalls(view.Runs.Flushing, view.Runs.Hot, from, to, figures, view.Files, read, _pools, Met, ct);
+            UnflushedSpans.AddFigures(view.Runs.Flushing.Spans, from, to, figures);
+            UnflushedSpans.AddFigures(view.Runs.Hot.Spans,      from, to, figures);
+            UnflushedOf(view, read, ct).AddCalls(view.Runs.Flushing.Spans, view.Runs.Hot.Spans, from, to, figures, view.Files, read, _pools, Met, ct);
         }
         finally { SpanReadSession.Return(read); }
 
@@ -527,7 +535,7 @@ public sealed partial class TraceStorageEngine
             }
             finally { SpanReadSession.Return(read); }
 
-            int unflushed = view.Runs.Flushing.Length + view.Runs.Hot.Length;
+            int unflushed = view.Runs.Flushing.Count + view.Runs.Hot.Count;
             return new TraceStoreStats
             {
                 Spans           = spans + unflushed,

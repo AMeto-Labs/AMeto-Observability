@@ -86,24 +86,20 @@ public readonly struct MemoryBudgets
     public const long MetricHotTierCapBytes = 32L * 1000 * 1000;
 
     /// <summary>
-    /// The trace hot tier between flushes — <b>50 000 spans at what a span in the tier now
-    /// weighs</b>, the same shape as <see cref="MetricHotTierCapBytes"/>: today's flush cadence,
-    /// restated in the only unit that can bound memory. WP8 is what spends it instead of a span
-    /// count. Defined here rather than in the traces package because this file is cut once per
-    /// round — see the note on <see cref="MetricHotTierFraction"/>.
+    /// The trace hot tier between flushes: enough for the <b>50 000 spans</b> a host with room has
+    /// always flushed at, and what ends a tier of spans heavier than most. The same shape as
+    /// <see cref="MetricHotTierCapBytes"/>: a cadence, restated in the only unit that can bound memory.
     ///
-    /// <para><b>Re-calibrated, because the unit moved under it.</b> 64 MB was 50 000 x 1 117 B,
-    /// the weight of a <c>SpanRecord</c> that had inflated its attributes into a
-    /// <c>Dictionary</c> on the ingest path. WP2, in this same wave, made the tier hold the
-    /// msgpack blob and decode lazily, and <c>TraceHotTierProbe</c> measures an eight-attribute
-    /// span at <b>540 B retained</b> (166 B/span allocated, 148 B with no attributes at all). At
-    /// that weight the old ceiling buys 124 000 spans between flushes, not 50 000 — so a large
-    /// host would have silently flushed at 2.5x the cadence every trace test names.</para>
+    /// <para><b>The unit has moved under it twice.</b> It was 64 MB while a span in memory was a
+    /// record with its attributes in a <c>Dictionary</c>, 1 117 B of it, and has been 27 MB since the
+    /// tier held the msgpack bytes, at 540 B a span. Now a span is a row of 80 B beside its own bytes,
+    /// and what it shares with every span of its resource is there once: <c>TraceHotTierProbe</c>
+    /// weighs an eight-attribute span that shares nothing at <b>455 B</b>, and 50 000 of them are 23 MB.
+    /// The cap has stayed, because the ingest ring goes by it for its share of a small host
+    /// (<c>TracesOptions.RingMaxBytesFor</c>).</para>
     ///
-    /// <para>50 000 x 540 B = 27 MB, which is this. The probe's own gate (a span must retain
-    /// under 700 B) is the drift guard beneath it, and <c>MetricBudgetWiringTests</c> pins
-    /// cap ÷ 540 B to 50 000 ± 10 % so the next change to a span's weight has to move this
-    /// constant instead of the cadence.</para>
+    /// <para><c>MetricBudgetWiringTests</c> holds it to 50 000 of those and at most a quarter more, so
+    /// that the next change to what a span weighs has to look at this constant too.</para>
     /// </summary>
     public const long TraceHotTierCapBytes = 27L * 1000 * 1000;
 

@@ -38,7 +38,7 @@ public sealed class OtlpTraceAllocProbe
         public int InternService(ReadOnlySpan<byte> serviceUtf8) => 0;
         public bool TryIngestRaw(TraceId traceId, SpanId spanId, SpanId parentSpanId, long startTimeUnixNano,
             long durationNanos, ReadOnlySpan<byte> nameUtf8, int serviceIdx, ReadOnlySpan<byte> serviceUtf8,
-            SpanKind kind, SpanStatusCode status, short httpStatusCode, ReadOnlySpan<byte> msgpackAttributes) => true;
+            SpanKind kind, SpanStatusCode status, short httpStatusCode, ReadOnlySpan<byte> msgpackAttributes, int resourceBytes) => true;
         public void EndBatch() { }
     }
 
@@ -91,7 +91,7 @@ public sealed class OtlpTraceAllocProbe
         var sb = new StringBuilder(spans * 700);
         sb.Append("""
         {"resourceSpans":[{"resource":{"attributes":[
-          {"key":"service.name","value":{"stringValue":"Wallet.API"}},
+          {"key":"service.name","value":{"stringValue":"Ledger.API"}},
           {"key":"host.name","value":{"stringValue":"srv-01"}}
         ]},"scopeSpans":[{"scope":{"name":"otel.sdk"},"spans":[
         """);

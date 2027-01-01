@@ -200,7 +200,7 @@ public sealed class SpanCultureTests(ITestOutputHelper log) : IDisposable
         {
             using var store = new SpanSegmentStore(dir, pools: null, new UnreadableRegionLog(), NullLogger.Instance) { PageSize = new PageSize(Page, 1 << 20) };
             store.Load();
-            var file = store.Write(Enumerable.Range(0, 3 * Page).Select(span).ToArray());
+            var file = store.Write(Enumerable.Range(0, 3 * Page).Select(span).ToArray().InMemory());
             store.Add(file);
             Assert.Equal(3, file.Pages.Length);
         });

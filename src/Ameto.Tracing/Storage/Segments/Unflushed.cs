@@ -130,12 +130,14 @@ internal sealed class UnflushedSpans(int traces = 0)
     public bool LacksSome { get; private set; }
 
     /// <summary>Adds spans, in the order they came.</summary>
-    public void Add(ReadOnlySpan<SpanRecord> spans)
+    public void Add(SpanRun spans)
     {
-        foreach (var span in spans)
+        TraceOutline? last = null;                       // a sender's spans come trace by trace
+        for (int i = 0; i < spans.Count; i++)
         {
-            ref var trace = ref CollectionsMarshal.GetValueRefOrAddDefault(_traces, span.TraceId, out _);
-            (trace ??= new TraceOutline()).Add(span);
+            ref readonly var id = ref spans[i].TraceId;
+            if (last is null || !last.Id.Equals(id)) last = CollectionsMarshal.GetValueRefOrAddDefault(_traces, id, out _) ??= new TraceOutline();
+            last.Add(spans.Rows, i);
         }
     }
 
@@ -165,14 +167,14 @@ internal sealed class UnflushedSpans(int traces = 0)
     }
 
     /// <summary>Adds the figures of <paramref name="spans"/>, of those that started from <paramref name="from"/> to <paramref name="to"/>, both inclusive. Without their calls.</summary>
-    public static void AddFigures(ReadOnlySpan<SpanRecord> spans, long from, long to, SpanFigures figures)
+    public static void AddFigures(SpanRun spans, long from, long to, SpanFigures figures)
     {
-        string? last    = null;
-        int     service = 0;
-        foreach (var span in spans)
+        SpanResource? last    = null;
+        int           service = 0;
+        foreach (ref readonly var span in spans)
         {
             if (span.StartTimeUnixNano < from || span.StartTimeUnixNano > to) continue;
-            if (!ReferenceEquals(span.ServiceName, last)) service = figures.ServiceOf(last = span.ServiceName);
+            if (!ReferenceEquals(span.Resource, last)) service = figures.ServiceOf((last = span.Resource).Service);
             figures.Of(service, service).Add(span.DurationNanos, span.Status == SpanStatusCode.Error);
         }
     }
@@ -183,10 +185,10 @@ internal sealed class UnflushedSpans(int traces = 0)
     /// caller whenever. To be asked with ALL spans that were added, and when what the files have of
     /// their traces is known (<see cref="Join"/>).
     /// </summary>
-    public void AddCalls(ReadOnlySpan<SpanRecord> spans, ReadOnlySpan<SpanRecord> more, long from, long to, SpanFigures figures,
+    public void AddCalls(SpanRun spans, SpanRun more, long from, long to, SpanFigures figures,
                          IReadOnlyList<SpanSegment> files, SpanReadSession read, SpanStringPools? pools, Action<SpanSegment, Exception> unread, CancellationToken ct = default)
     {
-        var services = new Dictionary<ulong, string>(spans.Length + more.Length);
+        var services = new Dictionary<ulong, string>(spans.Count + more.Count);
         var older    = new CutCalls();
         Note(spans);
         Note(more);
@@ -205,23 +207,24 @@ internal sealed class UnflushedSpans(int traces = 0)
             if (start >= from && start <= to) Call(caller, called, duration, failed);
         });
 
-        void Note(ReadOnlySpan<SpanRecord> spans)
+        void Note(SpanRun spans)
         {
-            foreach (var span in spans)
+            foreach (ref readonly var span in spans)
             {
-                services.TryAdd(LateCalls.KeyOf(span.TraceId, span.SpanId.RawValue), span.ServiceName);
-                if (_older.ContainsKey(span.TraceId)) older.Add(span);
+                services.TryAdd(LateCalls.KeyOf(span.TraceId, span.SpanId.RawValue), span.Resource.Service);
+                if (_older.ContainsKey(span.TraceId)) older.Add(in span);
             }
         }
 
-        void Count(ReadOnlySpan<SpanRecord> spans)
+        void Count(SpanRun spans)
         {
-            foreach (var span in spans)
+            foreach (ref readonly var span in spans)
             {
                 if (span.ParentSpanId.IsEmpty || span.StartTimeUnixNano < from || span.StartTimeUnixNano > to) continue;
-                string? caller = services.GetValueOrDefault(LateCalls.KeyOf(span.TraceId, span.ParentSpanId.RawValue)) ?? older.CallerOf(span);
-                if (caller is not null && !string.Equals(caller, span.ServiceName, StringComparison.Ordinal))
-                    Call(caller, span.ServiceName, span.DurationNanos, span.Status == SpanStatusCode.Error);
+                string  called = span.Resource.Service;
+                string? caller = services.GetValueOrDefault(LateCalls.KeyOf(span.TraceId, span.ParentSpanId.RawValue)) ?? older.CallerOf(in span);
+                if (caller is not null && !string.Equals(caller, called, StringComparison.Ordinal))
+                    Call(caller, called, span.DurationNanos, span.Status == SpanStatusCode.Error);
             }
         }
 

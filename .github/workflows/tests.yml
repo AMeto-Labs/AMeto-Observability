@@ -393,8 +393,8 @@ jobs:
   #
   # This job runs that test's class, and the span ring's arena facts (its trim gives memory back with
   # madvise(MADV_DONTNEED) on Linux — see the second step), and the index of span pages under
-  # invariant globalization, the Docker image's mode (the third step), and the WALs' durable upgrade
-  # rename and the span WAL's relocation record (the fourth), the log WAL's flush tick (the fifth),
+  # invariant globalization, the Docker image's mode (the third step), and the metric WAL's durable
+  # upgrade rename and the span log's files (the fourth), the log WAL's flush tick (the fifth),
   # the startup sweeps (the sixth), the WALs' block reservation (the seventh), log-merge recovery (the
   # eighth), the trace store's files (the ninth), and the limits of Ameto:Limits (the tenth).
   # The whole
@@ -515,31 +515,37 @@ jobs:
             fi
           done
 
-      # THE WRITE-AHEAD LOGS' UPGRADE AND RELOCATION, ON LINUX. Both WALs commit a format upgrade with
-      # a rename made durable by DurableFile (Ameto.Core): MoveFileEx write-through on Windows, which
-      # the backend job above runs, and on Linux File.Move followed by an fsync of the directory —
-      # the path the Linux stand and the Docker image take, and one no CI run exercised (#103 moved it
-      # to Core from the metric WAL and gave it to the span WAL). The span WAL's v3 facts run here
-      # too: the relocation record and its finish at open, which this platform forces to disk with
-      # msync rather than FlushViewOfFile, and every kill-matrix row, which reads the log through a
-      # second handle while it is mapped — coherent through the page cache here, through the cache
-      # manager on Windows. Same guard as above: each named fact must appear as Passed.
-      - name: Test the WALs' durable upgrade and the span WAL's relocation (Debug)
+      # THE METRIC WAL'S UPGRADE AND THE SPAN LOG'S FILES, ON LINUX. The metric WAL commits a format
+      # upgrade with a rename made durable by DurableFile (Ameto.Core): MoveFileEx write-through on
+      # Windows, which the backend job above runs, and on Linux File.Move followed by an fsync of the
+      # directory — the path the Linux stand and the Docker image take, and one no CI run exercised
+      # (#103). The span log is files a flush cuts, covers with its mark and deletes: that a file goes
+      # while it is open, that a name is on the disk before the log lets go of what it covers, and that
+      # a start reads what a stop left at any of those steps are answers of the file system. So is the
+      # read of an earlier release's log, over a private mapping of its file. And a second server over
+      # the directory is turned away by an advisory lock here, by share modes on Windows. Same guard as
+      # above: each named fact must appear as Passed.
+      - name: Test the metric WAL's durable upgrade and the span log (Debug)
         if: ${{ steps.seen.outputs.passed != 'true' }}
         shell: bash
         run: |
           set -o pipefail
           dotnet test tests/Ameto.Storage.Tests -c Debug --nologo -v minimal \
-            --filter "FullyQualifiedName~DurableFileTests|FullyQualifiedName~SpanWalV3Tests" \
+            --filter "FullyQualifiedName~DurableFileTests|FullyQualifiedName~SpanLogTests|FullyQualifiedName~SpanLogKillTests|FullyQualifiedName~EarlierSpanLogTests" \
             --logger "console;verbosity=normal" 2>&1 | tee wal-output.txt
 
           for t in DurableFileTests.The_durable_move_replaces_the_log_and_fails_the_way_the_retry_expects \
                    DurableFileTests.The_durable_move_works_past_max_path \
-                   DurableFileTests.Both_write_ahead_logs_upgrade_through_the_durable_move \
-                   SpanWalV3Tests.A_v2_log_deep_in_a_long_path_is_upgraded_through_the_durable_move \
-                   SpanWalV3Tests.A_v2_log_is_upgraded_to_v3_and_replays_every_span \
-                   SpanWalV3Tests.A_process_killed_anywhere_inside_a_commit_replays_every_surviving_span_once \
-                   SpanWalV3Tests.The_open_that_finishes_a_relocation_forces_it_to_disk; do
+                   DurableFileTests.The_metric_log_upgrades_through_the_durable_move \
+                   SpanLogTests.A_stop_between_any_two_steps_of_a_flush_leaves_each_span_in_one_place \
+                   SpanLogTests.Files_stay_until_the_name_of_the_segment_is_on_the_disk \
+                   SpanLogTests.A_file_that_cannot_be_deleted_is_not_read_again_and_goes_later \
+                   SpanLogTests.Spans_come_in_while_files_are_cut_and_let_go_of \
+                   SpanLogTests.A_second_server_over_the_directory_does_not_start \
+                   SpanLogKillTests.Any_life_and_a_kill_at_any_step_of_it \
+                   EarlierSpanLogTests.A_log_a_release_wrote \
+                   EarlierSpanLogTests.A_move_that_was_cut_off_is_finished \
+                   EarlierSpanLogTests.A_server_of_an_earlier_release_that_still_runs_keeps_this_one_off; do
             if ! grep -q "Passed Ameto.Storage.Tests.$t" wal-output.txt; then
               echo "::error::$t did not run and pass on Linux; the filter no longer reaches it."
               exit 1
@@ -626,7 +632,7 @@ jobs:
           done
 
       # THE WALS' BLOCKS, RESERVED WHERE THEY ARE SIZED, ON LINUX (round-5 H-F). The log WAL and its
-      # spill files, the span WAL (round-6 R5-H1) and the metric WAL are mapped over files sized with
+      # spill files, and the metric WAL (round-6 R5-H1), are mapped over files sized with
       # SetLength — ftruncate here, which leaves them sparse — and a write through the mapping into a
       # page of a full volume was SIGBUS: the server killed, where NTFS fails the open or the grow with
       # an IOException the engine answers 503 with. FileSpace reserves the blocks (fallocate(2)) at each
@@ -646,14 +652,6 @@ jobs:
 
           for t in WriteAheadLogTests.On_linux_a_log_has_its_blocks_from_its_open_and_from_each_grow \
                    MetricWalTests.On_linux_the_metric_log_has_its_blocks_from_its_open_and_from_each_growth \
-                   WalReservationTests.On_linux_the_span_log_has_its_blocks_from_its_open_and_from_each_growth \
-                   WalReservationTests.On_linux_the_span_log_reopened_over_a_sparse_file_has_its_blocks \
-                   WalReservationTests.Every_open_of_the_span_log_reserves_its_whole_file \
-                   WalReservationTests.A_span_log_growth_reserves_what_it_adds \
-                   WalReservationTests.A_span_log_growth_the_volume_cannot_hold_fails_its_append_and_is_undone \
-                   WalReservationTests.A_span_log_open_the_volume_cannot_hold_throws_and_removes_the_file_it_created \
-                   WalReservationTests.A_span_log_open_the_volume_cannot_hold_leaves_an_existing_log_as_it_found_it \
-                   SpanWalV3Tests.A_v2_log_whose_copy_the_volume_cannot_hold_stays_v2_and_loses_nothing \
                    WalReservationTests.On_linux_the_metric_log_reopened_over_a_sparse_file_has_its_blocks \
                    WalReservationTests.On_linux_the_log_reopened_over_a_sparse_file_has_its_blocks \
                    WalReservationTests.Every_open_of_the_metric_log_reserves_its_whole_file \
@@ -703,11 +701,12 @@ jobs:
       # THE TRACE STORE'S FILES, ON LINUX (#183). A segment that cannot be opened for a reason other
       # than its bytes is kept, its window reported unreadable, the store Degraded, and it is tried
       # again in the background; merged files take the place of their sources under readers that hold
-      # them; files of an earlier version are renamed and wait for their term. The facts hold a file
+      # them; files of an earlier version are renamed and wait for their term. A segment that cannot be
+      # written leaves its spans in memory and in the span log until it can. The facts hold a file
       # open with FileShare.None — which .NET emulates here with advisory locks its own opens honour,
       # where Windows has share modes —, take the directory away and put it back, and delete and
       # rename files that are open, which either platform allows in its own way.
-      # Same guard as above, with the names read from the three classes' sources (Name.cs, and
+      # Same guard as above, with the names read from the four classes' sources (Name.cs, and
       # Name.Part.cs where a class is in several files), so a fact added
       # there is held here too: the reading must find as many as the sources declare, each must
       # appear as Passed, and none may be skipped.
@@ -717,14 +716,14 @@ jobs:
         run: |
           set -o pipefail
           dotnet test tests/Ameto.Storage.Tests -c Debug --nologo -v minimal \
-            --filter "FullyQualifiedName~SpanSegmentStoreTests|FullyQualifiedName~TraceEngineFaultTests|FullyQualifiedName~TraceFilesWorkerTests" \
+            --filter "FullyQualifiedName~SpanSegmentStoreTests|FullyQualifiedName~TraceEngineFaultTests|FullyQualifiedName~TraceFailedFlushTests|FullyQualifiedName~TraceFilesWorkerTests" \
             --logger "console;verbosity=normal" 2>&1 | tee files-output.txt
 
           if grep -qE '^\s+Skipped Ameto\.' files-output.txt; then
             echo "::error::a fact about the trace store's files was skipped on Linux; each one must run here."
             exit 1
           fi
-          for c in SpanSegmentStoreTests TraceEngineFaultTests TraceFilesWorkerTests; do
+          for c in SpanSegmentStoreTests TraceEngineFaultTests TraceFailedFlushTests TraceFilesWorkerTests; do
             if [ ! -f "tests/Ameto.Storage.Tests/$c.cs" ]; then
               echo "::error::tests/Ameto.Storage.Tests/$c.cs is gone; point this step at the class's new name."
               exit 1

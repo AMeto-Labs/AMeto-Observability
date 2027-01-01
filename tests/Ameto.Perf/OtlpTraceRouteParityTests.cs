@@ -101,7 +101,7 @@ public sealed class OtlpTraceRouteParityTests
         // A duplicate resource service.name: the FIRST string-valued one is the service, and
         // NEITHER copy reaches the attribute map.
         Assert.Equal("last",        fromProto[2].Name);
-        Assert.Equal("Wallet.API",  fromProto[2].ServiceName);
+        Assert.Equal("Ledger.API",  fromProto[2].ServiceName);
         Assert.Equal((short)404,    fromProto[2].HttpStatusCode);   // a new-key status as a string
 
         var attrs = Attrs(fromProto[2].AttributesBytes);
@@ -127,7 +127,7 @@ public sealed class OtlpTraceRouteParityTests
         Assert.Equal("partial",     fromDom[1].Name);
         Assert.Equal((short)0,      fromDom[1].HttpStatusCode);     // short.TryParse on "200abc"
         Assert.Equal("last",        fromDom[2].Name);
-        Assert.Equal("Wallet.API",  fromDom[2].ServiceName);
+        Assert.Equal("Ledger.API",  fromDom[2].ServiceName);
         Assert.Equal((short)404,    fromDom[2].HttpStatusCode);
 
         // The blob as well, for the two spans whose values the DOM decoder can state at all.
@@ -149,6 +149,79 @@ public sealed class OtlpTraceRouteParityTests
             Assert.Equal(attrs[key], domAttrs[key]);
         Assert.False(domAttrs.ContainsKey("service.name"));
     }
+
+    /// <summary>
+    /// A span's map begins with the pairs of its resource, and how many bytes those are goes with it: the log and the segments keep them once for
+    /// all spans of a sender. Said too long, a span's own pairs would be taken for its sender's; said too short, they would be kept
+    /// again with every span. So it is held against the bytes themselves, on all four roads.
+    /// </summary>
+    [Fact]
+    public void How_long_the_resources_pairs_are_is_said_of_every_span_on_every_road()
+    {
+        (string Key, string Value)[][] resources =
+        [
+            [("service.name", "billing"), ("host.name", "srv-01"), ("k8s.pod.name", "billing-7c9d-платёж"), ("service.version", "1.2.3")],
+            [("host.name", "srv-02"), ("service.name", "gateway")],
+            [("service.name", "alone")],
+            [],
+        ];
+        int[] own = [0, 1, 12, 13, 40];                          // three of the resource's and thirteen of its own: the head of the map is two bytes longer
+        static (string Key, string Value)[] Own(int count) => [.. Enumerable.Range(0, count).Select(static i => ("own." + i, "value " + i))];
+        static string Id(int block, int span) => $"{block + 1:x2}000000000000{span + 1:x2}";
+
+        byte[] proto = [.. resources.SelectMany((resource, block) => Request(
+            Resource([.. resource.Select(static a => StringAttr(a.Key, a.Value))]),
+            [.. own.Select((count, i) => Span("op", 2, "aa000000000000000000000000000003", Id(block, i), [.. Own(count).Select(static a => StringAttr(a.Key, a.Value))]))]))];
+
+        static string Attributes((string Key, string Value)[] pairs) =>
+            "\"attributes\": [" + string.Join(", ", pairs.Select(static a => $$"""{ "key": "{{a.Key}}", "value": { "stringValue": "{{a.Value}}" } }""")) + "]";
+        string Block((string Key, string Value)[] resource, int block)
+        {
+            string said  = $$"""  "resource": { {{Attributes(resource)}} }  """;
+            string spans = string.Join(", ", own.Select((count, i) =>
+                $$"""{ "traceId": "aa000000000000000000000000000003", "spanId": "{{Id(block, i)}}", "name": "op", "kind": 2, {{Attributes(Own(count))}} }"""));
+            string scopes = $$"""  "scopeSpans": [ { "spans": [ {{spans}} ] } ]  """;
+            return "{" + (block == 1 ? scopes + "," + said : said + "," + scopes) + "}";    // the second block says it last
+        }
+        byte[] json = Encoding.UTF8.GetBytes("{ \"resourceSpans\": [" + string.Join(", ", resources.Select(Block)) + "] }");
+
+        foreach (var (road, spans) in ((string, List<SpanIngestItem>)[])
+        [
+            ("protobuf",        OtlpTraceProtoParser.Parse(proto)),
+            ("protobuf, whole", OtlpTraceMapper.Map(OtlpProtoDecoder.DecodeTraces(proto, proto.Length))),
+            ("JSON",            OtlpTraceStreamParser.Parse(json)),
+            ("JSON, whole",     OtlpTraceMapper.Map(JsonSerializer.Deserialize<ExportTraceServiceRequest>(json, DomOptions)!)),
+        ])
+        {
+            Assert.Equal(resources.Length * own.Length, spans.Count);
+            for (int i = 0; i < spans.Count; i++)
+            {
+                var    resource = resources[i / own.Length].Where(static a => a.Key != "service.name").ToArray();
+                var    its      = Own(own[i % own.Length]);
+                byte[] theirs   = Pairs(resource);
+                string where    = $"{road}, block {i / own.Length}, {its.Length} pairs of its own";
+                Assert.True(theirs.Length == spans[i].ResourceBytes, $"{where}: {spans[i].ResourceBytes} bytes are said to be the resource's, {theirs.Length} are");
+                if (resource.Length + its.Length > 0)
+                    Assert.True(spans[i].AttributesBytes.AsSpan().SequenceEqual((byte[])[.. Head(resource.Length + its.Length), .. theirs, .. Pairs(its)]), $"{where}: the map is {Convert.ToHexString(spans[i].AttributesBytes)}");
+            }
+        }
+
+        static byte[] Pairs((string Key, string Value)[] pairs) => Packed((ref MessagePackWriter w) =>
+        {
+            foreach (var (key, value) in pairs) { w.Write(key); w.Write(value); }
+        });
+        static byte[] Head(int pairs) => Packed((ref MessagePackWriter w) => w.WriteMapHeader(pairs));
+        static byte[] Packed(Pack pack)
+        {
+            var bytes  = new System.Buffers.ArrayBufferWriter<byte>();
+            var writer = new MessagePackWriter(bytes);
+            pack(ref writer);
+            writer.Flush();
+            return bytes.WrittenSpan.ToArray();
+        }
+    }
+
+    private delegate void Pack(ref MessagePackWriter writer);
 
     /// <summary>
     /// The latch stated against the DOM mapper as well, so "the two agree" cannot become "the two
@@ -266,7 +339,7 @@ public sealed class OtlpTraceRouteParityTests
     /// </summary>
     private static byte[] ProtoPayload() => Request(
         Resource(
-            StringAttr("service.name", "Wallet.API"),
+            StringAttr("service.name", "Ledger.API"),
             StringAttr("service.name", "Ignored.Second"),
             StringAttr("host.name", "srv-01")),
         Span("latched", 2, "11111111111111111111111111111111", "1111111111111111",
@@ -287,7 +360,7 @@ public sealed class OtlpTraceRouteParityTests
         {
           "resource": {
             "attributes": [
-              { "key": "service.name", "value": { "stringValue": "Wallet.API" } },
+              { "key": "service.name", "value": { "stringValue": "Ledger.API" } },
               { "key": "service.name", "value": { "stringValue": "Ignored.Second" } },
               { "key": "host.name",    "value": { "stringValue": "srv-01" } }
             ]

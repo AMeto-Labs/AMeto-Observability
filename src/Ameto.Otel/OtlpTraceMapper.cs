@@ -104,6 +104,7 @@ public static class OtlpTraceMapper
             Kind              = (SpanKind)(span.Kind & 0x07),
             Status            = MapStatus(span.Status),
             AttributesBytes   = attrBytes,
+            ResourceBytes     = resCount > 0 ? resBytes.Length : 0,
             HttpStatusCode    = httpStatus,
         };
     }

@@ -13,36 +13,31 @@ public sealed partial class TraceStorageEngine
 {
     /// <summary>
     /// The unflushed spans as items of the walk, newest first: the blocks of each run's start index by their
-    /// largest start, each run's outliers by their own. A run captured without its index is one item that
-    /// may hold anything: read first, whole.
+    /// largest start, each run's outliers by their own.
     /// </summary>
     private ref struct HotScan
     {
-        private readonly ReadOnlySpan<SpanRecord> _flushing;
-        private readonly ReadOnlySpan<SpanRecord> _hot;
-        private readonly SpanStartView            _flushingStarts;
-        private readonly SpanStartView            _hotStarts;
-        private readonly HotBlock[]               _blocks;
-        private readonly HotOutlier[]             _flushingOut;
-        private readonly HotOutlier[]             _hotOut;
+        private readonly SpanTierView  _flushing;
+        private readonly SpanTierView  _hot;
+        private readonly SpanDraft     _draft = new();
+        private readonly HotBlock[]    _blocks;
+        private readonly HotOutlier[]  _flushingOut;
+        private readonly HotOutlier[]  _hotOut;
         private readonly int _n, _m0, _m1;
         private int _nb, _n0, _n1;
 
-        public HotScan(ReadOnlySpan<SpanRecord> flushing, SpanStartView flushingStarts,
-                       ReadOnlySpan<SpanRecord> hot,      SpanStartView hotStarts, long fromNano, long toNano)
+        public HotScan(SpanTierView flushing, SpanTierView hot, long fromNano, long toNano)
         {
-            _flushing       = flushing;
-            _hot            = hot;
-            _flushingStarts = flushingStarts;
-            _hotStarts      = hotStarts;
-            _blocks      = ArrayPool<HotBlock>.Shared.Rent(Math.Max(1, BlockCount(flushing.Length, flushingStarts) + BlockCount(hot.Length, hotStarts)));
-            _flushingOut = ArrayPool<HotOutlier>.Shared.Rent(Math.Max(1, OutliersIn(flushingStarts, fromNano, toNano)));
-            _hotOut      = ArrayPool<HotOutlier>.Shared.Rent(Math.Max(1, OutliersIn(hotStarts,      fromNano, toNano)));
+            _flushing    = flushing;
+            _hot         = hot;
+            _blocks      = ArrayPool<HotBlock>.Shared.Rent(Math.Max(1, flushing.Starts.Blocks + hot.Starts.Blocks));
+            _flushingOut = ArrayPool<HotOutlier>.Shared.Rent(Math.Max(1, OutliersIn(flushing.Starts, fromNano, toNano)));
+            _hotOut      = ArrayPool<HotOutlier>.Shared.Rent(Math.Max(1, OutliersIn(hot.Starts,      fromNano, toNano)));
 
-            _n  = AddBlocks(_blocks, 0,  run: 0, flushing.Length, flushingStarts, fromNano, toNano);
-            _n  = AddBlocks(_blocks, _n, run: 1, hot.Length,      hotStarts,      fromNano, toNano);
-            _m0 = AddOutliers(_flushingOut, run: 0, flushingStarts, fromNano, toNano);
-            _m1 = AddOutliers(_hotOut,      run: 1, hotStarts,      fromNano, toNano);
+            _n  = AddBlocks(_blocks, 0,  run: 0, flushing.Count, flushing.Starts, fromNano, toNano);
+            _n  = AddBlocks(_blocks, _n, run: 1, hot.Count,      hot.Starts,      fromNano, toNano);
+            _m0 = AddOutliers(_flushingOut, run: 0, flushing.Starts, fromNano, toNano);
+            _m1 = AddOutliers(_hotOut,      run: 1, hot.Starts,      fromNano, toNano);
 
             _blocks.AsSpan(0, _n).Sort(static (a, b) =>
                 a.Max != b.Max ? b.Max.CompareTo(a.Max)
@@ -67,14 +62,14 @@ public sealed partial class TraceStorageEngine
         {
             if (NextIsOutlier(out bool live))
             {
-                if (live) OfferHot(_hot[_hotOut[_n1++].Position], run);
-                else      OfferHot(_flushing[_flushingOut[_n0++].Position], run);
+                if (live) OfferHot(_hot.Spans, _hotOut[_n1++].Position, run, _draft);
+                else      OfferHot(_flushing.Spans, _flushingOut[_n0++].Position, run, _draft);
                 return;
             }
 
             ref readonly var block = ref _blocks[_nb++];
-            var spans  = block.Run == 0 ? _flushing : _hot;
-            var starts = block.Run == 0 ? _flushingStarts : _hotStarts;
+            var spans  = block.Run == 0 ? _flushing.Spans  : _hot.Spans;
+            var starts = block.Run == 0 ? _flushing.Starts : _hot.Starts;
 
             // The outliers in it are read as items of their own, if they start in the window.
             int skip = block.OutFrom, skipTo = skip;
@@ -87,7 +82,7 @@ public sealed partial class TraceStorageEngine
                     if (fromItsEnd) skipTo--; else skip++;
                     continue;
                 }
-                OfferHot(spans[i], run);
+                OfferHot(spans, i, run, _draft);
             }
         }
 
@@ -100,6 +95,7 @@ public sealed partial class TraceStorageEngine
 
         public readonly void Return()
         {
+            _draft.Dispose();
             ArrayPool<HotBlock>.Shared.Return(_blocks);
             ArrayPool<HotOutlier>.Shared.Return(_flushingOut);
             ArrayPool<HotOutlier>.Shared.Return(_hotOut);
@@ -107,19 +103,21 @@ public sealed partial class TraceStorageEngine
     }
 
     /// <summary>One unflushed span: the window, the service, the hints, then the filter — asked, and counted — and the heap.</summary>
-    internal static void OfferHot(SpanRecord s, SpanScanRun run)
+    /// <param name="draft">For the filter: a span it does not select costs no record.</param>
+    internal static void OfferHot(SpanRun spans, int at, SpanScanRun run, SpanDraft draft)
     {
+        ref readonly var span = ref spans[at];
         run.HotRead++;
-        long ts = s.StartTimeUnixNano;
+        long ts = span.StartTimeUnixNano;
         if (ts < run.FromNano || ts > run.ToNano) return;
-        if (!run.Services.Admits(s.ServiceName)) return;
+        if (!run.Services.Admits(span.Resource.Service)) return;
         run.Ct.ThrowIfCancellationRequested();
-        if (!run.PassesHints(s.ParentSpanId, s.DurationNanos, s.Status, s.HttpStatusCode)) return;
+        if (!run.PassesHints(span.ParentSpanId, span.DurationNanos, span.Status, span.HttpStatusCode)) return;
         run.Examined++;
-        if (run.Evaluator.Evaluate(s) != true) return;
+        var asked = draft.Of(spans.Rows, in span, run.AsksWithAttributes);
+        if (run.Evaluator.Evaluate(asked) != true) return;
         run.Selected++;
-        // Kept as it is: an unflushed record is never changed.
-        if (run.Judge(s.TraceId, s.SpanId, ts) == SpanScanRun.Verdict.Keep) run.Add(s);
+        if (run.Judge(span.TraceId, span.SpanId, ts) == SpanScanRun.Verdict.Keep) run.Add(spans.Rows, in span, asked);
     }
 
     /// <summary>
@@ -136,7 +134,7 @@ public sealed partial class TraceStorageEngine
     private struct HotBlock
     {
         public long Max;
-        public int  Run;      // 0 = the detached flush snapshot, 1 = the live tier
+        public int  Run;      // 0 = the tier of a flush, 1 = the live one
         public int  From;     // first span, inclusive
         public int  To;       // last span, exclusive
         public int  OutFrom;  // the run's first outlier at or after From: read as a HotOutlier
@@ -170,23 +168,9 @@ public sealed partial class TraceStorageEngine
       : o.Run   != b.Run ? o.Run > b.Run
       :                    o.Position > b.From;
 
-    /// <summary>Blocks a run contributes at most: its index's, or one for a run read unindexed.</summary>
-    private static int BlockCount(int spans, SpanStartView starts) =>
-        spans == 0 ? 0 : starts.IsIndexed ? starts.Blocks : 1;
-
-    /// <summary>
-    /// Appends the blocks of one run whose start range meets <c>[fromNano, toNano]</c>. An unindexed run is one
-    /// block that may hold anything — read whole, and never the reason the walk stops.
-    /// </summary>
+    /// <summary>Adds the blocks of one run whose start range meets <c>[fromNano, toNano]</c>.</summary>
     private static int AddBlocks(HotBlock[] blocks, int n, int run, int spans, SpanStartView starts, long fromNano, long toNano)
     {
-        if (spans == 0) return n;
-        if (!starts.IsIndexed)
-        {
-            blocks[n++] = new HotBlock { Max = long.MaxValue, Run = run, From = 0, To = spans };
-            return n;
-        }
-
         int k = 0, outliers = starts.Outliers;
         for (int b = 0, from = 0; from < spans; b++, from += SpanStartIndex.BlockSize)
         {

@@ -4,6 +4,7 @@ using Ameto.Tracing;
 using Ameto.Tracing.Storage.Segments;
 using Ameto.Tracing.TraceQL;
 using Xunit.Abstractions;
+using static Ameto.Storage.Tests.TraceReadStore;
 using OnePage = Ameto.Storage.Tests.SpanColumnFilterTests.OnePage;
 
 namespace Ameto.Storage.Tests;
@@ -11,18 +12,25 @@ namespace Ameto.Storage.Tests;
 /// <summary>
 /// A reader that names the attributes it looks at is given maps with no others
 /// (<see cref="NarrowMaps"/>). Under its keys it has to find what the whole map says, whatever the map is,
-/// and it is spared the other pairs wherever a page can tell a key's value by itself.
+/// and it is spared the other pairs wherever a page can tell a key's value by itself, or can pull the span's own map apart.
 /// </summary>
 public sealed class SpanNarrowMapsTests(ITestOutputHelper log)
 {
     private static readonly string[] Keys = [.. SpanColumnFilterTests.Keys, "nowhere"];
 
+    /// <summary>How many rows a reader says it may ask for: so few that each is read by itself, or so many that the keys' columns are.</summary>
+    private const int Few = 0, Many = int.MaxValue;
+
     [Theory]
-    [InlineData(1, false)]
-    [InlineData(2, false)]
-    [InlineData(3, false)]
-    [InlineData(4, true)]
-    public void Under_its_keys_a_reader_finds_what_the_whole_map_has(int seed, bool clean)
+    [InlineData(1, false, Many)]
+    [InlineData(2, false, Many)]
+    [InlineData(3, false, Many)]
+    [InlineData(4, true,  Many)]
+    [InlineData(1, false, Few)]
+    [InlineData(2, false, Few)]
+    [InlineData(3, false, Few)]
+    [InlineData(4, true,  Few)]
+    public void Under_its_keys_a_reader_finds_what_the_whole_map_has(int seed, bool clean, int rows)
     {
         var rng = new Random(seed);
         int same = 0, narrowed = 0, none = 0;
@@ -34,7 +42,7 @@ public sealed class SpanNarrowMapsTests(ITestOutputHelper log)
             for (int p = 0; p < 3; p++)      // the maps of one page after another
             {
                 using var page = new OnePage(SpanColumnFilterTests.Spans(rng, rng.Next(1, 120), clean));
-                maps.Start(page.Page);
+                maps.Start(page.Page, rows);
                 foreach (int row in Enumerable.Range(0, page.Page.RowCount).OrderBy(_ => rng.Next()))
                 {
                     few.Clear();
@@ -45,6 +53,7 @@ public sealed class SpanNarrowMapsTests(ITestOutputHelper log)
 
                     if (few.Written.SequenceEqual(whole.Written)) { same++; Assert.Equal(ofWhole, ofFew); continue; }
                     if (asked.Length == 0) { none++; Assert.Equal((0, 0), (ofFew, few.Length)); continue; }     // it need not read to its end
+                    Assert.NotEqual("80", Convert.ToHexString(few.Written));      // a span with none of the keys has no map, not an empty one
                     // Not the whole: then the pairs of the resource first, as they were, and behind them the span's own; no key but those asked for.
                     var (left, fromResource) = (Pairs(few.Written), Pairs(whole.Written).Where(pair => pair.At < ofWhole && asked.Contains(pair.Key)).ToArray());
                     Assert.Equal(fromResource.Select(static pair => pair.Bytes), left.Where(pair => pair.At < ofFew).Select(static pair => pair.Bytes));
@@ -105,8 +114,10 @@ public sealed class SpanNarrowMapsTests(ITestOutputHelper log)
     }
 
     /// <summary>What a reader keeps of a page's resources it lets go of with the page: a scan goes over thousands.</summary>
-    [Fact]
-    public void The_maps_of_many_pages_take_no_more_than_those_of_one()
+    [Theory]
+    [InlineData(Many)]
+    [InlineData(Few)]
+    public void The_maps_of_many_pages_take_no_more_than_those_of_one(int rows)
     {
         byte[] pair = [0xA4, .. "text"u8, 0xDA, 4000 >> 8, 4000 & 0xFF, .. Enumerable.Repeat((byte)'x', 4000)];
         using var page = new OnePage(new SpanRecord
@@ -125,7 +136,7 @@ public sealed class SpanNarrowMapsTests(ITestOutputHelper log)
             long ofResource = 0;
             for (int i = 0; i < pages; i++)
             {
-                maps.Start(page.Page);
+                maps.Start(page.Page, rows);
                 few.Clear();
                 ofResource += maps.Write(0, few);
             }
@@ -140,11 +151,71 @@ public sealed class SpanNarrowMapsTests(ITestOutputHelper log)
         using var page = new OnePage(SpanColumnFilterTests.Spans(new Random(5), 90, clean: true));
         using var maps = new NarrowMaps(SpanAttributeKeys.Of([])!);
         using var few  = new PooledBytes();
-        maps.Start(page.Page);
-        for (int row = 0; row < page.Page.RowCount; row++)
+        foreach (int rows in new[] { Few, Many })
         {
-            Assert.Equal(0, maps.Write(row, few));
-            Assert.Equal(0, few.Length);
+            maps.Start(page.Page, rows);
+            for (int row = 0; row < page.Page.RowCount; row++)
+            {
+                Assert.Equal(0, maps.Write(row, few));
+                Assert.Equal(0, few.Length);
+            }
+        }
+    }
+
+    /// <summary>Looks at one attribute, and selects the spans that are without it.</summary>
+    private sealed class Without(string key) : SpanPredicate
+    {
+        public override bool? Evaluate(SpanRecord span) => span.Attributes?.ContainsKey(key) != true;
+        public override SpanAttributeKeys? AttributesRead { get; } = SpanAttributeKeys.Of([key]);
+    }
+
+    /// <summary>
+    /// A key's column is unpacked for all the spans of a page. Whoever reads the spans, those of them that are few are read by
+    /// themselves: of a column that none of them has a value in, here one that cannot be read, they need nothing.
+    /// </summary>
+    [Theory]
+    [InlineData(5, true)]
+    [InlineData(6, false)]
+    public void A_few_spans_of_a_page_are_read_without_the_columns_of_the_others(int count, bool byThemselves)
+    {
+        const int All = 80;
+        using var stores = new TraceReadStore();
+        var e    = stores.Engine(page: All);
+        var rng  = new Random(1);
+        var text = new byte[1500];
+        for (int i = 0; i < All; i++)
+        {
+            rng.NextBytes(text);
+            Write(e, Trace(i / 8), (ulong)i + 1, BaseNano + i * Ms, name: i < count ? "one of a few" : "one of the others",
+                  attrs: i < count ? Attrs(("short", "" + i)) : Attrs(("short", "" + i), ("long", Convert.ToBase64String(text))));
+        }
+        Flush(e);
+        var file = Assert.Single(Files(e));
+        Damage(file, at: Assert.Single(file.Pages).Length / 2);      // nearly all of the page is the long texts
+
+        var keys     = SpanAttributeKeys.Of(["short", "long"]);
+        var selected = new NamePredicate(TraceQLOp.Eq, "one of a few");
+        ulong[] expected = byThemselves ? [.. Enumerable.Range(1, count).Select(static i => (ulong)i)] : [];
+
+        // By a scan, by a fold, and by a filter that asks a predicate of another's making.
+        var floor = new SpanScanFloor();
+        var came  = e.ScanSpansAsync(new SpanScan { FromNano = long.MinValue, ToNano = long.MaxValue, Predicate = selected, Limit = All, Budget = All, AttributesRead = keys }, floor)
+                     .ToBlockingEnumerable().ToList();
+        Assert.Equal(expected, came.Select(static s => s.SpanId.RawValue).Order());
+        Assert.Equal(!byThemselves, floor.UnreadableAboveNano is not null);
+        Assert.All(came, static s => Assert.Equal("" + (s.SpanId.RawValue - 1), Assert.Single(s.Attributes!).Value));
+
+        foreach (var fold in new SpanFold[]
+                 {
+                     new() { FromNano = long.MinValue, ToNano = long.MaxValue, Predicate = selected, AttributesRead = keys },
+                     new() { FromNano = long.MinValue, ToNano = long.MaxValue, Predicate = new AndPredicate(selected, new Without("long")), AttributesRead = SpanAttributeKeys.None },
+                 })
+        {
+            var ids    = new List<ulong>();
+            var report = new TraceReadReport();
+            e.FoldSpans(fold, (span, _) => { ids.Add(span.SpanId.RawValue); return true; }, report);
+            Assert.Equal(expected, ids.Order());
+            Assert.Equal(byThemselves ? TraceReadGaps.None : TraceReadGaps.Unreadable, report.Gaps);
         }
     }
 }

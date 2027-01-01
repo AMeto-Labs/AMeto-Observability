@@ -125,6 +125,7 @@ public sealed class TraceQLPager
                            Budget    = limits.Budget > 0 ? limits.Budget : SpanScan.DefaultBudget,
                            Stop      = limits.Stop,
                            Evaluator = _evaluator,
+                           AttributesRead = HttpSemconvKeys.OfARow,
                        }, floor, ct).ConfigureAwait(false))
         {
             scanned.Add(s);

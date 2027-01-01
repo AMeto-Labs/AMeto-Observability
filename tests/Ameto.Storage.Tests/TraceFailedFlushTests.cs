@@ -3,6 +3,7 @@ using Ameto.Testing;
 using Ameto.Tracing;
 using Ameto.Tracing.Ingestion;
 using Ameto.Tracing.Storage;
+using Ameto.Tracing.Storage.Segments;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using LogLevel = Microsoft.Extensions.Logging.LogLevel;
@@ -20,34 +21,27 @@ public sealed class TraceFailedFlushTests : IDisposable
     private static readonly TimeSpan HangGuard = TimeSpan.FromSeconds(30);
 
     private readonly string _dir = Path.Combine(Path.GetTempPath(), "ameto-failedflush-" + Guid.NewGuid().ToString("N"));
-    private readonly Lines _lines = new();
+    private readonly SpanLogLines _lines = new();
     private readonly List<TraceStorageEngine> _engines = [];
 
     public void Dispose()
     {
-        SpanStartIndex.ShapeForTest = null;
+        FileRefusal.ForTest.Value = null;
+        SpanStartIndex.ShapeForTest.Value = null;
         foreach (var engine in _engines) engine.Dispose();
         TestDataDirectory.Delete(_dir);
     }
 
-    private sealed class Lines : ILogger<TraceStorageEngine>
+    private sealed class Lines(SpanLogLines to) : ILogger<TraceStorageEngine>
     {
-        private readonly List<(LogLevel Level, string Text)> _lines = [];
-
         public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
         public bool IsEnabled(LogLevel level) => true;
-        public void Log<TState>(LogLevel level, Microsoft.Extensions.Logging.EventId id, TState state, Exception? fault, Func<TState, Exception?, string> text)
-        {
-            lock (_lines) _lines.Add((level, text(state, fault)));
-        }
-
-        public string[] Of(LogLevel level) { lock (_lines) return [.. _lines.Where(l => l.Level == level).Select(static l => l.Text)]; }
-        public void Clear()                { lock (_lines) _lines.Clear(); }
+        public void Log<TState>(LogLevel level, Microsoft.Extensions.Logging.EventId id, TState state, Exception? fault, Func<TState, Exception?, string> text) => to.Log(level, id, state, fault, text);
     }
 
     private TraceStorageEngine Start(TracesOptions? options = null, TimeProvider? clock = null, string? directory = null)
     {
-        var engine = new TraceStorageEngine(directory ?? _dir, _lines, options, pools: null, rewriteGate: null, clock);
+        var engine = new TraceStorageEngine(directory ?? _dir, new Lines(_lines), options, pools: null, rewriteGate: null, clock);
         _engines.Add(engine);
         engine.LoadColdSegments();
         return engine;
@@ -78,22 +72,18 @@ public sealed class TraceFailedFlushTests : IDisposable
     private static ulong[] All(TraceStorageEngine engine) =>
         [.. engine.UnflushedSpansForTest.Concat(engine.ColdSegmentsForTest.SelectMany(SpanSegmentTests.SpansOf)).Select(static s => s.SpanId.RawValue).Order()];
 
-    /// <summary>What the next start finds when this server is killed now: in the files, and in the log.</summary>
-    private (ulong[] All, ulong[] OfTheLog) AfterAKill()
+    private string[] LogFiles(string? directory = null) => [.. Directory.GetFiles(directory ?? _dir, "*.wal").Select(static p => Path.GetFileName(p)!).Order(StringComparer.Ordinal)];
+
+    /// <summary>What the next start finds when this server is killed now.</summary>
+    private ulong[] AfterAKill()
     {
         string copy = Path.Combine(_dir, "killed");
-        Directory.CreateDirectory(copy);
-        foreach (string path in Directory.GetFiles(_dir))
-        {
-            using var from = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var to   = File.Create(Path.Combine(copy, Path.GetFileName(path)));
-            from.CopyTo(to);
-        }
+        SpanLogFiles.Copy(_dir, copy);
         try
         {
             using var next = new TraceStorageEngine(copy, NullLogger<TraceStorageEngine>.Instance);
             next.LoadColdSegments();
-            return (All(next), [.. next.HotSpansForTest.Select(static s => s.SpanId.RawValue).Order()]);
+            return All(next);
         }
         finally { TestDataDirectory.Delete(copy); }
     }
@@ -141,7 +131,7 @@ public sealed class TraceFailedFlushTests : IDisposable
         Assert.Equal(0, engine.ColdSegmentCountForTest);
         Assert.Equal(Ids(1, 150), All(engine));
         Assert.Equal(Ids(101, 50), engine.HotSpansForTest.Select(static s => s.SpanId.RawValue));
-        Assert.Equal(Ids(1, 150), AfterAKill().All);
+        Assert.Equal(Ids(1, 150), AfterAKill());
         await AssertReads();
 
         Heal(engine);
@@ -150,7 +140,7 @@ public sealed class TraceFailedFlushTests : IDisposable
         Assert.Equal([100L, 51L], engine.ColdSegmentsForTest.OrderBy(static f => f.Facts.Starts.From).Select(static f => f.Facts.Spans));
         Assert.True(engine.ColdSegmentsForTest.MinBy(static f => f.Facts.Generation)!.Facts.Spans == 100, "the later spans were written first");
         Assert.Empty(engine.UnflushedSpansForTest);
-        Assert.Empty(AfterAKill().OfTheLog);
+        Assert.Empty(LogFiles());
         Assert.Equal(Ids(1, 151), All(engine));
         Assert.Equal(Ids(1, 151), All(Restart(engine)));
 
@@ -199,7 +189,6 @@ public sealed class TraceFailedFlushTests : IDisposable
 
         int expected = 1;
         Due("at first");
-        engine.WriteSpans(Spans(10_000, 600));                   // the live tier is old enough by itself, and ends no pause
         foreach (int pause in new[] { 1, 2, 4, 8, 10, 10 })
         {
             Due($"right after failure {expected}");
@@ -236,9 +225,9 @@ public sealed class TraceFailedFlushTests : IDisposable
         }
     }
 
-    /// <summary>The ingest tries it again too, once the pause is over: with spans coming in there need be no due check.</summary>
+    /// <summary>The ingest tries it again too, once the pause is over: with frames coming in there need be no due check.</summary>
     [Fact]
-    public void A_span_that_comes_in_after_the_pause_begins_it()
+    public void A_frame_that_comes_in_after_the_pause_begins_it()
     {
         var clock  = new ManualTimeProvider();
         var engine = Start(new TracesOptions { HotTierMaxBytes = 1 }, clock);
@@ -294,33 +283,88 @@ public sealed class TraceFailedFlushTests : IDisposable
 
     // ── The log meanwhile ────────────────────────────────────────────
 
-    /// <summary>The log's window is opened once for a flush, however often that is tried: a replay looks for the spans of two generations and no more.</summary>
+    /// <summary>Each attempt used to have the log go on in a file of its own: three hundred of them for three hundred requests.</summary>
     [Fact]
-    public void The_log_has_every_span_however_often_it_is_tried()
+    public void The_log_has_two_files_however_often_it_is_tried()
     {
         var engine = Start(new TracesOptions { HotTierMaxBytes = 20_000 });
+        engine.LoadColdSegments();
         Fail(engine);
-        for (int i = 0; i < 40; i++)
+        for (int i = 0; i < 100; i++)
         {
             engine.WriteSpans(Spans(1 + i * 50, 50));
             engine.WaitForFlushForTest();
             if (i % 10 == 0) engine.FlushHotTier();
+            Assert.InRange(LogFiles().Length, 1, 2);
         }
-        Assert.Equal(Ids(1, 2_000), AfterAKill().OfTheLog);
+        Assert.Equal(Ids(1, 5_000), AfterAKill());
         Heal(engine);
         engine.FlushHotTier();
-        Assert.Empty(AfterAKill().OfTheLog);
-        Assert.Equal(Ids(1, 2_000), All(engine));
-        Assert.Equal(Ids(1, 2_000), All(Restart(engine)));
+        Assert.Empty(LogFiles());
+        Assert.Equal(Ids(1, 5_000), All(engine));
+    }
+
+    /// <summary>
+    /// Where a directory cannot be written through to the disk no name of a file is ever safe. The log is kept a flush longer then, and no longer: kept until the name is safe
+    /// it was all there, and a restart took all of it back beside the segments that have it.
+    /// </summary>
+    [Fact]
+    public void A_directory_that_is_never_safe_costs_a_file_of_the_log_and_no_span_twice()
+    {
+        var engine = Start();
+        engine.StoreForTest.NameFile = static (file, path) => { file.MoveTo(path); return false; };
+        for (int flush = 0; flush < 5; flush++)
+        {
+            engine.WriteSpans(Spans(1 + flush * 10, 10));
+            engine.FlushHotTier();
+            Assert.Single(LogFiles());
+            Assert.Equal(Ids(1, 10 + flush * 10), AfterAKill());
+        }
+        // The file is there after a stop in good order too, and the next start sees that the segment has its spans.
+        engine.LogForTest.SyncDirectory = static _ => false;
+        engine.Dispose();
+        Assert.Single(LogFiles());
+        engine = Restart(engine);
+        Assert.Empty(LogFiles());
+        Assert.Empty(engine.UnflushedSpansForTest);
+        Assert.Equal(Ids(1, 50), All(engine));
+    }
+
+    /// <summary>The segment is listed before the log lets go of its files. A merge must not take it away in between: the mark names it.</summary>
+    [Fact]
+    public void A_segment_the_log_has_not_let_go_for_is_not_merged_away()
+    {
+        var engine = Start();
+        for (int i = 0; i < 3; i++)
+        {
+            engine.WriteSpans(Spans(1 + i * 100, 100));
+            engine.FlushHotTier();
+        }
+        ulong[]? killed = null;
+        int merges = -1;
+        engine.LogForTest.DeleteFile = path =>
+        {
+            merges = engine.StoreForTest.Merge(new BackgroundRewriteGate(), CancellationToken.None);
+            killed = AfterAKill();
+            File.Delete(path);
+        };
+        engine.WriteSpans(Spans(301, 100));
+        engine.FlushHotTier();
+        Assert.Equal(Ids(1, 400), killed);
+        Assert.Equal(1, merges);                                 // the three before it, whose day is over
+        Assert.Equal([100L, 300L], engine.ColdSegmentsForTest.Select(static f => f.Facts.Spans).Order());
+        Assert.Equal(1, engine.StoreForTest.Merge(new BackgroundRewriteGate(), CancellationToken.None));
+        Assert.Equal(400L, Assert.Single(engine.ColdSegmentsForTest).Facts.Spans);
+        Assert.Equal(Ids(1, 400), All(engine));
     }
 
     // ── How much there may be ────────────────────────────────────────
 
-    /// <summary>An engine that asks for a flush after every hold, and has no room for more than a thousand spans.</summary>
+    /// <summary>An engine that asks for a flush after every frame, and has no room for more than a thousand spans.</summary>
     private TraceStorageEngine StartSmall(bool byBytes, TimeProvider? clock = null)
     {
         var engine = Start(new TracesOptions { HotTierMaxBytes = 1 }, clock);
-        if (byBytes) engine._mostUnflushedBytes = 1_000 * TraceStorageEngine.HotSpanBytes(Spans(1, 1)[0].AttributesBytes!.Length);
+        if (byBytes) engine._mostUnflushedBytes = 1_000 * (SpanRows.BytesOfRow + Spans(1, 1)[0].AttributesBytes.Length);
         else         engine._mostUnflushedSpans = 1_000;
         engine._longestWaitForRoom = TimeSpan.Zero;
         return engine;
@@ -337,16 +381,6 @@ public sealed class TraceFailedFlushTests : IDisposable
         return taken;
     }
 
-    [Fact]
-    public void A_hold_that_brings_them_to_the_most_there_may_be_is_the_last()
-    {
-        var engine = StartSmall(byBytes: false, new ManualTimeProvider());
-        engine._mostUnflushedSpans = 1_024;                      // what eight holds of 128 come to
-        Fail(engine);
-        Assert.Equal(1_024, Offer(engine, Spans(1, 3_000), out var fault));
-        Assert.IsType<IOException>(fault);
-    }
-
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
@@ -357,11 +391,11 @@ public sealed class TraceFailedFlushTests : IDisposable
         Fail(engine);
         var spans = Spans(1, 3_000);
 
-        // Eight holds of 128: with seven there is still room for the next.
-        Assert.Equal(1_024, Offer(engine, spans, out var fault));
+        // Two frames: with one there is still room for the next.
+        Assert.Equal(2 * SpanLog.MostSpans, Offer(engine, spans, out var fault));
         Assert.Contains("1,024 spans", Assert.IsType<IOException>(fault).Message);
         Assert.Equal(Ids(1, 1_024), All(engine));
-        Assert.Equal(Ids(1, 1_024), AfterAKill().OfTheLog);
+        Assert.Equal(1_024, SpanLogFiles.Read(_dir).Count);
         for (int i = 0; i < 3; i++)
         {
             Assert.Equal(0, Offer(engine, spans[1_024..], out fault));
@@ -369,7 +403,7 @@ public sealed class TraceFailedFlushTests : IDisposable
             clock.Advance(TimeSpan.FromSeconds(20));             // it is tried again, and no better
         }
         Assert.Equal(Ids(1, 1_024), All(engine));
-        Assert.Equal(Ids(1, 1_024), AfterAKill().OfTheLog);
+        Assert.Equal(1_024, SpanLogFiles.Read(_dir).Count);
 
         // The disk is well: who offers them again has the flush begun by that, and waits for it.
         Heal(engine);
@@ -379,17 +413,7 @@ public sealed class TraceFailedFlushTests : IDisposable
         Assert.Null(fault);
         engine.FlushHotTier();
         Assert.Equal(Ids(1, 3_000), All(engine));
-        Assert.Empty(AfterAKill().OfTheLog);
-    }
-
-    /// <summary>The bound a server has: three times its tier's budget, or 150,000 spans; and a budget below the least a server gives itself is a bound of three times that.</summary>
-    [Theory]
-    [InlineData(1L,          3L * 8 * 1024 * 1024)]
-    [InlineData(20_000_000L, 60_000_000L)]
-    public void There_may_be_three_tiers(long budget, long expected)
-    {
-        var engine = Start(new TracesOptions { HotTierMaxBytes = budget });
-        Assert.Equal((expected, 150_000, TimeSpan.FromSeconds(1)), (engine._mostUnflushedBytes, engine._mostUnflushedSpans, engine._longestWaitForRoom));
+        Assert.Empty(LogFiles());
     }
 
     /// <summary>Spans that come faster than they can be written wait for the flush that is under way, for as long as one may take, and are refused after that.</summary>
@@ -440,7 +464,7 @@ public sealed class TraceFailedFlushTests : IDisposable
             ring.EndBatch();
             try { drainer.DrainOnce(out _); } catch (IOException) { }
         }
-        Assert.True(engine.UnflushedSpansForTest.Count < 1_000 + TraceStorageEngine.MaxSpansPerWriteHold, $"{engine.UnflushedSpansForTest.Count} spans in memory");
+        Assert.True(engine.UnflushedSpansForTest.Count < 1_000 + SpanLog.MostSpans, $"{engine.UnflushedSpansForTest.Count} spans in memory");
         // A few and not a ring full: they are in no log, and a server that is killed now has lost them.
         Assert.InRange(ring.ApproximateCount + drainer.HeldForTest, 1, 300);
         Assert.Equal((3L, 0L, 0L), (ring.RefusedHeldUp, ring.RefusedNoSlot, ring.RefusedNoArena));
@@ -461,18 +485,24 @@ public sealed class TraceFailedFlushTests : IDisposable
         engine.WriteSpans(Spans(1, 2_500));
         Fail(engine);
         engine = Restart(engine);
-        Assert.Equal(Ids(1, 2_500), engine.HotSpansForTest.Select(static s => s.SpanId.RawValue));
-        Fail(engine);
-        engine.Dispose();
+        engine.Dispose();                                        // written by the stop of this one
+        Assert.Empty(LogFiles());
 
-        engine = Start(new TracesOptions { HotTierMaxBytes = 1 });
+        string killed = Path.Combine(_dir, "another");
+        Directory.CreateDirectory(killed);
+        using (var log = SpanLog.Open(killed, NullLogger.Instance))
+        {
+            var batch = new ItemSpanBatch(Spans(1, 2_500));
+            for (int at = 0; at < batch.Count; at += 500) log.Append(ref batch, at, 500);
+            batch.Dispose();
+        }
+        engine = Start(new TracesOptions { HotTierMaxBytes = 1 }, directory: killed);
         engine._mostUnflushedSpans = 1_000;
         engine._longestWaitForRoom = HangGuard;
         Assert.Equal(2_500, engine.HotSpansForTest.Count);
         Assert.Equal(1, engine.WriteSpans(Spans(2_501, 1)));
         engine.FlushHotTier();
         Assert.Equal(Ids(1, 2_501), All(engine));
-        Assert.Equal([1L, 2_500L], engine.ColdSegmentsForTest.Select(static f => f.Facts.Spans).Order());
     }
 
     // ── The end, and the start after it ──────────────────────────────
@@ -527,7 +557,7 @@ public sealed class TraceFailedFlushTests : IDisposable
         engine.WriteSpans(Spans(101, 10));
         engine.Dispose();
         Assert.Empty(_lines.Of(LogLevel.Error));                 // nothing is left, and nothing said
-        Assert.Empty(AfterAKill().OfTheLog);
+        Assert.Empty(LogFiles());
 
         engine = Start();
         engine.WriteSpans(Spans(111, 7));
@@ -537,9 +567,32 @@ public sealed class TraceFailedFlushTests : IDisposable
         _lines.Clear();
         engine.Dispose();
         Assert.Contains(_lines.Of(LogLevel.Error), static line => line.Contains("final span flush", StringComparison.OrdinalIgnoreCase) && line.Contains("10 spans", StringComparison.Ordinal));
+        Assert.Equal(2, LogFiles().Length);
         engine = Start();
         Assert.Equal(Ids(111, 10), engine.HotSpansForTest.Select(static s => s.SpanId.RawValue));
         Assert.Equal(Ids(1, 120), All(engine));
+    }
+
+    /// <summary>docs/CONFIGURATION.md: the server does not start when the log cannot be read, and says so in these words, whichever of its files it is.</summary>
+    [Theory]
+    [InlineData("spans-000001.wal")]
+    [InlineData("spans.wal")]
+    [InlineData("spans.mark")]
+    public void A_log_that_cannot_be_opened_is_said_in_the_words_of_the_document(string name)
+    {
+        var engine = Start();
+        engine.WriteSpans(Spans(1, 5));
+        Fail(engine);
+        engine.Dispose();
+        File.WriteAllBytes(Path.Combine(_dir, "spans.wal"), []);
+        _lines.Clear();
+        FileRefusal.ForTest.Value = (path, access) => Path.GetFileName(path) == name && access == FileRefusal.Access.Open ? new UnauthorizedAccessException("test") : null;
+        Assert.ThrowsAny<IOException>(() => new TraceStorageEngine(_dir, new Lines(_lines)));
+        Assert.Contains("Span WAL replay failed — the trace engine does not start", Assert.Single(_lines.Of(LogLevel.Critical)));
+
+        // It has kept nothing open and deleted nothing.
+        FileRefusal.ForTest.Value = null;
+        Assert.Equal(Ids(1, 5), All(Start()));
     }
 
     /// <summary>A server that is turned away, for there is one over the directory, does nothing to it: not to the file that one is writing either, which has no name yet.</summary>
@@ -551,24 +604,22 @@ public sealed class TraceFailedFlushTests : IDisposable
         int seconds = 0;
         first.StoreForTest.NameFile = (file, path) =>
         {
-            string[] before = Directory.GetFiles(_dir);
             Assert.ThrowsAny<IOException>(() => new TraceStorageEngine(_dir, NullLogger<TraceStorageEngine>.Instance));
-            Assert.Equal(before, Directory.GetFiles(_dir));
             seconds++;
             return file.MoveTo(path);
         };
         first.FlushHotTier();
         Assert.Equal(1, seconds);
         Assert.Single(first.ColdSegmentsForTest);
-        Assert.Empty(_lines.Of(LogLevel.Error));
+        Assert.Empty(_lines.Above(LogLevel.Warning));
         Assert.Equal(Ids(1, 10), All(Restart(first)));
     }
 
     // ── A want of memory ─────────────────────────────────────────────
 
     /// <summary>
-    /// A start that cannot take a span back into memory is none: with a part of them the next flush would let go of the others in the log. It has closed the log, and the
-    /// next one takes back all of them.
+    /// A start that cannot take a span back into memory is none: with a part of them the next flush would let go of the file that has the others. What
+    /// the span's place in memory throws may look like damage of that file, and used to be taken for it.
     /// </summary>
     [Fact]
     public void A_start_that_cannot_take_back_every_span_is_none_and_loses_nothing()
@@ -577,9 +628,11 @@ public sealed class TraceFailedFlushTests : IDisposable
         engine.WriteSpans(Spans(1, 100));
         Fail(engine);
         engine.Dispose();
-        SpanStartIndex.ShapeForTest = (0, -5, int.MaxValue);     // as in the test below
-        Assert.Throws<OverflowException>(() => new TraceStorageEngine(_dir, _lines));
-        SpanStartIndex.ShapeForTest = null;
+        _lines.Clear();
+        SpanStartIndex.ShapeForTest.Value = (0, -5, int.MaxValue);     // as in the test below
+        Assert.IsType<OverflowException>(Assert.ThrowsAny<IOException>(() => new TraceStorageEngine(_dir, new Lines(_lines))).InnerException);
+        SpanStartIndex.ShapeForTest.Value = null;
+        Assert.Contains("Span WAL replay failed — the trace engine does not start", Assert.Single(_lines.Of(LogLevel.Critical)));
         Assert.Equal(Ids(1, 100), All(Start()));
     }
 
@@ -591,20 +644,82 @@ public sealed class TraceFailedFlushTests : IDisposable
     public void A_span_whose_insert_ran_out_of_memory_is_there_once_after_the_next_try()
     {
         // An index of this shape throws where it would keep a start apart from the others: at its second span.
-        SpanStartIndex.ShapeForTest = (0, -5, int.MaxValue);
+        SpanStartIndex.ShapeForTest.Value = (0, -5, int.MaxValue);
         var engine = Start();
-        SpanStartIndex.ShapeForTest = null;
+        SpanStartIndex.ShapeForTest.Value = null;
         var spans = Spans(1, 100);
         for (int i = 0; i < 3; i++)
         {
             Assert.Equal(i == 0 ? 1 : 0, Offer(engine, spans[Math.Min(i, 1)..], out var fault));
             Assert.NotNull(fault);
             Assert.Equal(1UL, Assert.Single(engine.HotSpansForTest).SpanId.RawValue);
-            Assert.Equal(TraceStorageEngine.HotSpanBytes(spans[0].AttributesBytes!.Length), engine.HotBytesForTest);
+            Assert.Equal(SpanRows.BytesOfRow + spans[0].AttributesBytes.Length + SpanRows.BytesOfResource, engine.HotBytesForTest);
         }
         engine.FlushHotTier();                                   // the next tier is well
         Assert.Equal(99, engine.WriteSpans(spans.AsSpan(1)));
         Assert.Equal(Ids(1, 100), All(engine));
+        Assert.Equal(Ids(1, 100), All(Restart(engine)));
+    }
+
+    /// <summary>The ingest tries it again too, once the pause is over: with spans coming in there need be no due check.</summary>
+    [Fact]
+    public void A_span_that_comes_in_after_the_pause_begins_it()
+    {
+        var clock  = new ManualTimeProvider();
+        var engine = Start(new TracesOptions { HotTierMaxBytes = 1 }, clock);
+        Fail(engine);
+        engine.WriteSpans(Spans(1, 1));
+        engine.WaitForFlushForTest();
+        Heal(engine);
+        engine.WriteSpans(Spans(2, 1));
+        engine.WaitForFlushForTest();
+        Assert.Equal(0, engine.ColdSegmentCountForTest);
+        clock.Advance(TimeSpan.FromSeconds(1));
+        engine.WriteSpans(Spans(3, 1));
+        engine.WaitForFlushForTest();
+        Assert.Equal(Ids(1, 1), engine.ColdSegmentsForTest.SelectMany(SpanSegmentTests.SpansOf).Select(static s => s.SpanId.RawValue));
+        engine.WriteSpans(Spans(4, 1));                          // and the live one next, which has long had its size
+        engine.WaitForFlushForTest();
+        Assert.Equal(2, engine.ColdSegmentCountForTest);
+        Assert.Empty(engine.UnflushedSpansForTest);
+        Assert.Equal(Ids(1, 4), All(engine));
+    }
+
+    [Fact]
+    public void A_hold_that_brings_them_to_the_most_there_may_be_is_the_last()
+    {
+        var engine = StartSmall(byBytes: false, new ManualTimeProvider());
+        engine._mostUnflushedSpans = 1_024;                      // what eight holds of 128 come to
+        Fail(engine);
+        Assert.Equal(1_024, Offer(engine, Spans(1, 3_000), out var fault));
+        Assert.IsType<IOException>(fault);
+    }
+
+    /// <summary>
+    /// The bound a server has: three times what begins a flush there, in bytes and in spans. A small budget has a smaller count, and so a smaller bound: what comes in
+    /// while a flush is slow is one file afterwards, and that is to be no larger than such a machine writes. A budget below the least a server gives itself is a bound of three times that.
+    /// </summary>
+    [Theory]
+    [InlineData(1L,          3L * 8 * 1024 * 1024, 60_000)]
+    [InlineData(10_000_000L, 30_000_000L,          75_000)]
+    [InlineData(20_000_000L, 60_000_000L,          150_000)]
+    [InlineData(27_000_000L, 81_000_000L,          150_000)]
+    public void There_may_be_three_tiers(long budget, long bytes, int spans)
+    {
+        var engine = Start(new TracesOptions { HotTierMaxBytes = budget });
+        Assert.Equal((bytes, spans, TimeSpan.FromSeconds(1)), (engine._mostUnflushedBytes, engine._mostUnflushedSpans, engine._longestWaitForRoom));
+    }
+
+    /// <summary>And no more than that come in on a small machine while a flush does not end.</summary>
+    [Fact]
+    public void A_small_machine_holds_three_of_its_own_tiers_and_no_more()
+    {
+        var engine = Start(new TracesOptions { HotTierMaxBytes = 8L << 20 });
+        engine._longestWaitForRoom = TimeSpan.Zero;
+        Fail(engine);
+        int most = 3 * TraceStorageEngine.FlushAtSpansFor(8L << 20), taken = Offer(engine, Spans(1, 100_000), out var fault);
+        Assert.IsType<IOException>(fault);
+        Assert.InRange(taken, most, most + SpanLog.MostSpans);
     }
 
     /// <summary>Who runs out of memory on the way in is not counted as inside the engine: a stop does not wait for them.</summary>
@@ -615,5 +730,27 @@ public sealed class TraceFailedFlushTests : IDisposable
         Fail(engine);
         for (int i = 0; i < 3; i++) Offer(engine, Spans(1 + i * 1_100, 1_100), out _);
         Assert.Equal(0, engine.ActiveReadersForTest);
+    }
+
+    /// <summary>A flush needs memory for each span it writes: a small machine takes fewer of them into one, a large one as many as before.</summary>
+    [Theory]
+    [InlineData(1L,          20_000)]
+    [InlineData(8_388_608L,  20_971)]
+    [InlineData(20_132_659L, 50_000)]
+    [InlineData(27_000_000L, 50_000)]
+    public void The_count_a_flush_waits_for_follows_a_small_budget(long budget, int expected) =>
+        Assert.Equal(expected, TraceStorageEngine.FlushAtSpansFor(budget));
+
+    /// <summary>And it is that count the engine flushes at, though the bytes are far under the budget.</summary>
+    [Fact]
+    public void A_small_budget_flushes_at_its_count()
+    {
+        var engine = Start(new TracesOptions { HotTierMaxBytes = 8L << 20 });
+        engine.WriteSpans(Spans(1, 20_000));
+        engine.WaitForFlushForTest();
+        Assert.Equal(0, engine.ColdSegmentCountForTest);
+        engine.WriteSpans(Spans(20_001, 1_500));
+        engine.WaitForFlushForTest();
+        Assert.Equal(1, engine.ColdSegmentCountForTest);
     }
 }

@@ -81,14 +81,12 @@ public sealed class TraceSpanInternTests : IDisposable
                                              options: null, pools);
 
         const int Spans = 100, Names = 50, Services = 5;
-        long expectedBytes = 0;
-        var  seenNames     = new HashSet<string>(StringComparer.Ordinal);
+        const long ExpectedBytes = Spans * SpanRows.BytesOfRow + Services * SpanRows.BytesOfResource;
         for (int i = 0; i < Spans; i++)
         {
             string name = $"GET /api/user/{i % Names}";
             string svc  = $"svc-{i % Services}";
             e.WriteSpan(Span(i, name, svc));
-            expectedBytes += TraceStorageEngine.HotSpanBytes(0);
         }
 
         var hot = e.HotSpansForTest;
@@ -104,15 +102,15 @@ public sealed class TraceSpanInternTests : IDisposable
         Assert.True(e.PoolsForTest.UnpooledNames    > 0, "the name pool never saturated — the fact tests nothing");
         Assert.True(e.PoolsForTest.UnpooledServices > 0, "the service pool never saturated — the fact tests nothing");
 
-        // The budget pays for what the pool could not share — exactly the strings that are not its own instances.
+        // The budget pays for what the pool could not share — exactly the strings that are not its own instances. A name is a span's
+        // then; a service is the resource's, one for all the spans that came from there.
         long unshared = 0;
         foreach (var r in hot)
-        {
-            if (!IsIn(pools.Names, r.Name))   unshared += SpanStringPools.UnpooledStringBytes(r.Name);
-            if (!IsIn(pools.Services, r.ServiceName)) unshared += SpanStringPools.UnpooledStringBytes(r.ServiceName);
-        }
+            if (!IsIn(pools.Names, r.Name)) unshared += SpanStringPools.UnpooledStringBytes(r.Name);
+        foreach (string service in hot.Select(static r => r.ServiceName).Distinct(ReferenceEqualityComparer.Instance).Cast<string>())
+            if (!IsIn(pools.Services, service)) unshared += SpanStringPools.UnpooledStringBytes(service);
         static bool IsIn(Ameto.Core.StringInternPool pool, string s) => pool.TryGet(s, out string? own, out _) && ReferenceEquals(own, s);
-        Assert.Equal(expectedBytes + unshared, e.HotBytesForTest);
+        Assert.Equal(ExpectedBytes + unshared, e.HotBytesForTest);
     }
 
     /// <summary>
@@ -146,9 +144,12 @@ public sealed class TraceSpanInternTests : IDisposable
     public void A_tier_replayed_from_the_log_is_interned_too()
     {
         string dir = Dir("replay");
-        var wal = SpanWriteAheadLog.Open(Path.Combine(dir, "spans.wal"));
-        for (int i = 0; i < 20; i++) wal.Append(Span(i, Fresh("SELECT orders"), Fresh("billing")));
-        wal.Dispose();   // unclean stop: the log is all there is
+        using (var log = SpanLog.Open(dir, NullLogger.Instance))   // unclean stop: the log is all there is
+        {
+            var batch = new ItemSpanBatch([.. Enumerable.Range(0, 20).Select(i => Span(i, Fresh("SELECT orders"), Fresh("billing")))]);
+            log.Append(ref batch, 0, 20);
+            batch.Dispose();
+        }
 
         using var e = new TraceStorageEngine(dir, NullLogger<TraceStorageEngine>.Instance);
         var hot = e.HotSpansForTest;

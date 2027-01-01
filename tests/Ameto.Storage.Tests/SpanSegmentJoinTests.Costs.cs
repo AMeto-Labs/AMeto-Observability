@@ -1,4 +1,5 @@
 using System.Globalization;
+using Ameto.Testing;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
 using Ameto.Tracing.Storage.Segments;
@@ -108,7 +109,7 @@ public sealed partial class SpanSegmentJoinTests
             {
                 asked = 0;
                 var unflushed = new UnflushedSpans();
-                unflushed.Add([.. hours.Select(hour => One(Job, hour))]);
+                unflushed.Add(hours.Select(hour => One(Job, hour)).InMemory());
                 unflushed.Join(life.Older, Listed(life.Files), read, null, static (_, _) => { });
                 return (unflushed.Traces[Job].SpanCount, asked > 0);
             }

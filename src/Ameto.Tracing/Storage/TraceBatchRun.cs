@@ -9,7 +9,8 @@ namespace Ameto.Tracing.Storage;
 ///
 /// <para><b>What it holds</b> is an id per span taken — to know a second copy of it: a re-sent span, or one the log
 /// gave back after a stop — and a few numbers per trace. Both are bounded by the read's
-/// limits, <see cref="TraceRead.MaxSpansPerTrace"/> and <see cref="TraceRead.MaxSpans"/>; no span is held.</para>
+/// limits, <see cref="TraceRead.MaxSpansPerTrace"/> and <see cref="TraceRead.MaxSpans"/>; no span is held but those of the
+/// page, or the few in memory, that are being handed on.</para>
 /// </summary>
 internal sealed class TraceBatchRun : SpanScanRun
 {
@@ -55,7 +56,7 @@ internal sealed class TraceBatchRun : SpanScanRun
     /// <summary>The traces, each once; a trace is its place here everywhere else in the read.</summary>
     public readonly TraceId[] Ids;
 
-    /// <summary>The spans taken since the list was last handed on. The read hands it on after every page and clears it.</summary>
+    /// <summary>The spans taken since the list was last handed on. The read hands it on after every page, and after every few of those in memory, and clears it.</summary>
     public readonly List<SpanRecord> Taken = [];
 
     /// <summary>

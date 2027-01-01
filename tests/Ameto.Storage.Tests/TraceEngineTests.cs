@@ -53,12 +53,7 @@ public sealed class TraceEngineTests(ITestOutputHelper log) : IDisposable
     private string CopyOf(string directory)
     {
         string copy = NewDirectory();
-        foreach (string path in Directory.GetFiles(directory))
-        {
-            using var from = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            using var to   = File.Create(Path.Combine(copy, Path.GetFileName(path)));
-            from.CopyTo(to);
-        }
+        SpanLogFiles.Copy(directory, copy);
         return copy;
     }
 

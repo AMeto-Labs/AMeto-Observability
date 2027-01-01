@@ -913,6 +913,59 @@ internal abstract class ColumnPage : IDisposable
         }
     }
 
+    /// <summary>
+    /// Appends those pairs of the row's map that are under one of <paramref name="names"/>, as the row was stored with them and
+    /// without a header, and returns how many they are. The columns of the others stay packed: a reader of few rows pays for
+    /// what it gets. For many rows <see cref="ReadValues"/> is the cheaper. -1 for a row that is kept whole: its bytes are not
+    /// looked into here.
+    /// </summary>
+    public int WritePairs(int row, ReadOnlySpan<byte[]> names, PooledBytes dst)
+    {
+        MoveTo(row);
+        int code = _shapeCodes[row];
+        if (code == PageFormat.ShapeNone) return 0;
+        if (code == PageFormat.ShapeRaw) return -1;
+
+        int shape  = code - PageFormat.FirstTableShape;
+        var tokens = _shapeTokens.Span.Slice(_shapeStart[shape], _shapeStart[shape + 1] - _shapeStart[shape]);
+        _stamp++;
+        int at = 0, entries = tokens[at++], count = 0;
+        for (int i = 0; i < entries; i++)
+        {
+            int  token = tokens[at++];
+            bool isMap = (token & 1) != 0;
+            var  name  = KeyOf(_pathKey[isMap ? token >> 1 : _columnPath[token >> 1]]);
+            if (!IsAmong(name, names))
+            {
+                // Its columns are not counted as named by this row: each is of one path, and none is of those written here.
+                if (isMap) PassMap(tokens, ref at);
+                continue;
+            }
+            count++;
+            MsgPackCanon.WriteString(dst, name);
+            if (isMap)
+            {
+                MsgPackCanon.WriteMapHeader(dst, tokens[at]);
+                WriteEntries(tokens, ref at, dst);
+            }
+            else WriteValue(token >> 1, dst);
+        }
+        return count;
+    }
+
+    private static bool IsAmong(ReadOnlySpan<byte> name, ReadOnlySpan<byte[]> names)
+    {
+        foreach (byte[] one in names)
+            if (name.SequenceEqual(one)) return true;
+        return false;
+    }
+
+    private static void PassMap(ReadOnlySpan<int> tokens, ref int at)
+    {
+        for (int entries = tokens[at++]; entries > 0; entries--)
+            if ((tokens[at++] & 1) != 0) PassMap(tokens, ref at);
+    }
+
     private ReadOnlySpan<byte> KeyOf(int key)
     {
         var offsets = _keyOffsets.Span;

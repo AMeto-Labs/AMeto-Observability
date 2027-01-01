@@ -447,7 +447,7 @@ public static class TraceQueryEndpointMapper
 
         // Both traces are collected before anything is written, as before: a lookup that fails is
         // still a 500 before the response has started. What is collected is the records the
-        // provider already holds — no DTO, no dictionary, no decode memoised onto the hot tier.
+        // provider hands over, their attributes the bytes as they are stored: no DTO, no dictionary.
         var (reportA, reportB) = (new TraceReadReport(), new TraceReadReport());
         var taskA = CollectSpansRawAsync(provider, tidA, reportA, ctx.RequestAborted);
         var taskB = CollectSpansRawAsync(provider, tidB, reportB, ctx.RequestAborted);
@@ -1761,8 +1761,8 @@ internal static class TraceDetailJson
     /// decodes to, <c>""</c> for null, and <c>{}</c> when there is no map or it will not decode.
     ///
     /// <para>READ FROM THE BYTES, NEVER FROM <see cref="SpanRecord.Attributes"/> for a record that
-    /// has them: that property memoises its decode on the record, and a hot-tier record belongs to
-    /// the tier. A record with no bytes is one built from a dictionary (test fixtures) or one with
+    /// has them: that property keeps what it decodes on the record, for as long as whoever writes the
+    /// trace has it. A record with no bytes is one built from a dictionary (test fixtures) or one with
     /// no attributes, and takes the dictionary it has.</para>
     /// </summary>
     internal static void WriteAttributes(Utf8JsonWriter w, SpanRecord s)

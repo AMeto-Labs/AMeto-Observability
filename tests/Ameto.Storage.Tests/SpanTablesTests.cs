@@ -57,7 +57,7 @@ public sealed class SpanTablesTests : IDisposable
         long now   = RandomSpans.Noon;
         var  spans = traces.ConvertAll(id => new SpanRecord { TraceId = id, SpanId = new SpanId(id.Low), StartTimeUnixNano = now++, DurationNanos = 1, Name = "n", ServiceName = "s" });
         string path = Path.Combine(_dir, "1.trc");
-        var file    = SpanFlush.Write(path, spans, [], null, zstdQuality: 1, unread: static (_, ex) => throw ex, pageSize: new PageSize(16, 4096));
+        var file    = SpanFlush.Write(path, spans.InMemory(), [], null, zstdQuality: 1, unread: static (_, ex) => throw ex, pageSize: new PageSize(16, 4096));
         var session = SpanReadSession.Rent();
         try
         {
@@ -336,7 +336,8 @@ public sealed class SpanTablesTests : IDisposable
         foreach (var trace in spans.GroupBy(static s => s.TraceId))
         {
             var outline = new TraceOutline { Generation = 1_800_000_000_000 + made.Count % 5 * 60_000 };
-            foreach (var span in trace) outline.Add(span);
+            var rows = trace.InMemory();
+            for (int i = 0; i < rows.Count; i++) outline.Add(rows.Rows, i);
             made.Add(outline);
         }
 

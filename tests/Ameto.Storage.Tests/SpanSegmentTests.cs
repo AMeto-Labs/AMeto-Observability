@@ -49,7 +49,7 @@ public sealed class SpanSegmentTests : IDisposable
     private SpanSegment Flush(IReadOnlyList<SpanRecord> spans, IReadOnlyList<SpanSegment>? before = null, PageSize? size = null, Action<SpanSegment?, Exception>? unread = null, long written = 0)
     {
         string path = NewPath();
-        return Held(SpanFlush.Write(path, spans, [.. (before ?? []).Reverse()], pools: null, zstdQuality: 1, written, unread ?? ((_, ex) => throw ex), size ?? Small));
+        return Held(SpanFlush.Write(path, spans.InMemory(), [.. (before ?? []).Reverse()], pools: null, zstdQuality: 1, written, unread ?? ((_, ex) => throw ex), size ?? Small));
     }
 
     private SpanSegment Merge(params SpanSegment[] sources) =>
@@ -189,8 +189,8 @@ public sealed class SpanSegmentTests : IDisposable
         var newer = new List<SpanRecord> { Of(12, 1, 0, 0), Of(12, 3, 2, 1), Of(13, 1, 0, 2), Of(11, 41, 40, 9 * Second) };
         for (int t = 15; t <= 20; t++) newer.AddRange([Of(t, 1, 0, t * Second, http: 404), Of(t, 2, 1, t * Second + 7, long.MaxValue), Of(t, 3, 1, t * Second + 8, long.MaxValue), Of(t, 4, 1, t * Second + 9, long.MaxValue)]);
 
-        var a   = Held(SpanFlush.Write(NewPath(), older, [], null, ZstdCodec.StoredOnly, RandomSpans.Noon + Second, static (_, ex) => throw ex, Small));
-        var b   = Held(SpanFlush.Write(NewPath(), newer, [a], null, ZstdCodec.StoredOnly, RandomSpans.Noon + 2 * Second, static (_, ex) => throw ex, Small, replaced: ["spans-1-2-3-x.trc"]));
+        var a   = Held(SpanFlush.Write(NewPath(), older.InMemory(), [], null, ZstdCodec.StoredOnly, RandomSpans.Noon + Second, static (_, ex) => throw ex, Small));
+        var b   = Held(SpanFlush.Write(NewPath(), newer.InMemory(), [a], null, ZstdCodec.StoredOnly, RandomSpans.Noon + 2 * Second, static (_, ex) => throw ex, Small, replaced: ["spans-1-2-3-x.trc"]));
         var one = Held(SpanSegmentMerge.Write(NewPath(), [a, b], ["spans-1-2-3-x.trc"], null, ZstdCodec.StoredOnly, Small));
         AssertSays(new SpanTruth([.. older, .. newer]), [one]);
         Assert.Equal(
@@ -228,10 +228,12 @@ public sealed class SpanSegmentTests : IDisposable
                 for (int t = 0; t < page.TraceIds.Length; t++)
                 {
                     var outline = new TraceOutline();
+                    var copies   = new SpanRows();
                     for (int row = page.FirstRows[t]; row < page.FirstRows[t + 1]; row++)
                     {
                         spans.Add(page.ReadSpan(row, t, pools: null));
-                        outline.Add(spans[^1]);
+                        page.CopyTo(copies, row, t, pools: null);
+                        outline.Add(copies, copies.Count - 1);
                     }
                     rows.Cover(outline.RowStart);
                 }
@@ -697,7 +699,7 @@ public sealed class SpanSegmentTests : IDisposable
     {
         var truth = new SpanTruth(new RandomSpans(6).Next(20, RandomSpans.Noon, 60));
         string path = NewPath();
-        var file = SpanFlush.Write(path, truth.Spans, [], pools: null, zstdQuality: 1, pageSize: Small);
+        var file = SpanFlush.Write(path, truth.Spans.InMemory(), [], pools: null, zstdQuality: 1, pageSize: Small);
         Assert.True(file.TryHold());
         File.Delete(path);
         file.LetGo();                                   // the store's own hold
@@ -712,8 +714,8 @@ public sealed class SpanSegmentTests : IDisposable
     public void Nothing_is_written_over_and_no_spans_make_no_file()
     {
         var file = Flush(new RandomSpans(7).Next(3, RandomSpans.Noon, 60));
-        Assert.Throws<IOException>(() => SpanFlush.Write(file.FilePath, new RandomSpans(8).Next(3, RandomSpans.Noon, 60), [], null, 1));
-        Assert.Throws<InvalidOperationException>(() => SpanFlush.Write(NewPath(), [], [], null, 1));
+        Assert.Throws<IOException>(() => SpanFlush.Write(file.FilePath, new RandomSpans(8).Next(3, RandomSpans.Noon, 60).InMemory(), [], null, 1));
+        Assert.Throws<InvalidOperationException>(() => SpanFlush.Write(NewPath(), default, [], null, 1));
     }
 
     // ── Traces cut between files ───────────────────────────────────────────
@@ -821,7 +823,7 @@ public sealed class SpanSegmentTests : IDisposable
                 TraceId = new TraceId(1, (ulong)Math.Min(rng.Next(1, 20), 8)), SpanId = new SpanId((ulong)rng.Next(1, 5)), StartTimeUnixNano = RandomSpans.Noon + rng.Next(6) * (seed % 2 == 0 ? 1 : Day / 4),
                 DurationNanos = rng.Next(3), Name = "n", ServiceName = "s",
             });
-            order.Sort(spans);
+            order.Sort(spans.InMemory());
 
             var traces = spans.Select(static (span, came) => (Span: span, Came: came)).GroupBy(static s => s.Span.TraceId)
                               .Select(static t => (Rows: t.ToArray(), First: t.Min(static s => s.Span.StartTimeUnixNano), Last: t.Max(static s => s.Span.StartTimeUnixNano)))
@@ -1123,7 +1125,7 @@ public sealed class SpanSegmentTests : IDisposable
         Assert.Equal([Path.GetFileName(a.FilePath), Path.GetFileName(b.FilePath), "spans-1-2-3-x.trc"], one.Replaces);
 
         // One that is written anew since it could not be listed stands for itself alone.
-        var again = Held(SpanFlush.Write(NewPath(), SpansOf(a), [], null, zstdQuality: 1, replaced: ["spans-1-2-3-x.trc"]));
+        var again = Held(SpanFlush.Write(NewPath(), SpansOf(a).InMemory(), [], null, zstdQuality: 1, replaced: ["spans-1-2-3-x.trc"]));
         Assert.Equal(["spans-1-2-3-x.trc"], again.Replaces);
         Assert.Empty(a.Replaces);
     }

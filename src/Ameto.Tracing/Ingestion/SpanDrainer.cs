@@ -9,9 +9,9 @@ namespace Ameto.Tracing.Ingestion;
 /// <see cref="TraceStorageEngine"/> in batches.
 ///
 /// <para><b>A drained batch is headers and arena windows</b> (TI#3): the ring hands over each span's
-/// 72-byte header and keeps its payload reserved; the engine appends the payload's UTF-8 to the
-/// log as it lies, copies the blob out for the tier and resolves the name and service into pool
-/// strings; and only then does this give back the payloads of the spans the engine took
+/// 72-byte header and keeps its payload reserved; the engine packs them into the log out of the
+/// payloads as they lie, copies the attributes out for the tier and resolves the name and service into
+/// pool strings; and only then does this give back the payloads of the spans the engine took
 /// (<see cref="SpanRingBuffer.Release"/>). The ones it did not take stay reserved, at the front of
 /// the run, for the next pass (#138).</para>
 /// </summary>
@@ -166,9 +166,9 @@ internal sealed class SpanDrainer : IAsyncDisposable
         int written = 0;
         try
         {
-            // ONE call per drained batch: the engine takes its write lock and the log's append
-            // lock once per hold (see TraceStorageEngine.WriteRaw), not per span. `written` is
-            // advanced hold by hold inside the engine, so it is right when the engine throws.
+            // ONE call per drained batch: the engine takes the log's lock once for a frame, the whole batch when
+            // its spans are not long, and its own write lock once per hold (see TraceStorageEngine.WriteBatch), neither per span.
+            // `written` is advanced with every span the tier has, so it is right when the engine throws.
             var batch = _ring.Drained(new ReadOnlySpan<SpanHeader>(_headers, 0, count),
                                       new ReadOnlySpan<byte[]?>(_apart, 0, count), _services);
             _storage.WriteRaw(ref batch, ref written, isLast);
@@ -277,9 +277,9 @@ internal sealed class SpanDrainer : IAsyncDisposable
         // engine that will not take spans at all, and the pass stops there and says how many it
         // left — the held tail and what is still in the ring.
         //
-        // WHETHER THE ENGINE HAS ROOM IN MEMORY OR NOT (isLast): the wait for it would be one of those
-        // failures, and while segments cannot be written eight of them are over at once. What is in the ring would be
-        // lost, and the log, which can be written, takes it.
+        // WHETHER THE ENGINE HAS ROOM IN MEMORY OR NOT (isLast): the wait for it used to be one of those
+        // failures, and while segments could not be written eight of them were over at once. What was in the ring was
+        // lost, and the log, which could be written, would have taken it.
         int consecutiveFailures = 0;
         while (true)
         {

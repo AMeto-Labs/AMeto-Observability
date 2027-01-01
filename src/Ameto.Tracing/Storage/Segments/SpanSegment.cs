@@ -161,6 +161,9 @@ internal sealed class SpanSegment
         if (_holders.Remove()) _file.Dispose();
     }
 
+    /// <summary>The name it has is on the disk, so that a power loss cannot bring an earlier one back. True of a file that was found.</summary>
+    public bool IsNameSafe { get; set; } = true;
+
     /// <summary>
     /// Gives the file another name, for good when this returns true; false when a power loss may bring
     /// the old one back. Its bytes are open all the while, so that nobody can come between a file being

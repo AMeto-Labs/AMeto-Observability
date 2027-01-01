@@ -1,3 +1,4 @@
+using Ameto.Testing;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
 using Ameto.Tracing.Storage.Segments;
@@ -145,7 +146,7 @@ public sealed partial class SpanSegmentJoinTests
                 int[] rows  = RowsAt(life.Files[f], place)!;
                 var   files = life.Files.ConvertAll(file => SpanSegment.Open(file.FilePath));
                 files[f].ReadingForTest = at => { if (at == place) throw new IOException("not now"); };
-                var outlines = OutlinesOf(Held(SpanFlush.Write(NewPath(), next, Listed(files), pools: null, zstdQuality: 1, unread: static (_, _) => { }, pageSize: Small, returned: life.Older.Returned)));
+                var outlines = OutlinesOf(Held(SpanFlush.Write(NewPath(), next.InMemory(), Listed(files), pools: null, zstdQuality: 1, unread: static (_, _) => { }, pageSize: Small, returned: life.Older.Returned)));
                 foreach (var file in files) file.LetGo();
                 foreach (var outline in outlines)
                     Assert.True(outline.Lacks == OutlineLacks.Nothing || rows[Array.IndexOf(Known, outline.Id)] > 0, $"trace {outline.Id.Low} lacks nothing of the page at {place} of file {f}");
@@ -281,7 +282,7 @@ public sealed partial class SpanSegmentJoinTests
             asked.Clear();
             var unflushed = new UnflushedSpans();
             ulong id = 1_000;
-            foreach (int t in some) unflushed.Add([.. hours[t].Select(hour => Span(traces[t], ++id, 99, "worker", Noon + hour * Hour))]);
+            foreach (int t in some) unflushed.Add(hours[t].Select(hour => Span(traces[t], ++id, 99, "worker", Noon + hour * Hour)).InMemory());
             unflushed.Join(older, Listed(files), read, null, static (_, _) => { });
             return ([.. some.Select(t => unflushed.Traces[traces[t]].SpanCount - hours[t].Length)], unflushed.LacksSome);
         }

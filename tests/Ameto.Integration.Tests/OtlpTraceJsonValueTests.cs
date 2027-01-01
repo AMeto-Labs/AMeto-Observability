@@ -320,7 +320,7 @@ public sealed class OtlpTraceJsonValueTests : IDisposable
 
         public bool TryIngestRaw(TraceId traceId, SpanId spanId, SpanId parentSpanId, long startTimeUnixNano, long durationNanos,
             ReadOnlySpan<byte> nameUtf8, int serviceIdx, ReadOnlySpan<byte> serviceUtf8, SpanKind kind, SpanStatusCode status,
-            short httpStatusCode, ReadOnlySpan<byte> msgpackAttributes)
+            short httpStatusCode, ReadOnlySpan<byte> msgpackAttributes, int resourceBytes)
         {
             Spans.Add(new SpanRecord
             {

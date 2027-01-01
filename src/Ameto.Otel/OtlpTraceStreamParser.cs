@@ -620,7 +620,8 @@ public static class OtlpTraceStreamParser
             (SpanKind)(kind & 0x07),
             statusCode switch { 1 => SpanStatusCode.Ok, 2 => SpanStatusCode.Error, _ => SpanStatusCode.Unset },
             promo.HttpStatus,
-            attrBytes);
+            attrBytes,
+            resCount > 0 ? resBuf.WrittenCount : 0);
 
         if (taken) st.Ingested++;
         else       st.Refused++;

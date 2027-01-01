@@ -2,7 +2,9 @@ using System.Buffers;
 using System.Security.Cryptography;
 using System.Text;
 using Ameto.Columnar;
+using Ameto.Testing;
 using Ameto.Tracing;
+using Ameto.Tracing.Storage;
 using Ameto.Tracing.Storage.Segments;
 using MessagePack;
 
@@ -93,10 +95,15 @@ public sealed class SpanPageTests
     /// <summary>The spans as one page, those of a trace together in the order they come.</summary>
     private static byte[] WritePage(SpanPageBuilder builder, params SpanRecord[] spans)
     {
+        var rows = new SpanRows();
         foreach (var trace in spans.GroupBy(static s => s.TraceId))
         {
             builder.BeginTrace(trace.Key);
-            foreach (var span in trace) builder.Add(span);
+            foreach (var span in trace)
+            {
+                SpansInMemory.Add(rows, span);
+                builder.Add(rows, in rows[rows.Count - 1]);
+            }
             builder.EndTrace();
         }
         using var output = new PooledBytes();
@@ -371,7 +378,8 @@ public sealed class SpanPageTests
 
             void Add((byte[] Map, int ResourceBytes) attributes, int shared = 0)
             {
-                builder.Add(Span(1, (ulong)builder.RowCount + 1, attributes: attributes));
+                var rows = new[] { Span(1, (ulong)builder.RowCount + 1, attributes: attributes) }.InMemory();
+                builder.Add(rows.Rows, in rows[0]);
                 int own = attributes.Map.Length - 1 - Math.Max(attributes.ResourceBytes, attributes == (shop.Map, 0) ? shop.ResourceBytes : 0);
                 Assert.Equal(bytes += own + shared, builder.AttributeBytes);
             }

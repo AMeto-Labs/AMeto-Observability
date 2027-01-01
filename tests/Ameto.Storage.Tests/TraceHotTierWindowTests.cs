@@ -277,6 +277,9 @@ public sealed class TraceHotTierWindowTests : IDisposable
     /// spans; how many it finds is the query's business. The durations of the tier's 20 000 spans go round through
     /// 1..2 000 ms, so a least duration of (2 001 − k) ms selects k of every 2 000. And a full page costs the same
     /// however the spans arrive.
+    ///
+    /// <para>For each span it gives a page makes a record and a copy of its attributes, 550 B of these, as it does for one out of a file:
+    /// the tier holds none that could be handed out. The bounds leave no room for a second.</para>
     /// </summary>
     [Fact]
     public void A_selective_TraceQL_page_pays_for_what_it_finds_not_for_its_limit()
@@ -287,12 +290,12 @@ public sealed class TraceHotTierWindowTests : IDisposable
         var failures = new List<string>();
         foreach (var (store, shape, shortest, matches, bound) in ((TraceStorageEngine, string, long?, int, long)[])
                  [
-                     (engine,     "100",               1_991_000_000L,   100,  40 * 1024),
-                     (engine,     "300",               1_971_000_000L,   300,  90 * 1024),
-                     (engine,     "600",               1_941_000_000L,   600, 160 * 1024),
-                     (engine,     "1 000",             1_901_000_000L, 1_000, 310 * 1024),
-                     (engine,     "a full page",       null,           2_000, 380 * 1024),
-                     (disordered, "a full page, late", null,           2_000, 380 * 1024),
+                     (engine,     "100",               1_991_000_000L,   100,    80 * 1024),
+                     (engine,     "300",               1_971_000_000L,   300,   225 * 1024),
+                     (engine,     "600",               1_941_000_000L,   600,   450 * 1024),
+                     (engine,     "1 000",             1_901_000_000L, 1_000,   750 * 1024),
+                     (engine,     "a full page",       null,           2_000, 1_550 * 1024),
+                     (disordered, "a full page, late", null,           2_000, 1_550 * 1024),
                  ])
         {
             long best = long.MaxValue;
@@ -342,19 +345,12 @@ public sealed class TraceHotTierWindowTests : IDisposable
     }
 
     /// <summary>
-    /// A STREAM OF LIST PAGES LEAVES NO DECODED ATTRIBUTE MAP ON THE TIER. The root's HTTP method and path are read
-    /// straight out of its blob; reaching them through <c>SpanRecord.Attributes</c> instead would decode the map and
-    /// MEMOISE it on a record the tier keeps until it flushes: one page a twentieth of what it cost, and still the
-    /// whole tier inflated, one page at a time, over a stream. So the guard is the memo flag itself, read off every
-    /// record after a stream has returned every trace in the tier.
+    /// A STREAM OF LIST PAGES GIVES EVERY TRACE OF THE TIER, EACH WITH THE PATH ITS ROOT SAYS: page after page from the floor of the
+    /// one before, for as long as they say there is more.
     /// </summary>
     [Fact]
-    public async Task A_stream_of_list_pages_leaves_no_decoded_attributes_on_the_tier()
+    public async Task A_stream_of_list_pages_gives_every_trace_in_memory_with_its_path()
     {
-        // Private by design; found by name and asserted found, so a rename fails here, loudly.
-        var decodedFlag = typeof(SpanRecord).GetField("_decoded",
-            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
-        Assert.NotNull(decodedFlag);
         var engine = Engine(TraceAggregateLockProbe.Corpus(0, 5_000, services: 3));
 
         long cursor   = Nano(To);
@@ -372,7 +368,6 @@ public sealed class TraceHotTierWindowTests : IDisposable
 
         Assert.Equal(500, traces.Count);   // every trace of the tier came back
         Assert.Equal(500, withPath);       // and each row read its path out of its root's blob
-        Assert.DoesNotContain(engine.HotSpansForTest, s => !s.AttributesBytes.IsEmpty && (bool)decodedFlag!.GetValue(s)!);
     }
 
     /// <summary>A search driven by hand, on this thread to its end: how many spans came back, and the oldest start among them.</summary>

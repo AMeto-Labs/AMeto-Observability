@@ -57,7 +57,7 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
     private SpanSegmentStore Start(bool load = true, Action<SpanSegmentStore>? before = null, CancellationToken stopping = default, TimeProvider? clock = null)
     {
         _unreadable = new();
-        var store = new SpanSegmentStore(_dir, pools: null, _unreadable, _log, clock ?? _clock, stopping) { Soon = TimeSpan.Zero };
+        var store = new SpanSegmentStore(_dir, pools: null, _unreadable, _log, clock ?? _clock, stopping) { Soon = TimeSpan.Zero, IsNeeded = name => name == _needed };
         _stores.Add(store);
         before?.Invoke(store);
         if (load) store.Load();
@@ -94,7 +94,7 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
     private List<SpanRecord> Flush(SpanSegmentStore store, int traces = 10, long? at = null)
     {
         var spans = _random.Next(traces, at ?? Now - 5 * Minute, 60);
-        store.Add(store.Write(spans));
+        store.Add(store.Write(spans.InMemory()));
         return spans;
     }
 
@@ -129,7 +129,7 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
     {
         var store = Start();
         var spans = _random.Next(20, Now - 10 * Minute, 60);
-        var file  = store.Write(spans);
+        var file  = store.Write(spans.InMemory());
         Assert.Empty(store.Files);
         Assert.Equal([file.Name], OnDisk());
         Assert.True(SegmentFormat.TryParseName(file.Name, out var said));
@@ -162,7 +162,7 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
         var store = Start();
         long[] at = [Now - 50 * Minute, Now - 10 * Minute, Now - 90 * Minute, Now - 30 * Minute];
         foreach (long begin in at) Flush(store, at: begin);
-        store.Add(store.Write([.. _random.Next(5, Now - 200 * Minute, 60), .. _random.Next(5, Now - 20 * Minute, 60)]));       // by its last span
+        store.Add(store.Write(_random.Next(5, Now - 200 * Minute, 60).Concat(_random.Next(5, Now - 20 * Minute, 60)).InMemory()));      // by its last span
         Assert.Equal(store.Files.OrderByDescending(static f => f.Facts.Starts.To).Select(static f => f.Name), Names(store));
         string[] names = Names(store);
         Assert.Equal(names, Names(Start()));
@@ -192,7 +192,7 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
     {
         var store = Start();
         store.WritingForTest = static path => File.WriteAllText(path, "somebody else's");
-        Assert.ThrowsAny<IOException>(() => store.Write(_random.Next(5, Now, 60)));
+        Assert.ThrowsAny<IOException>(() => store.Write(_random.Next(5, Now, 60).InMemory()));
         Assert.Empty(OnDisk());
         Assert.Empty(store.Files);
     }
@@ -270,7 +270,7 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
         })).ToArray();
         foreach (var spans in flushes)
         {
-            store.Add(store.Write(spans));
+            store.Add(store.Write(spans.InMemory()));
             Volatile.Write(ref added, added + 1);
             await Task.Delay(5);
         }
@@ -421,6 +421,28 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
         AssertHas(Start(), flushes);
         Assert.Empty(_log.Above(LogLevel.Information));
     }
+
+    /// <summary>The span log looks for a file by its name until it has let go of the spans that are in it. The others are merged meanwhile, and it joins them after.</summary>
+    [Fact]
+    public void A_file_that_is_looked_for_by_its_name_is_not_merged()
+    {
+        var store = Start();
+        SpanRecord[][] flushes = [.. Enumerable.Range(0, 5).Select(i => Flush(store, at: Now - (50 - i) * Minute).ToArray())];
+        _needed = store.Files[2].Name;
+        Assert.Equal(1, store.Merge(Gate, CancellationToken.None));
+        Assert.Equal(2, store.Files.Length);
+        Assert.Contains(store.Files, file => file.Name == _needed);
+        AssertHas(store, flushes);
+        Assert.Equal(0, store.Merge(Gate, CancellationToken.None));
+
+        _needed = null;
+        for (int i = 0; i < 3; i++) flushes = [.. flushes, [.. Flush(store, at: Now - (20 - i) * Minute)]];
+        Assert.Equal(1, store.Merge(Gate, CancellationToken.None));
+        Assert.True(store.Files.Length < 3, $"{store.Files.Length} files are left");
+        AssertHas(store, flushes);
+    }
+
+    private string? _needed;
 
     [Fact]
     public void A_stop_between_a_merge_and_the_deletion_of_its_sources_leaves_no_span_twice()
@@ -853,7 +875,7 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
             some.Add(Step(job, began + sent - Minute));
             if (withEarly) some.Add(Step(early, began + sent - 48 * 60 * Minute));
             spans.AddRange(some);
-            var file = store.Write(some);
+            var file = store.Write(some.InMemory());
             store.Add(file);
             return file;
         }
@@ -988,7 +1010,7 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
     public void A_strangers_file_is_left_alone(string name, bool isSegment)
     {
         string path = Path.Combine(_dir, name);
-        if (isSegment) SpanFlush.Write(path, _random.Next(5, Now, 60), [], null, 1).LetGo();
+        if (isSegment) SpanFlush.Write(path, _random.Next(5, Now, 60).InMemory(), [], null, 1).LetGo();
         else File.WriteAllText(path, "not a segment");
         byte[] bytes = File.ReadAllBytes(path);
         var store = Start();
@@ -1026,7 +1048,7 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
         var store   = Start();
         var flushes = Enumerable.Range(0, 5).Select(_ => Flush(store, traces: 20)).ToList();
         var few     = _random.Next(2, Now - 5 * Minute + 1_000_000_000L, 5);
-        store.Add(store.Write(few));
+        store.Add(store.Write(few.InMemory()));
         string away = store.Files.MinBy(static f => f.Facts.Spans)!.Name;
         store = StartWithout(() => false, away);
         Assert.Equal((5, 1), (store.Files.Length, _unreadable.Count));
@@ -1156,7 +1178,7 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
             {
                 case 0 or 1 or 2 or 3:
                     var spans = _random.Next(2, Now - rng.Next(1, 40) * Minute, 30);
-                    store.Add(store.Write(spans));
+                    store.Add(store.Write(spans.InMemory()));
                     flushes.Add((SpanSegmentTests.Texts(spans), spans.Min(static s => s.StartTimeUnixNano), spans.Max(static s => s.StartTimeUnixNano)));
                     break;
                 case 4:
@@ -1408,7 +1430,7 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
     {
         var store = Start();
         var a     = Flush(store);
-        var file  = store.Write(_random.Next(10, Now, 60));
+        var file  = store.Write(_random.Next(10, Now, 60).InMemory());
         store.ChangingForTest = static () => throw new OutOfMemoryException();
         Assert.Throws<OutOfMemoryException>(() => store.Add(file));
         Assert.False(file.TryHold());
@@ -1463,7 +1485,7 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
         var spans = _random.Next(10, Now - 5 * Minute, 60);
         for (int i = 0; i < 2; i++)
         {
-            Assert.Equal(failsWithItsName ? typeof(IOException) : typeof(OutOfMemoryException), Record.Exception(() => store.Add(store.Write(spans)))?.GetType());
+            Assert.Equal(failsWithItsName ? typeof(IOException) : typeof(OutOfMemoryException), Record.Exception(() => store.Add(store.Write(spans.InMemory())))?.GetType());
             spans.AddRange(_random.Next(3, Now - 4 * Minute, 60));
         }
         goOn();
@@ -1477,7 +1499,7 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
             store.Retry();
             left = [];
         }
-        var next = store.Write(spans);
+        var next = store.Write(spans.InMemory());
         Assert.Equal(left, next.Replaces.Order(StringComparer.Ordinal));
         store.Add(next);
         AssertHas(store, a, spans);
@@ -1550,11 +1572,11 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
         store.DeleteFile = static _ => throw new IOException("in use");
         var goOn  = Fail(store, withItsName: false);
         var spans = _random.Next(10, Now - 5 * Minute, 60);
-        Assert.Throws<OutOfMemoryException>(() => store.Add(store.Write(spans)));
+        Assert.Throws<OutOfMemoryException>(() => store.Add(store.Write(spans.InMemory())));
         goOn();
         string first = Assert.Single(OnDisk().Except(Names(store)));
         _clock.Advance(TimeSpan.FromMinutes(1));
-        var second = store.Write(spans);
+        var second = store.Write(spans.InMemory());
         Assert.Equal([first], second.Replaces);
         store.Add(second);
         all.Add(spans);
@@ -1585,7 +1607,7 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
         store.DeleteFile = path => { if (refuses) throw new IOException("in use"); File.Delete(path); };
         var goOn  = Fail(store, withItsName: false);
         var spans = _random.Next(10, Now - 5 * Minute, 60);
-        Assert.Throws<OutOfMemoryException>(() => store.Add(store.Write(spans)));
+        Assert.Throws<OutOfMemoryException>(() => store.Add(store.Write(spans.InMemory())));
         goOn();
         away = false;
         _clock.Advance(TimeSpan.FromSeconds(10));
@@ -1594,7 +1616,7 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
         AssertHas(store, a);
 
         spans.AddRange(_random.Next(3, Now - 4 * Minute, 60));
-        store.Add(store.Write(spans));
+        store.Add(store.Write(spans.InMemory()));
         AssertHas(store, a, spans);
         AssertHas(StartOverACopy(), a, spans);
         refuses = false;
@@ -1702,10 +1724,10 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
     {
         var store = Start();
         var spans = _random.Next(40, Now, 60);
-        var a     = store.Write(spans.GetRange(0, spans.Count / 2));
+        var a     = store.Write(spans.GetRange(0, spans.Count / 2).InMemory());
         store.Add(a);
         a.ReadingForTest = static _ => throw new OutOfMemoryException();
-        var b = store.Write(spans.GetRange(spans.Count / 2, spans.Count - spans.Count / 2));
+        var b = store.Write(spans.GetRange(spans.Count / 2, spans.Count - spans.Count / 2).InMemory());
         a.ReadingForTest = null;
         store.Add(b);
         Assert.Equal((0L, 0), (b.CutTraces, _unreadable.Count));
@@ -1741,7 +1763,7 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
 
             // Nor does it say of a trace that it has all of it.
             var one  = new TraceId(7, 7);
-            var file = store.Write([.. Enumerable.Range(1, 40).Select(i => new SpanRecord { TraceId = one, SpanId = new SpanId((ulong)i), StartTimeUnixNano = Now + i, Name = "step", ServiceName = "worker" })]);
+            var file = store.Write(Enumerable.Range(1, 40).Select(i => new SpanRecord { TraceId = one, SpanId = new SpanId((ulong)i), StartTimeUnixNano = Now + i, Name = "step", ServiceName = "worker" }).InMemory());
             store.Add(file);
             var outline = Assert.Single(SpanSegmentJoinTests.OutlinesOf(file));
             Assert.Equal((40u, OutlineLacks.WhatWasAway), (outline.SpanCount, outline.Lacks));
@@ -1993,7 +2015,7 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
                 spans.Add(new SpanRecord { TraceId = job, SpanId = new SpanId((ulong)s + 1), ParentSpanId = new SpanId(1), StartTimeUnixNano = Now - 25 * Minute, DurationNanos = 20 * Minute, Name = "step", ServiceName = "worker" });
             if (s == steps + flushesLater)
                 spans.Add(new SpanRecord { TraceId = job, SpanId = new SpanId(1), StartTimeUnixNano = begun, DurationNanos = steps * 30 * Minute, Name = "the job", ServiceName = "scheduler", Status = SpanStatusCode.Error });
-            store.Add(store.Write(spans));
+            store.Add(store.Write(spans.InMemory()));
             merges += store.Merge(Gate, CancellationToken.None);
         }
         Assert.InRange(merges, steps / 8, steps);
@@ -2055,7 +2077,7 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
                     some.Add(Step(trace, i + 1, its[i][0], its[i][1]));
             came += (uint)some.Count;
             if (!alone || some.Count == 0) for (int i = 0; i < 100; i++) some.Add(Step(new TraceId(9, ++others), 1, at[f - i % 2], at[f - i % 2]));
-            store.Add(store.Write(some));
+            store.Add(store.Write(some.InMemory()));
             merges += store.Merge(Gate, CancellationToken.None);
             if (came > 0) Assert.True(came == RowOf(store, trace).SpanCount, $"{what}: after {at[f]} hours {came} spans have come, and the row says {RowOf(store, trace).SpanCount}");
         }
@@ -2094,7 +2116,7 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
         var  store   = Start();
         var  spans   = _random.Next(10, Now - 60 * Minute, 60);
         spans.AddRange(_random.Next(1, ahead, 60));
-        store.Add(store.Write(spans));
+        store.Add(store.Write(spans.InMemory()));
         Assert.Equal(written, store.Files[0].Facts.TermFrom);
 
         // It is merged with those of the day it was written on, and the merged file has the term of the last of them.
@@ -2134,7 +2156,7 @@ public sealed partial class SpanSegmentStoreTests : IDisposable
         long noon  = Now;
         for (int day = 0; day < Days; day++)
         {
-            store.Add(store.Write([.. _random.Next(10, Now - 60 * Minute, 60), .. _random.Next(1, Now + 365 * 24 * 60 * Minute, 60)]));
+            store.Add(store.Write(_random.Next(10, Now - 60 * Minute, 60).Concat(_random.Next(1, Now + 365 * 24 * 60 * Minute, 60)).InMemory()));
             _clock.Advance(TimeSpan.FromHours(6));
             Flush(store);
             _clock.Advance(TimeSpan.FromHours(6) + TimeSpan.FromMinutes(5));

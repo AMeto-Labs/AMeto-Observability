@@ -101,8 +101,8 @@ internal sealed class TraceJoin(TraceId[] traces, TimeRange[] times, IReadOnlyLi
     }
 
     /// <summary>When a span ended, for the time it is of. A job sends its own span last of all, and what it is about was written all the time from its start.</summary>
-    public static long EndOf(SpanRecord span) =>
-        span.DurationNanos is > 0 and <= LongestNanos ? TraceStorageEngine.EndOf(span) : span.StartTimeUnixNano;
+    public static long EndOf(in SpanRow span) =>
+        span.DurationNanos is > 0 and <= LongestNanos ? TraceStorageEngine.EndOf(span.StartTimeUnixNano, span.DurationNanos) : span.StartTimeUnixNano;
 
     /// <summary>The time about which a trace is looked for that is of <paramref name="time"/>.</summary>
     public static TimeRange About(TimeRange time) => time.Around(WithinNanos);
@@ -580,10 +580,10 @@ internal sealed class CutCalls
     private readonly List<Called> _called = [];
 
     /// <summary>Adds a new span. All of a trace's are to be added before its pages are met.</summary>
-    public void Add(SpanRecord span)
+    public void Add(in SpanRow span)
     {
         ulong id = LateCalls.KeyOf(span.TraceId, span.SpanId.RawValue);
-        _new.TryAdd(id, (span.ServiceName, false));
+        _new.TryAdd(id, (span.Resource.Service, false));
         if (!span.ParentSpanId.IsEmpty) _callers.TryAdd(LateCalls.KeyOf(span.TraceId, span.ParentSpanId.RawValue), null);
     }
 
@@ -610,7 +610,7 @@ internal sealed class CutCalls
     }
 
     /// <summary>Whose the parent of a new span is, when some file has it. To be asked when it is not new itself.</summary>
-    public string? CallerOf(SpanRecord span) => _callers.GetValueOrDefault(LateCalls.KeyOf(span.TraceId, span.ParentSpanId.RawValue));
+    public string? CallerOf(in SpanRow span) => _callers.GetValueOrDefault(LateCalls.KeyOf(span.TraceId, span.ParentSpanId.RawValue));
 
     /// <summary>A call: of which span (<see cref="LateCalls.KeyOf"/>), when it started, how long it took, whether it failed, and the two services.</summary>
     public delegate void Call(ulong called, long start, long duration, bool failed, string from, string to);

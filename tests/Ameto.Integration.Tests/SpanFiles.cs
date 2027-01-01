@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging.Abstractions;
+using Ameto.Testing;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
 using Ameto.Tracing.Storage.Segments;
@@ -12,7 +13,7 @@ internal static class SpanFiles
     public static string Write(string directory, IReadOnlyList<SpanRecord> spans)
     {
         using var store = new SpanSegmentStore(directory, pools: null, new UnreadableRegionLog(), NullLogger.Instance);
-        var file = store.Write(spans);
+        var file = store.Write(spans.InMemory());
         string path = file.FilePath;
         store.Add(file);
         return path;

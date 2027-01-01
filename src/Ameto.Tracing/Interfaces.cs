@@ -48,6 +48,8 @@ public interface ISpanSink
     /// Takes one span into the ring. <paramref name="serviceIdx"/> is what
     /// <see cref="InternService"/> returned for <paramref name="serviceUtf8"/> (or -1).
     /// </summary>
+    /// <param name="msgpackAttributes">One map: the pairs of the span's resource first, then its own.</param>
+    /// <param name="resourceBytes">How many bytes the pairs of the resource take, which all spans of its block have alike: they are kept once.</param>
     bool TryIngestRaw(
         TraceId            traceId,
         SpanId             spanId,
@@ -60,7 +62,8 @@ public interface ISpanSink
         SpanKind           kind,
         SpanStatusCode     status,
         short              httpStatusCode,
-        ReadOnlySpan<byte> msgpackAttributes);
+        ReadOnlySpan<byte> msgpackAttributes,
+        int                resourceBytes);
 
     /// <summary>
     /// The batch is over: gives back the arena the calling thread held for it, and reports what
@@ -83,9 +86,9 @@ public interface ISpanSink
 /// A single decoded span ready for ingestion.
 /// Heap-allocated to carry variable-length fields (name, service, attributes bytes).
 ///
-/// <para>Still the WAL's replay type (<c>SpanWriteAheadLog.ReadAll</c>) and the shape the item
+/// <para>The shape the item
 /// APIs take — <see cref="ISpanIngester"/> and the parsers' list-returning <c>Parse</c> overloads,
-/// which the gRPC receiver and the tests use. It never reaches the ring: an item is turned into
+/// which the tests use. It never reaches the ring: an item is turned into
 /// the raw form on the way in (<see cref="ISpanSink"/>).</para>
 /// </summary>
 public sealed class SpanIngestItem
@@ -102,6 +105,9 @@ public sealed class SpanIngestItem
 
     /// <summary>Pre-serialised msgpack attributes blob. May be empty.</summary>
     public byte[]         AttributesBytes     { get; init; } = [];
+
+    /// <summary>How many of its bytes behind the head of the map are the pairs of the span's resource; 0 when that is not known.</summary>
+    public int            ResourceBytes       { get; init; }
 
     /// <summary>Promoted HTTP response status code (0 = absent). Extracted before msgpack serialisation.</summary>
     public short          HttpStatusCode      { get; init; }
@@ -688,8 +694,8 @@ public interface ITraceProvider : Ameto.Core.IQueryAvailability
     ///
     /// <para>For a caller that met traces by some of their spans and needs all of them — a page of TraceQL rows. The
     /// store finds the traces' pages in the directories of its files and reads each page once, however many of the
-    /// traces have spans in it. The spans are handed over as they are read and none is kept: what the read holds is an
-    /// id for each, up to its limits.</para>
+    /// traces have spans in it. The spans are handed over as they are read, no more than a page of them at a time, and none is kept: what
+    /// the read holds is an id for each, up to its limits.</para>
     /// </summary>
     IAsyncEnumerable<SpanRecord> ReadTracesAsync(TraceRead read, TraceReadReport report, CancellationToken ct = default) =>
         TraceReadsOverGetTrace.ReadAsync(this, read, report, ct);

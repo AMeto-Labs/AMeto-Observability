@@ -35,7 +35,7 @@ internal sealed class SpanOrder : IDisposable
     /// <summary>Which of the spans sorted last are the <paramref name="trace"/>-th trace's, in the order they lie.</summary>
     public ReadOnlySpan<int> RowsOf(int trace) => _rows.Span[_begin[trace].._begin[trace + 1]];
 
-    public void Sort(IReadOnlyList<SpanRecord> spans)
+    public void Sort(SpanRun spans)
     {
         _traceOf.Clear();
         _byStart.Clear();
@@ -44,7 +44,7 @@ internal sealed class SpanOrder : IDisposable
         var trace = _trace.Resize(spans.Count);
         for (int i = 0; i < trace.Length; i++)
         {
-            var span = spans[i];
+            ref readonly var span = ref spans[i];
             ref int known = ref CollectionsMarshal.GetValueRefOrAddDefault(_traceOf, span.TraceId, out bool seen);
             if (!seen)
             {
@@ -86,22 +86,22 @@ internal sealed class SpanOrder : IDisposable
         for (int t = 0; t < traces; t++) SortWithin(rows[begin[t]..begin[t + 1]], spans);
     }
 
-    private static void SortWithin(Span<int> rows, IReadOnlyList<SpanRecord> spans)
+    private static void SortWithin(Span<int> rows, SpanRun spans)
     {
         if (rows.Length > 32)
         {
-            rows.Sort((a, b) => Compare(spans[a], spans[b]) is int order and not 0 ? order : a.CompareTo(b));
+            rows.Sort((a, b) => Compare(in spans[a], in spans[b]) is int order and not 0 ? order : a.CompareTo(b));
             return;
         }
         for (int i = 1; i < rows.Length; i++)
         {
             int row = rows[i], to = i;
-            for (; to > 0 && Compare(spans[rows[to - 1]], spans[row]) > 0; to--) rows[to] = rows[to - 1];
+            for (; to > 0 && Compare(in spans[rows[to - 1]], in spans[row]) > 0; to--) rows[to] = rows[to - 1];
             rows[to] = row;
         }
     }
 
-    private static int Compare(SpanRecord a, SpanRecord b) =>
+    private static int Compare(in SpanRow a, in SpanRow b) =>
         a.StartTimeUnixNano != b.StartTimeUnixNano ? a.StartTimeUnixNano.CompareTo(b.StartTimeUnixNano)
         : a.DurationNanos != b.DurationNanos       ? b.DurationNanos.CompareTo(a.DurationNanos)
                                                    : a.SpanId.RawValue.CompareTo(b.SpanId.RawValue);

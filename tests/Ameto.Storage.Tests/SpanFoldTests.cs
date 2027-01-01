@@ -1,4 +1,3 @@
-using System.Runtime.CompilerServices;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
 using Ameto.Tracing.Storage.Segments;
@@ -137,11 +136,10 @@ public sealed class SpanFoldTests : IDisposable
     public void What_was_in_memory_is_let_go_before_the_files_are_read()
     {
         var e = Nine();
-        WeakReference? inMemory = null;
+        var inMemory = e.HotRowsForTest;
         bool? isThere = null;
         int pages = 0;
-        e._viewTakenForTest = (_, live, _) => inMemory ??= LastOf(live);
-        e._pageReadForTest  = _ =>
+        e._pageReadForTest = _ =>
         {
             if (++pages == 1) Flush(e);
             if (pages != 3) return;
@@ -150,13 +148,10 @@ public sealed class SpanFoldTests : IDisposable
                 GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
                 GC.WaitForPendingFinalizers();
             }
-            isThere = inMemory!.IsAlive;
+            isThere = inMemory.IsAlive;
         };
         Assert.Equal(AsShown(90), Show(e).Ids);
         Assert.Equal((8, false), (pages, isThere));
-
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        static WeakReference LastOf(SpanRecord[] spans) => new(spans[^1]);
     }
 
     /// <summary>The window and the filter are asked before a page is read, and of the pages read before a span is shown.</summary>

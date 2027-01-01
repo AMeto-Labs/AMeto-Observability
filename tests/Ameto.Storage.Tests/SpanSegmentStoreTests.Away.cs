@@ -1,4 +1,5 @@
 using Ameto.Core;
+using Ameto.Testing;
 using Ameto.Tracing;
 using Ameto.Tracing.Storage;
 using Ameto.Tracing.Storage.Segments;
@@ -56,7 +57,7 @@ public sealed partial class SpanSegmentStoreTests
         public SpanSegment Flush(TimeSpan after, params int[] hoursAgo)
         {
             After(after);
-            var file = Store.Write(Steps(hoursAgo));
+            var file = Store.Write(Steps(hoursAgo).InMemory());
             Store.Add(file);
             return file;
         }
@@ -203,10 +204,10 @@ public sealed partial class SpanSegmentStoreTests
         its.Start(path => path == away ? new IOException("in use") : null);
         its.After(FiveMinutes);
         if (beforeItIsMade) its.Store.WritingForTest = _ => ItIsThereAgain();
-        var file = its.Store.Write(its.Steps(0));
+        var file = its.Store.Write(its.Steps(0).InMemory());
         its.Store.WritingForTest = null;
         if (!beforeItIsMade) ItIsThereAgain();
-        var others = waits ? its.Store.Write(its.Steps()) : null;
+        var others = waits ? its.Store.Write(its.Steps().InMemory()) : null;
         its.Store.Add(file);
         if (areListed && others is not null) its.Store.Add(others);
         else others?.LetGo();
@@ -239,7 +240,7 @@ public sealed partial class SpanSegmentStoreTests
         Assert.Equal((3, true), (its.Store.Files.Length, its.Store.IsShort));
 
         if (beforeItIsMade) its.Store.WritingForTest = _ => ItIsThereAgain();
-        var file = its.Store.Write(its.Steps(0));
+        var file = its.Store.Write(its.Steps(0).InMemory());
         its.Store.WritingForTest = null;
         if (!beforeItIsMade) ItIsThereAgain();
         its.Store.Add(file);
@@ -309,7 +310,7 @@ public sealed partial class SpanSegmentStoreTests
             case "merge while a flush is written":
                 isBad = true;
                 its.After(FiveMinutes);
-                var file = its.Store.Write(its.Steps(0));
+                var file = its.Store.Write(its.Steps(0).InMemory());
                 isBad = false;
                 Assert.Equal(1, its.Store.Merge(Gate, CancellationToken.None));
                 its.Store.Add(file);
@@ -359,7 +360,7 @@ public sealed partial class SpanSegmentStoreTests
         its.Flush(FiveMinutes, 0, 0);
         its.Latest.ReadingForTest = static _ => throw new OutOfMemoryException();
         its.After(FiveMinutes);
-        var file = its.Store.Write(its.Steps([1, .. new int[39]]));
+        var file = its.Store.Write(its.Steps([1, .. new int[39]]).InMemory());
         its.Latest.ReadingForTest = null;
         its.Store.Add(file);
         var outline = Assert.Single(SpanSegmentJoinTests.OutlinesOf(file));
@@ -454,7 +455,7 @@ public sealed partial class SpanSegmentStoreTests
         void Add(List<SpanRecord> spans)
         {
             _clock.Advance(FiveMinutes);
-            store.Add(store.Write(spans));
+            store.Add(store.Write(spans.InMemory()));
         }
 
         SpanRecord One(TraceId trace, ulong span) => new() { TraceId = trace, SpanId = new SpanId(span), ParentSpanId = new SpanId(99), StartTimeUnixNano = Now - Minute, DurationNanos = 1000, Name = "step", ServiceName = "worker" };
@@ -589,7 +590,8 @@ public sealed partial class SpanSegmentStoreTests
         SpanSegment Add(TraceId trace, ulong span, params SpanRecord[] more)
         {
             _clock.Advance(FiveMinutes);
-            var file = store.Write([One(trace, span), .. more]);
+            SpanRecord[] all = [One(trace, span), .. more];
+            var file = store.Write(all.InMemory());
             store.Add(file);
             return file;
         }
@@ -652,7 +654,7 @@ public sealed partial class SpanSegmentStoreTests
             }
             SpanSegment made = null!;
             refusesOnce = flush > Flushes && flush % 6 == 0 && odd.Contains("flushes are refused");
-            Count(ref flushReads, isCounted: true, () => made = store.Write(spans));
+            Count(ref flushReads, isCounted: true, () => made = store.Write(spans.InMemory()));
             Assert.False(refusesOnce);
             store.Add(made);
             store.Merge(Gate, CancellationToken.None);
@@ -753,7 +755,7 @@ public sealed partial class SpanSegmentStoreTests
                 away  = null;
             }
             if (isOdd && odd == "blind") foreach (var file in store.Files) file.ReadingForTest = static _ => throw new IOException("not now");
-            var made = store.Write(some);
+            var made = store.Write(some.InMemory());
             foreach (var file in store.Files) file.ReadingForTest = null;
             store.Add(made);
             if (store.IsShort)
@@ -801,7 +803,7 @@ public sealed partial class SpanSegmentStoreTests
         try
         {
             var unflushed = new UnflushedSpans();
-            unflushed.Add(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(spans));
+            unflushed.Add(spans.InMemory());
             unflushed.Join(list.Older, list.Files, read, null, static (_, _) => { });
             return unflushed;
         }

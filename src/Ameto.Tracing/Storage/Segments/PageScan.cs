@@ -80,9 +80,10 @@ internal sealed class PageScan : IDisposable
         if (asked == 0) return;
         _run.Examined += asked;
         _filter.Narrow(page, rows);
-        _run.Selected += RowBits.Count(rows);
+        int selected = RowBits.Count(rows);
+        _run.Selected += selected;
 
-        _maps?.Start(page);
+        _maps?.Start(page, selected);
         var ids    = page.Ids;
         var traces = page.TraceIds;
         foreach (int row in _rows.NewestFirst(page.Starts, rows))

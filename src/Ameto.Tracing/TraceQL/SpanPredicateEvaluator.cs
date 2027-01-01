@@ -109,6 +109,7 @@ internal sealed class SpanPredicateEvaluator
     {
         _predicate = predicate;
         _budget    = HoldsPattern(predicate) ? budget ?? new TraceQLMatchBudget() : null;
+        LooksAtAttributes = MayLookAtAttributes(predicate);
         if (!share) return;
 
         List<byte[]>?            keys  = null;
@@ -305,6 +306,35 @@ internal sealed class SpanPredicateEvaluator
             }
         }
         return operands;
+    }
+
+    /// <summary>
+    /// Whether the filter may look at a span's attributes. When it does not, it can be asked of a span that has not been given
+    /// them, and answers the same.
+    /// </summary>
+    public bool LooksAtAttributes { get; }
+
+    /// <summary>Whether anything under the connectives does. What this type does not know says so itself (<see cref="SpanPredicate.AttributesRead"/>).</summary>
+    private static bool MayLookAtAttributes(SpanPredicate predicate)
+    {
+        var pending = new Stack<SpanPredicate>();
+        pending.Push(predicate);
+        while (pending.TryPop(out var node))
+        {
+            switch (node)
+            {
+                case AndPredicate a: pending.Push(a.Right); pending.Push(a.Left); break;
+                case OrPredicate  o: pending.Push(o.Right); pending.Push(o.Left); break;
+                case NotPredicate n: pending.Push(n.Inner); break;
+                case TruePredicate or DurationPredicate or StatusPredicate or KindPredicate or ServicePredicate or NamePredicate
+                  or RootSpanPredicate or HttpStatusCodePredicate or HttpStatusPresencePredicate
+                  or RegexPredicate { Target: RegexTarget.Name or RegexTarget.Service }: break;
+                default:
+                    if (node.AttributesRead is not { Utf8.Length: 0 }) return true;
+                    break;
+            }
+        }
+        return false;
     }
 
     /// <summary>

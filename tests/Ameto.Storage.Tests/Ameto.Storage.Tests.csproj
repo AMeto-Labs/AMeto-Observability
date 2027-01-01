@@ -34,6 +34,8 @@
     <Compile Include="..\Shared\TestPageSize.cs" Link="Shared\TestPageSize.cs" />
     <!-- A log segment as the releases before format v8 wrote one: for the tests of the migration of those files. -->
     <Compile Include="..\Shared\OldFormatSegmentFile.cs" Link="Shared\OldFormatSegmentFile.cs" />
+    <!-- Records as spans in memory, which is what a flush, a merge and a page builder take. -->
+    <Compile Include="..\Shared\SpansInMemory.cs" Link="Shared\SpansInMemory.cs" />
   </ItemGroup>
 
   <ItemGroup>

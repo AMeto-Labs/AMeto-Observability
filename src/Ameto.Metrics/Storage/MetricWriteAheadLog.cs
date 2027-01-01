@@ -602,7 +602,7 @@ internal sealed unsafe partial class MetricWriteAheadLog : IDisposable
     /// <summary>
     /// The pauses between the move's attempts: six attempts over ~0.8 s. Long enough for a scanner
     /// to let go of a file it opened on creation, short enough that a move which will never succeed
-    /// costs a start less than a second. The span WAL's, for the same reason.
+    /// costs a start less than a second.
     /// </summary>
     private static readonly TimeSpan[] MoveRetryDelays =
     [
@@ -638,7 +638,6 @@ internal sealed unsafe partial class MetricWriteAheadLog : IDisposable
     /// (the sharing violation of production) and waits for nothing. Production uses <see cref="Default"/>,
     /// whose move is <see cref="DurableFile.Replace"/> — the upgrade's commit point, write-through on
     /// Windows; elsewhere the caller fsyncs the directory after it (<see cref="DurableFile.SyncDirectory"/>).
-    /// It lived here until the span WAL's upgrade needed the same guarantee (#103).
     /// </summary>
     internal sealed class UpgradeIo
     {

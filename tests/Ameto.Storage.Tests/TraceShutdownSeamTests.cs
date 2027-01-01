@@ -18,7 +18,7 @@ namespace Ameto.Storage.Tests;
 /// nothing. A pass mid-flight went on to <c>EnterWriteLock</c> on a lock the teardown had freed,
 /// reopened index runs (native bloom memory with nothing left to retire them) and unlinked
 /// <c>.trc</c> files after shutdown.</item>
-/// <item><c>SpanWriteAheadLog.Append</c> answered a post-dispose append with <c>return;</c> while
+/// <item>The span log's <c>Append</c> answered a post-dispose append with <c>return;</c> while
 /// the very next line still added the span to the hot tier — unrecoverable and queryable at the
 /// same instant.</item>
 /// </list>
@@ -55,7 +55,7 @@ public sealed class TraceShutdownSeamTests : IDisposable
     /// A teardown that runs out of its budget frees nothing — the lock, the files and the span WAL
     /// stay as they are under whatever is still running — and the server leaves them to the exit of
     /// the process. The fact that drives an engine there on purpose leaves one for the rest of THIS
-    /// process, and on Windows its mapped <c>spans.wal</c> (8 MB) with it: nothing could delete the
+    /// process, and on Windows the open files of its log with it: nothing could delete the
     /// directory, and every run of the suite left one in TEMP. Once nothing is inside the engine
     /// any more the log is closed here, which is all the directory was held by.
     /// </summary>
@@ -65,7 +65,7 @@ public sealed class TraceShutdownSeamTests : IDisposable
 
         static bool Empty(TraceStorageEngine e) => e.HeavyPhasesInFlight == 0 && e.ActiveReadersForTest == 0;
         SpinWait.SpinUntil(() => Empty(e), HangGuard);
-        if (Empty(e)) e.WalForTest.Dispose();   // otherwise left: unmapping it under a running phase is the fault the freeze prevents
+        if (Empty(e)) e.LogForTest.Dispose();   // otherwise left: closing it under a running phase is the fault the freeze prevents
     }
 
     private TraceStorageEngine NewEngine(out string dir)

@@ -54,16 +54,7 @@ public sealed class SpanSearchHotTierBoundTests : IDisposable
         Assert.Equal(Spans, HotCount);
     }
 
-    /// <summary>Live hot-tier span count — the tier has no public size.</summary>
-    private int HotCount
-    {
-        get
-        {
-            var f = typeof(TraceStorageEngine).GetField("_hotSpans",
-                System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!;
-            return ((System.Collections.ICollection)f.GetValue(_engine)!).Count;
-        }
-    }
+    private int HotCount => _engine.HotSpansForTest.Count;
 
     public void Dispose()
     {

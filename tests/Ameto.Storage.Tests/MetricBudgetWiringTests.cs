@@ -362,11 +362,12 @@ public sealed class MetricBudgetWiringTests
     /// THE TRACE TIER'S CEILING IS A SPAN COUNT TIMES A SPAN'S WEIGHT, AND THE WEIGHT MOVED UNDER IT.
     ///
     /// <para>64 MB was cut against 1 117 B a span in the hot tier, almost entirely the attribute
-    /// <c>Dictionary</c>. That went, the ceiling did not follow, and a large host would have flushed at
-    /// 124 000 spans where every trace test says 50 000. A cap that no longer buys the cadence it was
-    /// written for is not a cap, it is a number.</para>
+    /// <c>Dictionary</c>. That went, the ceiling did not follow, and a large host would have held
+    /// 64 MB of anything heavier than most. A cap that is far from what it was
+    /// written for is not a cap, it is a number. At 540 B a span it became 27 MB; at 455 it has stayed, with
+    /// room for a fifth more spans than the count lets in (<see cref="MemoryBudgets.TraceHotTierCapBytes"/> says why).</para>
     ///
-    /// <para>The weight is <c>TraceHotTierProbe</c>'s, which prints it and gates it at 700 B/span.
+    /// <para>The weight is <c>TraceHotTierProbe</c>'s, which prints it and gates it at 500 B/span.
     /// Restated here as a literal so this fact is pure arithmetic over constants — it cannot fail because
     /// of the machine it runs on, only because someone changed the weight or the ceiling without the
     /// other.</para>
@@ -374,16 +375,15 @@ public sealed class MetricBudgetWiringTests
     [Fact]
     public void The_trace_tiers_ceiling_still_buys_the_span_count_it_was_cut_for()
     {
-        const int BytesPerSpan      = 540;      // TraceHotTierProbe: an eight-attribute span, RETAINED in the tier
+        const int BytesPerSpan      = 455;      // TraceHotTierProbe: an eight-attribute span, RETAINED in the tier
         const int HotFlushThreshold = 50_000;   // TraceStorageEngine.HotFlushThreshold, the cadence being bought
 
         double spans = MemoryBudgets.TraceHotTierCapBytes / (double)BytesPerSpan;
         _out.WriteLine($"hot tier cap {MemoryBudgets.TraceHotTierCapBytes / 1048576.0:N1} MB = {spans:N0} spans at {BytesPerSpan} B");
 
-        Assert.InRange(spans, HotFlushThreshold * 0.9, HotFlushThreshold * 1.1);
-        // Rounded UP and never down: a host large enough for the cap must afford the WHOLE
+        // Above and never below: a host large enough for the cap must afford the WHOLE
         // cadence, not 98 % of it and a flush that arrives early for no stated reason.
-        Assert.True(MemoryBudgets.TraceHotTierCapBytes >= (long)HotFlushThreshold * BytesPerSpan);
+        Assert.InRange(spans, HotFlushThreshold, HotFlushThreshold * 1.25);
     }
 
     /// <summary>

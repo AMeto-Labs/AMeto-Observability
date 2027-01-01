@@ -875,38 +875,81 @@ public sealed class SpanRingRawTests : IDisposable
         var sink    = new SpanIngestionEndpoint(ring, NullLogger<SpanIngestionEndpoint>.Instance);
         var drainer = new SpanDrainer(ring, engine, NullLogger<SpanDrainer>.Instance, startLoop: false);
 
-        byte[] svc = Encoding.UTF8.GetBytes("Wallet.API");
+        byte[] svc = Encoding.UTF8.GetBytes("Ledger.API");
         int svcIdx = sink.InternService(svc);
         for (int i = 0; i < 200; i++)
         {
             var name = Encoding.UTF8.GetBytes(i % 2 == 0 ? "GET /orders/{id}" : "SELECT orders");
             Assert.True(sink.TryIngestRaw(new TraceId(7, (ulong)(i / 10 + 1)), new SpanId((ulong)(i + 1)), default,
                 _baseNano + i, 1_000, name, svcIdx, svc, SpanKind.Server, SpanStatusCode.Ok, 200,
-                Blob($"/orders/{i}", "GET")));
+                Blob($"/orders/{i}", "GET"), 0));
         }
         sink.EndBatch();
 
         while (drainer.DrainOnce(out _) > 0) { }
 
         var hot = engine.HotSpansForTest;
-        var wal = engine.WalForTest.ReadAll();
+        var wal = SpanLogFiles.Read(Dir("raw"));
         Assert.Equal(200, hot.Count);
         Assert.Equal(200, wal.Count);
         for (int i = 0; i < 200; i++)
         {
             string name = i % 2 == 0 ? "GET /orders/{id}" : "SELECT orders";
             Assert.Equal(name, hot[i].Name);
-            Assert.Equal("Wallet.API", hot[i].ServiceName);
+            Assert.Equal("Ledger.API", hot[i].ServiceName);
             Assert.True(Blob($"/orders/{i}", "GET").AsSpan().SequenceEqual(hot[i].AttributesBytes.Span));
             Assert.Equal((short)200, hot[i].HttpStatusCode);
 
             Assert.Equal(name, wal[i].Name);
-            Assert.Equal("Wallet.API", wal[i].ServiceName);
+            Assert.Equal("Ledger.API", wal[i].ServiceName);
             Assert.True(Blob($"/orders/{i}", "GET").AsSpan().SequenceEqual(wal[i].AttributesBytes));
         }
         Assert.Same(hot[0].Name, hot[2].Name);
         Assert.Same(hot[0].ServiceName, hot[199].ServiceName);
         Assert.Equal(0, ring.BytesInFlight);
+    }
+
+    /// <summary>
+    /// How much of a span's map is its sender's a decoder says once, at the receiver. The file it ends in has to know it, or it keeps the sender's
+    /// pairs again with every span: so it goes through the ring, into memory, and through the log and a start after a kill.
+    /// </summary>
+    [Fact]
+    public void How_long_the_resource_is_goes_from_the_receiver_to_the_file()
+    {
+        var pools = new SpanStringPools();
+        using var ring   = new SpanRingBuffer(capacity: 256, maxBytes: 4 * 1024 * 1024, pools);
+        using var engine = new TraceStorageEngine(Dir("resource"), NullLogger<TraceStorageEngine>.Instance, null, pools);
+        var sink    = new SpanIngestionEndpoint(ring, NullLogger<SpanIngestionEndpoint>.Instance);
+        var drainer = new SpanDrainer(ring, engine, NullLogger<SpanDrainer>.Instance, startLoop: false);
+
+        // Two senders by turns, of whose pairs one has twice as many; and one nothing is known of.
+        byte[][] senders = [[0xA1, (byte)'h', 0xA1, (byte)'1'], [0xA1, (byte)'h', 0xA1, (byte)'2', 0xA1, (byte)'v', 0xA1, (byte)'3'], []];
+        byte[] MapOf(int i) => [(byte)(0x81 + senders[i % 3].Length / 4), .. senders[i % 3], 0xA1, (byte)'k', (byte)(i & 0x7F)];
+        for (int i = 0; i < 90; i++)
+            Assert.True(sink.TryIngestRaw(new TraceId(9, (ulong)(i + 1)), new SpanId((ulong)(i + 1)), default, _baseNano + i, 1_000, "op"u8,
+                                          sink.InternService("s"u8), "s"u8, SpanKind.Server, SpanStatusCode.Unset, 0, MapOf(i), senders[i % 3].Length));
+        sink.EndBatch();
+        while (drainer.DrainOnce(out _) > 0) { }
+        AssertKnown(engine.HotSpansForTest, "in memory");
+
+        string killed = Dir("resource-killed");
+        SpanLogFiles.Copy(Path.Combine(_root, "resource"), killed);
+        using var next = new TraceStorageEngine(killed, NullLogger<TraceStorageEngine>.Instance);
+        next.LoadColdSegments();
+        AssertKnown(next.HotSpansForTest, "after a kill");
+        next.FlushHotTier();
+        AssertKnown([.. SpanSegmentTests.SpansOf(Assert.Single(next.ColdSegmentsForTest))], "in the file");
+
+        void AssertKnown(IReadOnlyList<SpanRecord> spans, string where)
+        {
+            Assert.Equal(90, spans.Count);
+            foreach (var span in spans)
+            {
+                int i = (int)span.SpanId.RawValue - 1;
+                Assert.True(span.ResourceBytes == senders[i % 3].Length, $"{where}, span {i}: {span.ResourceBytes} bytes are its sender's, for {senders[i % 3].Length}");
+                Assert.Equal(MapOf(i), span.AttributesBytes.ToArray());
+            }
+        }
     }
 
     /// <summary>
@@ -930,7 +973,7 @@ public sealed class SpanRingRawTests : IDisposable
             byte[] svc = Encoding.UTF8.GetBytes($"svc-{i % 5}");
             Assert.True(sink.TryIngestRaw(new TraceId(9, (ulong)(i + 1)), new SpanId((ulong)(i + 1)), default,
                 _baseNano + i, 1_000, Encoding.UTF8.GetBytes($"GET /api/user/{i % 50}"),
-                sink.InternService(svc), svc, SpanKind.Server, SpanStatusCode.Unset, 0, []));
+                sink.InternService(svc), svc, SpanKind.Server, SpanStatusCode.Unset, 0, [], 0));
         }
         sink.EndBatch();
         while (drainer.DrainOnce(out _) > 0) { }
@@ -954,7 +997,7 @@ public sealed class SpanRingRawTests : IDisposable
     /// then release the pass. Every row must still carry the first wave's method and path.
     ///
     /// <para>It holds because nothing the tier keeps points into the arena: the drainer copies each
-    /// blob out (<c>DrainedSpans.AttributesForTier</c>) and interns each name and service, all before it
+    /// blob out (<see cref="SpanRows.Add"/>) and interns each name and service, all before it
     /// releases the run. A record that kept a VIEW of the arena would read the second wave here.</para>
     /// </summary>
     [Fact]
@@ -1016,9 +1059,9 @@ public sealed class SpanRingRawTests : IDisposable
             var trace = new TraceId(0xA7E4, (ulong)(first + t + 1));
             var root  = new SpanId((ulong)(first + 2 * t + 1));
             Assert.True(sink.TryIngestRaw(trace, root, default, _baseNano + (first + t) * 1_000_000L, 5_000_000,
-                "GET /x"u8, idx, svc, SpanKind.Server, SpanStatusCode.Unset, 200, Blob($"{pathPrefix}{t:D4}", method)));
+                "GET /x"u8, idx, svc, SpanKind.Server, SpanStatusCode.Unset, 200, Blob($"{pathPrefix}{t:D4}", method), 0));
             Assert.True(sink.TryIngestRaw(trace, new SpanId((ulong)(first + 2 * t + 2)), root, _baseNano + (first + t) * 1_000_000L + 1,
-                1_000_000, "SELECT"u8, idx, svc, SpanKind.Client, SpanStatusCode.Unset, 0, Blob($"{pathPrefix}{t:D4}", method)));
+                1_000_000, "SELECT"u8, idx, svc, SpanKind.Client, SpanStatusCode.Unset, 0, Blob($"{pathPrefix}{t:D4}", method), 0));
         }
         sink.EndBatch();
 
@@ -1142,7 +1185,7 @@ public sealed class SpanRingRawTests : IDisposable
 
     private bool Raw(SpanIngestionEndpoint sink, int i, byte[] attrs) =>
         sink.TryIngestRaw(new TraceId(3, (ulong)(i + 1)), new SpanId((ulong)(i + 1)), default,
-                          _baseNano + i, 1, "op"u8, -1, "svc"u8, SpanKind.Server, SpanStatusCode.Unset, 0, attrs);
+                          _baseNano + i, 1, "op"u8, -1, "svc"u8, SpanKind.Server, SpanStatusCode.Unset, 0, attrs, 0);
 
     private static byte[] Filled(int n)
     {

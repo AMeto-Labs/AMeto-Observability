@@ -31,6 +31,8 @@
     <Compile Include="..\Shared\OldFormatSegmentFile.cs" Link="Shared\OldFormatSegmentFile.cs" />
     <!-- Attributes and filters that meet often: the same ones for a filter alone and for the store. -->
     <Compile Include="..\Shared\RandomSpanFilters.cs" Link="Shared\RandomSpanFilters.cs" />
+    <!-- Records as spans in memory, which is what a flush takes. -->
+    <Compile Include="..\Shared\SpansInMemory.cs" Link="Shared\SpansInMemory.cs" />
   </ItemGroup>
 
   <ItemGroup>

@@ -54,6 +54,9 @@ public sealed class FileBoundsConventionTests
         ["PooledBuffers.cs"] = "the buffers columns are written into and unpacked into: each grows to what its user asks for, and "
                              + "ColumnPage asks for a length out of a file only past the page's checksum, MaxRows and MaxStreamBytes",
         ["MetricWriter.cs"] = "writes files rather than reading them",
+        ["SpanRows.cs"] = "spans in memory: pieces of one size, arrays of them doubled from their own length, and the bytes of spans that "
+                        + "have been taken in already; it reads no file",
+        ["SpanTier.cs"] = "the hot tier: an index of the traces with as many places as a constant says; it reads no file",
         ["SpanStartIndex.cs"] = "the hot tier's in-memory start index: sized from a tier list's own span count or a "
                               + "constant, and doubled from its own length; it reads no file",
     };
@@ -64,8 +67,6 @@ public sealed class FileBoundsConventionTests
     /// </summary>
     private static readonly Dictionary<string, string> ExemptSite = new()
     {
-        ["SpanWriteAheadLog.cs:attrs = new byte[eh.AttrLength]"] =
-            "AttrLength is bounded by the WAL entry header check in ReadEntry",
         ["MetricStorageEngine.cs:public ExemplarRing(int capacity) => _buf = new ExemplarSample[capacity]"] =
             "the ring is a hot-tier structure sized by config; nothing reads it back off disk",
         ["MetricStorageEngine.cs:heap ??= new ExemplarSample[size]"] =
@@ -89,9 +90,11 @@ public sealed class FileBoundsConventionTests
             "hi and lo are binary-search indices into the hot series' own in-memory point list",
         ["MetricStorageEngine.cs:var result = new List<MetricDataPoint>(count)"] =
             "count is the number of the hot series' own in-memory points found in range, counted above",
-        ["TraceStorageEngine.HotTierReads.cs:_flushingOut = ArrayPool<HotOutlier>.Shared.Rent(Math.Max(1, OutliersIn(flushingStarts, fromNano, toNano)))"] =
+        ["TraceStorageEngine.HotTierReads.cs:_blocks      = ArrayPool<HotBlock>.Shared.Rent(Math.Max(1, flushing.Starts.Blocks + hot.Starts.Blocks))"] =
+            "the scan's hot pass: a block for each 128 spans in memory",
+        ["TraceStorageEngine.HotTierReads.cs:_flushingOut = ArrayPool<HotOutlier>.Shared.Rent(Math.Max(1, OutliersIn(flushing.Starts, fromNano, toNano)))"] =
             "the scan's hot pass: the in-window outliers of the snapshot's in-memory start index, never past its cap (#127)",
-        ["TraceStorageEngine.HotTierReads.cs:_hotOut      = ArrayPool<HotOutlier>.Shared.Rent(Math.Max(1, OutliersIn(hotStarts,      fromNano, toNano)))"] =
+        ["TraceStorageEngine.HotTierReads.cs:_hotOut      = ArrayPool<HotOutlier>.Shared.Rent(Math.Max(1, OutliersIn(hot.Starts,      fromNano, toNano)))"] =
             "the scan's hot pass: the in-window outliers of the live tier's in-memory start index, never past its cap (#127)",
         // The segment files of version 5. Their readers take every column through ColumnPage, which
         // checks the count a column says it has against the bytes it unpacks to; these sizes are of
