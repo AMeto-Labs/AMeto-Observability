@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using Ameto.Core;
 
 namespace Ameto.Alerts;
 
@@ -296,10 +297,45 @@ public abstract class AlertChannel
     /// </summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public int? Ref { get; set; }
+
+    /// <summary>
+    /// On a response only, and only of a channel that has any: its secrets the server cannot read, as
+    /// <see cref="FindUnreadableSecrets"/> names them. Never stored.
+    /// </summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? UnreadableSecrets { get; set; }
+
     /// <summary>When true, this channel only fires on escalation (not on the initial notification).</summary>
     public bool   EscalationOnly { get; set; }
     /// <summary>When set, this channel only fires if the rule's severity is at least this. Null = any severity.</summary>
     public AlertSeverity? MinSeverity { get; set; }
+
+    /// <summary>
+    /// The secrets the channel needs and the server cannot read — encrypted with another master key, or
+    /// damaged — each by the name of its field, or of its header or its variable. Empty: all can be read.
+    ///
+    /// <para>Such a secret is in the rule as it is in the database, encrypted
+    /// (<see cref="AlertRuleStore"/>), so a rule that is saved keeps it. It is no value to send anyone:
+    /// nothing is sent to a channel that has one (<see cref="AlertDispatcher"/>).</para>
+    /// </summary>
+    public IReadOnlyList<string> FindUnreadableSecrets()
+    {
+        IEnumerable<(string Name, string? Value)> secrets = this switch
+        {
+            TelegramChannel t  => [("botToken", t.BotToken)],
+            // A mail server that is given no user name is not given the password either.
+            SmtpChannel s      => string.IsNullOrEmpty(s.Username) ? [] : [("password", s.Password)],
+            WebhookChannel w   => (w.Headers ?? []).Select(static h => (h.Key, (string?)h.Value)),
+            SlackChannel s     => [("webhookUrl", s.WebhookUrl)],
+            DiscordChannel d   => [("webhookUrl", d.WebhookUrl)],
+            TeamsChannel t     => [("webhookUrl", t.WebhookUrl)],
+            PagerDutyChannel p => [("routingKey", p.RoutingKey)],
+            HttpFlowChannel f  => f.Secrets.Select(static s => (s.Key, (string?)s.Value)),
+            _                  => [],
+        };
+        return [.. secrets.Where(static s => s.Value?.StartsWith(AesGcmSecretProtector.Prefix, StringComparison.Ordinal) ?? false)
+                          .Select(static s => s.Name)];
+    }
 }
 
 /// <summary>POST JSON payload to an HTTP endpoint.</summary>

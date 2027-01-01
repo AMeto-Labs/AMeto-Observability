@@ -388,8 +388,13 @@ public static class AlertEndpointMapper
                 return Results.BadRequest(new { error });
             if (rule.Channels.Count == 0)
                 return Results.BadRequest("No channels configured to test.");
+            // A channel whose secret cannot be read gets nothing, the test included: said, not counted as sent.
+            int unreadable = rule.Channels.Count(static c => c.FindUnreadableSecrets().Count > 0);
+            if (unreadable == rule.Channels.Count)
+                return Results.BadRequest(new { error = "Nothing was sent: a secret of every channel cannot be read. It was encrypted with another "
+                                                      + "master key, or it is damaged. Start the server with the old key, or enter it again." });
             await ev.SendTestAsync(rule, ct);
-            return Results.Ok(new { sent = rule.Channels.Count });
+            return Results.Ok(new { sent = rule.Channels.Count - unreadable, unreadable });
         });
 
         // ── Acknowledge / un-acknowledge a firing incident (mutes re-notify) ─────
@@ -819,6 +824,7 @@ public static class AlertEndpointMapper
         red.EscalationOnly = ch.EscalationOnly;
         red.MinSeverity    = ch.MinSeverity;
         red.Ref            = index;
+        red.UnreadableSecrets = ch.FindUnreadableSecrets() is { Count: > 0 } unreadable ? unreadable : null;
         return red;
     }
 

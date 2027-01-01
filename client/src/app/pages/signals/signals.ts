@@ -328,6 +328,15 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
     return this.fmtNum(s?.lastValue);
   }
 
+  /** Which of the rule's channels get nothing, as a secret of theirs cannot be read, and what helps; null when none. */
+  muteChannels(r: AlertRule): string | null {
+    const mute = r.channels.filter(c => c.unreadableSecrets?.length);
+    if (!mute.length) return null;
+    return `Nothing is sent to ${channelsPhrase(mute)}: `
+      + (mute.length === 1 ? 'its secret cannot be read. It was encrypted with another master key, or is damaged. Start the server with the old key, or enter it again.'
+                           : 'their secrets cannot be read. They were encrypted with another master key, or are damaged. Start the server with the old key, or enter them again.');
+  }
+
   /**
    * Why the checks pass a rule by, and for how long — "every search slot is busy", "the Logs store
    * is loading", "reading its spans took too long" — or read it and decide nothing: a part of the

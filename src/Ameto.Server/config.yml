@@ -322,5 +322,7 @@ Ameto:
   # Master key encrypting alert-channel secrets (bot tokens, SMTP passwords). When
   # unset, a key is generated in the data directory (logged once). For production
   # set it out of band and keep it OFF the data volume, so a volume leak can't
-  # expose both the ciphertext and its key:
+  # expose both the ciphertext and its key. Keep the key itself: under another one
+  # these secrets cannot be read, and nothing is sent to such a channel until the old
+  # key is back or the secret is entered again:
   # MasterKey: ""            # or env AMETO__MasterKey

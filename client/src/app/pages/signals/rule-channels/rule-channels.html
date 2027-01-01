@@ -13,6 +13,9 @@
       <span class="ch-type">{{ labelOf(c.type) }}</span>
       <button type="button" class="ic danger" (click)="remove($index)" aria-label="Remove channel"><lucide-icon name="x" [size]="13" /></button>
     </div>
+    @if (unreadable(c); as why) {
+      <p class="ch-unreadable" role="status"><lucide-icon name="circle-alert" [size]="13" /> <span>{{ why }}</span></p>
+    }
     @if (c.type === 'telegram') {
       <input [(ngModel)]="c.botToken" type="password" placeholder="Bot token" aria-label="Bot token" spellcheck="false" autocomplete="off" />
       <input [(ngModel)]="c.chatId" placeholder="Chat ID" aria-label="Chat ID" spellcheck="false" />

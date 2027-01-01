@@ -193,6 +193,25 @@ describe('the rule editor', () => {
     expect(navigate).toHaveBeenCalledWith(['/signals']);
   });
 
+  it('shows the secret of a stored channel that cannot be read, sends the rule back with it hidden, and says whom a test did not reach', async () => {
+    const channels = [
+      { ...stored.channels[0], unreadableSecrets: ['Authorization'] },
+      { type: 'slack', ref: 1, webhookUrl: '********' },
+    ] as AlertRule['channels'];
+    const tested: AlertRuleUpsertRequest[] = [];
+    const { fixture, ed, el } = setup({ id: 'r1' }, {}, { api: {
+      getAlert: () => of({ ...stored, channels }),
+      testAlert: (req: AlertRuleUpsertRequest) => { tested.push(req); return of({ sent: 1, unreadable: 1 }); },
+    } });
+    await fixture.whenStable();
+    expect([...el.querySelectorAll('.ch-unreadable')].map(e => e.textContent)).toEqual([expect.stringContaining('the header Authorization cannot be read')]);
+
+    ed.sendTest();
+    expect(ed.testStatus()).toBe('Test sent to 1 channel(s) — check they arrived. Nothing was sent to 1: a secret cannot be read');
+    expect(tested[0].channels![0]).toMatchObject({ ref: 0, headers: { Authorization: '********' } });
+    expect(tested[0].channels![0]).not.toHaveProperty('unreadableSecrets');
+  });
+
   it('asks before leaving a rule with changes not saved, and not after a save', () => {
     const { ed } = setup({ id: 'r1' }, {});
     const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
