@@ -9,16 +9,20 @@
       <h1 class="crumb-title">{{ title() }}</h1>
       <span class="pill acc">{{ kindLabel() }}</span>
       @if (fromPage(); as page) { <span class="pill">from {{ page }}</span> }
+      @if (proposed()) { <span class="pill">draft from AI</span> }
     </div>
     <div class="hdr-actions">
       <a class="btn-secondary" routerLink="/signals">Cancel</a>
+      @if (proposed()) {
+        <button type="button" class="btn-secondary" (click)="reject()" [disabled]="saving()"><lucide-icon name="trash-2" [size]="12" /> Reject</button>
+      }
       <button type="button" class="btn-secondary" (click)="sendTest()" [disabled]="!draft().channels.length || !canSave() || !!unreadBound()"
               title="Send a test notification through this rule's channels">
         <lucide-icon name="send" [size]="12" /> Send test
       </button>
       <button type="button" class="btn-primary" (click)="save()" [disabled]="!draft().name.trim() || saving() || !canSave() || !!unreadBound()"
               [title]="canSave() ? '' : 'Rules are written by an admin'">
-        {{ draft().id ? 'Save' : 'Create' }}
+        {{ proposed() ? 'Approve' : draft().id ? 'Save' : 'Create' }}
       </button>
     </div>
   </header>
@@ -31,6 +35,15 @@
   } @else if (loadError(); as err) {
     <div class="panel-empty" role="alert">{{ err }} <a routerLink="/signals">Back to the rules</a></div>
   } @else {
+  @if (proposed(); as p) {
+    <section class="sec from-ai" aria-label="Who proposes this rule">
+      <lucide-icon name="bot" [size]="15" />
+      <div>
+        <p>Proposed over MCP by <b>{{ p.profile }}</b>, {{ fmtAgo(p.savedAt) }}. Nothing is checked or sent until you approve it.</p>
+        @if (p.why) { <p><q>{{ p.why }}</q></p> }
+      </div>
+    </section>
+  }
   <div class="ed-cols">
 
     <!-- ══ The rule ═══════════════════════════════════════════════════════ -->
@@ -398,6 +411,9 @@
           @if (isSplit() && draft().perGroup) { <span class="hint">One message per rule and check: the groups that fired or resolved together</span> }
         </div>
         <app-rule-channels [channels]="draft().channels" (channelsChange)="patch({ channels: $event })" />
+        @if (proposed() && !draft().channels.length) {
+          <p class="field-msg"><lucide-icon name="info" [size]="12" /> The AI cannot choose channels. Without one the rule fires on the Alerts page only.</p>
+        }
         @if (saveError()?.field === 'channels') {
           <p class="field-msg bad" role="alert"><lucide-icon name="circle-alert" [size]="12" /> {{ saveError()!.error }}</p>
         }

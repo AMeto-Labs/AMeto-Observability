@@ -264,7 +264,8 @@ internal sealed class AlertTools(IServiceProvider services, McpStore store, Metr
                 sb.Append("  ").Append(view.Group(reading.Values[i].Group.Parts)).Append("  ").Append(view.Number(acted[i])).Append(Past(acted[i]) ? "  past" : "").Append('\n');
         }
 
-        bool whole = !reading.Partial;
+        bool whole  = !reading.Partial;
+        int  values = 1 + (rule.ReadsGroups ? Math.Min(reading.Values.Count, AlertRule.DefaultMaxGroups) : 0);
         if (range is { } back)
         {
             var past = await _evaluator.BacktestAsync(rule, back, ct, kept.Admits).ConfigureAwait(false);
@@ -284,6 +285,7 @@ internal sealed class AlertTools(IServiceProvider services, McpStore store, Metr
                 if (past.Partial) sb.Append("note: PARTIAL — ").Append(AlertReading.Duration(past.Covered)).Append(" of it were read").Append(past.PartialReason is { } cut ? ": " + FilterMask.Text(cut, call.Policy, stats) : "").Append(".\n");
                 sb.Append("value every ").Append(AlertReading.Duration(past.Step)).Append(", oldest first:\n");
                 string? day = null;
+                values += past.Points.Count;
                 foreach (var point in past.Points)
                 {
                     string date = point.At.UtcDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
@@ -296,7 +298,7 @@ internal sealed class AlertTools(IServiceProvider services, McpStore store, Metr
         if (kept.Narrowed) sb.Append("\nIt was limited to what this profile reads: ").Append(ServiceScope.Names(call.Profile)).Append(".\n");
         return new ToolResult
         {
-            Text = sb.ToString(), Stats = stats, Filter = call.Str("filter"),
+            Text = sb.ToString(), Stats = stats, Filter = call.Str("filter"), Events = values,
             Status = call.TimedOut() ? ToolResult.TimedOut : whole ? ToolResult.Ok : ToolResult.Trimmed,
         };
 

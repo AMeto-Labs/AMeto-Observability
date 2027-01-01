@@ -249,7 +249,7 @@ internal sealed class McpToolHost(
         if (McpAudit.Keeps(repeats))
             audit.Record(profile, Shown(name),
                 argumentsLength > McpAudit.MaxArgumentChars ? $"(not kept: {argumentsLength} characters)" : ArgumentsJson(arguments),
-                result, Stopwatch.GetElapsedTime(started), ClientOf(request.Server), repeats, now, signal,
+                result, Stopwatch.GetElapsedTime(started), ClientOf(request.Server), repeats, now, ReadBy(builtIn, signal, arguments),
                 ToolIdOf(name, published, snapshot));
         store.Touch(profile.Id, now);
 
@@ -259,6 +259,11 @@ internal sealed class McpToolHost(
             IsError = result.IsError,
         };
     }
+
+    /// <summary>What a call read, as the record keeps it: one about a rule, what the rule is over; the lists of rules, the alerts.</summary>
+    private static McpSignals ReadBy(ToolDefinition? tool, McpSignals signal, Dictionary<string, JsonElement> arguments) =>
+        tool?.Name is BuiltInTools.AlertsPreview or BuiltInTools.AlertsCreate
+        && arguments.TryGetValue("signal", out var given) && given.ValueKind == JsonValueKind.String && McpSignalNames.TryParse(given.GetString(), out var over) ? over : signal;
 
     /// <summary>
     /// Which tool a call by <paramref name="name"/> was to, as the record keeps it: the published

@@ -53,6 +53,12 @@ export const routes: Routes = [
         canDeactivate: [mayLeaveGuard],
       },
       {
+        // The same editor, opened on a rule an AI assistant proposes.
+        path: 'signals/drafts/:draftId',
+        loadComponent: () => import('./pages/signals/rule-editor/rule-editor').then(m => m.RuleEditorComponent),
+        canDeactivate: [mayLeaveGuard],
+      },
+      {
         path: 'nodes',
         canActivate: [roleGuard('manager')],
         loadComponent: () => import('./pages/nodes/nodes').then(m => m.NodesComponent),

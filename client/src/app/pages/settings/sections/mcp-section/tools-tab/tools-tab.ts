@@ -8,7 +8,7 @@ import { ModalComponent, SectionComponent } from '../../../../../shared/componen
 import { McpApiService, mcpError } from '../../../../../core/services/mcp-api.service';
 import { McpOfferedTool, McpPublishedTool } from '../../../../../core/models/mcp.model';
 import { McpSectionStore } from '../mcp.store';
-import { LATER_NOTE, TOOL_GROUPS, WRITES_NOTE, fmtCount, signatureOf, toolEntries } from '../mcp-format';
+import { LATER_NOTE, TOOL_GROUPS, WRITES_NOTE, fmtCount, isNotKept, signatureOf, toolEntries } from '../mcp-format';
 
 /** "Payments team", "Payments team and Incident bot", "A, B and C". */
 function namesOf(names: readonly string[]): string {
@@ -57,11 +57,12 @@ export class ToolsTabComponent {
         id: s.id,
         label: s.label,
         hint: s.id === 'traces' ? `${count} · greyed out while tracing is switched off on this server`
-          : s.id === 'queries' ? `${count} · ${s.hint}` : count,
+          : s.id === 'queries' ? `${count} · ${s.hint}`
+          : s.id === 'alerts' ? `${count} · of the signals a profile reads` : count,
         rows: own.map(e => ({
           entry: e,
           tool: e.tool,
-          notKept: !!e.tool && (e.tool.available === false || (!!kept && !kept.includes(e.signal))),
+          notKept: !!e.tool && isNotKept(e.tool, kept),
           calls: !e.tool ? 'later' : calls ? fmtCount(calls[e.name] ?? 0) : '—',
         })),
       };

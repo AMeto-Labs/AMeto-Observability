@@ -593,10 +593,17 @@ public sealed class McpAlertToolTests(McpEndpointTests.Host host) : IClassFixtur
         await assistant.Ok("alerts_create", Rule("Recorded", ("signal", "logs"), ("filter", "Amount > 5"), ("threshold", 1)));
         await assistant.Refused("alerts_create", Rule("Not kept", ("signal", "logs"), ("filter", "CardNumber like '4%'"), ("threshold", 1)));
 
+        await assistant.Ok("alerts_preview", ("signal", "traces"), ("threshold", 1));
+        await assistant.Ok("alerts_list");
+
+        // Each under what it read: a call about one rule, what that rule is over.
         var admin = await host.AdminAsync();
-        var calls = (await admin.GetFromJsonAsync<JsonElement>($"/api/mcp/activity?profile={assistant.Id}&signal=alerts")).GetProperty("calls").EnumerateArray().ToArray();
-        Assert.Equal(["Refused  masking CardNumber like '4%'", "OK draft “Recorded”  Amount > 5"],
-            calls.Select(static c => string.Join(' ', new[] { "status", "saved", "refusalKind", "filter" }.Select(f => c.GetProperty(f).GetString()))));
+        async Task<string[]> RecordOf(string signal) =>
+            [.. (await admin.GetFromJsonAsync<JsonElement>($"/api/mcp/activity?profile={assistant.Id}&signal={signal}")).GetProperty("calls").EnumerateArray()
+                .Select(static c => string.Join(' ', new[] { "tool", "signal", "status", "saved", "refusalKind", "filter" }.Select(f => c.GetProperty(f).GetString())))];
+        Assert.Equal(["alerts_create logs Refused  masking CardNumber like '4%'", "alerts_create logs OK draft “Recorded”  Amount > 5"], await RecordOf("logs"));
+        Assert.Equal(["alerts_preview traces OK   "], await RecordOf("traces"));
+        Assert.Equal(["alerts_list alerts OK   "], await RecordOf("alerts"));
 
         var tools = (await admin.GetFromJsonAsync<JsonElement>("/api/mcp")).GetProperty("tools").EnumerateArray().ToDictionary(static t => t.GetProperty("name").GetString()!);
         Assert.All(Alerts, name =>

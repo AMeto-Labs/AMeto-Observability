@@ -6,7 +6,7 @@ import {
 } from '../models/event.model';
 import {
   AlertRule, AlertRuleUpsertRequest, AlertStateSnapshot, AlertHistoryEntry,
-  AlertSilence, AlertPreviewResult, MaintenanceWindow, AlertDraft, AlertValidation,
+  AlertSilence, AlertPreviewResult, MaintenanceWindow, AlertDraft, AlertValidation, ProposedRule,
 } from '../models/alert.model';
 import { NodeDto } from '../models/node.model';
 import { RetentionDto, RetentionRunResult } from '../models/retention.model';
@@ -443,6 +443,17 @@ export class ApiService {
   }
   deleteAlert(id: string): Observable<void> {
     return this.http.delete<void>(`/api/alerts/${id}`);
+  }
+  /** The rules AI assistants propose, the newest first. An admin's to read and to decide. */
+  getProposedRules(): Observable<ProposedRule[]> {
+    return this.http.get<ProposedRule[]>('/api/alerts/drafts');
+  }
+  /** The rule as the editor shows it goes into force, and the draft is gone. */
+  approveProposedRule(id: string, req: AlertRuleUpsertRequest): Observable<AlertRule> {
+    return this.http.post<AlertRule>(`/api/alerts/drafts/${encodeURIComponent(id)}/approve`, req);
+  }
+  rejectProposedRule(id: string): Observable<void> {
+    return this.http.delete<void>(`/api/alerts/drafts/${encodeURIComponent(id)}`);
   }
   getAlertState(): Observable<AlertStateSnapshot[]> {
     return this.http.get<AlertStateSnapshot[]>('/api/alerts/state');

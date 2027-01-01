@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { McpBuiltInTool } from '../../../../core/models/mcp.model';
+import { McpBuiltInTool, McpSignal } from '../../../../core/models/mcp.model';
 import { parseExactJson } from '../../../../shared/utils/exact-json';
 import {
   KEY_VARIABLE, asCount, cellText, clientSnippets, durationOfSpan, fmtCount, fmtWindow, freeFilterTools, hasToken, hiddenByText,
@@ -257,7 +257,7 @@ describe('AI / MCP — a stored value next to what an answer carries', () => {
 
 describe('AI / MCP — signals', () => {
   /** The server's built-in tools, in its order: six for logs, four for traces. */
-  const tool = (name: string, signal: 'logs' | 'traces', takesFreeFilter = false): McpBuiltInTool => ({
+  const tool = (name: string, signal: McpSignal, takesFreeFilter = false): McpBuiltInTool => ({
     name, title: name, description: '', takesFreeFilter, signal, defaultOn: signal === 'logs', available: true, enabled: true,
   });
   const SERVER = [
@@ -272,6 +272,8 @@ describe('AI / MCP — signals', () => {
     expect(signalOf('logs')).toBe('logs');
     expect(signalOf('traces')).toBe('traces');
     expect(signalOf('metrics')).toBe('metrics');
+    expect(signalOf('alerts')).toBe('alerts');
+    expect(signalOf('something new')).toBe('logs');
   });
 
   it('names a row of an answer by what the call read', () => {
@@ -285,6 +287,11 @@ describe('AI / MCP — signals', () => {
     expect(rowsNoun('metrics', 'metrics_query', 1)).toBe('series');
     expect(rowsNoun('logs', 'queries_save', 1)).toBe('query');
     expect(rowsNoun('logs', 'queries_list', 7)).toBe('queries');
+    expect(rowsNoun('logs', 'alerts_create', 1)).toBe('rule');
+    expect(rowsNoun('alerts', 'alerts_list', 4)).toBe('rules');
+    expect(rowsNoun('alerts', 'alerts_history', 1)).toBe('entry');
+    expect(rowsNoun('traces', 'alerts_preview', 145)).toBe('values');
+    expect(rowsNoun('metrics', 'metrics_catalog', 12)).toBe('rows');
   });
 
   it('says which store a call could not read, and what else refused it', () => {
@@ -301,10 +308,10 @@ describe('AI / MCP — signals', () => {
     expect(entries.map(e => e.name)).toEqual([
       'logs_overview', 'logs_search', 'logs_aggregate', 'logs_query', 'logs_context', 'logs_fields',
       'traces_overview', 'traces_search', 'traces_get', 'traces_aggregate', 'traces_fields',
-      'metrics_catalog', 'metrics_query',
+      'metrics_query',
     ]);
     // A later tool is drawn, not offered: it has no server tool behind it.
-    expect(entries.filter(e => e.tool === null).map(e => e.name)).toEqual(['traces_aggregate', 'metrics_catalog', 'metrics_query']);
+    expect(entries.filter(e => e.tool === null).map(e => e.name)).toEqual(['traces_aggregate', 'metrics_query']);
     // Once the server lists a tool of that name, its own takes the place.
     const own = { ...tool('traces_aggregate', 'traces', true), title: 'The server\'s own' };
     const later = toolEntries([...SERVER, own]);
@@ -318,8 +325,10 @@ describe('AI / MCP — signals', () => {
       { ...tool('queries_list', 'logs'), group: 'queries' as const },
       { ...tool('queries_save', 'logs', true), group: 'queries' as const, writes: true },
     ];
-    const entries = toolEntries([...own, ...SERVER]);
-    expect(entries.slice(-2).map(e => [e.name, e.group, e.writes])).toEqual([['queries_list', 'queries', false], ['queries_save', 'queries', true]]);
+    const alerts = { ...tool('alerts_create', 'logs', true), signal: 'alerts' as const, group: 'alerts' as const, writes: true };
+    const entries = toolEntries([alerts, ...own, tool('metrics_catalog', 'metrics'), ...SERVER]);
+    expect(entries.slice(-3).map(e => [e.name, e.group, e.writes])).toEqual(
+      [['queries_list', 'queries', false], ['queries_save', 'queries', true], ['alerts_create', 'alerts', true]]);
     // The tools of a later update stay with their signals.
     expect(entries.filter(e => e.group === 'logs')).toHaveLength(6);
     expect(entries.filter(e => e.group === 'metrics').map(e => e.name)).toEqual(['metrics_catalog', 'metrics_query']);

@@ -288,6 +288,17 @@ export interface AlertPreviewResult {
   history?:       AlertPreviewHistory;
 }
 
+/** A rule an AI assistant proposes over MCP: nothing checks it or sends anything until an admin approves it. */
+export interface ProposedRule {
+  id:      string;
+  /** The MCP profile that proposes it. */
+  profile: string;
+  /** Why, in the assistant's words. */
+  why:     string;
+  savedAt: string;
+  rule:    AlertRule;
+}
+
 /** What `POST /api/alerts/validate` and a refused save say about a rule. */
 export interface AlertRuleError {
   error: string;
