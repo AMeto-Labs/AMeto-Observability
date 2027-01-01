@@ -1,3 +1,4 @@
+import { NgTemplateOutlet } from '@angular/common';
 import { ExpressionComponent } from '../../shared/components/expression';
 import {
   Component, signal, computed, inject, OnInit, OnDestroy,
@@ -12,10 +13,10 @@ import { AuthService } from '../../core/services/auth.service';
 import { Observable } from 'rxjs';
 import {
   AlertRule, AlertStateSnapshot, AlertHistoryEntry, AlertSilence, AlertSource, AlertSeverity, AlertComparator,
-  MaintenanceWindow, AlertGroupState, AlertSkip,
+  MaintenanceWindow, AlertGroupState, AlertSkip, ProposedRule,
 } from '../../core/models/alert.model';
 import { serverSentence } from '../../shared/utils/unavailable';
-import { fieldsOfSearch, fmtThreshold, fmtValue, measureText, ruleToRequest, traceMeasureText, traceMeasureUnit } from './rule-draft';
+import { fieldsOfSearch, fmtAgo, fmtThreshold, fmtValue, measureText, ruleToRequest, traceMeasureText, traceMeasureUnit } from './rule-draft';
 import { channelsPhrase, forgetNote, forgetRefusal, hasPagerDuty } from './forget-group';
 import { metricFiltersText } from '../../shared/utils/metric-filters';
 import { searchWords } from '../../shared/utils/traceql';
@@ -23,6 +24,9 @@ import { searchWords } from '../../shared/utils/traceql';
 interface MaintDraft { name: string; days: boolean[]; startTime: string; durationMinutes: number; maxSeverity: string; }
 
 type Tab = 'rules' | 'history' | 'silences';
+
+/** How many drafts stand above the rules until the rest are asked for. */
+const DRAFTS_SHOWN = 3;
 
 /** "What could not be done: why." — one period at the end, whether or not the reason brought its own. */
 function refusalLine(what: string, why: string): string {
@@ -36,7 +40,7 @@ function refusalLine(what: string, why: string): string {
  */
 @Component({
   selector: 'app-signals-page',
-  imports: [ExpressionComponent, FormsModule, LucideAngularModule],
+  imports: [ExpressionComponent, FormsModule, LucideAngularModule, NgTemplateOutlet],
   templateUrl: './signals.html',
   styleUrl: './signals.scss',
   changeDetection: ChangeDetectionStrategy.OnPush,
@@ -54,6 +58,10 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
   tab      = signal<Tab>('rules');
   loading  = signal(false);
   rules    = signal<AlertRule[]>([]);
+  /** What AI assistants propose, the newest first; an admin's to see and to decide. */
+  readonly drafts    = signal<ProposedRule[]>([]);
+  readonly allDrafts = signal(false);
+  readonly draftsShown = computed(() => this.allDrafts() ? this.drafts() : this.drafts().slice(0, DRAFTS_SHOWN));
   states   = signal<Record<string, AlertStateSnapshot>>({});
   history  = signal<AlertHistoryEntry[]>([]);
   silences = signal<AlertSilence[]>([]);
@@ -89,7 +97,8 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
 
   ngOnInit() {
     this.reload();
-    this._poll = setInterval(() => this.refreshState(), 15_000);
+    this.loadDrafts();
+    this._poll = setInterval(() => { this.refreshState(); this.loadDrafts(); }, 15_000);
   }
   ngOnDestroy() { if (this._poll) clearInterval(this._poll); }
 
@@ -124,6 +133,9 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
       then?.();
     });
   }
+  private loadDrafts() {
+    if (this.canWrite()) this.api.getProposedRules().subscribe({ next: d => this.drafts.set(d), error: () => {} });
+  }
   loadHistory() { this.api.getAlertHistory(200).subscribe(h => this.history.set(h)); }
   loadSilences() { this.api.getAlertSilences().subscribe(s => this.silences.set(s)); }
   loadMaintenance() { this.api.getMaintenance().subscribe(m => this.maintenance.set(m)); }
@@ -142,12 +154,21 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
     this.act(this.api.deleteAlert(r.id), () => this.reload(), `"${r.name}" could not be deleted`);
   }
 
+  review(d: ProposedRule) { void this.router.navigate(['/signals/drafts', d.id]); }
+  reject(d: ProposedRule) {
+    if (!confirm(`Reject the draft "${d.rule.name}"? It will be deleted.`)) return;
+    this.act(this.api.rejectProposedRule(d.id), () => this.loadDrafts(), `The draft "${d.rule.name}" could not be rejected`, () => this.loadDrafts());
+  }
+
   /** An action of the list: done, it refreshes what it changed; refused, it says so — "ack failed: …" — rather than nothing. */
-  private act<T>(op: Observable<T>, done: () => void, failed: string): void {
+  private act<T>(op: Observable<T>, done: () => void, failed: string, refused?: () => void): void {
     this.actionError.set(null);
     op.subscribe({
       next: () => done(),
-      error: (e: unknown) => this.actionError.set(refusalLine(failed, serverSentence(e) ?? 'the server did not answer')),
+      error: (e: unknown) => {
+        this.actionError.set(refusalLine(failed, serverSentence(e) ?? 'the server did not answer'));
+        refused?.();
+      },
     });
   }
 
@@ -443,14 +464,6 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
   }
   fmtNum(v: number | null | undefined): string { return fmtValue(v); }
   fmtTime(iso: string): string { return iso ? format(new Date(iso), 'dd/MM HH:mm:ss') : '—'; }
-  fmtAgo(iso?: string | null, suffix = true): string {
-    if (!iso) return '—';
-    const d = Date.now() - new Date(iso).getTime();
-    const text = d < 60_000 ? Math.round(d / 1000) + 's'
-      : d < 3_600_000 ? Math.round(d / 60_000) + ' min'
-      : d < 86_400_000 ? Math.round(d / 3_600_000) + 'h'
-      : Math.round(d / 86_400_000) + 'd';
-    return suffix ? text + ' ago' : text;
-  }
+  readonly fmtAgo = fmtAgo;
   sourceIcon(s: AlertSource): string { return s === 'Metric' ? 'chart-line' : s === 'Trace' ? 'git-branch' : 'scroll-text'; }
 }

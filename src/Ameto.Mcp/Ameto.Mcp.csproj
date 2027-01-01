@@ -23,6 +23,9 @@
     <ProjectReference Include="..\Ameto.Storage\Ameto.Storage.csproj" />
     <!-- The trace tools read through the engine's own providers and parse with its own parser. -->
     <ProjectReference Include="..\Ameto.Tracing\Ameto.Tracing.csproj" />
+    <!-- The alert tools read and propose rules, by the same validation a rule saved on the page goes through. -->
+    <ProjectReference Include="..\Ameto.Alerts\Ameto.Alerts.csproj" />
+    <ProjectReference Include="..\Ameto.Metrics\Ameto.Metrics.csproj" />
   </ItemGroup>
 
   <ItemGroup>

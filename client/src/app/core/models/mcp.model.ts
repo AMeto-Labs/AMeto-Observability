@@ -22,11 +22,14 @@ export interface McpDetector {
 /** The stores a tool reads and a rule applies to. */
 export type McpSignal = 'logs' | 'traces' | 'metrics';
 
+/** What a tool, or one call of it, reads: a store, or the alerts — which are no store, and nothing a masking rule is for. */
+export type McpReads = McpSignal | 'alerts';
+
 /**
  * What a built-in tool is listed under: the signal it reads, or — for one about what is kept here for people, and not about
  * what was logged — a group of its own.
  */
-export type McpToolGroup = McpSignal | 'queries';
+export type McpToolGroup = McpReads | 'queries';
 
 export interface McpBuiltInTool {
   name: string;
@@ -34,15 +37,15 @@ export interface McpBuiltInTool {
   description: string;
   /** True for the tools that take a filter the assistant writes: withdrawn by a profile's Free-form filters switch. */
   takesFreeFilter: boolean;
-  /** The store the tool reads. */
-  signal: McpSignal;
+  /** What the tool reads. */
+  signal: McpReads;
   /** What it is listed under; its signal when the server does not say. */
   group?: McpToolGroup;
   /** True for a tool that saves something for people: off in every profile until it is switched on there by itself. */
   writes?: boolean;
   /** True for the tools a new profile is given: the log tools. */
   defaultOn: boolean;
-  /** False when the server keeps nothing of the tool's signal (tracing switched off): offered to no profile. */
+  /** False when the server keeps nothing of the tool's signal (tracing, or the alerts, switched off): offered to no profile. */
   available: boolean;
   /** False: switched off for the whole server, so offered to no profile. */
   enabled: boolean;
@@ -53,7 +56,7 @@ export interface McpOverview {
   /** The endpoint's path below the deployment prefix: `/mcp`. */
   path: string;
   enabled: boolean;
-  /** The signals this server keeps: `logs`, and `traces` unless tracing is switched off. */
+  /** The signals this server keeps: `logs`, and `traces` and `metrics` unless they are switched off. */
   signals: McpSignal[];
   secretCreatedAt: string;
   limits: McpLimits;
@@ -251,10 +254,10 @@ export interface McpCall {
   afterTs: string;
   tool: string | null;
   /**
-   * The store the call read. A record written before there were other signals carries none and
-   * was a log call: the server answers `logs` for it.
+   * What the call read: of one about a rule, what that rule is over. A record written before there
+   * were other signals carries none and was a log call: the server answers `logs` for it.
    */
-  signal?: McpSignal | null;
+  signal?: McpReads | null;
   /** The published tool's id; null for a built-in tool, for a name no tool had, and on an earlier build's record. */
   toolId?: string | null;
   /** True for a built-in tool, false for a published one or a name no tool had; null on an earlier build's record. */
@@ -273,7 +276,7 @@ export interface McpCall {
   refusalKind: string | null;
   /** The filter as written; for a published tool, its template with the arguments bound in. */
   filter: string | null;
-  /** What the call saved for people: `query “Slow payments”`. Null for one that saved nothing. */
+  /** What the call saved for people: `query “Slow payments”`, `draft “Payment errors”`. Null for one that saved nothing. */
   saved?: string | null;
   client: string | null;
   maskedBy: McpMaskedBy | null;
@@ -295,8 +298,8 @@ export interface McpActivityQuery {
   profile?: string;
   tool?: string;
   status?: string;
-  /** Only the calls that read this store; `logs` takes in the records written before there were other signals. */
-  signal?: McpSignal;
+  /** Only the calls that read this; `logs` takes in the records written before there were other signals. */
+  signal?: McpReads;
   /** ISO-8601; the server's default is the last 24 hours. */
   from?: string;
   count?: number;
@@ -332,7 +335,7 @@ export interface McpSummary {
   maskedBy: { rules: number; strict: number; detectors: number };
   statuses: Record<string, number>;
   /** The calls by the signal they read. Absent from an older server. */
-  signals?: Partial<Record<McpSignal, number>>;
+  signals?: Partial<Record<McpReads, number>>;
   /** Refusals by kind. */
   refusals: Record<string, number>;
   /** Hidden values by the id of the rule that hid them. */

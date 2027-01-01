@@ -6,7 +6,7 @@ import { ModalComponent, SectionComponent } from '../../../../../shared/componen
 import { mcpError } from '../../../../../core/services/mcp-api.service';
 import { McpBuiltInTool, McpProfile, McpProfileInput, McpPublishedTool } from '../../../../../core/models/mcp.model';
 import { McpSectionStore } from '../mcp.store';
-import { LATER_NOTE, TOOL_GROUPS, WRITES_NOTE, asCount, dayOf, freeFilterTools, isCount, lastCall, parseWindow, toolEntries } from '../mcp-format';
+import { LATER_NOTE, TOOL_GROUPS, WRITES_NOTE, asCount, dayOf, freeFilterTools, isCount, isNotKept, lastCall, parseWindow, toolEntries } from '../mcp-format';
 import { focusRow, rowKeyTarget } from '../pick-rows';
 import { ProfileForm, blankForm, changesOf, rebaseForm, sameForm, sameMembers, toForm } from './profile-form';
 
@@ -66,6 +66,7 @@ const NOT_KEPT: Readonly<Record<string, string>> = {
   traces: 'Not offered: tracing is switched off on this server.',
   metrics: 'Not offered: this server keeps no metrics.',
   logs: 'Not offered: this server keeps no logs.',
+  alerts: 'Not offered: the alerts are switched off on this server.',
 };
 
 /**
@@ -215,7 +216,7 @@ export class ProfilesTabComponent {
     const grantedNow = this.store.tools().filter(t => f.published.includes(t.id));
     const blockedFor = (t: McpBuiltInTool): string | null =>
       publishedOnly ? 'Not offered: the profile takes published tools only.'
-      : t.available === false || (kept && !kept.includes(t.signal)) ? NOT_KEPT[t.signal] ?? 'Not offered on this server.'
+      : isNotKept(t, kept) ? NOT_KEPT[t.signal] ?? 'Not offered on this server.'
       : !t.enabled ? 'Switched off for the whole server on the Tools tab.'
       : replacing(t, grantedNow) ? `Not offered: the published ${t.name} granted to this profile takes its place.`
       : t.takesFreeFilter && !f.freeFilters ? 'Withdrawn: free-form filters are off for this profile.'
@@ -257,7 +258,7 @@ export class ProfilesTabComponent {
 
   /** What the `writes` beside a switch means; empty while no tool of the server's writes. */
   readonly writesNote = computed(() => this.toolGroups().some(g => g.switches.some(s => s.writes))
-    ? `${WRITES_NOTE} Off in every profile until switched on here, one by one. At most 50 queries per profile.` : '');
+    ? `${WRITES_NOTE} Off in every profile until switched on here, one by one. At most 50 queries and 20 waiting drafts per profile.` : '');
 
   /** The tools a profile's Free-form filters switch withdraws, named in its hint. */
   readonly freeFilterNote = computed(() => {

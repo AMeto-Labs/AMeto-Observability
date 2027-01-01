@@ -1,4 +1,4 @@
-import { McpBuiltInTool, McpInputSchema, McpMaskedBy, McpSignal, McpToolGroup } from '../../../../core/models/mcp.model';
+import { McpBuiltInTool, McpInputSchema, McpMaskedBy, McpReads, McpSignal, McpToolGroup } from '../../../../core/models/mcp.model';
 import { JsonDigits, parseExactJson, writeExactJson } from '../../../../shared/utils/exact-json';
 
 /**
@@ -126,32 +126,47 @@ export const SIGNALS: readonly { id: McpSignal; label: string }[] = [
   { id: 'metrics', label: 'Metrics' },
 ];
 
+/** What a call can have read, in the same order. */
+export const READS: readonly { id: McpReads; label: string }[] = [...SIGNALS, { id: 'alerts', label: 'Alerts' }];
+
 /** What the built-in tools are listed under: the signals, and what is kept here for people. */
 export const TOOL_GROUPS: readonly { id: McpToolGroup; label: string; hint: string }[] = [
   { id: 'logs',    label: 'Logs',    hint: 'events of the services below' },
   { id: 'traces',  label: 'Traces',  hint: 'spans of the services below' },
   { id: 'metrics', label: 'Metrics', hint: 'series whose service.name is below' },
   { id: 'queries', label: 'Queries', hint: 'kept for people on the Query page' },
+  { id: 'alerts',  label: 'Alerts',  hint: 'of the signals switched on above' },
 ];
 
 /** What the `writes` beside a tool says. */
 export const WRITES_NOTE = 'writes — saves something for people.';
 
 /** What a store of each signal is called in a sentence: "the trace store". */
-const STORE_OF: Readonly<Record<McpSignal, string>> = { logs: 'the log store', traces: 'the trace store', metrics: 'the metric store' };
+const STORE_OF: Readonly<Record<McpReads, string>> = {
+  logs: 'the log store', traces: 'the trace store', metrics: 'the metric store', alerts: 'the alerts',
+};
 
-/** The signal a recorded call read: a record written before there were other signals was a log call. */
-export function signalOf(signal: string | null | undefined): McpSignal {
-  return signal === 'traces' || signal === 'metrics' ? signal : 'logs';
+/** What a recorded call read: a record written before there were other signals was a log call. */
+export function signalOf(signal: string | null | undefined): McpReads {
+  return READS.find(r => r.id === signal)?.id ?? 'logs';
+}
+
+/** True for a tool of something this server keeps nothing of, whatever the switches say: `kept` are the signals it keeps. */
+export function isNotKept(tool: McpBuiltInTool, kept: readonly McpSignal[] | undefined): boolean {
+  return tool.available === false || (tool.signal !== 'alerts' && !!kept && !kept.includes(tool.signal));
 }
 
 /**
  * What one row of a call's answer is, by what it read: a trace search answers traces, a trace
  * read its spans, a log tool — a published one under any name included — events.
  */
-export function rowsNoun(signal: McpSignal, tool: string | null | undefined, n: number | null | undefined): string {
+export function rowsNoun(signal: McpReads, tool: string | null | undefined, n: number | null | undefined): string {
   const one = n === 1;
   if (tool?.startsWith('queries_')) return one ? 'query' : 'queries';
+  if (tool === 'alerts_history') return one ? 'entry' : 'entries';
+  if (tool === 'alerts_preview') return one ? 'value' : 'values';
+  if (tool?.startsWith('alerts_')) return one ? 'rule' : 'rules';
+  if (tool === 'metrics_catalog') return one ? 'row' : 'rows';
   if (signal === 'traces') {
     if (tool === 'traces_search') return one ? 'trace' : 'traces';
     if (tool === 'traces_get' || tool === 'traces_fields') return one ? 'span' : 'spans';
@@ -173,7 +188,7 @@ export interface ToolEntry {
   /** The short title `tools/list` gives it. */
   title: string;
   description: string;
-  signal: McpSignal;
+  signal: McpReads;
   group: McpToolGroup;
   takesFreeFilter: boolean;
   /** It saves something for people: a switch of a whole group leaves it as it is. */
@@ -183,14 +198,10 @@ export interface ToolEntry {
 }
 
 /** The tools of a later update, each after the tool it is listed behind (null: at the end of its signal). */
-const LATER_TOOLS: readonly (Omit<ToolEntry, 'tool' | 'group' | 'writes'> & { after: string | null })[] = [
+const LATER_TOOLS: readonly (Omit<ToolEntry, 'tool' | 'group' | 'writes'> & { signal: McpSignal; after: string | null })[] = [
   {
     name: 'traces_aggregate', title: 'Count and p95 over spans', signal: 'traces', takesFreeFilter: true, after: 'traces_get',
     description: 'A table over spans: count and p95 by service and operation',
-  },
-  {
-    name: 'metrics_catalog', title: 'Metrics and their labels', signal: 'metrics', takesFreeFilter: false, after: null,
-    description: 'Metrics with kind, unit and labels; the values of one label',
   },
   {
     name: 'metrics_query', title: 'Metric series', signal: 'metrics', takesFreeFilter: true, after: null,

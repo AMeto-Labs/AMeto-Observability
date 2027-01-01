@@ -13,7 +13,7 @@ holds every scope.
 | One's own search history | yes | yes | yes |
 | Alerts: see the rules, what fires, the history, silences and maintenance | yes | yes | yes |
 | Alerts: acknowledge, silence, maintenance windows | no | yes | yes |
-| Alerts: rules and their channels | no | no | yes |
+| Alerts: rules and their channels, and the drafts of rules the AI proposes | no | no | yes |
 | Settings | no | yes | yes |
 | State of the server (Settings → Dashboards, `GET /api/diagnostics`) and of the cluster's nodes | no | yes | yes |
 | API keys | no | within their own view scopes | yes |

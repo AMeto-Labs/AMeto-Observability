@@ -129,6 +129,7 @@ public sealed class RoleTableTests(RoleTableTests.Host host) : IClassFixture<Rol
             // Alerts: rules and channels.
             "POST /api/alerts", "PUT /api/alerts/{id}", "DELETE /api/alerts/{id}",
             "POST /api/alerts/preview", "POST /api/alerts/validate", "POST /api/alerts/draft", "POST /api/alerts/test",
+            "GET /api/alerts/drafts", "POST /api/alerts/drafts/{id}/approve", "DELETE /api/alerts/drafts/{id}",
             // AI / MCP administration, and a query the AI saved for everybody.
             "DELETE /api/query/ai/{id}",
             "GET /api/mcp", "GET /api/mcp/summary", "PUT /api/mcp/settings", "POST /api/mcp/secret/rotate",

@@ -74,6 +74,8 @@ public static class AlertsServiceExtensions
                 sp.GetRequiredService<Ameto.Core.ISecretProtector>(),
                 sp.GetRequiredService<ILogger<AlertRuleStore>>()));
 
+        services.AddSingleton(sp => new AlertDraftStore(dataDirectory, sp.GetRequiredService<ILogger<AlertDraftStore>>()));
+
         services.AddSingleton<AlertPersistence>(sp =>
             new AlertPersistence(dataDirectory, sp.GetRequiredService<ILogger<AlertPersistence>>()));
 

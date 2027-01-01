@@ -249,6 +249,17 @@ export function previewVerdict(p: AlertPreviewResult): string {
   return p.value == null ? (p.partial || p.outsideAtMost ? 'no verdict' : 'no data') : p.wouldFire ? 'WOULD FIRE' : 'ok';
 }
 
+/** How long ago: "42s ago", "12 min ago", "3h ago". */
+export function fmtAgo(iso?: string | null, suffix = true): string {
+  if (!iso) return '—';
+  const d = Date.now() - new Date(iso).getTime();
+  const text = d < 60_000 ? Math.round(d / 1000) + 's'
+    : d < 3_600_000 ? Math.round(d / 60_000) + ' min'
+    : d < 86_400_000 ? Math.round(d / 3_600_000) + 'h'
+    : Math.round(d / 86_400_000) + 'd';
+  return suffix ? text + ' ago' : text;
+}
+
 /**
  * A value a rule read: whole numbers with separators, others to the precision they need — a
  * measure under 1 keeps its digits (0.0042, not 0).

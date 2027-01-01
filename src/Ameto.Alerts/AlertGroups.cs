@@ -156,6 +156,13 @@ public sealed class AlertGroup : IEquatable<AlertGroup>
     /// </summary>
     public static string? Shorten(string? part) => Shorten(part, fold: false);
 
+    /// <summary>Whether a part is one <see cref="Shorten(string?)"/> has cut: what it was, or what its end was, it does not say.</summary>
+    public static bool IsCut(string part) =>
+        part.Length is KeptPrefixLength - 1 + CutMark or KeptPrefixLength + CutMark && part.AsSpan(part.Length - CutMark).StartsWith("… #");
+
+    /// <summary>The characters a cut part ends with: an ellipsis, a space, a number sign and 16 hex digits.</summary>
+    private const int CutMark = 19;
+
     /// <summary>
     /// <see cref="Shorten(string?)"/>, for a part that folds case: the hash is of the whole part in
     /// upper case, so two spellings of one long service cut to parts that fold to one identity.

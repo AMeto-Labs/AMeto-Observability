@@ -80,10 +80,16 @@ internal sealed class ToolCall
     /// <summary>Whether the profile reads the logs by any tool: what a query over events may be saved by (<see cref="McpToolHost.ReadsLogs"/>).</summary>
     public bool ReadsLogs { get; init; }
 
+    /// <summary>Whether the profile reads metrics: what a rule over them may be read and proposed by.</summary>
+    public bool ReadsMetrics { get; init; }
+
     public MaskingPolicy Policy    => Snapshot.PolicyFor(Profile);
 
     /// <summary>The policy of the traces rules: the hiding rules that apply to traces, and the span name's own.</summary>
     public MaskingPolicy TracesPolicy => Snapshot.PolicyFor(Profile, McpSignals.Traces);
+
+    /// <summary>The policy of the rules for metrics: what it hides is the values of their labels.</summary>
+    public MaskingPolicy MetricsPolicy => Snapshot.PolicyFor(Profile, McpSignals.Metrics);
 
     public int           MaxEvents => Math.Min(Profile.MaxEvents, Snapshot.Settings.MaxEvents);
     public TimeSpan      MaxWindow => TimeSpan.FromMinutes(Math.Min(Profile.MaxWindowMinutes, Snapshot.Settings.MaxWindowMinutes));
@@ -564,7 +570,7 @@ internal sealed class LogTools(
     /// (<see cref="FilterGuard.IsWrittenText"/>) and go past the detectors as they do in a search.
     /// Everything else is a property, whatever its name begins with, and the rules judge it.
     /// </summary>
-    private static string? GroupKey(string encoded, string? value, MaskingPolicy policy, MaskStats stats, IReadOnlyList<string> services)
+    internal static string? GroupKey(string encoded, string? value, MaskingPolicy policy, MaskStats stats, IReadOnlyList<string> services)
     {
         if (value is null) return null;
         if (!BuiltinFields.TryResolve(encoded, out var field))

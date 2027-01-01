@@ -6,10 +6,10 @@ import { Subscription } from 'rxjs';
 
 import { SectionComponent } from '../../../../../shared/components/ui';
 import { McpApiService, mcpError } from '../../../../../core/services/mcp-api.service';
-import { McpActivityQuery, McpCall, McpSignal } from '../../../../../core/models/mcp.model';
+import { McpActivityQuery, McpCall, McpReads } from '../../../../../core/models/mcp.model';
 import { McpSectionStore } from '../mcp.store';
 import {
-  SIGNALS, clockTime, dayOf, fmtCount, hasToken, maskedLines, prettyJson, refusedBy, rowsNoun, signalOf, statusTone,
+  READS, clockTime, dayOf, fmtCount, hasToken, maskedLines, prettyJson, refusedBy, rowsNoun, signalOf, statusTone,
   tokenSegments,
 } from '../mcp-format';
 import { focusRow, rowKeyTarget } from '../pick-rows';
@@ -66,13 +66,13 @@ export class ActivityTabComponent {
 
   readonly ranges = RANGES;
   readonly statuses = STATUSES;
-  readonly signals = SIGNALS;
+  readonly signals = READS;
 
   readonly profileId = signal('');
   readonly tool = signal('');
   readonly status = signal('');
-  /** The store the calls read; empty for all of them. */
-  readonly onlySignal = signal<McpSignal | ''>('');
+  /** What the calls read; empty for all of them. */
+  readonly onlySignal = signal<McpReads | ''>('');
   readonly hours = signal<number>(24);
 
   /**
@@ -111,7 +111,7 @@ export class ActivityTabComponent {
       call: c,
       time: clockTime(c.at),
       day: dayOf(c.at),
-      /** The store the call read: a record from before there were other signals was a log call. */
+      /** What the call read: a record from before there were other signals was a log call. */
       signal: signalOf(c.signal),
       writes: this.writing().has(c.tool ?? '') && c.builtIn !== false,
       events: answered ? fmtCount(c.events) : '—',
@@ -160,11 +160,11 @@ export class ActivityTabComponent {
       arguments: prettyJson(c.arguments),
       filter: tokenSegments(c.filter),
       filterHasToken: hasToken(c.filter),
-      /** A trace call's filter is TraceQL, and a token in it is tested as it is: never resolved. */
+      /** A trace search's filter is TraceQL, and a token in it is tested as it is; a rule is tried, and kept, with the value. */
       filterLabel: signal === 'traces' ? 'TraceQL as written' : 'Filter as written',
-      tokenNote: signal === 'traces'
-        ? 'A token stays a token: the value it stood for is not kept anywhere.'
-        : c.saved ? 'The token was saved as the value it stands for, which people who open the query see.'
+      tokenNote: c.saved
+        ? 'The token was saved as the value it stands for: people who open what was saved see it.'
+        : signal === 'traces' && !c.tool?.startsWith('alerts_') ? 'A token stays a token: the value it stood for is not kept anywhere.'
         : 'The token was resolved to the stored value on the server. The value itself is not recorded.',
       masked: maskedLines(c.maskedBy, this.store.detectorNames()),
       took: `${fmtCount(c.elapsedMs)} ms · ${dayOf(c.at)} ${clockTime(c.at)}`,

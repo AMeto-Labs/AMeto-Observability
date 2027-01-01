@@ -21,7 +21,7 @@ internal sealed class SavedQueryTools(McpStore store, AiQueryStore queries)
     private ToolResult Save(ToolCall call)
     {
         string? query = call.Str("query");
-        if (ReadName(call.Str("name"), "query", AiQueryStore.MaxNameLength, out string name) is { } bad) return ToolResult.Refused(RefusalKind.Input, bad, query);
+        if (ReadName(call.Str("name"), "name", "query", AiQueryStore.MaxNameLength, out string name) is { } bad) return ToolResult.Refused(RefusalKind.Input, bad, query);
         if (query is not null && Unseen(query, lines: true) is { } unseen)
             return ToolResult.Refused(RefusalKind.Input, $"The query holds {unseen}, which does not show. People have to read the query that runs: write it without.", query);
 
@@ -76,18 +76,18 @@ internal sealed class SavedQueryTools(McpStore store, AiQueryStore queries)
     private static MaskingPolicy? TracesOf(ToolCall call) => call.MayQuerySpans ? call.TracesPolicy : null;
 
     /// <summary>
-    /// The name of something kept for people, or what is wrong with it. It is one line of text that shows all it holds: a mark
-    /// that turns the direction of the writing would have a list read as it is not.
+    /// The name of something kept for people, or another word about it, or what is wrong with it. It is one line of text that
+    /// shows all it holds: a mark that turns the direction of the writing would have a list read as it is not.
     /// </summary>
-    internal static string? ReadName(string? given, string what, int most, out string name)
+    internal static string? ReadName(string? given, string argument, string what, int most, out string text)
     {
-        name = given ?? "";
-        return name.Length > most              ? $"'name' is {name.Length} characters long; it may have at most {most}."
-             : Unseen(name) is { } unseen      ? $"'name' holds a line break or a character that does not show ({unseen}). Give it as one line of plain text."
-             : name.EnumerateRunes().All(static c => Rune.IsWhiteSpace(c) || IsJoiner(c) || Rune.GetUnicodeCategory(c) is UnicodeCategory.NonSpacingMark)
-                                               ? $"'name' is empty: say in a few words what the {what} is for."
-             : name.Contains(FilterMask.Hidden, StringComparison.Ordinal)
-                                               ? $"'name' holds {FilterMask.Hidden}, which stands where this profile may not read a value. Give the name as it was saved, or another."
+        text = given ?? "";
+        return text.Length > most              ? $"'{argument}' is {text.Length} characters long; it may have at most {most}."
+             : Unseen(text) is { } unseen      ? $"'{argument}' holds a line break or a character that does not show ({unseen}). Give it as one line of plain text."
+             : text.EnumerateRunes().All(static c => Rune.IsWhiteSpace(c) || IsJoiner(c) || Rune.GetUnicodeCategory(c) is UnicodeCategory.NonSpacingMark)
+                                               ? $"'{argument}' is empty: say in a few words what the {what} is for."
+             : text.Contains(FilterMask.Hidden, StringComparison.Ordinal)
+                                               ? $"'{argument}' holds {FilterMask.Hidden}, which stands where this profile may not read a value. Write it as it was, or without that."
              : null;
     }
 

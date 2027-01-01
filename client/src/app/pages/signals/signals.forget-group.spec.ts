@@ -53,6 +53,7 @@ describe('forgetting a group', () => {
     const role = opts.role ?? 'manager';
     const api: Partial<ApiService> = {
       getAlerts: () => of([split]),
+      getProposedRules: () => of([]),
       getAlertState: vi.fn(() => of([tracking(opts.groups ?? [payments, orders])])),
       forgetAlertGroup: vi.fn(() => of(undefined as void)),
       ...opts.api,

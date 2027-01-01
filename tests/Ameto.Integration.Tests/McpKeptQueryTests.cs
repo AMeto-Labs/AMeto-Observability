@@ -376,6 +376,17 @@ public sealed class McpKeptQueryTests
         Assert.Contains("at most 8000", error);
     }
 
+    /// <summary>The filter of a rule goes in no address, and may be as long in any letters.</summary>
+    [Fact]
+    public void ALongFilterOfARule_IsKept()
+    {
+        string names = string.Join(", ", Enumerable.Range(0, 150).Select(static n => $"'Магазин {n}'"));
+        Assert.Contains("too long to be kept", Refusal($"select count(*) where Merchant in [{names}]", Policy(), Profile()).Error);
+        var kept = KeptQuery.KeepFilter($"Merchant in [{names}]", Policy(), null, _vault, Profile());
+        Assert.Null(kept.Error);
+        Assert.StartsWith($"Merchant in [{names}]", kept.Text);   // and after it, that the calls of the AI are left out
+    }
+
     /// <summary>
     /// The page runs a query by an address, and the server takes a line of 8 192 bytes: the longest that is kept goes into one
     /// with the times it is run for, in any letters.

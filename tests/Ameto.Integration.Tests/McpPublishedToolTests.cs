@@ -328,8 +328,9 @@ public sealed class McpPublishedToolTests : IClassFixture<McpEndpointTests.Host>
         Assert.Equal(HttpStatusCode.OK, put.StatusCode);
 
         var list = await admin.GetFromJsonAsync<JsonElement>("/api/mcp/tools");
-        // The log tools, then the four trace tools.
-        Assert.Equal(["logs_overview", "logs_search", "logs_aggregate", "logs_query", "logs_context", "logs_fields", .. McpTraceTesting.TraceTools, "queries_list", "queries_save"],
+        // The tools of each signal, then those about what is kept here for people.
+        Assert.Equal(["logs_overview", "logs_search", "logs_aggregate", "logs_query", "logs_context", "logs_fields", .. McpTraceTesting.TraceTools, "metrics_catalog",
+                      "queries_list", "queries_save", "alerts_list", "alerts_history", "alerts_preview", "alerts_create"],
                      list.GetProperty("builtIn").EnumerateArray().Select(static t => t.GetProperty("name").GetString()!));
         var mine = list.GetProperty("published").EnumerateArray().Single(t => t.GetProperty("id").GetString() == id);
         Assert.Equal(renamed, mine.GetProperty("name").GetString());

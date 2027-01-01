@@ -57,6 +57,32 @@ public static class BuiltInTools
     public const string QueriesList = "queries_list";
     public const string QueriesSave = "queries_save";
 
+    public const string MetricsCatalog = "metrics_catalog";
+
+    public const string AlertsList    = "alerts_list";
+    public const string AlertsHistory = "alerts_history";
+    public const string AlertsPreview = "alerts_preview";
+    public const string AlertsCreate  = "alerts_create";
+
+    /// <summary>What a rule is, in the arguments of the two tools that take one.</summary>
+    private const string RuleProperties = """
+        "signal": { "type": "string", "enum": ["logs", "traces", "metrics"], "description": "What the rule is over." },
+        "filter": { "type": "string", "description": "Which events or spans it reads. logs: as logs_search takes it. traces: TraceQL, as traces_search takes it. Empty: all this profile reads. A token (h:…) in it is kept as the value it stands for, where a search would take the token. Not for metrics." },
+        "measure": { "type": "string", "enum": ["count", "count_of", "sum", "min", "max", "avg", "error_rate", "p50", "p95", "p99", "traces"], "description": "What is compared with the threshold. logs: count (of events; default), count_of (of those that have the property), sum, min, max, avg of the property. traces: count (of spans; default), error_rate in percent, p50, p95, p99, max, avg of their durations in milliseconds, or traces, the number of traces trace_search finds." },
+        "property": { "type": "string", "description": "logs: the property count_of, sum, min, max or avg is of." },
+        "trace_search": { "type": "object", "description": "With measure traces: which ones, as the Traces page asks.", "properties": { "service": { "type": "string" }, "name": { "type": "string", "description": "A part of the root span's name." }, "status": { "type": "string", "enum": ["Ok", "Error", "Unset"] }, "minDurationMs": { "type": "number" }, "maxDurationMs": { "type": "number" }, "httpStatus": { "type": "string", "description": "500, or 5xx." } } },
+        "metric": { "type": "string", "description": "metrics: the metric's name, as metrics_catalog lists it." },
+        "aggregation": { "type": "string", "enum": ["last", "avg", "min", "max", "sum", "rate", "increase", "quantile"], "description": "metrics: how the window becomes one number. Default: last." },
+        "quantile": { "type": "number", "description": "metrics: with aggregation quantile, such as 0.95." },
+        "labels": { "type": "object", "additionalProperties": { "type": "string" }, "description": "metrics: only series with these labels; several values of one as a|b." },
+        "group_by": { "type": "array", "items": { "type": "string" }, "description": "Split by these: properties of events, service, name or .attributes of spans, labels of a metric." },
+        "per_group": { "type": "boolean", "description": "An alert for each group (default with group_by), or one for the group furthest past the threshold." },
+        "comparator": { "type": "string", "enum": [">=", ">", "<", "<="], "description": "Default: >=. For 'nothing arrived': count < 1." },
+        "threshold": { "type": "number", "description": "What the value is compared with." },
+        "window": { "type": "string", "description": "How much time each check looks back: 5m (default), 1h." },
+        "for": { "type": "string", "description": "How long it has to hold before the rule fires: 2m. Default: at once." }
+        """;
+
     private const string TimeProperties = """
         "from": { "type": "string", "description": "Start of the window: ISO-8601, or relative such as -15m, -2h, -1d. Default: one hour before 'to'." },
         "to": { "type": "string", "description": "End of the window: ISO-8601, 'now', or relative. Default: now." }
@@ -202,6 +228,17 @@ public static class BuiltInTools
                 """))
             { Signal = McpSignals.Traces },
 
+        new(MetricsCatalog, "Metrics and their labels",
+            "The names of the metrics, with the kind and the unit of each; with 'metric', the labels of that one and their values. " +
+            "No values of the metrics themselves: this tool is for writing an alert rule over one (alerts_create).",
+            Schema("""
+                { "type": "object", "properties": {
+                    "search": { "type": "string", "description": "Only metrics with this in their name." },
+                    "metric": { "type": "string", "description": "One metric by its name: its labels." }
+                } }
+                """))
+            { Signal = McpSignals.Metrics },
+
         new(QueriesList, "The queries this profile has saved",
             $"The queries this profile has saved for the people who use Ameto ({QueriesSave}): each with its name, when it was saved and its text. " +
             $"A token (h:…) it was saved with is that token again; any other value this profile may not read stands as {FilterMask.Hidden}, which is not the value: " +
@@ -220,6 +257,56 @@ public static class BuiltInTools
                 } }
                 """))
             { Signal = McpSignals.Logs, Group = QueriesGroup, TakesFreeFilter = true, Writes = true },
+
+        new(AlertsList, "Alert rules and what fires now",
+            "The alert rules over what this profile reads: what each watches, its threshold, its value at the last check, the groups that fire, the silences " +
+            "and the kinds of channels it is sent by; then the drafts of this profile that wait for an admin. " +
+            $"A value this profile may not read stands as {FilterMask.Hidden}, which is not the value: to write a draft anew, write the value or its token there. " +
+            "Look here before proposing a rule, so as not to propose one there is.",
+            Schema("""
+                { "type": "object", "properties": {
+                    "firing": { "type": "boolean", "description": "Only the rules that fire now." },
+                    "rule": { "type": "string", "description": "One rule by its id, with up to 50 of its groups." }
+                } }
+                """))
+            { Signal = McpSignals.Alerts },
+
+        new(AlertsHistory, "When alerts fired",
+            "When the alert rules over what this profile reads fired and were resolved, newest first, with the value they fired at.",
+            Schema($$"""
+                { "type": "object", "properties": {
+                    "from": { "type": "string", "description": "Start of the window: ISO-8601, or relative such as -2h, -1d. Default: one day before 'to'." },
+                    "to": { "type": "string", "description": "End of the window: ISO-8601, 'now', or relative. Default: now." },
+                    "rule": { "type": "string", "description": "Only this rule, by its id." },
+                    "limit": { "type": "integer", "minimum": 1, "description": "Most entries to return. Default 50." }
+                } }
+                """))
+            { Signal = McpSignals.Alerts },
+
+        new(AlertsPreview, "Try an alert rule out",
+            "What a rule would say now and, with 'range', when it would have fired, without saving anything. Use it to find a threshold that fires when something is wrong " +
+            "and is quiet when it is not.",
+            Schema($$"""
+                { "type": "object", "required": ["signal", "threshold"], "properties": {
+                    {{RuleProperties}},
+                    "range": { "type": "string", "description": "Try it over this much of the past too: 6h, 1d, at most 7d and what this profile reads at once." }
+                } }
+                """))
+            { Signal = McpSignals.Alerts, TakesFreeFilter = true },
+
+        new(AlertsCreate, "Propose an alert rule",
+            "Saves a draft of an alert rule. An admin sees it on the Alerts page with your reason, chooses where it is sent and approves or rejects it; until then it is not checked and nobody is notified. " +
+            "Only when the person you work for asks for an alert, or agrees to one. Try the rule with alerts_preview first. To change a draft that still waits, pass its id as 'draft'; a rule that has been approved is the admins'.",
+            Schema($$"""
+                { "type": "object", "required": ["name", "why", "signal", "threshold"], "properties": {
+                    "name": { "type": "string", "maxLength": 120, "description": "What people will see when it fires: a few words in their language, e.g. Payments fail at one merchant." },
+                    "why": { "type": "string", "maxLength": 500, "description": "For the admin: what the rule is for and where the threshold comes from, in a sentence or two." },
+                    {{RuleProperties}},
+                    "severity": { "type": "string", "enum": ["info", "warning", "critical"], "description": "Default: warning." },
+                    "draft": { "type": "string", "description": "The id of a draft of this profile that still waits, to write it anew." }
+                } }
+                """))
+            { Signal = McpSignals.Alerts, TakesFreeFilter = true, Writes = true },
     ];
 
     /// <summary>
@@ -335,19 +422,39 @@ public static class BuiltInTools
         Saving: queries_save keeps a query for people, by name, on the Query page of Ameto. Save one when the person asks for it or agrees to it, after running it, and tell them the name you gave it. What you save, and every call, is recorded under this profile's name.
         """;
 
+    /// <summary>What a client is told when it is offered a tool about the alerts.</summary>
+    public const string AlertInstructions =
+        """
+        Alerts: start with alerts_list (firing: true for what is wrong now), then look at the data behind a rule with the filter it has. alerts_history says when it fired before.
+        """;
+
+    /// <summary>What a client is told, after that, when it is offered <see cref="AlertsCreate"/>.</summary>
+    public const string ProposeAlertInstructions =
+        """
+        Proposing a rule: find the filter with a search, try the rule with alerts_preview and a range, and save it with alerts_create when the person asks for it or agrees to it. It is a draft: say that an admin has to approve it on the Alerts page and choose where it is sent.
+        """;
+
     /// <summary>
     /// The server's instructions for a profile offered tools of <paramref name="offered"/>: the
     /// part of each signal it has a tool of, and no word of one it has none of.
     /// </summary>
     /// <param name="spanQueries">Whether it is offered <see cref="QueryOfSpans"/>.</param>
     /// <param name="savesQueries">Whether it is offered <see cref="QueriesSave"/>.</param>
-    public static string InstructionsFor(McpSignals offered, bool spanQueries = false, bool savesQueries = false)
+    /// <param name="alerts">Whether it is offered a tool about the alerts.</param>
+    /// <param name="proposes">Whether it is offered <see cref="AlertsCreate"/>.</param>
+    public static string InstructionsFor(
+        McpSignals offered, bool spanQueries = false, bool savesQueries = false, bool alerts = false, bool proposes = false)
     {
-        string signals =
-            (offered & McpSignals.Traces) == 0 ? Instructions
-            : (offered & McpSignals.Logs) == 0 ? TraceInstructions
-            : string.Concat(Instructions, "\n\n", TraceInstructions, spanQueries ? "\n\n" + SpanQueryInstructions : "");
-        return savesQueries ? string.Concat(signals, "\n\n", SaveQueryInstructions) : signals;
+        bool logs = (offered & McpSignals.Logs) != 0, traces = (offered & McpSignals.Traces) != 0;
+        var parts = new List<string>(5);
+        // Those of the logs also where no signal is read: they say what a token is.
+        if (logs || !traces)               parts.Add(Instructions);
+        if (traces)                        parts.Add(TraceInstructions);
+        if (logs && traces && spanQueries) parts.Add(SpanQueryInstructions);
+        if (savesQueries)                  parts.Add(SaveQueryInstructions);
+        if (alerts)                        parts.Add(AlertInstructions);
+        if (proposes)                      parts.Add(ProposeAlertInstructions);
+        return string.Join("\n\n", parts);
     }
 
     public static ToolDefinition? Find(string name)

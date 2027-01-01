@@ -1155,7 +1155,7 @@ Metric query surface (points ingested via OTLP). **Auth:** the Metrics scope, fo
 
 ## Alerts
 
-Threshold rules over logs/metrics with webhook/SMTP dispatch and silences. Mapped under the alerts group; all take a signed-in user. Key endpoints: rule CRUD (`GET/POST/PUT/DELETE`), `GET …/state` (firing state), `POST …/{id}/ack`, `DELETE …/{id}/groups/{group}`, `POST …/test`, `POST …/preview`, `…/silences`, `…/maintenance`, `…/history`.
+Threshold rules over logs/metrics with webhook/SMTP dispatch and silences. Mapped under the alerts group; all take a signed-in user. Key endpoints: rule CRUD (`GET/POST/PUT/DELETE`), `GET …/state` (firing state), `POST …/{id}/ack`, `DELETE …/{id}/groups/{group}`, `POST …/test`, `POST …/preview`, `…/silences`, `…/maintenance`, `…/history`, and the rules an AI assistant proposes, `…/drafts`.
 
 Three privilege tiers:
 
@@ -1163,7 +1163,7 @@ Three privilege tiers:
 |------|------|-----------|
 | Read | any signed-in user | `GET` rule list/detail, `…/state`, `…/history`, `…/silences`, `…/maintenance` |
 | Ops | `manager`+ | `POST/DELETE …/silences`, `POST/PUT/DELETE …/maintenance`, `POST/DELETE …/{id}/ack`, `DELETE …/{id}/groups/{group}` |
-| Manage | `admin` | `POST/PUT/DELETE` a rule, `POST …/test`, `POST …/preview`, `POST …/validate`, `POST …/draft` |
+| Manage | `admin` | `POST/PUT/DELETE` a rule, `POST …/test`, `POST …/preview`, `POST …/validate`, `POST …/draft`, `GET …/drafts`, `POST …/drafts/{id}/approve`, `DELETE …/drafts/{id}` |
 
 Rule writes are admin-only because a rule owns its channels, and a channel holds a credential and names the host the server dials on dispatch.
 
@@ -1341,6 +1341,28 @@ The window is folded per series as it always was: the peak for `>`/`≥`, the tr
   "groupBy": [ "@service" ] }
 ```
 **Response `400`:** `{ "error", "field": "query" }`.
+
+### `GET /api/alerts/drafts`
+
+**Auth:** `admin`. The rules an AI assistant has proposed over MCP and nobody has decided on, newest first ([MCP.md](MCP.md#alert-tools)). They are not rules yet: nothing checks them, and `GET /api/alerts` does not list them.
+
+**Response `200 OK`:**
+```json
+[ { "id": "e489edae", "profile": "Support assistant", "savedAt": "2027-01-01T13:13:32Z",
+    "why": "Errors of one provider came in bursts three times this week.",
+    "rule": { "name": "Errors of payments by provider", "source": "Log", "…": "as GET /api/alerts gives one" } } ]
+```
+`profile` is the name the profile has now, or the one it had when it is gone. The filter holds stored values where the assistant wrote tokens.
+
+### `POST /api/alerts/drafts/{id}/approve`
+
+**Auth:** `admin`. Body: the whole rule, as for `POST /api/alerts`, channels included. That rule comes into force under the draft's id, whatever the draft says by then, and the draft is gone.
+
+**Response `201 Created`:** the rule. **Response `400`:** `{ "error", "field" }`, as for `POST /api/alerts`; the draft stays. **Response `404`:** `{ "error" }` — there is no such draft any more: it has been approved or rejected.
+
+### `DELETE /api/alerts/drafts/{id}`
+
+**Auth:** `admin`. Rejects the draft: `204 No Content`, or the same `404`.
 
 ### `POST /api/alerts/preview`
 

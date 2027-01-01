@@ -41,6 +41,7 @@ describe('the alert rules list', () => {
     let states = opts.states ?? [];
     const api: Partial<ApiService> = {
       getAlerts: () => of(opts.rules ?? [split]),
+      getProposedRules: () => of([]),
       getAlertState: () => of(states),
       ackAlert: vi.fn(() => of(undefined as void)),
       unackAlert: vi.fn(() => of(undefined as void)),
