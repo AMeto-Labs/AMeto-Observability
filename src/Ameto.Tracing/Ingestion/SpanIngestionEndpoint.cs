@@ -230,16 +230,21 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
     // moved back by as much as that clock is ahead. What it said is in an attribute of its own; its duration stays, and so do the
     // times of its events, which are kept from the start on.
     //
-    // BY HOW MUCH THAT IS SAYS ITS END: a span is sent once it has ended, so the clock is ahead by no less than what lies between
-    // the time it came and its end, and by little more, as long as it was on its way. Up to the next whole minute that is the same
-    // for the spans of one clock, in every request and of every service, so that a trace keeps its shape; and a local time sent
-    // for UTC, which is off by whole minutes, comes out as the true one. With each of them at the time it came, all spans of a
-    // trace would begin at once.
+    // BY HOW MUCH THAT IS SAYS ITS END: a span is sent once it has ended, so the clock is ahead by what lies between the time it
+    // came and its end, and by as long as it was on its way. How long that was nobody says, and the clock of this server may be a
+    // little off too. So a clock is taken to be ahead by whole steps of five minutes. Time zones are whole quarters of an hour
+    // apart: a local time sent for UTC comes out as the true one, unless the span was on its way for four minutes, or the clocks
+    // differ by one. And of any other clock the spans are moved by as much in every request and of every service, but where two
+    // of them happen to fall on either side of a step: a trace keeps its shape. With each of them at the time it came, all spans
+    // of a trace would begin at once.
 
     /// <summary>How long after it came a span may say it starts, and is believed: clocks are a little off.</summary>
     internal const long MostAheadNanos = 3600L * 1_000_000_000;
 
     private const long MinuteNanos = MostAheadNanos / 60;
+
+    /// <summary>A clock is taken to be ahead by a whole number of these, and by no more than a minute besides, as clocks are a little off.</summary>
+    private const long StepNanos = 5 * MinuteNanos;
 
     /// <summary>One that says it took longer than a day is measured by its start: who is wrong about the one may be so about the other.</summary>
     internal const long LongestNanos = 24 * MostAheadNanos;
@@ -275,21 +280,26 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
     /// <summary>
     /// Whether a span is of a sender whose clock is ahead. <see cref="RawBatch.MovedBy"/> says by how much it is to be moved back then.
     /// Where the one before it was moved, a span is of the same clock if it would end where one that has just been sent does: in the
-    /// last ten minutes, or, the clock being known to a minute, in the next one. That holds whenever it began, for the span of a long
-    /// job may have begun before all others. Any other span is ahead by its start alone, and its own end says by how much.
+    /// last ten minutes, or, the clocks being a little off, in the next one. That holds whenever it began, for the span of a long
+    /// job may have begun before all others. Any other span is ahead by its start alone, and its own end says by how much. A clock that
+    /// is ahead by an hour is one that is believed, and stays so where it is a little off: the spans of such a sender would be
+    /// moved or not as it happens, each by itself.
     /// </summary>
     private static bool IsAhead(ref RawBatch batch, long startTimeUnixNano, long durationNanos, ReadOnlySpan<byte> serviceUtf8)
     {
         // A start before 1970 is none, and would come out far ahead for being out of the range of a long.
-        long ahead = Math.Max(startTimeUnixNano, 0) - batch.CameAt + (durationNanos is > 0 and <= LongestNanos ? durationNanos : 0);
-        if (batch.MovedBy != 0 && ahead - batch.MovedBy is >= -10 * MinuteNanos and <= MinuteNanos) return true;
+        long end = Math.Max(startTimeUnixNano, 0) - batch.CameAt + (durationNanos is > 0 and <= LongestNanos ? durationNanos : 0);
+        if (batch.MovedBy != 0 && end - batch.MovedBy is >= -10 * MinuteNanos and <= MinuteNanos) return true;
         if (startTimeUnixNano <= batch.LatestStart) return false;
 
-        batch.MovedBy = (ahead + MinuteNanos - 1) / MinuteNanos * MinuteNanos;
+        long ahead = (end - MinuteNanos + StepNanos - 1) / StepNanos * StepNanos;
+        if (ahead <= MostAheadNanos) return false;
+
+        batch.MovedBy = ahead;
         if (batch.FirstMovedOf is null)
         {
-            batch.FirstMovedOf = System.Text.Encoding.UTF8.GetString(serviceUtf8);
-            batch.FirstMovedBy = batch.MovedBy;
+            batch.FirstMovedOf = System.Text.Encoding.UTF8.GetString(serviceUtf8[..Math.Min(serviceUtf8.Length, 200)]);    // for the log
+            batch.FirstMovedBy = ahead;
         }
         return true;
     }
