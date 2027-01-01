@@ -426,7 +426,8 @@ jobs:
   # invariant globalization, the Docker image's mode (the third step), and the metric WAL's durable
   # upgrade rename and the span log's files (the fourth), the log WAL's flush tick (the fifth),
   # the startup sweeps (the sixth), the WALs' block reservation (the seventh), log-merge recovery (the
-  # eighth), the trace store's files (the ninth), and the limits of Ameto:Limits (the tenth).
+  # eighth), the trace store's files (the ninth), the limits of Ameto:Limits (the tenth), and install.sh
+  # with the update in place (the eleventh).
   # The whole
   # suite already runs above; this job exists for the code that only does anything on Linux, or only
   # in production's mode, or whose tests were written on Windows' share modes.
@@ -440,10 +441,10 @@ jobs:
   # renamed test method by running only its neighbours.
   backend-linux:
     runs-on: ubuntu-latest
-    # Restore, Debug builds of Ameto.Perf and Ameto.Storage.Tests and their references, and their
-    # tests: 2 min 21 s for the whole job on a8621ee0's run, 51 s of it the trace store's deferred cold
-    # segments (48 s of tests).
-    timeout-minutes: 15
+    # Restore, Debug builds of Ameto.Perf, Ameto.Storage.Tests and Ameto.Integration.Tests and their
+    # references, and their tests: 2 min 21 s for the whole job on a8621ee0's run, 51 s of it the trace
+    # store's deferred cold segments (48 s of tests). The last of the three projects came after that.
+    timeout-minutes: 20
     env:
       AMETO_REQUIRE_THP: '1'
     steps:
@@ -797,6 +798,34 @@ jobs:
                    A_memory_limit_too_small_to_work_in_is_raised_with_a_warning; do
             if ! grep -q "Passed Ameto.Storage.Tests.ProcessLimitsProcessTests.$t" limits-output.txt; then
               echo "::error::ProcessLimitsProcessTests.$t did not run and pass on Linux; the filter no longer reaches it."
+              exit 1
+            fi
+          done
+
+      # INSTALL.SH AND THE UPDATE IN PLACE, ON LINUX. The backend job above runs install.sh in Git's bash,
+      # where chmod changes nothing and GNU's tools are another build, and runs the update in place, which
+      # is the Linux half of Settings → Updates, on Windows' file system. Here the rights that both leave
+      # on the files are looked at. Same guard as above: each named fact must appear as Passed.
+      - name: Test install.sh and the update in place (Debug)
+        if: ${{ steps.seen.outputs.passed != 'true' }}
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet test tests/Ameto.Integration.Tests -c Debug --nologo -v minimal \
+            --filter "FullyQualifiedName~InstallScriptTests|FullyQualifiedName~InPlaceUpdateTests" \
+            --logger "console;verbosity=normal" 2>&1 | tee install-output.txt
+
+          for t in InstallScriptTests.On_Linux_the_data_and_the_config_are_closed_to_other_users \
+                   InstallScriptTests.On_Linux_a_data_directory_that_holds_more_than_Ameto_keeps_its_rights \
+                   InstallScriptTests.On_Linux_files_that_change_no_owner_do_not_leave_the_service_stopped \
+                   InstallScriptTests.An_uninstall_under_a_name_that_no_service_has_changes_nothing \
+                   InstallScriptTests.A_yes_deletes_the_directory_the_server_used_and_no_other \
+                   InstallScriptTests.A_config_that_the_script_cannot_read_is_refused_before_anything_is_changed \
+                   InstallScriptTests.The_directory_that_the_service_itself_names_is_the_one_in_use \
+                   InPlaceUpdateTests.A_release_takes_the_place_of_the_program_and_of_nothing_else \
+                   InPlaceUpdateTests.A_failure_between_two_files_leaves_the_version_that_runs_whole; do
+            if ! grep -q "Passed Ameto.Integration.Tests.$t" install-output.txt; then
+              echo "::error::$t did not run and pass on Linux; the filter no longer reaches it."
               exit 1
             fi
           done

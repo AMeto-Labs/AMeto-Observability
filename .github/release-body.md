@@ -21,8 +21,10 @@ you answer N.** That script also ignored `--port` and `--data`: the server liste
   after you type `yes`.
 - To upgrade, run it over the install. The data stays where it is, and `/opt/ameto/install.sh` becomes the new script;
   an update from **Settings → Updates** replaces it too.
-- `install.sh` leaves `config.yml` and the data directory readable by the user and the group `ameto` alone, on an upgrade
-  too. A backup or a script that reads them as another user needs that group.
+- It writes the unit file anew and takes your lines in it over: limits, `Environment=`, arguments in `ExecStart`. Where
+  you changed a line of its own, such as `RestartSec`, it says so and keeps your file as `ameto.service.old`.
+- `install.sh` leaves `config.yml` and the data directory readable by the user and the group of the service alone
+  (`ameto`), on an upgrade too. A backup or a script that reads them as another user needs that group.
 
 **Installed on Windows with `install.ps1`?** That script ignored `-HttpPort` and `-DataDirectory` the same way, and the
 data is in `C:\Windows\System32\data`. Its uninstall names another directory and leaves the data where it is.
@@ -32,9 +34,10 @@ How to move the data to a better place:
 
 **The server takes less memory, and its program file is twice as large:** about 130 MB less on Linux and 65 MB less on
 Windows, for a file of 114 and 119 MB instead of 56. The downloads are no larger, and the Docker image is as it was. On
-Linux **Settings → Updates** needs about 300 MB free for it, in `/tmp` and the install folder together. With less the
-update fails with `No space left on device` and the server goes on running the version it has: make room and press the
-button again.
+Linux an update from 1.1.0 or earlier through **Settings → Updates** needs about 300 MB free for it, in `/tmp` and the
+install folder together. With less it fails with `No space left on device`: the server goes on running, perhaps with the
+pages of the new version, until you make room and press the button again. From this release on an update looks for the
+room first, and one that fails changes nothing.
 
 ## Upgrading from 1.0.7.179 or earlier
 
