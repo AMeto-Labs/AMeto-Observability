@@ -110,7 +110,8 @@ Config lives at `/opt/ameto/config.yml` (preserved across re-installs).
 
 `config.yml` and the data directory can be read by the user and the group of the service alone, `ameto` unless you set
 others. `install.sh` sets this on a new install and on an upgrade; look into them with `sudo`. In a directory that holds more than Ameto, such as `/srv`,
-only the files of the server are closed.
+only the files of the server are closed. A `config.yml` that is a link to a file outside `/opt/ameto` keeps the owner and the
+rights it has: the user of the service has to be able to read it.
 
 ---
 
@@ -119,11 +120,15 @@ only the files of the server are closed.
 **Run over an install that is there, the script upgrades it.** `config.yml` stays as it is and the server goes on with
 the data where it is. `--port` (`-HttpPort`) changes the port. `--data` (`-DataDirectory`) naming another directory
 than the one in use is refused before anything is changed, and the script prints the commands that move the data there.
-Move it with them and run the script again. An upgrade that fails half way, as on a full disk, leaves the server running.
+Move it with them and run the script again.
+
+**An upgrade that does not come to its end leaves the version that was there.** On a full disk, a file that cannot be
+replaced, Ctrl-C or a lost connection the script puts the program, `config.yml` and the service back as they were, and a
+server that ran runs again. After a power cut, or when the script itself was killed, run it again.
 
 **On Linux the unit file is written anew, and your lines in it are taken over:** every setting that the script itself does
-not write (`MemoryMax`, `LimitNOFILE`, `EnvironmentFile`), every `Environment=`, and the arguments after the program in
-`ExecStart`. Where you changed a line of the script's own, such as `RestartSec`, the script's stands: it names your line
+not write (`MemoryMax`, `LimitNOFILE`, `EnvironmentFile`), every `Environment=`, the other directories in `ReadWritePaths=`,
+your `AmbientCapabilities=`, and the arguments after the program in `ExecStart`. Where you changed a line of the script's own, such as `RestartSec`, the script's stands: it names your line
 and keeps your file as `/etc/systemd/system/ameto.service.old`. Put such a line into a drop-in
 (`sudo systemctl edit ameto`), which no upgrade touches. On Windows the arguments and the environment of the service stay.
 
@@ -132,7 +137,8 @@ ships. In another form of YAML, such as `Ameto: { HttpPort: 5341 }`, the script 
 
 **`--uninstall` (`-Uninstall`) names the data directory and deletes it only after you type `yes`.** Any other answer
 keeps it, and so does a run without a terminal. The data stays where it is, `config.yml` stays with it and names its
-directory, the script prints both, and a later install goes on with them.
+directory, the script prints both, and a later install goes on with them. Where nothing is in that directory at the time,
+as of a disk that is not mounted, the script says so, and `config.yml` stays as well.
 
 **What else is in the program directory stays too.** On Linux the script removes the files of the release from
 `/opt/ameto` and names what it leaves there, such as a certificate or a backup. On Windows it leaves the whole directory.
@@ -140,6 +146,11 @@ directory, the script prints both, and a later install goes on with them.
 **Several installs on one machine** have a name and a directory each: `--service NAME --install-dir DIR`
 (`-ServiceName`, `-InstallDir`), for an uninstall as well. The program and the data that another Ameto service uses are
 never touched, and two services cannot share one data directory.
+
+**A service that starts the server through another program,** such as `/bin/sh -c`, `nice` or NSSM, is one the scripts see
+and do not upgrade or uninstall: let `ExecStart=`, on Windows the command line of the service, begin with `Ameto.Server`. Nor do
+they install over its program, and while there is such a service an uninstall of another one deletes no data, for where
+this one has its own may be written nowhere. The same holds for the program of a server that somebody started by hand.
 
 **Which directory that is** stands in `DataDirectory` of `config.yml`. `Ameto__DataDirectory` in the environment of the
 service goes before it, and `--Ameto:DataDirectory=` in the arguments of the service before both. A relative one counts from `/opt/ameto` on
@@ -167,7 +178,9 @@ If you changed `config.yml` since, what it says holds. So:
 1.1.0 and earlier. Installed again after its own uninstall, it went on with the port and the folder in the `config.yml`
 that was left, whatever the wizard was told. And where that file named another folder than the wizard, the uninstaller
 offered to delete the wrong one. Since 1.1.1 the wizard shows the port and the folder the server uses, and the
-uninstaller names that folder: from the environment of the service, else from `config.yml`.
+uninstaller names that folder: from the environment of the service, else from `config.yml`. After it `config.yml` names
+that folder and the port, and a later installation goes on with them. Setup that does not come to its end, as on a file it
+cannot replace, starts the service again: run it once more then, for some files may be of the new version already.
 
 ---
 
