@@ -452,7 +452,7 @@ The queries a user keeps by name. Every route is held to the caller's own; a que
 
 The queries an AI profile saved for people over MCP (`queries_save`, see [MCP.md](MCP.md#saved-queries)). One list for everybody; each sees the queries over what they may read. To keep one of your own, save a copy: `POST /api/query/saved`.
 
-**Auth:** a signed-in user with the right to the logs or to the traces; to remove one, `admin`.
+**Auth:** a signed-in user with the Logs or the Traces scope; to remove one, `admin`.
 
 | Route | Answer |
 |-------|--------|

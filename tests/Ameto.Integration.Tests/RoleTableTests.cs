@@ -99,6 +99,8 @@ public sealed class RoleTableTests(RoleTableTests.Host host) : IClassFixture<Rol
             "GET /api/query", "GET /api/query/fields",
             // The caller's own, like the history below; they are for those the Query page opens to.
             "GET /api/query/saved", "POST /api/query/saved", "PUT /api/query/saved/{id}", "DELETE /api/query/saved/{id}",
+            // Those the AI saved, of which each sees the ones over what they may read.
+            "GET /api/query/ai",
         ]),
 
         // ── One's own history, and the alerts as they stand ──────────────────────
@@ -127,7 +129,8 @@ public sealed class RoleTableTests(RoleTableTests.Host host) : IClassFixture<Rol
             // Alerts: rules and channels.
             "POST /api/alerts", "PUT /api/alerts/{id}", "DELETE /api/alerts/{id}",
             "POST /api/alerts/preview", "POST /api/alerts/validate", "POST /api/alerts/draft", "POST /api/alerts/test",
-            // AI / MCP administration.
+            // AI / MCP administration, and a query the AI saved for everybody.
+            "DELETE /api/query/ai/{id}",
             "GET /api/mcp", "GET /api/mcp/summary", "PUT /api/mcp/settings", "POST /api/mcp/secret/rotate",
             "GET /api/mcp/profiles", "POST /api/mcp/profiles", "PUT /api/mcp/profiles/{id}", "DELETE /api/mcp/profiles/{id}",
             "GET /api/mcp/profiles/{id}/tools", "POST /api/mcp/profiles/{id}/rotate-key",
@@ -330,6 +333,7 @@ public sealed class RoleTableTests(RoleTableTests.Host host) : IClassFixture<Rol
     [InlineData("viewer",  "/api/alerts/state",      HttpStatusCode.OK)]
     [InlineData("viewer",  "/api/search-history",    HttpStatusCode.OK)]
     [InlineData("viewer",  "/api/query/saved",       HttpStatusCode.OK)]
+    [InlineData("viewer",  "/api/query/ai",          HttpStatusCode.OK)]
     [InlineData("viewer",  "/api/stats",             HttpStatusCode.OK)]
     [InlineData("viewer",  "/api/events/services",   HttpStatusCode.OK)]
     [InlineData("manager", "/api/diagnostics",       HttpStatusCode.OK)]

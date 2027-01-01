@@ -248,5 +248,30 @@ public sealed class McpSavedQueryTests(McpEndpointTests.Host host) : IClassFixtu
             $"select Status, Saved, RefusalKind, Filter from events where @service = 'ameto-mcp' and ProfileId = '{id}' and Tool = 'queries_save' order by @t"));
         var rows = table.GetProperty("rows").EnumerateArray().Select(static row => string.Join(" | ", row.EnumerateArray())).ToArray();
         Assert.Equal(["OK | query “Slow payments” |  | select count(*) where Elapsed > 500", "Refused |  | scope | select count(*) where @service = 'gateway'"], rows);
+
+        // As the Activity tab reads it, newest first.
+        var admin = await host.AdminAsync();
+        var calls = (await admin.GetFromJsonAsync<JsonElement>($"/api/mcp/activity?profile={id}&tool=queries_save")).GetProperty("calls");
+        Assert.Equal([null, "query “Slow payments”"], calls.EnumerateArray().Select(static call => call.GetProperty("saved").GetString()));
+    }
+
+    [Fact]
+    public async Task TheSettings_KnowWhichToolsAreAboutQueries_AndWhichWrites()
+    {
+        var admin = await host.AdminAsync();
+        // The two places the page reads the built-in tools from.
+        foreach (var tools in new[]
+        {
+            (await admin.GetFromJsonAsync<JsonElement>("/api/mcp")).GetProperty("tools"),
+            (await admin.GetFromJsonAsync<JsonElement>("/api/mcp/tools")).GetProperty("builtIn"),
+        })
+        {
+            var rows = tools.EnumerateArray().ToDictionary(
+                static t => t.GetProperty("name").GetString()!, static t => (Group: t.GetProperty("group").GetString(), Writes: t.GetProperty("writes").GetBoolean()));
+            Assert.Equal(("queries", true),  rows["queries_save"]);
+            Assert.Equal(("queries", false), rows["queries_list"]);
+            Assert.Equal(("logs", false),    rows["logs_query"]);
+            Assert.Equal(("traces", false),  rows["traces_search"]);
+        }
     }
 }

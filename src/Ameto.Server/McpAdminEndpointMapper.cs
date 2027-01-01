@@ -591,6 +591,7 @@ internal static class McpAdminEndpointMapper
                         // minute this is. Only the 1st, 2nd, 4th, 8th… are recorded.
                         repeats   = Number(p, McpAudit.Fields.Repeats),
                         filter    = Text(p, McpAudit.Fields.Filter),
+                        saved     = Text(p, McpAudit.Fields.Saved),
                         client    = Text(p, McpAudit.Fields.Client),
                         maskedBy  = p is not null && p.TryGetValue(McpAudit.Fields.MaskedBy, out object? by) ? by : null,
                     });
@@ -640,6 +641,10 @@ internal static class McpAdminEndpointMapper
         description     = t.Description,
         takesFreeFilter = t.TakesFreeFilter,
         signal          = McpSignalNames.Of(t.Signal),
+        // What the page lists it under, and switches on and off as one: its signal, for the tools that read one.
+        group           = t.Group,
+        // It leaves something behind for people.
+        writes          = t.Writes,
         // Switched on in a new profile — the log tools. The trace tools are each profile's own choice.
         defaultOn       = t.DefaultOn,
         // False when the server keeps no data of the tool's signal (tracing switched off).
