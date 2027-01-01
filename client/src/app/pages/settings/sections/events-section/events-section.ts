@@ -2,7 +2,6 @@ import {
   ChangeDetectionStrategy,
   Component,
   computed,
-  effect,
   inject,
   signal,
 } from '@angular/core';
@@ -31,7 +30,7 @@ export class EventsSectionComponent {
   constructor() {
     // Report local dirty state to the shared service so the container can
     // drive the beforeunload / canDeactivate warnings.
-    effect(() => this.dirtyService.mark('events', this.dirty()));
+    this.dirtyService.track('events', this.dirty);
   }
 
   saveOverviewPrefs(): void {

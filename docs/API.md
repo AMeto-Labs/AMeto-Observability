@@ -31,7 +31,17 @@ Use **JWT Bearer**. Obtain a token via `POST /api/auth/login`, then:
 Authorization: Bearer <token>
 ```
 
-SSE endpoints (`GET /api/events`, `GET /api/events/live`) also take `?ticket=<ticket>` in its place, because browsers cannot set `Authorization` headers on `EventSource`: `POST /api/auth/sse-ticket` (with the bearer token) returns a single-use ticket.
+SSE endpoints (`GET /api/events`, `GET /api/events/live` and the others that stream) also take `?ticket=<ticket>` in its place, because browsers cannot set `Authorization` headers on `EventSource`: `POST /api/auth/sse-ticket` (with the bearer token) returns a single-use ticket.
+
+### Who may call what
+
+A signed-in user has a role, `viewer`, `manager` or `admin`, and view scopes, Logs, Metrics, Traces and Stats. Which role has what is one table: [ROLES.md](ROLES.md). Below, the **Auth** line of an endpoint names
+
+- a **view scope** (*the Logs scope*): a user who has it, whatever the role, or an **API key** with the right to read that signal, sent as for the ingest endpoint. A key that reads the logs opens what takes the Stats scope too. An administrator has every scope;
+- a **role** (*`manager`*): a user of that role or of one above it. No API key;
+- **any signed-in user**: every role, and no API key.
+
+A request without a credential the endpoint takes is answered `401`, and one whose credential is good and not enough `403`.
 
 ---
 
@@ -40,6 +50,8 @@ SSE endpoints (`GET /api/events`, `GET /api/events/live`) also take `?ticket=<ti
 A sign-in has two parts. The **access token** (a JWT, 15 minutes) goes in the `Authorization` header. The **session** lasts 30 days from its last use and lives in an HttpOnly cookie, `rd_session_<8 hex>` (SameSite=Strict, path `/api/auth`). The suffix is per server, so two servers on one host do not sign each other out. `POST /api/auth/refresh` trades the cookie for a new access token.
 
 A session ends on sign-out, when an admin ends the user's sessions or blocks the account, when the account is deleted, and after 30 days unused. For Google and Microsoft sign-ins, it also ends when the provider stops accepting the account (disabled, deleted, sessions revoked); the provider is asked at most once an hour. A token issued under an ended session is refused on its next request, and an open live tail is cut.
+
+A token that carries more than its user has now, a higher role or a view scope taken from them, is refused the same way, but the session goes on: `POST /api/auth/refresh` gives a token with the rights the user has. What an admin adds comes with the next token.
 
 ### `POST /api/auth/login`
 
@@ -89,10 +101,10 @@ Create a user.
 
 **Body:**
 ```json
-{ "username": "bob", "password": "s3cret", "role": "manager" }
+{ "username": "bob", "password": "s3cret", "role": "manager", "permissions": 9 }
 ```
 
-Roles: `admin`, `manager`.
+Roles: `viewer` (the default), `manager`, `admin`: what each may do is in [ROLES.md](ROLES.md). `permissions` is the set of view scopes, as a sum: Logs `1`, Metrics `2`, Traces `4`, Stats `8`; left out, all of them. An administrator has every scope whatever is set.
 
 **Response `200 OK`:** created user object.  
 **Response `409 Conflict`:** username already exists.
@@ -131,6 +143,16 @@ Sign a user out everywhere without blocking them.
 
 ## API Keys
 
+**Auth:** `manager`, within their own view scopes: a manager gives a key no more than they may see themselves, and a key that covers more they see in the list and neither change nor delete. An `admin` is not limited. See [ROLES.md](ROLES.md#api-keys-of-a-manager).
+
+A key's `permissions` are a sum too:
+
+| Signal | writes | reads | takes the view scope |
+|--------|--------|-------|----------------------|
+| Logs | `1` | `8` | Logs; to read, Stats as well |
+| Traces | `2` | `16` | Traces |
+| Metrics | `4` | `32` | Metrics |
+
 ### `GET /api/auth/keys`
 
 List all API keys. The full key is never returned after creation — only an 8-character preview.
@@ -141,17 +163,19 @@ Create an API key.
 
 **Body:**
 ```json
-{ "name": "serilog-prod", "key": null }
+{ "name": "serilog-prod", "description": "Orders, production", "permissions": 1, "key": null }
 ```
 
-Omit `key` (or pass `null`) to auto-generate a `rdl_`-prefixed key. Provide a custom value to use your own.
+Omit `key` (or pass `null`) to have one generated, 48 hexadecimal digits. Provide a custom value to use your own. Without `permissions`, or with `0`, the key writes all three signals (`7`) and reads none.
 
 **Response `200 OK`:**
 ```json
 {
   "id": "abc12345",
   "name": "serilog-prod",
-  "key": "rdl_AAAA...",
+  "description": "Orders, production",
+  "permissions": 1,
+  "key": "3f9c0e…",
   "createdBy": "admin",
   "createdAt": "2026-05-20T10:00:00Z"
 }
@@ -159,11 +183,21 @@ Omit `key` (or pass `null`) to auto-generate a `rdl_`-prefixed key. Provide a cu
 
 The full key is returned **only here** — store it now.
 
+**Response `403 Forbidden`:** the key would cover more than the caller sees; `error` names the view scopes it takes.
+
+### `PATCH /api/auth/keys/{id}`
+
+Change a key's `name`, `description` or `permissions`. What is left out stays as it is.
+
+**Response `204 No Content`** on success.  
+**Response `403 Forbidden`:** the key covers more than the caller sees, or would.
+
 ### `DELETE /api/auth/keys/{id}`
 
-Delete an API key by ID.
+Delete an API key by ID. Whoever uses it is refused from then on.
 
-**Response `204 No Content`** on success.
+**Response `204 No Content`** on success.  
+**Response `403 Forbidden`:** the key covers more than the caller sees.
 
 ---
 
@@ -312,7 +346,7 @@ before its gzip trailer is `INVALID_ARGUMENT` (3), not a shorter message.
 
 ### `GET /api/events` (SSE stream)
 
-**Auth:** JWT Bearer (or `?access_token=`).
+**Auth:** the Logs scope. In the browser, an SSE ticket.
 
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -350,7 +384,7 @@ Event JSON:
 
 Runs a query of any kind — of the log events, of the spans, or of both — and answers with one table: rows of fields, or groups with what they came to. The language is in `FILTER_EXPRESSIONS.md`, under *Queries*.
 
-**Auth:** JWT Bearer. The caller needs the right to what the query reads, in its subqueries too: the logs for `from events`, the traces for `from spans`.
+**Auth:** the scope of what the query reads, in its subqueries too: Logs for `from events`, Traces for `from spans`.
 
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -383,7 +417,7 @@ Runs a query of any kind — of the log events, of the spans, or of both — and
 
 The fields there are to ask for, taken from the newest 2 000 events of the last day, or with `?source=spans` the attributes of the newest 2 000 spans. The Query page lists and suggests them.
 
-**Auth:** JWT Bearer, with the right to the logs, or to the traces for `source=spans`.
+**Auth:** the Logs scope, or Traces for `source=spans`.
 
 ```json
 {
@@ -403,7 +437,7 @@ The fields there are to ask for, taken from the newest 2 000 events of the last 
 
 The queries a user keeps by name. Every route is held to the caller's own; a query is passed on as a link, `/query?q=…`, which holds its text.
 
-**Auth:** JWT Bearer, with the right to the logs or to the traces.
+**Auth:** a signed-in user with the Logs or the Traces scope.
 
 | Route | Body | Answer |
 |-------|------|--------|
@@ -416,7 +450,7 @@ The queries a user keeps by name. Every route is held to the caller's own; a que
 
 ### `GET /api/events/live` (SSE live tail)
 
-**Auth:** JWT Bearer (or `?access_token=`).
+**Auth:** the Logs scope. In the browser, an SSE ticket.
 
 | Param | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -429,13 +463,13 @@ Streams matching events continuously. Sends `: keepalive` comments every 250 ms 
 
 Returns a sorted array of distinct property names seen in the last 24 h (up to 5 000 events sampled).
 
-**Auth:** JWT Bearer.
+**Auth:** the Logs scope.
 
 ### `GET /api/events/services`
 
 Returns the distinct `@service` values seen, for the services dropdown/filter. (Unchanged shape: a sorted array of strings.)
 
-**Auth:** JWT Bearer.
+**Auth:** the Logs scope.
 
 ### `GET /api/events/counts`
 
@@ -443,7 +477,7 @@ Header-only log-volume aggregation: bucketed `(time, level[, service])` counts o
 
 Header-only is not free where it has to scan: a scan decodes every block it reads, so its cost is the events it reads, not the columns. A segment that lies wholly inside the window is not scanned when `bucket` is a multiple of 900 s (every Statistics preset's is): it is counted from the segment's summary of events per slot, service and level, read from `counts.db` in the data directory at the coarsest resolution the bucket allows (15 minutes, an hour or a day). New segments carry their 15-minute summary in their own file, which is used until `counts.db` has the row. A segment written by an older version gets its row once, ever: from a background pass that summarises every segment without one at a quarter of a core, a minute after the boot catalog scan has finished and then every ten minutes, or from the first counting request that has to scan it. So a wide window decodes only the segments its two edges cut and walks the newest, not-yet-flushed events in memory, after a restart as before one. A segment the backfill has not reached yet is decoded once, by the first such window, which writes its row. Decoded every time: a segment whose summary could not be built (more than 262 144 slot/service/level cells, 4 096 service names, or 64 KB of them), and every older segment without a row while `counts.db` cannot be opened or written. `GET /api/stats` reports how far the backfill has got (`countsSummaries`). The answer is the same either way. `counts.db` is derived data: deleting it costs one backfill pass. Answers are cached for 20 s by bucket grid. A window wider than **7 days** takes a search slot and runs under the search budget, like `GET /api/events/aggregate`: `503` with `Retry-After` when the server is at its search limit, `504` when the budget runs out. A window of 7 days or less never waits for a slot. Of the Statistics page's presets, `1d` and `3d` stay under the threshold; `7d` asks from its bucket grid, so that window is 7 days plus up to one 2-hour step and takes a slot like `14d`, `1m` and `3m`.
 
-**Auth:** JWT Bearer. **Response:** JSON `{ from, to, bucketSeconds, total, buckets[], services[], levels[] }`.
+**Auth:** the Logs scope. **Response:** JSON `{ from, to, bucketSeconds, total, buckets[], services[], levels[] }`.
 
 ### `GET /api/events/counts/stream`
 
@@ -455,7 +489,7 @@ A filter the event headers answer (none, levels, one service, joined by `and`) i
 
 A count the budget stops ends with one more frame carrying `partial` (the reason, as text) and then `done`: its counts are complete from `countedFrom` on and absent before it, so a client can say how far back the chart reaches. A count whose pattern ran out of time on some values ends the same way, with `countedFrom` at the first bucket: the events of those values are not counted. When the budget stopped it as well, `partial` says both, and the buckets from `countedFrom` on may lack such events. A count stopped before its first slice has nothing to show and ends with `event: query-error`, as a search does; so does a count that fails after the stream has opened (a read error, the log store closing). The frames are sent under the same budget as the scan: the time a client takes to accept them is the request's time. A syntax error in `filter`, an aggregation, or an unreadable `from`/`to` is a 400 before the stream opens.
 
-**Auth:** JWT Bearer (an SSE ticket in the browser).
+**Auth:** the Logs scope. In the browser, an SSE ticket.
 
 ### `GET /api/events/groups`
 
@@ -469,7 +503,7 @@ The journal answers for what it has been told since `trackedSince` — the first
 
 The request is a search of the range: it takes a search slot (503 with `Retry-After` when none is free) and the search budget, and reads the range bar by bar from the newest end. One answer keeps apart at most 10 000 templates and 16 MB of their text; events of templates past that are counted in `total` and `otherEvents`, with `partial` saying so. The read stops once 2 000 000 events are counted, or when the budget ends: the answer is then the bars that were read whole, `partial` gives the reason and `countedFrom` the start of the oldest of them — every matching event from there to `to` is counted, none before it. A `partial` that says a pattern ran out of time on some values — alone, or after another reason — is of an answer that lacks their events, wherever in the range they are. A budget that ends before the first bar is a 504, as for a search. A syntax error in `filter`, an aggregation, or an unreadable `from`/`to` is a 400.
 
-**Auth:** JWT Bearer.
+**Auth:** the Logs scope.
 
 ---
 
@@ -521,7 +555,7 @@ entries that come to the same text become one, pinned if either was and as recen
 
 > **Changed in this release — TraceQL literals and stray characters.** A **traces** entry is replayed as the text it holds, so one that holds a negative number now answers the question it spells, and one that holds `1.2.3`, a stray `-`, a negative `duration` or a character TraceQL has no meaning for (a pasted `−`, a lone `|`) now replays to a query error until it is edited — see [Traces](#traces).
 
-All require JWT Bearer.
+**Auth:** any signed-in user, for their own history.
 
 ---
 
@@ -531,7 +565,7 @@ All require JWT Bearer.
 
 The log store's counters: the segment catalogue summed, with the span of time it covers. Answers `503` with a sentence once the log store has shut down (#95), like every other read of it.
 
-**Auth:** JWT Bearer.
+**Auth:** the Stats scope.
 
 **Response `200 OK`:**
 ```json
@@ -560,7 +594,7 @@ The Statistics page draws the other two signals from `GET /api/traces/stats` (th
 
 Server health snapshot.
 
-**Auth:** JWT Bearer.
+**Auth:** `manager`.
 
 **Response `200 OK`:**
 ```json
@@ -667,13 +701,13 @@ The `metrics*` and `traces*` budget fields are the **effective** figures the eng
 
 Returns current per-level retention settings (days).
 
-**Auth:** JWT Bearer.
+**Auth:** `admin`.
 
 ### `PUT /api/retention`
 
 Updates and persists retention settings to SQLite.
 
-**Auth:** JWT Bearer, role `admin` — shortening a window deletes stored data irreversibly.
+**Auth:** `admin` — shortening a window deletes stored data irreversibly.
 
 **Body:**
 ```json
@@ -704,7 +738,7 @@ A window a database or a configuration file already holds outside the bounds is 
 
 Force-runs retention enforcement immediately.
 
-**Auth:** JWT Bearer, role `admin` — this deletes every segment past the current horizon.
+**Auth:** `admin` — this deletes every segment past the current horizon.
 
 **Response `200 OK`:** enforcement result summary.
 
@@ -712,7 +746,7 @@ Force-runs retention enforcement immediately.
 
 Returns the retention terms of services: the services that keep their log events for their own number of days, and what each has stored.
 
-**Auth:** JWT Bearer.
+**Auth:** `admin`.
 
 **Response `200 OK`:**
 ```json
@@ -742,7 +776,7 @@ Returns the retention terms of services: the services that keep their log events
 
 Replaces the whole table of services' terms.
 
-**Auth:** JWT Bearer, role `admin` — a shorter term deletes stored events irreversibly.
+**Auth:** `admin` — a shorter term deletes stored events irreversibly.
 
 **Body:** every listed service, in the order to show them; a cell left out or `null` is empty.
 ```json
@@ -783,7 +817,7 @@ A cell the database already holds outside the bounds is read as the longest term
 
 Returns the storage limit of logs, what the log files and the disk take now, and what the limit has done.
 
-**Auth:** JWT Bearer.
+**Auth:** `admin`.
 
 **Response `200 OK`:**
 ```json
@@ -819,7 +853,7 @@ Returns the storage limit of logs, what the log files and the disk take now, and
 
 Sets the storage limit. While it is on, the server keeps the log files under `maxLogBytes` and the disk's free space above `minFreeBytes` by removing the log files whose newest event is oldest, whatever their level or service. It checks every hour, and within a minute of either being passed. Events past their retention term go first, and no file with an event newer than a day is ever removed for the limit. A change saved while a pass waits for a merge to end is what that pass removes by.
 
-**Auth:** JWT Bearer, role `admin` — a smaller limit deletes stored events irreversibly, within a minute.
+**Auth:** `admin` — a smaller limit deletes stored events irreversibly, within a minute.
 
 **Body:**
 ```json
@@ -839,7 +873,7 @@ Both sizes are in bytes, from 0 to 2^50. With `enabled: true`, `maxLogBytes` is 
 
 Says what a storage limit would remove if it were saved now. Nothing is saved and nothing is removed; the Settings page asks it before it saves a limit that is on, and asks the administrator first when the answer names files the limit in force keeps.
 
-**Auth:** JWT Bearer, role `admin`.
+**Auth:** `admin`.
 
 **Body:** the same as `PUT /api/storage-limit`, with the same bounds.
 
@@ -869,7 +903,7 @@ The count is of the moment it is asked for: events that arrive before the limit 
 
 Removes the log events a filter matches in a time range. It takes two calls: a preview that counts what would go, and a confirmation that repeats the count. A deletion is of what its preview showed — the confirmation carries no filter of its own. Deleted events cannot be restored.
 
-**Auth:** JWT Bearer, role `admin`, for all three endpoints.
+**Auth:** `admin`, for all three endpoints.
 
 #### `POST /api/events/deletions/preview`
 
@@ -973,62 +1007,9 @@ The deletions made, newest first, at most 100.
 
 ---
 
-## Queries
-
-Saved filter expressions. All endpoints require JWT Bearer auth.
-
-A query can be **shared** (visible to all authenticated users) or **private** (visible only to the owner and admins).
-
-### `GET /api/queries`
-
-Returns all shared queries **plus** the caller's own private queries, sorted by name.
-
-### `GET /api/queries/{id}`
-
-Returns a single query if the caller is allowed to see it (shared, owner, or admin role).  
-**`403 Forbidden`** if the query is private and the caller is not the owner/admin.
-
-### `POST /api/queries`
-
-Create a new saved query. `OwnerId` is set automatically from the JWT.
-
-**Body:**
-```json
-{
-  "name":        "All errors today",
-  "filter":      "@l = 'Error'",
-  "description": "Quick-access for production triage",
-  "isShared":    true
-}
-```
-
-| Field | Required | Description |
-|-------|----------|-------------|
-| `name` | yes | Display name. |
-| `filter` | no | Seq Filter Expression. Empty matches everything. |
-| `description` | no | Free-text label shown in the UI. |
-| `isShared` | no (default `false`) | `true` → visible to all users; `false` → private. |
-
-**Response `201 Created`:** created query object.
-
-### `PUT /api/queries/{id}`
-
-Update a saved query. Only the owner or an `admin` may update.
-
-**Body:** same shape as `POST`.  
-**Response `200 OK`:** updated query, **`403`** if not owner/admin, **`404`** if not found.
-
-### `DELETE /api/queries/{id}`
-
-Delete a saved query. Only the owner or an `admin` may delete.
-
-**Response `204 No Content`** on success, **`403`** if not owner/admin, **`404`** if not found.
-
----
-
 ## Traces
 
-Distributed-tracing query surface (spans ingested via OTLP). All require JWT Bearer.
+Distributed-tracing query surface (spans ingested via OTLP). **Auth:** the Traces scope, for all of them.
 
 | Endpoint | Purpose |
 |----------|---------|
@@ -1139,7 +1120,7 @@ Any other escape, an unfinished one, a line break in quotes and bytes that are n
 
 ## Metrics
 
-Metric query surface (points ingested via OTLP). All require JWT Bearer.
+Metric query surface (points ingested via OTLP). **Auth:** the Metrics scope, for all of them.
 
 | Endpoint | Purpose |
 |----------|---------|
@@ -1161,7 +1142,7 @@ Metric query surface (points ingested via OTLP). All require JWT Bearer.
 
 ## Alerts
 
-Threshold rules over logs/metrics with webhook/SMTP dispatch and silences. Mapped under the alerts group; all require JWT Bearer. Key endpoints: rule CRUD (`GET/POST/PUT/DELETE`), `GET …/state` (firing state), `POST …/{id}/ack`, `DELETE …/{id}/groups/{group}`, `POST …/test`, `POST …/preview`, `…/silences`, `…/maintenance`, `…/history`.
+Threshold rules over logs/metrics with webhook/SMTP dispatch and silences. Mapped under the alerts group; all take a signed-in user. Key endpoints: rule CRUD (`GET/POST/PUT/DELETE`), `GET …/state` (firing state), `POST …/{id}/ack`, `DELETE …/{id}/groups/{group}`, `POST …/test`, `POST …/preview`, `…/silences`, `…/maintenance`, `…/history`.
 
 Three privilege tiers:
 
@@ -1431,7 +1412,7 @@ All replication endpoints are registered only when `Ameto.Replication.Enabled = 
 
 List all known peer nodes and their health status.
 
-**Auth:** JWT Bearer.
+**Auth:** `manager`.
 
 **Response `200 OK`:**
 ```json

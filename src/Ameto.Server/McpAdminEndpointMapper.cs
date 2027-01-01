@@ -49,8 +49,8 @@ internal sealed class QueryGuardSearchGate(QueryGuard guard) : ISearchGate
 /// <summary>
 /// The settings API behind Settings → AI / MCP: the section's switch and limits, AI profiles and
 /// their keys, the masking rules with a preview of what they do to an event, and the record of
-/// the AI's calls. Reading is for managers; every change is an admin's, because each of them
-/// widens or narrows what leaves the server.
+/// the AI's calls. All of it is an admin's: each change widens or narrows what leaves the server, and
+/// what is read here says how it is kept in.
 /// </summary>
 internal static class McpAdminEndpointMapper
 {
@@ -83,13 +83,12 @@ internal static class McpAdminEndpointMapper
 
     public static void MapMcpAdminEndpoints(this WebApplication app)
     {
-        var read  = app.MapGroup("/api/mcp").RequireAuthorization(AuthServiceExtensions.PolicyManager);
-        var write = app.MapGroup("/api/mcp").RequireAuthorization(AuthServiceExtensions.PolicyAdmin);
+        var mcp = app.MapGroup("/api/mcp").RequireAuthorization(AuthServiceExtensions.PolicyAdmin);
 
         // ── The section ───────────────────────────────────────────────────────
-        read.MapGet("", (McpStore store, McpToolHost host) => Results.Ok(Describe(store, host.Kept)));
+        mcp.MapGet("", (McpStore store, McpToolHost host) => Results.Ok(Describe(store, host.Kept)));
 
-        write.MapPut("/settings", (McpSettingsRequest body, McpStore store, McpToolHost host) =>
+        mcp.MapPut("/settings", (McpSettingsRequest body, McpStore store, McpToolHost host) =>
         {
             var current = store.Current.Settings;
             var detectors = current.Detectors;
@@ -125,7 +124,7 @@ internal static class McpAdminEndpointMapper
         // The last day at a glance, read from the record of calls like everything else here:
         // one pass over the calls of the window, newest first, up to a ceiling. Past the
         // ceiling, or the time budget, the figures are of the newest calls only — and say so.
-        read.MapGet("/summary", async (
+        mcp.MapGet("/summary", async (
             HttpContext ctx, IQueryExecutor executor, ISearchGate gate, StorageEngine storage, int hours = 24) =>
         {
             if (LogStoreGate.IsClosed(storage)) return LogStoreGate.Closed;
@@ -157,17 +156,17 @@ internal static class McpAdminEndpointMapper
         });
 
         // Every token changes with the secret, so this is its own deliberate call.
-        write.MapPost("/secret/rotate", (McpStore store) =>
+        mcp.MapPost("/secret/rotate", (McpStore store) =>
             Results.Ok(new { secretCreatedAt = store.RotateSecret().ToString("O") }));
 
         // ── Profiles ──────────────────────────────────────────────────────────
-        read.MapGet("/profiles", (McpStore store) =>
+        mcp.MapGet("/profiles", (McpStore store) =>
         {
             var snapshot = store.Current;
             return Results.Ok(snapshot.Profiles.Select(p => ProfileDto(p, snapshot)));
         });
 
-        write.MapPost("/profiles", (HttpContext ctx, McpProfileRequest body, McpStore store) =>
+        mcp.MapPost("/profiles", (HttpContext ctx, McpProfileRequest body, McpStore store) =>
         {
             if (ToInput(body, store.Current, creating: true, out var input) is { } invalid) return invalid;
             var (profile, key) = store.CreateProfile(input!, ctx.User.FindFirstValue(ClaimTypes.Name) ?? "unknown");
@@ -177,7 +176,7 @@ internal static class McpAdminEndpointMapper
 
         // A member the body leaves out keeps its value, as for PUT /settings: an update that
         // names only the name must not also open the profile to every service.
-        write.MapPut("/profiles/{id}", (string id, McpProfileRequest body, McpStore store) =>
+        mcp.MapPut("/profiles/{id}", (string id, McpProfileRequest body, McpStore store) =>
         {
             if (ToInput(body, store.Current, creating: false, out var input) is { } invalid) return invalid;
             return store.UpdateProfile(id, input!) is { } profile ? Results.Ok(ProfileDto(profile, store.Current)) : Results.NotFound();
@@ -185,7 +184,7 @@ internal static class McpAdminEndpointMapper
 
         // What the profile's key is offered — the list tools/list answers it with, built by the
         // same code, so that Settings never shows a list the client does not get.
-        read.MapGet("/profiles/{id}/tools", (string id, McpStore store, McpToolHost host) =>
+        mcp.MapGet("/profiles/{id}/tools", (string id, McpStore store, McpToolHost host) =>
         {
             var snapshot = store.Current;
             if (snapshot.FindProfile(id) is not { } profile) return Results.NotFound();
@@ -203,25 +202,25 @@ internal static class McpAdminEndpointMapper
             });
         });
 
-        write.MapPost("/profiles/{id}/rotate-key", (string id, McpStore store) =>
+        mcp.MapPost("/profiles/{id}/rotate-key", (string id, McpStore store) =>
             store.RotateKey(id) is { } key ? Results.Ok(new { key }) : Results.NotFound());
 
-        write.MapDelete("/profiles/{id}", (string id, McpStore store) =>
+        mcp.MapDelete("/profiles/{id}", (string id, McpStore store) =>
             store.DeleteProfile(id) ? Results.NoContent() : Results.NotFound());
 
         // ── Field rules ───────────────────────────────────────────────────────
-        read.MapGet("/rules", (McpStore store) => Results.Ok(store.Current.Rules.Select(RuleDto)));
+        mcp.MapGet("/rules", (McpStore store) => Results.Ok(store.Current.Rules.Select(RuleDto)));
 
         // A rule given `signals` applies to those, on @name as on any field. A new rule without them
         // gets McpMaskRule.DefaultSignals; a PUT without them keeps the rule's own while its action
         // stays, and gives those of the new kind when it changes — a keep for traces saved again
         // must not become a keep for logs (McpStore.UpsertRule).
-        write.MapPost("/rules", (McpRuleRequest body, McpStore store) =>
+        mcp.MapPost("/rules", (McpRuleRequest body, McpStore store) =>
             ToRule(body, out var action, out var signals) is { } invalid
                 ? invalid
                 : Results.Ok(RuleDto(store.UpsertRule(null, body.Field!, body.Services, action, signals))));
 
-        write.MapPut("/rules/{id}", (string id, McpRuleRequest body, McpStore store) =>
+        mcp.MapPut("/rules/{id}", (string id, McpRuleRequest body, McpStore store) =>
         {
             if (!store.Current.Rules.Any(r => r.Id == id)) return Results.NotFound();
             return ToRule(body, out var action, out var signals) is { } invalid
@@ -229,11 +228,11 @@ internal static class McpAdminEndpointMapper
                 : Results.Ok(RuleDto(store.UpsertRule(id, body.Field!, body.Services, action, signals)));
         });
 
-        write.MapDelete("/rules/{id}", (string id, McpStore store) =>
+        mcp.MapDelete("/rules/{id}", (string id, McpStore store) =>
             store.DeleteRule(id) ? Results.NoContent() : Results.NotFound());
 
         // The packs of rules Settings adds with one button, with the fields each would still add.
-        read.MapGet("/rules/packs", (McpStore store) =>
+        mcp.MapGet("/rules/packs", (McpStore store) =>
         {
             var rules = store.Current.Rules;
             return Results.Ok(McpRulePacks.All.Select(p => new
@@ -250,35 +249,35 @@ internal static class McpAdminEndpointMapper
         });
 
         // Adds the pack's missing rules as ordinary rules, and answers with the ones it added.
-        write.MapPost("/rules/packs/{id}", (string id, McpStore store) =>
+        mcp.MapPost("/rules/packs/{id}", (string id, McpStore store) =>
             store.AddRulePack(id) is { } added ? Results.Ok(new { added = added.Select(RuleDto) }) : Results.NotFound());
 
         // ── Published tools ───────────────────────────────────────────────────
-        read.MapGet("/tools", (McpStore store, McpToolHost host) => Results.Ok(new
+        mcp.MapGet("/tools", (McpStore store, McpToolHost host) => Results.Ok(new
         {
             builtIn   = BuiltInTools.All.Select(t => BuiltInDto(t, store.Current.Settings, host.Kept)),
             published = store.Current.Tools.Select(ToolDto),
         }));
 
-        write.MapPost("/tools", (HttpContext ctx, McpToolRequest body, McpStore store) =>
+        mcp.MapPost("/tools", (HttpContext ctx, McpToolRequest body, McpStore store) =>
         {
             var tool = ToTool(body, existing: null, ctx.User.FindFirstValue(ClaimTypes.Name) ?? "unknown");
             return CheckTool(tool, store) ?? Results.Ok(ToolDto(store.SaveTool(tool)));
         });
 
-        write.MapPut("/tools/{id}", (string id, McpToolRequest body, McpStore store) =>
+        mcp.MapPut("/tools/{id}", (string id, McpToolRequest body, McpStore store) =>
         {
             if (store.Current.Tools.FirstOrDefault(x => x.Id == id) is not { } existing) return Results.NotFound();
             var tool = ToTool(body, existing, existing.CreatedBy);
             return CheckTool(tool, store) ?? Results.Ok(ToolDto(store.SaveTool(tool)));
         });
 
-        write.MapDelete("/tools/{id}", (string id, McpStore store) =>
+        mcp.MapDelete("/tools/{id}", (string id, McpStore store) =>
             store.DeleteTool(id) ? Results.NoContent() : Results.NotFound());
 
         // The editor's test run: a definition as it stands in the form, saved or not, answered
         // exactly as the chosen profile would be answered.
-        write.MapPost("/tools/test", async (HttpContext ctx, McpToolTestRequest body, McpStore store, McpToolHost host) =>
+        mcp.MapPost("/tools/test", async (HttpContext ctx, McpToolTestRequest body, McpStore store, McpToolHost host) =>
         {
             var snapshot = store.Current;
             if (body.Tool is null) return Invalid("tool is required.", "tool");
@@ -315,7 +314,7 @@ internal static class McpAdminEndpointMapper
         // How often each tool was called, from the record of calls: by name, as the list of tools
         // has always read it, and by tool — a built-in one by its name, a published one by its id —
         // so that two tools that share a name are counted apart.
-        read.MapGet("/tools/usage", async (
+        mcp.MapGet("/tools/usage", async (
             HttpContext ctx, McpStore store, IQueryExecutor executor, ISearchGate gate, StorageEngine storage, int days = 7) =>
         {
             if (LogStoreGate.IsClosed(storage)) return LogStoreGate.Closed;
@@ -374,9 +373,9 @@ internal static class McpAdminEndpointMapper
         });
 
         // ── What the AI sees ──────────────────────────────────────────────────
-        // One stored event next to the same event as an answer would carry it. It returns the
-        // event as stored, which is why it is an admin's and not a manager's.
-        write.MapPost("/preview", async (
+        // One stored event next to the same event as an answer would carry it: it returns the
+        // event as stored, so the one who sees it sees what the masking hides.
+        mcp.MapPost("/preview", async (
             HttpContext ctx, McpPreviewRequest body, McpStore store, IQueryExecutor executor, ISearchGate gate) =>
         {
             var snapshot = store.Current;
@@ -520,7 +519,7 @@ internal static class McpAdminEndpointMapper
 
         // ── Activity ──────────────────────────────────────────────────────────
         // The AI's calls, read back from the log store where McpAudit writes them.
-        read.MapGet("/activity", async (
+        mcp.MapGet("/activity", async (
             HttpContext ctx, IQueryExecutor executor, ISearchGate gate, StorageEngine storage,
             string? profile = null, string? tool = null, string? status = null,
             string? from = null, string? to = null, int count = 50, string? afterTs = null, string? afterId = null,

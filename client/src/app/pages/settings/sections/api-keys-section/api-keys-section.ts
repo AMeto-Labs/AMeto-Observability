@@ -2,7 +2,6 @@ import {
   ChangeDetectionStrategy,
   Component,
   computed,
-  effect,
   inject,
   signal,
   OnInit,
@@ -12,7 +11,8 @@ import { DatePipe } from '@angular/common';
 import { LucideAngularModule } from 'lucide-angular';
 import { SectionComponent, ModalComponent } from '../../../../shared/components/ui';
 import { ApiService } from '../../../../core/services/api.service';
-import { ApiKeyDto, CreatedApiKeyDto, ApiKeyPermission } from '../../../../core/models/auth.model';
+import { AuthService } from '../../../../core/services/auth.service';
+import { ApiKeyDto, CreatedApiKeyDto, ApiKeyPermission, keyRightsWithin } from '../../../../core/models/auth.model';
 import { SettingsDirtyService } from '../../settings-dirty.service';
 
 const INGEST_ALL = ApiKeyPermission.Logs | ApiKeyPermission.Traces | ApiKeyPermission.Metrics;
@@ -27,11 +27,25 @@ const READ_ALL   = ApiKeyPermission.ReadLogs | ApiKeyPermission.ReadTraces | Api
 })
 export class ApiKeysSectionComponent implements OnInit {
   private readonly api = inject(ApiService);
+  private readonly auth = inject(AuthService);
   private readonly dirtyService = inject(SettingsDirtyService);
+
+  /** The rights as the template names them. */
+  readonly rights = {
+    ingestLogs: ApiKeyPermission.Logs,       readLogs: ApiKeyPermission.ReadLogs,
+    ingestTraces: ApiKeyPermission.Traces,   readTraces: ApiKeyPermission.ReadTraces,
+    ingestMetrics: ApiKeyPermission.Metrics, readMetrics: ApiKeyPermission.ReadMetrics,
+  } as const;
+
+  /** The rights the user may give a key: those of what they may see themselves. All of them for an admin. */
+  readonly mayGive = computed(() => keyRightsWithin(this.auth.permissions()));
+  readonly mayGiveAll = computed(() => this.mayGive() === (INGEST_ALL | READ_ALL));
 
   readonly apiKeys = signal<ApiKeyDto[]>([]);
   readonly loading = signal(false);
   readonly keyError = signal<string | null>(null);
+  /** Why a key was not deleted, above the table it is still in. */
+  readonly listError = signal<string | null>(null);
   readonly createdKey = signal<CreatedApiKeyDto | null>(null);
   readonly copied = signal(false);
 
@@ -65,7 +79,7 @@ export class ApiKeysSectionComponent implements OnInit {
     this.newName().trim().length > 0 || this.newDescription().trim().length > 0 || this.newKeyManual().trim().length > 0));
 
   constructor() {
-    effect(() => this.dirtyService.mark('api-keys', this.dirty()));
+    this.dirtyService.track('api-keys', this.dirty);
   }
 
   ngOnInit(): void {
@@ -78,6 +92,11 @@ export class ApiKeysSectionComponent implements OnInit {
       next: k => { this.apiKeys.set(k); this.loading.set(false); },
       error: () => this.loading.set(false),
     });
+  }
+
+  /** Whether a key with these rights is the user's to give, to change and to delete. */
+  within(permissions: number): boolean {
+    return (permissions & ~this.mayGive()) === 0;
   }
 
   openCreateModal(): void {
@@ -133,7 +152,7 @@ export class ApiKeysSectionComponent implements OnInit {
           this.editing.set(null);
           this.resetForm();
         },
-        error: () => { this.keyError.set('Failed to update API key.'); this.saving.set(false); },
+        error: e => { this.keyError.set(e?.error?.error ?? 'Failed to update API key.'); this.saving.set(false); },
       });
       return;
     }
@@ -149,7 +168,7 @@ export class ApiKeysSectionComponent implements OnInit {
           this.saving.set(false);
           this.resetForm();
         },
-        error: () => { this.keyError.set('Failed to create API key.'); this.saving.set(false); },
+        error: e => { this.keyError.set(e?.error?.error ?? 'Failed to create API key.'); this.saving.set(false); },
       });
   }
 
@@ -168,8 +187,10 @@ export class ApiKeysSectionComponent implements OnInit {
   }
 
   removeApiKey(id: string): void {
+    this.listError.set(null);
     this.api.deleteApiKey(id).subscribe({
       next: () => this.apiKeys.update(arr => arr.filter(k => k.id !== id)),
+      error: e => this.listError.set(e?.error?.error ?? 'Failed to delete API key.'),
     });
   }
 
@@ -194,9 +215,10 @@ export class ApiKeysSectionComponent implements OnInit {
     this.newName.set('');
     this.newDescription.set('');
     this.newKeyManual.set('');
-    this.ingestLogs.set(true);
-    this.ingestTraces.set(true);
-    this.ingestMetrics.set(true);
+    // A new key writes every signal its maker may give; reading is asked for.
+    this.ingestLogs.set(this.within(ApiKeyPermission.Logs));
+    this.ingestTraces.set(this.within(ApiKeyPermission.Traces));
+    this.ingestMetrics.set(this.within(ApiKeyPermission.Metrics));
     this.readLogs.set(false);
     this.readTraces.set(false);
     this.readMetrics.set(false);
