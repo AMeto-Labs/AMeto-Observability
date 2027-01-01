@@ -64,6 +64,9 @@ public sealed class FilterEvalProbe
         Report("    Elapsed > 20000",                      "Elapsed > 20000",                      ascii);
         Report("    Elapsed > 20000  (string-valued)",     "Elapsed > 20000",                      textNumbers);
         Report("    @mt like '%timeout%'  (non-ASCII)",    "@mt like '%timeout%'",                 unicode);
+        Report("    regexMatch, linear",                   Linear,                                 ascii);
+        Report("    regexMatch, backtracking",             Backtracking,                           ascii);
+        Report("    not regexMatch, backtracking",         "not " + Backtracking,                  ascii);
     }
 
     /// <summary>The measured set, in one place, so the warm-up cannot fall out of step with it.</summary>
@@ -79,7 +82,14 @@ public sealed class FilterEvalProbe
         ("Elapsed > 20000",                       ascii),
         ("Elapsed > 20000",                       textNumbers),
         ("@mt like '%timeout%'",                  unicode),
+        (Linear,                                  ascii),
+        (Backtracking,                            ascii),
+        ("not " + Backtracking,                   ascii),
     ];
+
+    /// <summary>One question asked by a pattern of each engine: the second has a clock, and so its own road.</summary>
+    private const string Linear       = "regexMatch(RequestPath, 'users/[0-9]+')",
+                         Backtracking = "regexMatch(RequestPath, '(?=users)users/[0-9]+')";
 
     /// <summary>
     /// The BEST of several passes, not the average.

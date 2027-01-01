@@ -106,13 +106,28 @@ function shape(nodes: FlamegraphNode[]): unknown[] {
 }
 
 describe('flame graph layout', () => {
-  it('is the recursive layout to the bit — order, depth, x and width — on a wide tree and a 4 096-level one', () => {
-    for (const tree of [randomTree(7, 3_000), randomTree(8, 200), deepTree(4_096)]) {
+  // A thousand levels: the reference takes a frame for each, and how many there are differs from one machine to another.
+  it('is the recursive layout to the bit — order, depth, x and width — on a wide tree and a deep one', () => {
+    for (const tree of [randomTree(7, 3_000), randomTree(8, 200), deepTree(1_000)]) {
       const expected = shape(recursiveLayout(cloneTree(tree)));
       const actual   = shape(layoutFlamegraph(cloneTree(tree)));
       expect(actual.length).toBe(expected.length);
       expect(actual).toEqual(expected);   // numbers compared with Object.is: exact
     }
+  });
+
+  it('lays out the 4 096 levels the server sends at most, each where its parent puts it', () => {
+    // Down the spine first, each level at the left edge of the one above it; then the siblings, the deepest first.
+    const tree = deepTree(4_096);
+    const spine: unknown[] = [], siblings: unknown[] = [];
+    for (let n: FlamegraphNode | undefined = tree, depth = 0, w = 1; n; n = n.children[0], depth++) {
+      spine.push([n.spanId, depth, 0, w]);
+      const [next, sibling] = n.children;
+      if (sibling) siblings.unshift([sibling.spanId, depth + 1, w * (next.totalMs / n.totalMs), w * (sibling.totalMs / n.totalMs)]);
+      if (next) w *= next.totalMs / n.totalMs;
+    }
+    expect(spine.length).toBe(4_096);
+    expect(shape(layoutFlamegraph(tree))).toEqual([...spine, ...siblings]);
   });
 
   it('collects the subtree the recursive collect did — the same node objects', () => {

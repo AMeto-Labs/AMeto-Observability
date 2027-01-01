@@ -30,6 +30,15 @@ internal sealed class QueryGuard
     /// <summary>The share of <see cref="_slots"/> that counts under a filter may hold at once; see <see cref="TryEnterCountNow"/>.</summary>
     private readonly SemaphoreSlim? _countSlots;
 
+    /// <summary>
+    /// How many exports are found and sent at once. An export gives its search slot back before it is
+    /// sent, so that a slow download holds no search up, and the slots no longer bound how many
+    /// selections are in memory: this does, and never by more than there are slots (<see cref="Limit"/>).
+    /// </summary>
+    internal const int MaxExports = 4;
+
+    private int _exports;
+
     /// <summary>How many queries may run at once; <see cref="int.MaxValue"/> where there is no limit.</summary>
     internal int Limit { get; }
 
@@ -131,6 +140,20 @@ internal sealed class QueryGuard
         lease = default;
         return false;
     }
+
+    /// <summary>
+    /// One try at a place for an export (<see cref="MaxExports"/>): true for a caller that owes one
+    /// <see cref="LeaveExport"/>, false for one to refuse, which owes nothing.
+    /// </summary>
+    internal bool TryEnterExport()
+    {
+        if (Interlocked.Increment(ref _exports) <= Math.Min(MaxExports, Limit)) return true;
+        Interlocked.Decrement(ref _exports);
+        return false;
+    }
+
+    /// <summary>Gives back the place <see cref="TryEnterExport"/> gave.</summary>
+    internal void LeaveExport() => Interlocked.Decrement(ref _exports);
 
     private async ValueTask<Lease?> WaitForSlotAsync(Claim claim, TimeSpan wait, CancellationToken ct)
     {

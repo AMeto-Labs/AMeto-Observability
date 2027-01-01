@@ -35,7 +35,10 @@ public sealed class CompiledFilter : IPreparedFilter
     private readonly int     _indexDepth;
     private CompiledFilter?  _atShallowerDepth;
 
-    private CompiledFilter(string? expression, FilterNode root, int indexDepth)
+    // What this filter's read spends on patterns that may run out of time; null when it has none.
+    private RegexTries? _tries;
+
+    private CompiledFilter(string? expression, FilterNode root, int indexDepth, RegexRepeats? repeats = null)
     {
         // First, before anything below recurses over the tree: a long `and` / `or` chain
         // arrives from the parser as deep as it is long. See ChainBalancer.
@@ -56,6 +59,7 @@ public sealed class CompiledFilter : IPreparedFilter
         MaxTimestampTicks = max;
         ComparesTheTimeToALiteral = HasTimeCompare(root);
         ReadsTheClock             = HasNowCompare(root);
+        _tries                    = HasPatternWithAClock(root) ? new RegexTries(repeats) : null;
     }
 
     /// <summary>
@@ -76,6 +80,7 @@ public sealed class CompiledFilter : IPreparedFilter
         MaxTimestampTicks = source.MaxTimestampTicks;
         ComparesTheTimeToALiteral = source.ComparesTheTimeToALiteral;
         ReadsTheClock             = source.ReadsTheClock;
+        _tries                    = source._tries;   // of the same read
     }
 
     public static CompiledFilter Compile(string? expression) =>
@@ -86,7 +91,9 @@ public sealed class CompiledFilter : IPreparedFilter
     /// (<see cref="FilterScan"/>). <paramref name="expression"/> is the text a request carries beside
     /// it, which is what makes an executor trust it (see <see cref="IPreparedFilter"/>).
     /// </summary>
-    internal static CompiledFilter OfTree(string? expression, FilterNode root) => new(expression, root, FullIndexDepth);
+    /// <param name="repeats">The repeats of the query the filter is of, where that has other filters too.</param>
+    internal static CompiledFilter OfTree(string? expression, FilterNode root, RegexRepeats? repeats = null) =>
+        new(expression, root, FullIndexDepth, repeats);
 
     /// <summary>
     /// This filter as asked of an index that flattened nested properties only
@@ -210,6 +217,74 @@ public sealed class CompiledFilter : IPreparedFilter
         _              => false,
     };
 
+    // ── Patterns that may run out of time ─────────────────────────────────────
+
+    /// <summary>
+    /// Why an answer made with some of its events undecided is a part, in the words every reader shows
+    /// (<see cref="PartialReason"/>).
+    /// </summary>
+    public const string RanOutOfTime = "a pattern ran out of time on some values";
+
+    /// <summary>
+    /// True when the filter has a pattern the linear engine does not run — a lookaround, a backreference, an atomic group, a condition — anywhere in it.
+    /// Such a pattern has a clock, so whether it finds an answer may depend on the load.
+    /// </summary>
+    public bool MayRunOutOfTime => _tries is not null;
+
+    /// <summary>
+    /// Why what the filter let through so far may lack some of its matches, or null: a pattern ran out of time on a value,
+    /// and without that value the filter has no answer for its event. Such an event does not match, under a <c>not</c> no
+    /// more than without one. Read it when the read is over.
+    /// </summary>
+    public string? PartialReason => _tries is { Undecided: > 0 } ? RanOutOfTime : null;
+
+    /// <summary>
+    /// This filter for one read of the events: itself, unless it may run out of time (<see cref="MayRunOutOfTime"/>), and
+    /// then a copy that counts for itself. A caller that keeps a filter for many reads — an alert rule between its checks,
+    /// a live tail that has given a row — takes one for each: what one read spent, or left undecided, is not the next one's.
+    /// </summary>
+    public CompiledFilter ForOneRead() => ForOneRead(repeats: null);
+
+    /// <summary>
+    /// As <see cref="ForOneRead()"/>, where the read is one of several that repeat no more together than one query may —
+    /// the windows of a history check, the polls of a live tail over the same events: each says for itself that it is a part.
+    /// </summary>
+    public CompiledFilter ForPartOfARead() => ForOneRead(_tries?.Repeats);
+
+    internal CompiledFilter ForOneRead(RegexRepeats? repeats)
+    {
+        if (_tries is null) return this;
+        var copy = (CompiledFilter)MemberwiseClone();
+        copy._tries            = new RegexTries(repeats) { RunsOutForTest = _tries.RunsOutForTest };
+        copy._atShallowerDepth = null;   // it counts into the tries of the filter it was made of
+        return copy;
+    }
+
+    /// <summary>This filter by the rule before undecided events: each value is read once, and one that ran out of time does not match.</summary>
+    internal CompiledFilter ReadOnce()
+    {
+        var copy = (CompiledFilter)MemberwiseClone();
+        copy._tries            = null;
+        copy._atShallowerDepth = null;
+        return copy;
+    }
+
+    /// <summary>For a test: what this read spends, and the way to have a value run out of time.</summary>
+    internal RegexTries? Tries => _tries;
+
+    private static bool HasPatternWithAClock(FilterNode node) => node switch
+    {
+        RegexMatchNode m          => HasAClock(m.Compiled),
+        RegexExtractCompareNode e => HasAClock(e.Compiled),
+        AndNode a                 => HasPatternWithAClock(a.Left) || HasPatternWithAClock(a.Right),
+        OrNode o                  => HasPatternWithAClock(o.Left) || HasPatternWithAClock(o.Right),
+        NotNode n                 => HasPatternWithAClock(n.Operand),
+        _                         => false,
+    };
+
+    private static bool HasAClock(System.Text.RegularExpressions.Regex pattern) =>
+        pattern.MatchTimeout != System.Text.RegularExpressions.Regex.InfiniteMatchTimeout;
+
     /// <summary>
     /// Rewrites <c>@t op parseable-literal</c> comparisons into <see cref="TimeCompareNode"/>
     /// so the literal is parsed once and comparison is chronological (see the node's doc).
@@ -326,7 +401,15 @@ public sealed class CompiledFilter : IPreparedFilter
     /// <summary>The properties the filter looks at, as it names them, an event's own fields among them; null when it may look at any.</summary>
     public IReadOnlyCollection<string>? PropertiesRead => QueryReads.By(_root);
 
-    public bool Matches(LogEvent ev) => FilterEvaluator.Matches(_root, ev);
+    /// <summary>Whether the event is one of the filter's. One it could not decide is not, and is counted (<see cref="PartialReason"/>).</summary>
+    public bool Matches(LogEvent ev)
+    {
+        if (_tries is null) return FilterEvaluator.Matches(_root, ev);
+
+        bool? decided = FilterEvaluator.Decide(_root, ev, _tries);
+        if (decided is null) _tries.CountUndecided();
+        return decided == true;
+    }
 
     // ── Index hints ───────────────────────────────────────────────────────────
 

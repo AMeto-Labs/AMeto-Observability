@@ -201,6 +201,14 @@ describe('Event columns', () => {
     expect(text(CELL_TEXT_MAX + 1)).toBe('x'.repeat(CELL_TEXT_MAX) + '…');
   });
 
+  it('cuts a long value between two characters, not inside of one', () => {
+    const [column] = columnLayout(['prop:Body']).extra;
+    const text = (before: number) => columnValue({ ...event, props: { Body: 'x'.repeat(before) + '😀 and more' } }, column);
+    expect(text(CELL_TEXT_MAX - 1)).toBe('x'.repeat(CELL_TEXT_MAX - 1) + '…');
+    expect(text(CELL_TEXT_MAX - 2)).toBe('x'.repeat(CELL_TEXT_MAX - 2) + '😀…');
+    expect(text(CELL_TEXT_MAX)).toBe('x'.repeat(CELL_TEXT_MAX) + '…');
+  });
+
   it('reads the levels of an old link only where its filter has none, however it says them', async () => {
     for (const [filter, says] of [
       ['@l <> \'Debug\'', null], ['@l != \'Debug\'', null], ['@l not in [\'Debug\']', null], ['@l in [\'Error\']', null], ['@l=\'Error\'', null],
