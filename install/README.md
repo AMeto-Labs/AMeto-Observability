@@ -106,6 +106,10 @@ systemctl restart ameto
 
 Config lives at `/opt/ameto/config.yml` (preserved across re-installs).
 
+`config.yml` and the data directory can be read by the user and the group `ameto` alone. `install.sh` sets this on a
+new install and on an upgrade; look into them with `sudo`. In a directory that holds more than Ameto, such as `/srv`,
+only the files of the server are closed.
+
 ---
 
 ## Upgrade, uninstall and the data (`install.sh` and `install.ps1`)

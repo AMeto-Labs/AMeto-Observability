@@ -284,6 +284,27 @@ refuse_to_leave_data() {
     exit 1
 }
 
+# own_files <data directory>: gives the service its files. The data and config.yml are for its user and
+# group alone; what the server writes later is so by the UMask of the unit.
+own_files() {
+    local data config
+    data="$(realpath -- "$1")"
+    config="$(realpath -- "$CONFIG_PATH")"
+
+    chown -R "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR"
+    # By name: where config.yml is a link, the line above changed the link and not the file.
+    chown ":$SERVICE_USER" "$config"
+    chmod g+r,o-rwx "$config" || warn "The rights of $config could not be set."
+
+    if shared_directory "$data"; then
+        # It is others' too: only what the service has in it.
+        find "$data" -mindepth 1 -user "$SERVICE_USER" ! -type l -exec chmod o-rwx {} + || warn "Not all rights in $data could be set."
+    else
+        chown -R "$SERVICE_USER:$SERVICE_USER" "$data"
+        chmod -R o-rwx "$data" || warn "Not all rights in $data could be set."
+    fi
+}
+
 # unit_path <path>: the path as it can stand in a unit file.
 unit_path() { printf '%s' "${1//%/%%}"; }
 
@@ -415,6 +436,7 @@ Environment=MALLOC_ARENA_MAX=2
 Environment=DOTNET_GCConserveMemory=5
 
 # Hardening
+UMask=0027
 NoNewPrivileges=true
 ProtectSystem=strict
 ReadWritePaths="$(unit_path "$(realpath -- "$DATA_DIR")")" "$(unit_path "$INSTALL_DIR")"
@@ -432,8 +454,7 @@ UNIT
     [[ "$(setting HttpPort)" == "$HTTP_PORT" ]] || set_config HttpPort "$HTTP_PORT"
     if value="$(setting SslCertPath)" && [[ -n "$value" ]]; then scheme=https; fi
 
-    chown -R "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR"
-    shared_directory "$(realpath -- "$DATA_DIR")" || chown -R "$SERVICE_USER:$SERVICE_USER" "$(realpath -- "$DATA_DIR")"
+    own_files "$DATA_DIR"
 
     systemctl enable "$SERVICE_NAME"
 

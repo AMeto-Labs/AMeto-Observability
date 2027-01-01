@@ -30,6 +30,7 @@ public sealed class InstallScriptTests : IDisposable
     private string Config  => Path.Combine(Program, "config.yml");
     private string Service => Path.Combine(_root, "units", "ameto.service");   // there while the service is registered
     private string Calls   => Path.Combine(_root, "calls.txt");                // what was asked of the service
+    private string Rights  => Path.Combine(_root, "rights.txt");               // what install.sh asked of chmod
 
     public static TheoryData<string> Scripts => OperatingSystem.IsWindows() ? new() { Shell, PowerShell } : new() { Shell };
 
@@ -140,6 +141,51 @@ public sealed class InstallScriptTests : IDisposable
         Assert.Equal(before, Snapshot(other));
     }
 
+    /// <summary>
+    /// For the user and the group of the service alone, on a new install and on an upgrade. Where the
+    /// system has such rights they are looked at; on Windows, what the script asks for.
+    /// </summary>
+    [Theory, InlineData(false), InlineData(true)]
+    public async Task On_Linux_the_data_and_the_config_are_closed_to_other_users(bool upgrade)
+    {
+        MakeBundle(Shell);
+        string data = upgrade ? MakeEarlierInstall(Shell) : Path.Combine(_root, "data");
+
+        var run = await Run(Shell, data: upgrade ? null : data);
+
+        Assert.True(run.Exit == 0, run.Output);
+        string[] asked = File.ReadAllLines(Rights);
+        Assert.Contains(asked, a => a.StartsWith("-R o-rwx ", StringComparison.Ordinal) && Names(a, data));
+        Assert.Contains(asked, a => a.StartsWith("g+r,o-rwx ", StringComparison.Ordinal) && Names(a, Config));
+        Assert.Contains("UMask=0027", File.ReadAllLines(Service));   // what the server writes from then on
+
+        if (OperatingSystem.IsWindows()) return;
+        Assert.All([data, Config, .. Directory.EnumerateFileSystemEntries(data, "*", SearchOption.AllDirectories)],
+                   path => Assert.Equal(UnixFileMode.None, File.GetUnixFileMode(path) & Others));
+    }
+
+    [Fact]
+    public async Task On_Linux_a_data_directory_that_holds_more_than_Ameto_keeps_its_rights()
+    {
+        MakeBundle(Shell);
+        string data = MakeEarlierInstall(Shell);
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(data, (UnixFileMode)0b111_101_101);
+
+        var run = await Run(Shell, shared: data);
+
+        Assert.True(run.Exit == 0, run.Output);
+        Assert.DoesNotContain(File.ReadAllLines(Rights), a => Names(a, data));
+        if (OperatingSystem.IsWindows()) return;
+        Assert.Equal((UnixFileMode)0b111_101_101, File.GetUnixFileMode(data));
+        Assert.Equal(UnixFileMode.None, File.GetUnixFileMode(Path.Combine(data, "Ameto.db")) & Others);   // the service's own in it
+    }
+
+    private const UnixFileMode Others = UnixFileMode.OtherRead | UnixFileMode.OtherWrite | UnixFileMode.OtherExecute;
+
+    /// <summary>By the end of the path: the bash of Git may write its beginning as <c>/tmp</c>.</summary>
+    private bool Names(string call, string path) =>
+        call.EndsWith($"/{Path.GetFileName(_root)}/{Path.GetRelativePath(_root, path).Replace('\\', '/')}", StringComparison.Ordinal);
+
     // ── What the scripts work on ─────────────────────────────────────────────
 
     private static string Binary(string script) => script == Shell ? "Ameto.Server" : "Ameto.Server.exe";
@@ -241,7 +287,7 @@ public sealed class InstallScriptTests : IDisposable
         OperatingSystem.IsWindows() && script == Shell ? $"/{char.ToLowerInvariant(path[0])}{path[2..].Replace('\\', '/')}" : path;
 
     private async Task<(int Exit, string Output)> Run(
-        string script, int? port = null, string? data = null, bool uninstall = false, string? answer = null)
+        string script, int? port = null, string? data = null, bool uninstall = false, string? answer = null, string? shared = null)
     {
         bool shell = script == Shell;
         var start = new ProcessStartInfo(shell ? Bash() : "pwsh")
@@ -263,6 +309,8 @@ public sealed class InstallScriptTests : IDisposable
         start.Environment["TEST_SCRIPT"]   = ForScript(script, Path.Combine(Bundle, script));
         start.Environment["TEST_SERVICE"]  = ForScript(script, Service);
         start.Environment["TEST_CALLS"]    = ForScript(script, Calls);
+        start.Environment["TEST_RIGHTS"]   = ForScript(script, Rights);
+        start.Environment["TEST_SHARED"]   = shared is null ? "" : ForScript(script, shared);
         start.Environment["TEST_SYSTEM"]   = WorkingDirectory(script);
         start.Environment["TEST_TERMINAL"] = answer is null ? "0" : "1";
         start.Environment["TEST_ANSWER"]   = answer ?? "yes";   // without a terminal nobody may take it
@@ -308,6 +356,11 @@ public sealed class InstallScriptTests : IDisposable
         UNIT_DIR="$(dirname "$TEST_SERVICE")"
         require_root() { :; }
         has_terminal() { [[ "$TEST_TERMINAL" == 1 ]]; }
+        chmod() { echo "$*" >> "$TEST_RIGHTS"; command chmod "$@"; }
+        if [[ -n "$TEST_SHARED" ]]; then
+            SERVICE_USER="$(command id -un)"   # the files are of who runs the tests
+            shared_directory() { [[ "$1" -ef "$TEST_SHARED" ]]; }
+        fi
         sleep() { :; }; id() { :; }; useradd() { :; }; userdel() { :; }; chown() { :; }
         journalctl() { echo "Listening on: http://localhost"; }
         systemctl() {

@@ -21,6 +21,8 @@ you answer N.** That script also ignored `--port` and `--data`: the server liste
   after you type `yes`.
 - To upgrade, run it over the install. The data stays where it is, and `/opt/ameto/install.sh` becomes the new script;
   an update from **Settings → Updates** replaces it too.
+- `install.sh` leaves `config.yml` and the data directory readable by the user and the group `ameto` alone, on an upgrade
+  too. A backup or a script that reads them as another user needs that group.
 
 **Installed on Windows with `install.ps1`?** That script ignored `-HttpPort` and `-DataDirectory` the same way, and the
 data is in `C:\Windows\System32\data`. Its uninstall names another directory and leaves the data where it is.
