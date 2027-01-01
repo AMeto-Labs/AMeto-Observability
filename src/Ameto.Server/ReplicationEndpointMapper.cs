@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 using Ameto.Replication;
 using Ameto.Storage;
@@ -9,25 +10,38 @@ namespace Ameto.Server;
 public static class ReplicationEndpointMapper
 {
     /// <summary>
-    /// Maps replication endpoints (only registered when Replication.Enabled = true):
-    ///   GET  /api/replication/nodes                          — list known peers + health
+    /// Maps replication endpoints:
+    ///   GET  /api/replication/nodes                          — list this node and its known peers + health
+    /// and, only when Replication.Enabled = true:
     ///   POST /api/replication/ping                           — peer probe (bidirectional presence)
     ///   POST /api/replication/segments/{nodeId}/{segmentId}  — receive a replicated .seg file
     /// </summary>
     public static void MapReplicationEndpoints(this WebApplication app)
     {
+        // ── Node list (authenticated — management use) ────────────────────────
+        // Mapped without a cluster too, where the list is empty; a node of a cluster always lists
+        // itself. Left out, the path fell through to the SPA, and its answer was 200 and a page.
+        app.MapGet("/api/replication/nodes",
+            ([FromServices] NodeRegistry? registry, IOptions<Ameto.Core.ServerOptions> serverOpts) =>
+            {
+                uint self = serverOpts.Value.NodeId.Value;
+                return Results.Ok((registry?.GetAll() ?? []).OrderBy(static n => n.Id.Value).Select(n =>
+                {
+                    // Nobody pings this node on its own behalf: it is up because it answers.
+                    bool local = n.Id.Value == self;
+                    return new
+                    {
+                        id          = n.Id.Value,
+                        address     = n.BaseAddress,
+                        lastSeenUtc = local ? DateTimeOffset.UtcNow : n.LastSeen,
+                        healthy     = local || n.IsHealthy,
+                        local,
+                    };
+                }));
+            }).RequireAuthorization();
+
         var opts = app.Services.GetService<IOptions<ReplicationOptions>>()?.Value;
         if (opts is null || !opts.Enabled) return;
-
-        // ── Node list (authenticated — management use) ────────────────────────
-        app.MapGet("/api/replication/nodes", (NodeRegistry registry) =>
-            Results.Ok(registry.GetAll().Select(n => new
-            {
-                id          = n.Id.Value,
-                address     = n.BaseAddress,
-                lastSeenUtc = n.LastSeen,
-                healthy     = n.IsHealthy,
-            }))).RequireAuthorization();
 
         // ── Peer probe — authenticated by the replication shared secret ───────
         // Caller announces itself; this node replies with its own identity.
