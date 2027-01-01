@@ -41,6 +41,9 @@ cd .. && dotnet publish src/Ameto.Server -c Release -r <win-x64|linux-x64> \
 The output `publish/` folder contains `Ameto.Server[.exe]` + `wwwroot` — point the
 installer scripts below at it.
 
+> **Installed with `install.sh` or `install.ps1` of 1.1.0 or earlier?** Do not uninstall with that script: on Linux it
+> deletes the data before it asks. Read [Installed with an older script](#installed-with-an-older-script) first.
+
 ---
 
 ## Windows
@@ -57,6 +60,7 @@ cd install\windows
 
 Installs the **`Ameto`** Windows service to `C:\Program Files\Ameto`, data under
 `C:\ProgramData\Ameto`, config at `C:\Program Files\Ameto\config.yml`.
+The uninstaller names the data folder and deletes it only on a Yes; a silent uninstall keeps it.
 `-SkipClient` reuses an already-built `wwwroot` (faster when only the backend changed).
 
 ### Option B — script (register a published binary as a service)
@@ -65,10 +69,13 @@ From an **elevated PowerShell 7**, against a `publish/` folder (see Requirements
 
 ```powershell
 cd install\windows
-.\install.ps1 -BinaryPath ..\..\publish\Ameto.Server.exe -HttpPort 5341
-# uninstall:
+.\install.ps1 -BinaryPath ..\..\publish\Ameto.Server.exe
+# options: -HttpPort 5341  -DataDirectory C:\ProgramData\Ameto\data  -InstallDir 'C:\Program Files\Ameto'
+# uninstall (asks before it deletes the data):
 .\install.ps1 -Uninstall
 ```
+
+What an upgrade and an uninstall do with the data: [below](#upgrade-uninstall-and-the-data-installsh-and-installps1).
 
 **Manage:** `Get-Service Ameto` · `Restart-Service Ameto` · `Stop-Service Ameto` ·
 logs go to `logs\` in the data directory, warnings and errors also to the Windows Event Log.
@@ -85,7 +92,7 @@ registers/starts a hardened systemd unit:
 cd install/linux
 sudo ./install.sh --binary /path/to/publish/Ameto.Server
 # options: --port 5341  --data /var/lib/ameto/data  --install-dir /opt/ameto
-# uninstall:
+# uninstall (asks before it deletes the data); the script is also kept in /opt/ameto:
 sudo ./install.sh --uninstall
 ```
 
@@ -98,6 +105,46 @@ systemctl restart ameto
 ```
 
 Config lives at `/opt/ameto/config.yml` (preserved across re-installs).
+
+---
+
+## Upgrade, uninstall and the data (`install.sh` and `install.ps1`)
+
+**Run over an install that is there, the script upgrades it.** `config.yml` stays as it is and the server goes on with
+the data where it is. `--port` (`-HttpPort`) changes the port. `--data` (`-DataDirectory`) naming another directory
+than the one in use is refused before anything is changed, and the script prints the commands that move the data there.
+Move it with them and run the script again.
+
+**`--uninstall` (`-Uninstall`) names the data directory and deletes it only after you type `yes`.** Any other answer
+keeps it, and so does a run without a terminal. The data stays where it is, `config.yml` stays with it, the script
+prints both, and a later install goes on with them.
+
+**Which directory that is** stands in `DataDirectory` of `config.yml`. A relative one counts from `/opt/ameto` on
+Linux, and from `C:\Windows\System32` for a Windows service.
+
+### Installed with an older script
+
+The scripts of 1.1.0 and earlier printed the port and the data directory you gave them, but the server used neither.
+
+| | Linux | Windows, `install.ps1` |
+|---|---|---|
+| The server listens on | 5341 | 5341 |
+| The data is in | `/opt/ameto/data` | `C:\Windows\System32\data` |
+| What the old uninstall does | **Deletes the data, whatever you answer** | Names a wrong directory and leaves the data |
+
+If you changed `config.yml` since, what it says holds. So:
+
+- **To upgrade,** run the new script over the install, or update from **Settings → Updates**. The data stays where it is.
+- **To uninstall,** use the script of 1.1.1 or later: from a release archive, or on Linux `/opt/ameto/install.sh` **once
+  the install has been upgraded**. Before that the file there is the old one.
+- **To move the data** to `/var/lib/ameto/data` or `C:\ProgramData\Ameto\data`, run the new script with `--data`
+  (`-DataDirectory`) and follow the commands it prints.
+
+**`setup.exe`** uses the port and the folder chosen in it on a first install, and always did. Two things were wrong in
+1.1.0 and earlier. Installed again after its own uninstall, it went on with the port and the folder in the `config.yml`
+that was left, whatever the wizard was told. And where that file named another folder than the wizard, the uninstaller
+offered to delete the wrong one. Since 1.1.1 the wizard shows what `config.yml` has, and the uninstaller names the
+folder the server uses.
 
 ---
 

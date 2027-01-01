@@ -124,6 +124,7 @@ var
   DataDirPage:   TInputDirWizardPage;
   UninstDataDir: String;   // resolved in InitializeUninstall for the uninstall prompt
   PrevInstallDir: String;  // '' on a fresh install
+  DetectedFor:    String;  // the program folder that was looked up
   PrevPort:       String;  // port parsed from the existing config.yml ('' if unknown)
   PrevDataDir:    String;  // data dir of the existing install ('' if unknown)
   LoginNote:      String;  // what to sign in with, for the Finished page ('' on a silent run)
@@ -142,8 +143,28 @@ end;
 
 { ── Existing-install detection (upgrade path) ─────────────────────────────── }
 
-{ Reads `Key: value` from a YAML file (first match, comments stripped).
-  Good enough for the flat scalars the installer itself writes. }
+{ The text between the quote a YAML value begins with and its closing one. }
+function Unquoted(const S: String): String;
+var
+  I: Integer;
+begin
+  Result := '';
+  I := 2;
+  while I <= Length(S) do
+  begin
+    if S[I] = S[1] then
+    begin
+      { '' inside single quotes is one quote. }
+      if (S[1] <> '''') or (I = Length(S)) or (S[I + 1] <> '''') then Exit;
+      I := I + 1;
+    end;
+    Result := Result + S[I];
+    I := I + 1;
+  end;
+end;
+
+{ Reads `Key: value` from a YAML file (first match, comments and quotes stripped).
+  Good enough for the flat scalars the installers themselves write. }
 function TryReadYamlValue(const Path, Key: String; var Value: String): Boolean;
 var
   Lines: TArrayOfString;
@@ -158,8 +179,13 @@ begin
     if Pos(Key + ':', L) = 1 then
     begin
       L := Trim(Copy(L, Length(Key) + 2, Length(L)));
-      P := Pos('#', L);
-      if P > 0 then L := Trim(Copy(L, 1, P - 1));
+      if (L <> '') and ((L[1] = '"') or (L[1] = '''')) then
+        L := Unquoted(L)
+      else
+      begin
+        P := Pos(' #', ' ' + L);
+        if P > 0 then L := Trim(Copy(L, 1, P - 1));
+      end;
       Value  := L;
       Result := L <> '';
       Exit;
@@ -185,6 +211,33 @@ begin
     end;
 end;
 
+{ A folder as it can stand in config.yml. Plain scalars keep backslashes literal, but forward slashes
+  read cleaner and are what the Linux/PS installers write. }
+function YamlPath(const Folder: String): String;
+begin
+  Result := Folder;
+  StringChangeEx(Result, '\', '/', True);
+  if (Pos(' #', Result) > 0) or (Pos('''', Result) > 0) then
+  begin
+    StringChangeEx(Result, '''', '''''', True);
+    Result := '''' + Result + '''';
+  end;
+end;
+
+{ The data folder as the server takes it from config.yml. A relative one counts from the system
+  folder, where Windows starts a service. Fallback where config.yml does not say. }
+function ServerDataDir(const ConfigPath, Fallback: String): String;
+begin
+  if not TryReadYamlValue(ConfigPath, 'DataDirectory', Result) then
+  begin
+    Result := Fallback;
+    Exit;
+  end;
+  StringChangeEx(Result, '/', '\', True);
+  if ExtractFileDrive(Result) = '' then Result := AddBackslash(ExpandConstant('{sys}')) + Result;
+  Result := RemoveBackslashUnlessRoot(ExpandFileName(Result));
+end;
+
 procedure DetectPreviousInstall;
 var
   S: String;
@@ -193,7 +246,11 @@ begin
   PrevPort       := '';
   PrevDataDir    := '';
 
-  if RegQueryStringValue(HKLM, UninstKey, 'InstallLocation', S) and (S <> '') then
+  { A config.yml in the chosen folder is the one the server will read. It can be there with nothing
+    in the registry: from install.ps1, or left by an uninstall that kept the data. }
+  if FileExists(AddBackslash(WizardDirValue) + 'config.yml') then
+    PrevInstallDir := RemoveBackslashUnlessRoot(WizardDirValue)
+  else if RegQueryStringValue(HKLM, UninstKey, 'InstallLocation', S) and (S <> '') then
     PrevInstallDir := RemoveBackslashUnlessRoot(S);
 
   { Data dir marker written by every install (also covers custom locations). }
@@ -203,12 +260,28 @@ begin
   begin
     if TryReadYamlValue(PrevInstallDir + '\config.yml', 'HttpPort', S) and IsValidPort(S) then
       PrevPort := S;
-    if (PrevDataDir = '') and TryReadYamlValue(PrevInstallDir + '\config.yml', 'DataDirectory', S) then
-      PrevDataDir := S;
+    { What the server reads goes before the marker: config.yml may have been edited since. }
+    PrevDataDir := ServerDataDir(PrevInstallDir + '\config.yml', PrevDataDir);
   end;
 end;
 
 { ── Wizard: ask for the HTTP port + data directory ────────────────────────── }
+procedure FillFromPreviousInstall;
+begin
+  DetectPreviousInstall;
+  DetectedFor := WizardDirValue;
+
+  if PrevPort <> '' then
+    PortPage.Values[0] := PrevPort
+  else
+    PortPage.Values[0] := '5341';
+
+  if PrevDataDir <> '' then
+    DataDirPage.Values[0] := PrevDataDir
+  else
+    DataDirPage.Values[0] := ExpandConstant('{commonappdata}\' + DataSubDir);
+end;
+
 procedure InitializeWizard;
 var
   PortHint: String;
@@ -227,10 +300,6 @@ begin
     'On which port should Ameto listen?',
     PortHint);
   PortPage.Add('HTTP port:', False);
-  if PrevPort <> '' then
-    PortPage.Values[0] := PrevPort
-  else
-    PortPage.Values[0] := '5341';
 
   { Where to store logs/metrics/traces + Ameto.db. Kept separate from the program
     files (Program Files) so upgrades never touch it. On an upgrade the page is
@@ -242,15 +311,15 @@ begin
     'folder. It is preserved across upgrades; the uninstaller asks before deleting it.',
     False, '');
   DataDirPage.Add('Data folder:');
-  if PrevDataDir <> '' then
-    DataDirPage.Values[0] := PrevDataDir
-  else
-    DataDirPage.Values[0] := ExpandConstant('{commonappdata}\' + DataSubDir);
+  FillFromPreviousInstall;
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;
 begin
   Result := True;
+  { Another program folder can hold another config.yml. }
+  if (CurPageID = wpSelectDir) and (CompareText(WizardDirValue, DetectedFor) <> 0) then
+    FillFromPreviousInstall;
   if (CurPageID = PortPage.ID) and (not IsValidPort(Trim(PortPage.Values[0]))) then
   begin
     MsgBox('Please enter a valid TCP port (1-65535).', mbError, MB_OK);
@@ -309,16 +378,12 @@ end;
 { ── Generate config.yml only when absent (preserve user edits on upgrade) ──── }
 procedure WriteDefaultConfig(const Path, Port, DataDir: String);
 var
-  Yaml, D: String;
+  Yaml: String;
 begin
-  { YAML plain scalars keep backslashes literal, but forward slashes read
-    cleaner and are what the Linux/PS installers write. }
-  D := DataDir;
-  StringChangeEx(D, '\', '/', True);
   Yaml :=
     'Ameto:' + NL +
     '  NodeId: 0' + NL +
-    '  DataDirectory: ' + D + NL +
+    '  DataDirectory: ' + YamlPath(DataDir) + NL +
     '  HttpPort: ' + Port + NL +
     NL +
     '  SslCertPath: ""' + NL +
@@ -359,22 +424,6 @@ end;
   may run over an install that has them. Its log says which it was, before the
   line that it is listening. Since: when the service was started, as the log
   writes a time. }
-{ config.yml says where the server writes its log: it may have been there before this run, with a
-  folder the wizard does not know of. A relative one counts from the system folder, where Windows
-  starts a service. }
-function LogFolder(const ConfigPath, DataDir: String): String;
-var
-  Folder: String;
-begin
-  if TryReadYamlValue(ConfigPath, 'DataDirectory', Folder) then
-    Folder := RemoveQuotes(Folder)
-  else
-    Folder := DataDir;
-  StringChangeEx(Folder, '/', '\', True);
-  if ExtractFileDrive(Folder) = '' then Folder := AddBackslash(ExpandConstant('{sys}')) + Folder;
-  Result := AddBackslash(Folder) + 'logs\';
-end;
-
 function ReadLoginNote(const LogDir, Since: String): String;
 var
   Lines: TArrayOfString;
@@ -429,7 +478,7 @@ end;
 { ── Register + start the service after files are in place ─────────────────── }
 procedure CurStepChanged(CurStep: TSetupStep);
 var
-  DataDir, ConfigPath, ExePath, Port, BinPath, D, StartedAt: String;
+  DataDir, ConfigPath, ExePath, Port, BinPath, StartedAt, ServiceKey: String;
 begin
   if CurStep <> ssPostInstall then Exit;
 
@@ -462,12 +511,8 @@ begin
     if (PrevPort <> '') and (Port <> PrevPort) then
       UpdateYamlValue(ConfigPath, 'HttpPort', Port);
     if (PrevDataDir <> '') and (CompareText(DataDir, PrevDataDir) <> 0) then
-    begin
       { Point the server at the new folder; the old data stays where it was. }
-      D := DataDir;
-      StringChangeEx(D, '\', '/', True);
-      UpdateYamlValue(ConfigPath, 'DataDirectory', D);
-    end;
+      UpdateYamlValue(ConfigPath, 'DataDirectory', YamlPath(DataDir));
   end;
 
   { Create the service if it doesn't exist yet. The binPath is quoted INSIDE the
@@ -498,15 +543,17 @@ begin
     gen2. Same knob the Docker image sets via ENV; the SCM passes this
     multi-string value to the service process as environment variables. Written
     AFTER service creation (sc create must own the key) and on every upgrade so
-    existing installs pick it up too. }
-  RegWriteMultiStringValue(HKLM, 'SYSTEM\CurrentControlSet\Services\{#ServiceName}',
-    'Environment', 'DOTNET_GCConserveMemory=5');
+    existing installs pick it up too. Not over an environment that is there: a
+    data folder named in it (Ameto__DataDirectory) would be lost with it. }
+  ServiceKey := 'SYSTEM\CurrentControlSet\Services\{#ServiceName}';
+  if not RegValueExists(HKLM, ServiceKey, 'Environment') then
+    RegWriteMultiStringValue(HKLM, ServiceKey, 'Environment', 'DOTNET_GCConserveMemory=5');
 
   { Start (or restart, after an upgrade stop) the service. }
   StartedAt := GetDateTimeString('yyyy-mm-dd hh:nn:ss', '-', ':');
   RunHidden(ExpandConstant('{sys}\net.exe'), 'start {#ServiceName}');
 
-  if not WizardSilent then LoginNote := ReadLoginNote(LogFolder(ConfigPath, DataDir), StartedAt);
+  if not WizardSilent then LoginNote := ReadLoginNote(AddBackslash(ServerDataDir(ConfigPath, DataDir)) + 'logs\', StartedAt);
 end;
 
 { Resolve the (possibly custom) data dir up-front, before any uninstall step. }
@@ -515,6 +562,18 @@ begin
   Result := True;
   if not RegQueryStringValue(HKLM, 'Software\Ameto', 'DataDirectory', UninstDataDir) then
     UninstDataDir := ExpandConstant('{commonappdata}\' + DataSubDir);
+  { What the server reads goes before the marker: config.yml may have been edited since. }
+  UninstDataDir := ServerDataDir(ExpandConstant('{app}\config.yml'), UninstDataDir);
+end;
+
+{ A folder that holds more than the data, whatever config.yml says: never deleted. }
+function IsSharedFolder(const Folder: String): Boolean;
+begin
+  Result := (Length(RemoveBackslash(Folder)) <= 2) or
+            (CompareText(Folder, ExpandConstant('{sys}')) = 0) or
+            (CompareText(Folder, ExpandConstant('{win}')) = 0) or
+            (CompareText(Folder, ExpandConstant('{autopf}')) = 0) or
+            (CompareText(Folder, ExpandConstant('{commonappdata}')) = 0);
 end;
 
 { ── Uninstall: stop + remove the service, optionally the data ─────────────── }
@@ -531,10 +590,12 @@ begin
   else if CurUninstallStep = usPostUninstall then
   begin
     DataDir := UninstDataDir;
-    if DirExists(DataDir) then
+    { A silent uninstall has nobody to ask, and keeps it. }
+    if DirExists(DataDir) and not UninstallSilent and not IsSharedFolder(DataDir) then
       if MsgBox('Remove the Ameto data directory too?' + #13#10 + #13#10 +
                 DataDir + #13#10 + #13#10 +
-                'This permanently deletes all stored logs, metrics and traces.',
+                'Yes permanently deletes all stored logs, metrics, traces and accounts. ' +
+                'No keeps them there, and a later installation goes on with them.',
                 mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
         DelTree(DataDir, True, True, True);
     { Remove our registry marker. }

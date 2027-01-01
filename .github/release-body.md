@@ -13,6 +13,21 @@ A script that reads `GET /api/diagnostics` or `GET /api/replication/nodes` needs
 or delete. Keys that exist go on working with the rights they have, so look through **Settings → API Keys** after the
 upgrade: the list says who made each key and what it covers.
 
+**Installed on Linux with `install.sh`? Do not uninstall with the script of 1.1.0 or earlier: it deletes the data even if
+you answer N.** That script also ignored `--port` and `--data`: the server listens on 5341 and its data is in
+`/opt/ameto/data`, whatever the script printed.
+
+- To uninstall, use the `install.sh` of this release. It names the directory the server really uses and deletes it only
+  after you type `yes`.
+- To upgrade, run it over the install. The data stays where it is, and `/opt/ameto/install.sh` becomes the new script;
+  an update from **Settings → Updates** replaces it too.
+
+**Installed on Windows with `install.ps1`?** That script ignored `-HttpPort` and `-DataDirectory` the same way, and the
+data is in `C:\Windows\System32\data`. Its uninstall names another directory and leaves the data where it is.
+
+How to move the data to a better place:
+[install guide](https://github.com/AMeto-Labs/AMeto-Observability/blob/main/install/README.md#installed-with-an-older-script).
+
 ## Upgrading from 1.0.7.179 or earlier
 
 **Traces recorded by those releases are set aside, not read or converted**: trace files have a new format. The first
@@ -76,7 +91,8 @@ Manage: `Restart-Service Ameto` · `Stop-Service Ameto`
 Expand-Archive ameto-__VERSION__-win-x64.zip -DestinationPath ameto
 cd ameto
 # register as a service (from an elevated PowerShell 7):
-.\install.ps1 -BinaryPath .\Ameto.Server.exe -HttpPort 5341
+.\install.ps1 -BinaryPath .\Ameto.Server.exe
+# options: -HttpPort 5341  -DataDirectory C:\ProgramData\Ameto\data
 # …or just run it in the foreground:
 .\Ameto.Server.exe
 ```
@@ -87,6 +103,7 @@ cd ameto
 mkdir ameto && tar -xzf ameto-__VERSION__-linux-x64.tar.gz -C ameto && cd ameto
 # creates user `ameto`, installs to /opt/ameto, data in /var/lib/ameto/data, starts the service:
 sudo ./install.sh --binary ./Ameto.Server
+# options: --port 5341  --data /var/lib/ameto/data
 systemctl status ameto
 journalctl -u ameto -f
 ```
