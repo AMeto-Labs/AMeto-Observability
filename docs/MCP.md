@@ -326,7 +326,8 @@ that signal: one that reads the logs, `traces_search`, `metrics_catalog`.
 With `group_by`, an alert for each group, or with `per_group: false` one for the group furthest past the threshold;
 `comparator`, `window` (5 minutes by default, at least one), `for`, `severity`. The rule goes through the checks the
 page saves one by ([API](API.md#alerts)), and a refusal begins with the argument it is about: `filter: …`,
-`group_by: …`.
+`group_by: …`. A character that does not show, such as one that turns the direction of the writing, is refused anywhere in it: the
+admin has to read the rule that will work.
 
 **It is judged as a search is, and then kept as a [saved query](#saved-queries) is.** The filter passes the guard in
 the same words; a hidden field can be counted and grouped by, and not summed or put against a threshold of its own;
@@ -346,12 +347,22 @@ counts them in.
 - A value a person typed into a filter stands as `(hidden)` where a rule or a detector hides it, and is not turned into a
   token. A rule whose filter the guard would refuse — one that orders a hidden field — is listed by its name and its state, without its
   filter and its numbers. Names, reasons of silences and the keys of groups go past the rules and the detectors.
-- The value of a rule that sums a hidden field is not shown, nor one that reads as an identifier.
+- The value of a rule that sums a hidden field is not shown, nor one that reads as an identifier, nor — of a rule in
+  force, which adds up what an answer leaves out — a sum, a `min`, a `max` or an `avg` of a billion or more, unless a
+  `keep` rule shows the field. The threshold, which somebody wrote, is.
+- Groups of one value, and groups whose values are hidden, come in the order of their keys as the answer shows them:
+  any other would say how the hidden ones compare. So do the values of a label in `metrics_catalog`. A rule keeps of a
+  key longer than 256 characters its beginning alone, and such a key is shown as `(a text too long to show)`, but for a template
+  and the like and a field a `keep` rule shows: of a card number cut in two no detector knows the half.
+- Of a rule saved since its last check the state is not shown: it is that of the rule as it was.
 - A limited profile gets no entry of a rule's history from before the rule was last changed: it may have been of other
   services then. Any other is told that there was one, without the numbers.
 - What is wrong with a rule that cannot be checked or sent is on the Alerts page, and not in an answer: the words
   may quote a value or an address.
-- A rule that names the service `ameto-mcp` is listed only to a profile that has the service by name.
+- A rule that watches the assistants' own calls is not listed, or the assistant would read how near it is to being
+  noticed: one that names the service `ameto-mcp` — but to a profile given that service by name —, and one that names no service and has a field of [the record of calls](#the-record-of-calls)
+  little else has — `RefusalKind`, `Refusal`, `Repeats`, `Masked`, `MaskedBy`, `Tool`, `ToolId`, `Profile`, `ProfileId` — or the words
+  `AI call`. One on `Status` or `ElapsedMs` alone could be of anything and is listed: name the service in it.
 
 A draft is read back by its profile alone, with the tokens it was written with. `draft` with its id writes a draft that
 still waits anew. At most 20 wait at a time, and then the assistant is told to replace one or to ask for a decision.
@@ -1193,6 +1204,11 @@ asked only about the spans the profile sees.
 - **An alert rule goes on comparing what it was approved with.** A token in it is the value from the moment it
   is saved, on the Alerts page too, and its notifications name the values of its groups as they are stored: they
   go to people. Of a rule an assistant is told only what [Alert tools](#alert-tools) says.
+- **Which groups a rule in force tracks can be learnt.** Of more groups with one value than it may track, it takes up those
+  first whose keys come first as they are stored, and the assistant sees the tokens of the ones it tracks: one yes or no
+  about their order for each rule an admin approves.
+- **A rule that names no service counts the assistants' calls with the other events**, as it does for people, and its value
+  is shown to a profile of every service. A rule an assistant proposes leaves them out.
 - **Built-in fields are never hidden**: the timestamp, level, service, trace and span ids, event
   references. Of a span: its ids, service, kind, status, start and duration — and its name, but
   for a rule on `@name` for traces.
@@ -1266,7 +1282,7 @@ Every call is written to the log store as an event of the service `ameto-mcp`, w
 | `Filter` | The filter a search asked with. For a published tool, its template with the call's arguments in place — what the arguments alone do not show. As written and whole: a token in it is still a token, and the filter with the value in the token's place is not kept anywhere. Absent when the call had no filter. |
 | `Saved` | What the call saved for people: `query “Slow payments”`, `draft “Payments fail”`. Absent on a call that saved nothing. |
 | `Refusal` | Why a refused call was refused. |
-| `RefusalKind` | The same in one word: `input` (the arguments: a filter that does not parse, an unknown parameter, a bad cursor or time, a cursor handed on by another search), `limit` (calls per minute, AI searches at once, the server's search slots, the 10 000 spans one answer reads of a trace), `masking` (a hidden field asked about in a way that would spell it out, or a token nobody was given), `scope` (a tool, a service, an event, a trace or a span the profile does not reach), `unavailable` (the log store, or for a trace tool the trace store, has shut down — or, for `traces_get`, the trace store was not whole while the call read it, and what it asked for was not in what it read). An alert rule on `RefusalKind = 'masking'` watches for an assistant probing hidden values. |
+| `RefusalKind` | The same in one word: `input` (the arguments: a filter that does not parse, an unknown parameter, a bad cursor or time, a cursor handed on by another search), `limit` (calls per minute, AI searches at once, the server's search slots, the 10 000 spans one answer reads of a trace), `masking` (a hidden field asked about in a way that would spell it out, or a token nobody was given), `scope` (a tool, a service, an event, a trace or a span the profile does not reach), `unavailable` (the log store, or for a trace tool the trace store, has shut down — or, for `traces_get`, the trace store was not whole while the call read it, and what it asked for was not in what it read). An alert rule on `@service = 'ameto-mcp' and RefusalKind = 'masking'` watches for an assistant probing hidden values, and `alerts_list` does not show it ([Alert tools](#alert-tools)). |
 | `Repeats` | On a call refused because the profile's minute was spent: which such refusal of that minute it is, from `1`. Only the 1st, 2nd, 4th, 8th… are written down, so a client that keeps asking fills no store, and the last record of a minute says about how many calls there were. Absent on every other call. |
 | `Client` | The client's name and version, when it gives them, and the protocol revision it spoke: `my-agent 1.4 · MCP 2026-07-28`. |
 

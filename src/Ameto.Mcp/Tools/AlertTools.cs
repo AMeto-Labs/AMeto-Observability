@@ -60,8 +60,8 @@ internal sealed class AlertTools(IServiceProvider services, McpStore store, Metr
     {
         string? only   = call.Str("rule");
         bool    firing = call.Bool("firing") ?? false;
-        var     states = _evaluator!.GetStates().ToDictionary(static state => state.RuleId, StringComparer.Ordinal);
-        var     silent = _evaluator.GetSilences().ToLookup(static silence => silence.RuleId, StringComparer.Ordinal);
+        var     states = States();
+        var     silent = _evaluator!.GetSilences().ToLookup(static silence => silence.RuleId, StringComparer.Ordinal);
         var     stats  = new MaskStats();
 
         var rules = new List<(RuleView View, AlertStateSnapshot? State)>();
@@ -113,6 +113,14 @@ internal sealed class AlertTools(IServiceProvider services, McpStore store, Metr
         return new ToolResult { Text = head + sb, Events = shown + draftsShown, Stats = stats, Status = whole ? ToolResult.Ok : ToolResult.Trimmed };
     }
 
+    /// <summary>
+    /// What the last check found, of the rules that were checked since they were last saved. Until then the state is that of the
+    /// rule as it was: of another filter it may be, another service, or keys that the rules hide and the new ones are not.
+    /// </summary>
+    private Dictionary<string, AlertStateSnapshot> States() =>
+        _evaluator!.GetStates().Where(state => _rules!.SavedAt(state.RuleId) is { } saved && state.EvaluatedAt >= saved)
+                   .ToDictionary(static state => state.RuleId, StringComparer.Ordinal);
+
     private static bool IsFiring(AlertRule rule, AlertStateSnapshot? state) => rule.Enabled && state?.State == AlertState.Firing;
 
     private static void Define(StringBuilder sb, RuleView view) =>
@@ -127,15 +135,15 @@ internal sealed class AlertTools(IServiceProvider services, McpStore store, Metr
         sb.Append("\n[").Append(rule.Id).Append("] ").Append(EventTable.OneLine(view.Name, 200)).Append(" · ").Append(rule.Severity.ToString().ToLowerInvariant())
           .Append(" · ").Append(!rule.Enabled ? "off" : state?.State switch
           {
-              AlertState.Firing => "FIRING", AlertState.Pending => "past the threshold, not yet for long enough", AlertState.NoData => "no data", _ => "ok",
+              AlertState.Firing => "FIRING", AlertState.Pending => "past the threshold, not yet for long enough", AlertState.NoData => "no data",
+              null => "not checked since it was last saved", _ => "ok",
           }).Append('\n');
         Define(sb, view);
 
         if (rule.Enabled && state is not null)
         {
             sb.Append("  now: ");
-            if (state.EvaluatedAt <= DateTimeOffset.UnixEpoch) sb.Append("not checked yet");
-            else sb.Append(view.Number(state.LastValue)).Append(" at ").Append(At(state.EvaluatedAt));
+            sb.Append(view.Number(state.LastValue)).Append(" at ").Append(At(state.EvaluatedAt));
             if (state.State == AlertState.Firing && state.LastFiredAt is { } fired) sb.Append(" · last sent ").Append(At(fired));
             if (state.AckedAt is not null) sb.Append(" · acknowledged");
             // The words of a fault tell of a value it met, and those of the server of the server.
@@ -146,8 +154,9 @@ internal sealed class AlertTools(IServiceProvider services, McpStore store, Metr
             if (state.Groups is { Count: > 0 } all)
             {
                 sb.Append("  groups: ").Append(state.GroupsFiring).Append(" firing of ").Append(state.GroupsTotal).Append('\n');
-                foreach (var group in all.Take(groups))
-                    sb.Append("    ").Append(view.Group(group.Key)).Append("  ").Append(group.Value is { } value ? view.Number(value) : "no data")
+                foreach (var (group, label) in view.Pick(all, groups, static group => group.Key, static group => group.Value ?? double.NaN,
+                                                         static group => group.State switch { AlertState.Firing => 0, AlertState.Pending => 1, _ => 2 }))
+                    sb.Append("    ").Append(label).Append("  ").Append(group.Value is { } value ? view.Number(value) : "no data")
                       .Append(group.State switch { AlertState.Firing => "  FIRING" + (group.FiringSince is { } since ? " since " + At(since) : ""), AlertState.Pending => "  past the threshold", _ => "" })
                       .Append(group.AckedAt is not null ? ", acknowledged" : "").Append('\n');
                 if (all.Count > groups) sb.Append("    … ").Append(all.Count - groups).Append(" more\n");
@@ -179,7 +188,7 @@ internal sealed class AlertTools(IServiceProvider services, McpStore store, Metr
         string? only  = call.Str("rule");
         var     stats = new MaskStats();
 
-        var states = _evaluator!.GetStates().ToDictionary(static state => state.RuleId, StringComparer.Ordinal);
+        var states = States();
         var views  = new Dictionary<string, RuleView?>(StringComparer.Ordinal);
         RuleView? ViewOf(string id)
         {
@@ -193,7 +202,7 @@ internal sealed class AlertTools(IServiceProvider services, McpStore store, Metr
         var  sb    = new StringBuilder();
         int  shown = 0;
         bool more  = false;
-        foreach (var entry in _evaluator.GetHistory(int.MaxValue))
+        foreach (var entry in _evaluator!.GetHistory(int.MaxValue))
         {
             if (entry.At < from || entry.At > to || only is not null && entry.RuleId != only || ViewOf(entry.RuleId) is not { } view) continue;
             // Before it was last saved the rule may have been another, over what this profile does not read.
@@ -205,7 +214,7 @@ internal sealed class AlertTools(IServiceProvider services, McpStore store, Metr
               .Append(EventTable.OneLine(view.Name, 120));
             if (entry.GroupId is { } group) sb.Append(" · ").Append(LabelOf(view, states.GetValueOrDefault(entry.RuleId), group));
             if (isOfAnother) sb.Append("  (before the rule was last changed)");
-            else if (entry.State == AlertState.Firing) sb.Append("  ").Append(view.Number(entry.Value)).Append(", threshold ").Append(view.Number(entry.Threshold));
+            else if (entry.State == AlertState.Firing) sb.Append("  ").Append(view.Number(entry.Value)).Append(", threshold ").Append(view.Threshold(entry.Threshold));
             sb.Append('\n');
             shown++;
         }
@@ -253,15 +262,15 @@ internal sealed class AlertTools(IServiceProvider services, McpStore store, Metr
         sb.Append("Nothing was saved.\n");
         Define(sb, view);
         sb.Append("\nnow: ").Append(view.Number(value)).Append(Past(value) ? " — past the threshold" : double.IsNaN(value) ? " — no verdict" : " — not past the threshold").Append('\n');
-        if (reading.Partial) sb.Append("note: PARTIAL — ").Append(reading.PartialReason ?? "the read stopped early").Append(".\n");
+        if (reading.Partial) sb.Append("note: PARTIAL — ").Append(reading.PartialReason is { } part ? FilterMask.Text(part, call.Policy, stats) : "the read stopped early").Append(".\n");
         LogTools.AppendLeftOut(sb, kept.LeftOut);
         stats.Merge(kept.LeftOut);
         if (rule.ReadsGroups && rule.GroupBy is { Length: > 0 })
         {
-            var acted = reading.Values.Select(group => AlertEvaluator.GroupCheckValue(rule, reading, group.Value)).ToArray();
-            sb.Append("groups: ").Append(acted.Count(Past)).Append(" past the threshold of ").Append(reading.GroupsFound).Append('\n');
-            for (int i = 0; i < Math.Min(acted.Length, AlertRule.DefaultMaxGroups); i++)
-                sb.Append("  ").Append(view.Group(reading.Values[i].Group.Parts)).Append("  ").Append(view.Number(acted[i])).Append(Past(acted[i]) ? "  past" : "").Append('\n');
+            var acted = reading.Values.Select(group => (group.Group.Parts, Value: AlertEvaluator.GroupCheckValue(rule, reading, group.Value))).ToList();
+            sb.Append("groups: ").Append(acted.Count(one => Past(one.Value))).Append(" past the threshold of ").Append(reading.GroupsFound).Append('\n');
+            foreach (var (group, label) in view.Pick(acted, AlertRule.DefaultMaxGroups, static one => one.Parts, static one => one.Value))
+                sb.Append("  ").Append(label).Append("  ").Append(view.Number(group.Value)).Append(Past(group.Value) ? "  past" : "").Append('\n');
         }
 
         bool whole  = !reading.Partial;

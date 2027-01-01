@@ -1,3 +1,4 @@
+using Ameto.Alerts;
 using Ameto.Query.Filtering;
 
 namespace Ameto.Mcp.Tools;
@@ -97,6 +98,57 @@ internal static class ServiceScope
         EndsWithNode one      => IsService(one.Property),
         RegexMatchNode one    => IsService(one.Property),
         _                     => false,
+    };
+
+    /// <summary>
+    /// Whether a rule is there to watch the AI's own calls though it does not name their service, as <c>RefusalKind = 'masking'</c>
+    /// does not: known by the words of the record in it. A profile that does not see the record is not told of such a rule, or it
+    /// would read there how near it is to being noticed, and what the other profiles do.
+    /// </summary>
+    public static bool WatchesTheCalls(AlertRule rule, FilterNode? condition, McpProfile profile)
+    {
+        if (FilterGuard.MaySee(profile, FilterGuard.AuditService) || profile.Services.Count > 0 || condition is not null && LeavesOutTheCalls(condition)) return false;
+        // In whatever function or spelling: these words are in no other log.
+        if (rule.Filter is { } text && new[] { "AI call", McpAudit.Fields.RefusalKind, McpAudit.Fields.MaskedBy, McpAudit.Fields.ProfileId, McpAudit.Fields.ToolId }
+                                           .Any(word => text.Contains(word, StringComparison.OrdinalIgnoreCase))) return true;
+        IEnumerable<string> fields = [.. condition is null ? [] : FieldsOf(condition), .. rule.GroupBy ?? [], .. rule.EffectiveMeasure.Property is { } property ? [property] : (string[])[]];
+        return fields.Any(static field => OfTheCallsAlone.Contains(FilterGuard.RulePath(field).Split('.')[0]));
+
+        bool LeavesOutTheCalls(FilterNode one) => one switch
+        {
+            AndNode => FilterGuard.Members(one).Exists(LeavesOutTheCalls),
+            OrNode  => FilterGuard.Members(one).TrueForAll(LeavesOutTheCalls),
+            CompareNode { Op: CompareOp.Ne, RightProperty: null, Value: string service } named =>
+                IsService(named.Property) && service.Equals(FilterGuard.AuditService, StringComparison.OrdinalIgnoreCase),
+            _       => IsConfined(one, profile),
+        };
+    }
+
+    /// <summary>The fields of a recorded call that little else has. Its <c>Status</c>, <c>ElapsedMs</c>, <c>Events</c> and the like are fields of anything.</summary>
+    private static readonly HashSet<string> OfTheCallsAlone = new(StringComparer.OrdinalIgnoreCase)
+    {
+        McpAudit.Fields.Refusal, McpAudit.Fields.RefusalKind, McpAudit.Fields.Repeats, McpAudit.Fields.Masked, McpAudit.Fields.MaskedBy,
+        McpAudit.Fields.Tool,    McpAudit.Fields.ToolId,      McpAudit.Fields.Profile, McpAudit.Fields.ProfileId,
+    };
+
+    private static IEnumerable<string> FieldsOf(FilterNode condition) => condition switch
+    {
+        AndNode or OrNode                                 => FilterGuard.Members(condition).SelectMany(FieldsOf),
+        NotNode not                                       => FieldsOf(not.Operand),
+        CompareNode { RightProperty: { } right } one      => [one.Property, right],
+        CompareNode one                                   => [one.Property],
+        InNode one                                        => [one.Property],
+        LikeNode one                                      => [one.Property],
+        StartsWithNode one                                => [one.Property],
+        ContainsNode one                                  => [one.Property],
+        EndsWithNode one                                  => [one.Property],
+        RegexMatchNode one                                => [one.Property],
+        LengthCompareNode one                             => [one.Property],
+        IsDefinedNode one                                 => [one.Property],
+        HasNode one                                       => [one.Property],
+        InSubqueryNode one                                => FieldsOf(one.Where).Prepend(one.Property),
+        // A function no search here takes: the rule is shown without its filter and its values.
+        _                                                 => [],
     };
 
     /// <summary>What a profile is told whose <paramref name="what"/> asks for a service it does not see.</summary>

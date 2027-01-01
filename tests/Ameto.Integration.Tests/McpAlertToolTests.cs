@@ -388,6 +388,27 @@ public sealed class McpAlertToolTests(McpEndpointTests.Host host) : IClassFixtur
         Assert.Contains("There is no rule with the id", await assistant.Refused("alerts_list", ("rule", id)));
     }
 
+    /// <summary>The record has a rule over it with no word of its service, as the guide gave one. The assistant would read in its value how near it is to being noticed.</summary>
+    [Theory]
+    [InlineData("RefusalKind = 'masking'", null, false)]
+    [InlineData("toLower(RefusalKind) = 'masking'", null, false)]
+    [InlineData("Tool = 'alerts_create' and Status = 'OK'", null, false)]
+    [InlineData("@mt like 'AI call%'", null, false)]
+    [InlineData("Status = 'Refused'", "Profile", false)]
+    [InlineData("Status = 'Refused'", null, true)]
+    [InlineData("@service = 'workshop' and Tool = 'hammer'", null, true)]
+    [InlineData("@service != 'ameto-mcp' and Tool = 'hammer'", null, true)]
+    public async Task ARuleThatWatchesTheCalls_IsKnownByItsWords(string filter, string? groupBy, bool isListed)
+    {
+        string id = await RuleAsync(LogRule("Watches", filter, groupBy: groupBy is null ? null : [groupBy]));
+        await CheckAsync();
+        await using var assistant = await AssistantAsync();
+        Assert.Equal(isListed, (await assistant.Ok("alerts_list")).Contains(id, StringComparison.Ordinal));
+        Assert.DoesNotContain(isListed ? "nothing of it" : id, await assistant.Ok("alerts_history"));
+        await using var watcher = await AssistantAsync(services: ["ameto-mcp"]);
+        Assert.DoesNotContain(id, await watcher.Ok("alerts_list"));   // it is of every service, and this profile of one
+    }
+
     // ── What is hidden ────────────────────────────────────────────────────────
 
     [Fact]
@@ -461,6 +482,85 @@ public sealed class McpAlertToolTests(McpEndpointTests.Host host) : IClassFixtur
         }
     }
 
+    private static string[] TokensIn(string text) => [.. McpTesting.Token.Matches(text).Select(static match => match.Value)];
+
+    /// <summary>
+    /// Groups of one value come in the order of their stored keys, and hidden values in the order of themselves: in an answer
+    /// either would say which of two hidden values is the greater, and beside an open key what it is.
+    /// </summary>
+    [Fact]
+    public async Task TheOrderOfTheGroups_SaysNothingOfWhatIsHiddenInThem()
+    {
+        string service = McpTesting.NewService();
+        await McpTesting.IngestAsync(await host.AdminAsync(), [.. Enumerable.Range(0, 30).Select(i =>
+            new McpTesting.Event(service, "Paid", "Error") { Properties = { ["CardNumber"] = $"41111111111111{i:00}", ["n"] = i } })]);
+        await using var assistant = await AssistantAsync(services: [service]);
+        string[] byCard = TokensIn(await assistant.Ok("logs_query", ("query", "select CardNumber, n order by n limit 30")));
+        Assert.Equal(30, byCard.Distinct().Count());
+
+        string[] previewed = TokensIn(await assistant.Ok("alerts_preview", ("signal", "logs"), ("group_by", new[] { "CardNumber" }), ("threshold", 1), ("window", "1h")));
+        Assert.Equal(20, previewed.Length);
+        Assert.Equal(previewed.Order(StringComparer.Ordinal), previewed);
+
+        // An open key with nothing in it beside the cards: the cards would stand among the amounts.
+        string mixed = await assistant.Ok("alerts_preview", ("signal", "logs"), ("measure", "count_of"), ("property", "NoSuchThing"), ("group_by", new[] { "CardNumber", "n" }), ("threshold", 1), ("window", "1h"));
+        string[] lines = [.. mixed.Split('\n').Where(static line => line.Contains(" · ", StringComparison.Ordinal) && line.StartsWith("  h:", StringComparison.Ordinal))];
+        Assert.Equal(20, lines.Length);
+        Assert.Equal(lines.Order(StringComparer.Ordinal), lines);
+
+        // The same of a rule in force, by the greatest card of each group: the values are hidden, and so is their order.
+        string id = await RuleAsync(LogRule("The greatest card", $"@service = '{service}' and n < 12", new { kind = "max", property = "CardNumber" }, groupBy: ["n"]));
+        string cards = await RuleAsync(LogRule("By card", $"@service = '{service}'", groupBy: ["CardNumber"]));
+        await CheckAsync();
+        string[] groups = [.. (await assistant.Ok("alerts_list", ("rule", id))).Split('\n').Where(static line => line.Contains("  (hidden)  FIRING", StringComparison.Ordinal)).Select(static line => line.Trim().Split(' ')[0])];
+        Assert.Equal(12, groups.Length);
+        Assert.Equal(groups.Order(StringComparer.Ordinal), groups);
+        string[] tokens = TokensIn(await assistant.Ok("alerts_list", ("rule", cards)));
+        Assert.Equal(20, tokens.Length);
+        Assert.Equal(tokens.Order(StringComparer.Ordinal), tokens);
+        // Five of the twenty stand in the list of rules, and not the five least cards.
+        string[] few = TokensIn(await assistant.Ok("alerts_list"));
+        Assert.Equal(5, few.Length);
+        Assert.NotEqual(byCard.Where(tokens.Contains).Take(5).Order(StringComparer.Ordinal), few);
+    }
+
+    [Fact]
+    public async Task TheOrderOfSpanGroupsAndOfLabels_SaysNothingEither()
+    {
+        await ReadyAsync(host);
+        string service = McpTesting.NewService(), metric = "order." + Guid.NewGuid().ToString("N")[..8];
+        long at = Ago(TimeSpan.FromMinutes(1));
+        Write(host, [.. Enumerable.Range(0, 12).Select(i =>
+            new Span(NewTraceId(), NewSpanId(), service, "POST /pay", at) { Duration = 100 * Ms, Attributes = [("Customer.Iin", $"9001013001{i:00}")] })]);
+        await GaugeAsync(metric, [.. Enumerable.Range(0, 30).Select(i => (service, "/pay", $"9001013001{i:00}", 1.0))]);
+        await using var assistant = await AssistantAsync(services: [service]);
+
+        string[] spans = TokensIn(await assistant.Ok("alerts_preview", ("signal", "traces"), ("group_by", new[] { ".Customer.Iin" }), ("threshold", 1)));
+        Assert.Equal(12, spans.Length);
+        Assert.Equal(spans.Order(StringComparer.Ordinal), spans);
+
+        string catalog = await assistant.Ok("metrics_catalog", ("metric", metric));
+        Assert.Contains(" … 30 values in all", catalog);
+        string[] labels = TokensIn(catalog);
+        Assert.Equal(20, labels.Length);
+        Assert.Equal(labels.Order(StringComparer.Ordinal), labels);
+        Assert.NotEmpty(spans.Except(labels));   // the twelve are the least: in the order of the values all of them would be shown
+    }
+
+    /// <summary>A rule keeps a long value cut, with a hash of the whole at its end: a card number cut in two is no card number to a detector.</summary>
+    [Fact]
+    public async Task ALongKey_IsNotShownByItsHalf()
+    {
+        string service = McpTesting.NewService(), before = new('x', 189);
+        await McpTesting.IngestAsync(await host.AdminAsync(),
+            new McpTesting.Event(service, "Short", "Error") { Properties = { ["Note"] = $"{before} 4111111111111111 {new string('y', 80)}", ["Kind"] = "kept" } });
+        await using var assistant = await AssistantAsync(services: [service]);
+        string text = await assistant.Ok("alerts_preview", ("signal", "logs"), ("group_by", new[] { "Note", "Kind" }), ("threshold", 1), ("window", "1h"));
+        Assert.Contains("(a text too long to show) · kept  1  past", text);
+        Assert.DoesNotContain("41111", text);
+        Assert.DoesNotContain("… #", text);
+    }
+
     [Fact]
     public async Task ASilence_IsShownWithItsReasonMasked()
     {
@@ -489,6 +589,32 @@ public sealed class McpAlertToolTests(McpEndpointTests.Host host) : IClassFixtur
         Assert.DoesNotContain("FIRED", await limited.Ok("alerts_history", ("rule", id)));
         await using var whole = await AssistantAsync();
         Assert.Contains($"[{id}] Is mine  (before the rule was last changed)", await whole.Ok("alerts_history", ("rule", id)));
+    }
+
+    /// <summary>Until a changed rule is checked its state is that of the rule as it was: here of another service, and by a key that is hidden.</summary>
+    [Fact]
+    public async Task WhatTheLastCheckFoundBeforeAChange_IsNotShown()
+    {
+        var (mine, other) = await ShopAsync();
+        string id = await RuleAsync(LogRule("Changes", $"@service = '{other}'", new { kind = "max", property = "Amount" }, groupBy: ["CardNumber"]));
+        await CheckAsync();
+        await Task.Delay(20);
+        var admin = await host.AdminAsync();
+        (await admin.PutAsJsonAsync($"/api/alerts/{id}", LogRule("Changes", $"@service = '{mine}'", new { kind = "max", property = "Amount" }, groupBy: ["n"]))).EnsureSuccessStatusCode();
+
+        await using var assistant = await AssistantAsync(services: [mine]);
+        string text = await assistant.Ok("alerts_list", ("rule", id));
+        Assert.Contains("Changes · warning · not checked since it was last saved", text);
+        Assert.DoesNotContain("now:", text);
+        Assert.DoesNotContain("groups:", text);
+        Assert.Empty(TokensIn(text));
+        Assert.DoesNotContain(id, await assistant.Ok("alerts_list", ("firing", true)));
+
+        await Task.Delay(20);
+        await CheckAsync();
+        text = await assistant.Ok("alerts_list", ("rule", id));
+        Assert.Contains("Changes · warning · FIRING", text);
+        Assert.Contains("now: 300 at", text);
     }
 
     // ── Trying a rule out ─────────────────────────────────────────────────────
@@ -524,6 +650,32 @@ public sealed class McpAlertToolTests(McpEndpointTests.Host host) : IClassFixtur
         Assert.DoesNotContain("4111111111111111", text);
     }
 
+    /// <summary>What a profile tries out is shown as a table shows it: a sum of money is a great number, and no identifier.</summary>
+    [Fact]
+    public async Task AGreatSum_IsShownInAPreview()
+    {
+        string service = McpTesting.NewService();
+        await McpTesting.IngestAsync(await host.AdminAsync(),
+            new(service, "x") { Properties = { ["Paid"] = 1_500_000_000L } }, new(service, "x") { Properties = { ["Paid"] = 1_000_000_001L } });
+        await using var assistant = await AssistantAsync(services: [service]);
+        string text = await assistant.Ok("alerts_preview", ("signal", "logs"), ("measure", "sum"), ("property", "Paid"), ("threshold", 2_000_000_000), ("window", "10m"));
+        Assert.Contains("fires when: >= 2000000000 over 10m", text);
+        Assert.Contains("now: 2500000001 — past the threshold", text);
+    }
+
+    [Theory]
+    [InlineData("""{ "signal": "logs", "filter": "Note = 'paid \u202E'" }""",                          "filter: ")]
+    [InlineData("""{ "signal": "logs", "group_by": ["No\u200Bte"] }""",                                 "group_by: ")]
+    [InlineData("""{ "signal": "metrics", "metric": "m", "labels": { "route": "/pay\u2066" } }""",       "labels: ")]
+    [InlineData("""{ "signal": "traces", "measure": "traces", "trace_search": { "name": "\u202Dpay" } }""", "trace_search: ")]
+    public async Task ACharacterThatDoesNotShow_IsInNothingAnAdminApproves(string args, string argument)
+    {
+        await using var assistant = await AssistantAsync();
+        var given = JsonDocument.Parse(args).RootElement.EnumerateObject().Select(static one => (one.Name, (object?)one.Value));
+        Assert.Contains(argument + "it holds a character that does not show", await assistant.Refused("alerts_create", Rule("x", [("threshold", 1), .. given])));
+        Assert.Empty(await DraftsOf(assistant));
+    }
+
     [Fact]
     public async Task ARuleOverSpansOrAMetric_IsTriedOutToo()
     {
@@ -545,7 +697,7 @@ public sealed class McpAlertToolTests(McpEndpointTests.Host host) : IClassFixtur
         Assert.Contains("now: 7 ", byLabel);
         Assert.Matches("h:[0-9a-f]{12}  7  past", byLabel);
         Assert.DoesNotContain("900101300111", byLabel);
-        Assert.DoesNotContain("70", byLabel[byLabel.IndexOf("now:", StringComparison.Ordinal)..].Replace(metric, ""));
+        Assert.DoesNotContain("70", McpTesting.Token.Replace(byLabel[byLabel.IndexOf("now:", StringComparison.Ordinal)..].Replace(metric, ""), ""));
     }
 
     // ── Metrics ───────────────────────────────────────────────────────────────

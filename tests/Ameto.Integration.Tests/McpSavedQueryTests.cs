@@ -237,6 +237,15 @@ public sealed class McpSavedQueryTests(McpEndpointTests.Host host) : IClassFixtu
     }
 
     [Fact]
+    public async Task AQueryMayHaveLines_AndNoCharacterThatDoesNotShow()
+    {
+        var (client, _, _) = await ProfileAsync(Saving);
+        await using var _c = client;
+        Assert.Contains("query: it holds a character that does not show", await RefusedAsync(client, "turned", "select count(*) where Note = 'a\u202Eb'"));
+        await SavedAsync(client, "in lines", "select count(*)\n\twhere Elapsed > 5");
+    }
+
+    [Fact]
     public async Task TheRecordOfCalls_HasWhatWasSaved_AndWhatWasRefused()
     {
         var (client, id, _) = await ProfileAsync(Saving, ["pay"]);

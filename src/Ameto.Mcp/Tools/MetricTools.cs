@@ -110,8 +110,12 @@ internal sealed class MetricTools(IServiceProvider services)
         {
             int start = sb.Length;
             sb.Append("  ").Append(EventTable.OneLine(label, 100)).Append(": ");
-            var some = all.Order(StringComparer.Ordinal).Take(ValuesShown)
-                          .Select(value => EventTable.Cell(RuleView.LabelValue(label, value, policy, stats, profile.Services) ?? "")).Distinct().ToList();
+            // In the order of what is shown, and with no say of a hidden value in which of them are: either would tell how they compare.
+            var few = label != RuleView.ServiceLabel && policy.HidesField(label, profile.Services)
+                ? all.OrderBy(static value => value.GetHashCode(StringComparison.Ordinal)) : all.Order(StringComparer.Ordinal);
+            var some = few.Take(ValuesShown)
+                              .Select(value => EventTable.Cell(RuleView.LabelValue(label, value, policy, stats, profile.Services) ?? ""))
+                              .Distinct().Order(StringComparer.Ordinal).ToList();
             sb.AppendJoin(", ", some);
             if (all.Count > ValuesShown) sb.Append(" … ").Append(all.Count).Append(" values in all");
             sb.Append('\n');

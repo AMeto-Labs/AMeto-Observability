@@ -74,6 +74,9 @@ internal sealed class KeptRule
                 _                  => $"signal: this profile has no {BuiltInTools.MetricsCatalog}, so it proposes no rule over metrics.",
             }, RefusalKind.Scope);
 
+        foreach (var (argument, value) in call.Args)
+            if (HoldsUnseen(value)) throw Wrong($"{Clip(argument)}: {SavedQueryTools.Unseen}");
+
         string comparator = call.Str("comparator") switch
         {
             null or ">=" => nameof(AlertComparator.GreaterOrEqual), ">" => nameof(AlertComparator.GreaterThan),
@@ -262,6 +265,14 @@ internal sealed class KeptRule
         span = TimeSpan.FromSeconds(count * seconds);
         return true;
     }
+
+    private static bool HoldsUnseen(JsonElement value) => value.ValueKind switch
+    {
+        JsonValueKind.String => SavedQueryTools.HoldsUnseen(value.GetString()!, lines: true),
+        JsonValueKind.Array  => value.EnumerateArray().Any(HoldsUnseen),
+        JsonValueKind.Object => value.EnumerateObject().Any(static one => SavedQueryTools.HoldsUnseen(one.Name) || HoldsUnseen(one.Value)),
+        _                    => false,
+    };
 
     private static string Clip(string text) => text.Length <= 60 ? text : string.Concat(text.AsSpan(0, 60), "…");
 }

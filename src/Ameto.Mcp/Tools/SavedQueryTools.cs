@@ -22,6 +22,7 @@ internal sealed class SavedQueryTools(McpStore store, AiQueryStore queries)
     {
         string? query = call.Str("query");
         if (ReadName(call.Str("name"), "name", "query", AiQueryStore.MaxNameLength, out string name) is { } bad) return ToolResult.Refused(RefusalKind.Input, bad, query);
+        if (query is not null && HoldsUnseen(query, lines: true)) return ToolResult.Refused(RefusalKind.Input, "query: " + Unseen, query);
 
         var kept = KeptQuery.Keep(query, call.Policy, TracesOf(call), store.Vault, call.Profile);
         if (kept.Text is not { } text) return ToolResult.Refused(kept.Kind, kept.Error!, query);
@@ -86,8 +87,14 @@ internal sealed class SavedQueryTools(McpStore store, AiQueryStore queries)
              : null;
     }
 
+    /// <summary>What is said of a filter or a query with such a character in it: whoever approves it or runs it would read another text than the one that works.</summary>
+    internal const string Unseen = "it holds a character that does not show, such as one that turns the direction of the writing. What is kept for people has to read as it is.";
+
     /// <summary>Whether a text holds a control character or one of format, such as those that turn the direction of a line.</summary>
-    private static bool HoldsUnseen(string text) => text.Any(static c => char.GetUnicodeCategory(c)
+    /// <param name="lines">It may have lines and tabs.</param>
+    internal static bool HoldsUnseen(string text, bool lines = false) => text.Any(c => !(lines && c is '\n' or '\r' or '\t') && IsUnseen(c));
+
+    private static bool IsUnseen(char c) => char.GetUnicodeCategory(c)
         is UnicodeCategory.Control or UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator
-        || c is >= '\u202A' and <= '\u202E' or >= '\u2066' and <= '\u2069' or '\u200E' or '\u200F' or '\u061C' or '\u200B' or '\uFEFF');
+        || c is >= '\u202A' and <= '\u202E' or >= '\u2066' and <= '\u2069' or '\u200E' or '\u200F' or '\u061C' or '\u200B' or '\uFEFF';
 }
