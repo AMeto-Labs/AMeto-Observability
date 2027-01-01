@@ -49,13 +49,13 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
     /// whether the first of them was refused for room — the ring full, which a retry finds freer —
     /// rather than for being heavier than the whole ring, which no retry fits (#138). The prefix
     /// refused after it inherits the reason. And when the first of them came, with the latest start that is believed of any
-    /// (<see cref="MostAheadNanos"/>); by how much the last of those was moved back whose sender's clock is ahead
-    /// (<see cref="IsAhead"/>), how many there were, and the first of them for the log.
+    /// (<see cref="MostAheadNanos"/>); how many of them were moved back, as the clock of their sender is ahead
+    /// (<see cref="HowFarAhead"/>), and the first of those for the log.
     /// </summary>
     private struct RawBatch
     {
         public SpanIngestionEndpoint? Owner;
-        public long                   CameAt, LatestStart, MovedBy, FirstMovedBy;
+        public long                   CameAt, LatestStart, FirstMovedBy;
         public string?                FirstMovedOf;
         public int                    Moved, Refused;
         public bool                   ForRoom;
@@ -167,11 +167,16 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
         // A PREFIX: once one span of the batch was refused, the rest are too.
         if (batch.Refused > 0) { batch.Refused++; return false; }
 
-        bool moved = (startTimeUnixNano > batch.LatestStart || batch.MovedBy != 0) && IsAhead(ref batch, startTimeUnixNano, durationNanos, serviceUtf8);
-        if (moved)
+        long ahead = startTimeUnixNano > batch.LatestStart || Volatile.Read(ref _lastAhead) != 0 ? HowFarAhead(in batch, startTimeUnixNano, durationNanos) : 0;
+        if (ahead != 0)
         {
+            if (batch.FirstMovedOf is null)
+            {
+                batch.FirstMovedOf = System.Text.Encoding.UTF8.GetString(serviceUtf8[..Math.Min(serviceUtf8.Length, 200)]);
+                batch.FirstMovedBy = ahead;
+            }
             msgpackAttributes  = WithSentStart(msgpackAttributes, startTimeUnixNano);
-            startTimeUnixNano -= batch.MovedBy;
+            startTimeUnixNano -= ahead;
         }
 
         var fields = new SpanHeader
@@ -188,7 +193,7 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
         };
         if (_ring.TryEnqueueRaw(in fields, nameUtf8, serviceIdx, serviceUtf8, msgpackAttributes, more))
         {
-            if (moved) batch.Moved++;
+            if (ahead != 0) batch.Moved++;
             return true;
         }
 
@@ -217,9 +222,9 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
         var ended = batch;
         batch = default;
         if (ended.Refused > 0) NoteRefusal(ended.Refused);
-        if (ended.MovedBy == 0) return;
+        if (ended.FirstMovedOf is null) return;
         t_withSentStart?.Clear(most: 64 * 1024);          // one span may have had megabytes of attributes
-        if (ended.Moved > 0) NoteAhead(ended.Moved, ended.FirstMovedOf!, ended.FirstMovedBy);
+        if (ended.Moved > 0) NoteAhead(ended.Moved, ended.FirstMovedOf, ended.FirstMovedBy);
     }
 
     // ── A SPAN FROM THE FUTURE IS STORED UNDER THE TIME IT WAS ──────────────────
@@ -230,16 +235,28 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
     // moved back by as much as that clock is ahead. What it said is in an attribute of its own; its duration stays, and so do the
     // times of its events, which are kept from the start on.
     //
-    // BY HOW MUCH THAT IS SAYS ITS END: a span is sent once it has ended, so the clock is ahead by no less than what lies between
-    // the time it came and its end, and by little more, as long as it was on its way. Up to the next whole minute that is the same
-    // for the spans of one clock, in every request and of every service, so that a trace keeps its shape; and a local time sent
-    // for UTC, which is off by whole minutes, comes out as the true one. With each of them at the time it came, all spans of a
-    // trace would begin at once.
+    // BY HOW MUCH THAT IS SAYS ITS END: a span is sent once it has ended, so its clock is ahead by what lies between the time it
+    // came and its end, and by as long as it was on its way. How long that was nobody says: seconds as a rule, and minutes where
+    // the server could not be reached. And this server's own clock may be a little off as well.
+    //
+    // A LOCAL TIME SENT FOR UTC is ahead by whole quarters of an hour, as time zones are. So where a clock may be ahead by such a
+    // number it is taken to be, whatever came before, and its spans are stored under the time they truly were at.
+    //
+    // ANY OTHER CLOCK is measured by the first span that comes from it, as one that ended when it came, and those that follow are
+    // moved by just as much. So either way the spans of a trace lie to each other as they were sent. With each of them at the time
+    // it came, they would all begin at once.
+    //
+    // ONLY WHERE TWO SPANS OF A CLOCK FALL ON EITHER SIDE OF A LIMIT BELOW is one moved by another number than the other, or not at
+    // all. That takes a clock that is off by about as much as a limit says, a request that was minutes on its way, or a span of more
+    // than a day.
 
     /// <summary>How long after it came a span may say it starts, and is believed: clocks are a little off.</summary>
     internal const long MostAheadNanos = 3600L * 1_000_000_000;
 
     private const long MinuteNanos = MostAheadNanos / 60;
+
+    /// <summary>Time zones are whole numbers of these apart.</summary>
+    private const long ZoneNanos = 15 * MinuteNanos;
 
     /// <summary>One that says it took longer than a day is measured by its start: who is wrong about the one may be so about the other.</summary>
     internal const long LongestNanos = 24 * MostAheadNanos;
@@ -263,6 +280,13 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
     /// <summary>The shortest gap between two warnings about them.</summary>
     internal static readonly TimeSpan AheadWarningInterval = TimeSpan.FromMinutes(1);
 
+    /// <summary>
+    /// By how much the clock is ahead that was the last to be seen so; 0, as the right one is, while there has been none. One is
+    /// enough to remember: a local time comes out at the same number every time, and any other such clock is rare. That one is
+    /// measured anew behind another that is ahead, as it is after a restart, and comes out some seconds more or less ahead.
+    /// </summary>
+    private long _lastAhead;
+
     private long _nextAheadWarningAt = long.MinValue;
     private long _aheadSinceWarning;
 
@@ -273,25 +297,28 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
     }
 
     /// <summary>
-    /// Whether a span is of a sender whose clock is ahead. <see cref="RawBatch.MovedBy"/> says by how much it is to be moved back then.
-    /// Where the one before it was moved, a span is of the same clock if it would end where one that has just been sent does: in the
-    /// last ten minutes, or, the clock being known to a minute, in the next one. That holds whenever it began, for the span of a long
-    /// job may have begun before all others. Any other span is ahead by its start alone, and its own end says by how much.
+    /// By how much the clock is ahead that a span has its times from, and so by how much it is to be moved back; 0 when it is believed.
+    /// A clock shows that it is ahead by a start that is too far ahead. Once that is known, it shows by the end of a span as well: moved
+    /// back for the clock seen last, one that has just been sent ends in the last ten minutes, or, as clocks are a little off,
+    /// in the next one. So the span of a long job need not start ahead itself.
+    ///
+    /// <para>A clock that is an hour ahead is believed, and that holds where it is off by a minute as well: otherwise some spans of such
+    /// a sender would be moved and some not.</para>
     /// </summary>
-    private static bool IsAhead(ref RawBatch batch, long startTimeUnixNano, long durationNanos, ReadOnlySpan<byte> serviceUtf8)
+    private long HowFarAhead(in RawBatch batch, long startTimeUnixNano, long durationNanos)
     {
         // A start before 1970 is none, and would come out far ahead for being out of the range of a long.
-        long ahead = Math.Max(startTimeUnixNano, 0) - batch.CameAt + (durationNanos is > 0 and <= LongestNanos ? durationNanos : 0);
-        if (batch.MovedBy != 0 && ahead - batch.MovedBy is >= -10 * MinuteNanos and <= MinuteNanos) return true;
-        if (startTimeUnixNano <= batch.LatestStart) return false;
+        long end   = Math.Max(startTimeUnixNano, 0) - batch.CameAt + (durationNanos is > 0 and <= LongestNanos ? durationNanos : 0);
+        long last  = Volatile.Read(ref _lastAhead);
+        bool known = end - last is >= -10 * MinuteNanos and <= MinuteNanos;
+        if (!known && startTimeUnixNano <= batch.LatestStart) return 0;
 
-        batch.MovedBy = (ahead + MinuteNanos - 1) / MinuteNanos * MinuteNanos;
-        if (batch.FirstMovedOf is null)
-        {
-            batch.FirstMovedOf = System.Text.Encoding.UTF8.GetString(serviceUtf8);
-            batch.FirstMovedBy = batch.MovedBy;
-        }
-        return true;
+        // A zone's, if the span may have been on its way for what is missing: exporters go on trying for five minutes, when nobody has told them otherwise.
+        long ahead = (end - MinuteNanos + ZoneNanos - 1) / ZoneNanos * ZoneNanos;
+        if (end - ahead < -5 * MinuteNanos) ahead = known ? last : end;
+        if (ahead <= MostAheadNanos) return 0;
+        if (ahead != last) Volatile.Write(ref _lastAhead, ahead);
+        return ahead;
     }
 
     /// <summary>A span's attributes and one more behind them: the start it was sent with. Good until the thread's next span of this kind.</summary>
@@ -327,7 +354,7 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
         long step = (long)(AheadWarningInterval.TotalSeconds * _time.TimestampFrequency);
         if (Interlocked.CompareExchange(ref _nextAheadWarningAt, now + step, next) != next) return;
 
-        LogAhead(_logger, Interlocked.Exchange(ref _aheadSinceWarning, 0), service, new TimeSpan(ahead / TimeSpan.NanosecondsPerTick));
+        LogAhead(_logger, Interlocked.Exchange(ref _aheadSinceWarning, 0), service, TimeSpan.FromSeconds(ahead / 1_000_000_000));
     }
 
     [LoggerMessage(Level = LogLevel.Warning,
