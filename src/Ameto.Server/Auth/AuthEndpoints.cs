@@ -344,17 +344,25 @@ internal static class AuthEndpoints
             // After the default, so that rights left out of the request are held to the same measure.
             if (ApiKeyScopes.Refusal(ApiKeyScopes.Of(ctx.User, store), permissions, stored: false) is { } refused)
                 return refused;
-            var rec = store.CreateApiKey(
-                req.Name.Trim(), req.Description?.Trim() ?? string.Empty,
-                permissions, createdBy, req.Key?.Trim());
-            cache.Invalidate();
-            return Results.Ok(new
+            try
             {
-                rec.Id, rec.Name, rec.Description,
-                Permissions = (int)rec.Permissions,
-                rec.Key, rec.CreatedBy,
-                CreatedAt = rec.CreatedAt.ToString("O"),
-            });
+                var rec = store.CreateApiKey(
+                    req.Name.Trim(), req.Description?.Trim() ?? string.Empty,
+                    permissions, createdBy, req.Key?.Trim());
+                cache.Invalidate();
+                return Results.Ok(new
+                {
+                    rec.Id, rec.Name, rec.Description,
+                    Permissions = (int)rec.Permissions,
+                    rec.Key, rec.CreatedBy,
+                    CreatedAt = rec.CreatedAt.ToString("O"),
+                });
+            }
+            catch (Microsoft.Data.Sqlite.SqliteException ex) when (ex.SqliteErrorCode == 19)
+            {
+                // Not whose: the one who asks may be a manager, and the key one they have no say over.
+                return Results.Conflict(new { error = "This key value is already in use. Enter another one, or leave it empty to have one generated." });
+            }
         }).RequireAuthorization(AuthServiceExtensions.PolicyManager);
 
         // ── API keys: update name / description / permissions ──────────────────

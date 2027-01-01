@@ -6,6 +6,7 @@ import { LUCIDE_ICONS, LucideIconProvider, icons } from 'lucide-angular';
 import { beforeEach, describe, expect, it } from 'vitest';
 
 import { ALL_VIEW_PERMISSIONS, ApiKeyDto, ApiKeyPermission, UserRole, ViewPermission, keyRightsWithin } from '../../../../core/models/auth.model';
+import { AuthService } from '../../../../core/services/auth.service';
 import { SettingsDirtyService } from '../../settings-dirty.service';
 import { ApiKeysSectionComponent } from './api-keys-section';
 
@@ -115,6 +116,56 @@ describe('the API keys, for a manager and for an administrator', () => {
     const cells = [...page(f).querySelectorAll<HTMLElement>('.action-cell')];
     expect(cells.map(c => [...c.querySelectorAll('button')].map(b => b.disabled))).toEqual([[false, false], [true, true]]);
     expect(cells.map(c => c.title)).toEqual(['', 'This key covers what you may not see yourself. Only an administrator can change or delete it.']);
+  });
+
+  // A tooltip is for a mouse: on a phone and with a keyboard the line is all there is.
+  it('why a key is not theirs is a line under the table, there only with such a key', async () => {
+    const line = 'A key whose buttons are dimmed covers what you may not see yourself.';
+    const within = key('within', ApiKeyPermission.Logs), wider = key('wider', ApiKeyPermission.ReadTraces);
+
+    const f = await shown('manager', LOGS, [within, wider]);
+    expect(page(f).textContent).toContain(line);
+    await press(f, page(f).querySelector<HTMLButtonElement>('button[aria-label="Revoke key"]')!);
+    http.expectOne(r => r.method === 'DELETE').flush(null);
+    await f.whenStable();
+    expect(page(f).textContent).toContain(line);
+
+    expect(page(await shown('manager', LOGS, [within])).textContent).not.toContain(line);
+  });
+
+  it('scopes narrowed while the form is open: what is ticked and no longer theirs is neither shown as given nor sent', async () => {
+    const f = await shown('manager', ALL_VIEW_PERMISSIONS);
+    await press(f, button(f, 'Create API key'));
+    await name(f, 'billing');
+    expect(grid(f)).toBe('x.x.x.');
+
+    TestBed.inject(AuthService).refresh().subscribe();
+    http.expectOne('/api/auth/refresh').flush({ token: 'a.b.c', expiresIn: 900, role: 'manager', permissions: LOGS });
+    await f.whenStable();
+    expect(grid(f)).toBe('x.----');
+    expect([...page(f).querySelectorAll<HTMLInputElement>('.perm-grid input')].map(i => i.checked))
+      .toEqual([true, false, false, false, false, false]);
+
+    await press(f, button(f, 'Create'));
+    expect(http.expectOne(r => r.method === 'POST').request.body).toMatchObject({ permissions: ApiKeyPermission.Logs });
+  });
+
+  it('a value that is taken: the server\'s sentence, and the form as it was filled in', async () => {
+    const f = await shown('admin', 0);
+    await press(f, button(f, 'Create API key'));
+    await name(f, 'billing');
+    const value = page(f).querySelector<HTMLInputElement>('input[placeholder="Leave empty to auto-generate"]')!;
+    value.value = 'my-own-key';
+    value.dispatchEvent(new Event('input'));
+    await press(f, button(f, 'Create'));
+
+    const made = http.expectOne(r => r.method === 'POST');
+    expect(made.request.body).toMatchObject({ name: 'billing', key: 'my-own-key' });
+    made.flush({ error: 'This key value is already in use.' }, { status: 409, statusText: 'Conflict' });
+    await f.whenStable();
+    expect(page(f).querySelector('.form-error')!.textContent).toBe('This key value is already in use.');
+    expect(value.isConnected && value.value).toBe('my-own-key');
+    expect(button(f, 'Create').disabled).toBe(false);
   });
 
   // The scopes may have been narrowed a moment ago: then the server knows it first, and says it.

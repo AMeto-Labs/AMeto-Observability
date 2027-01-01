@@ -50,6 +50,29 @@ public sealed class ApiKeyScopeTests(RealAuthWebAppFactory factory) : IClassFixt
     private static async Task<string> ErrorOf(HttpResponseMessage response) =>
         (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("error").GetString()!;
 
+    // ── A value that is taken ─────────────────────────────────────────────────
+
+    /// <summary>The one who asks may have no say over the key that has the value, and is not told whose it is.</summary>
+    [Fact]
+    public async Task A_value_in_use_by_another_key_is_refused_without_telling_whose_it_is()
+    {
+        var (manager, _) = await ManagerAsync(ViewPermissions.Logs);
+        string value = "taken-" + Guid.NewGuid().ToString("N"), owner = "owner-" + value, asked = "asked-" + value;
+        using (var first = await (await AdminAsync()).PostAsJsonAsync(
+                   Keys, new { name = owner, key = value, permissions = (int)ApiKeyPermissions.All }))
+            Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        var kept = Store.ListApiKeys().Single(k => k.Name == owner);
+
+        // As it is typed: the spaces around a value are not a part of it.
+        using var response = await manager.PostAsJsonAsync(
+            Keys, new { name = asked, key = $" {value} ", permissions = (int)ApiKeyPermissions.Logs });
+
+        Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        Assert.Equal("This key value is already in use. Enter another one, or leave it empty to have one generated.", await ErrorOf(response));
+        Assert.DoesNotContain(Store.ListApiKeys(), k => k.Name == asked);
+        Assert.Equal(kept, Store.ListApiKeys().Single(k => k.Id == kept.Id));
+    }
+
     // ── What each right needs ─────────────────────────────────────────────────
 
     /// <summary>Every set of rights against every set of scopes: 64 by 16.</summary>
