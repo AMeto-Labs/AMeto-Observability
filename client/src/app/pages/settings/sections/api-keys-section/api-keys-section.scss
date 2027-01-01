@@ -15,6 +15,12 @@
   width: 56px;   /* two icon buttons and the gap between them */
   text-align: right;
   white-space: nowrap;
+
+  // Somebody else's key: the cell says why, so the pointer goes through to it.
+  .btn-icon:disabled {
+    opacity: .45;
+    pointer-events: none;
+  }
 }
 
 // Permissions matrix: signals × (ingest | read)
@@ -39,6 +45,7 @@
     color: var(--text-primary);
   }
   input[type="checkbox"] { cursor: pointer; }
+  input[type="checkbox"]:disabled { cursor: default; opacity: .4; }   // not the user's to give
 }
 
 .level-pill {

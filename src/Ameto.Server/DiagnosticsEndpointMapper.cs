@@ -1,13 +1,14 @@
 using System.Diagnostics;
 using System.Runtime;
 using Ameto.Core;
+using Ameto.Server.Auth;
 using Ameto.Storage;
 
 namespace Ameto.Server;
 
 /// <summary>
 /// Maps diagnostics (vital signs) endpoints:
-///   GET /api/diagnostics — current server health snapshot
+///   GET /api/diagnostics — current server health snapshot (manager)
 /// </summary>
 public static class DiagnosticsEndpointMapper
 {
@@ -307,7 +308,7 @@ public static class DiagnosticsEndpointMapper
                 tracesUnpooledServiceNames      = traces?.UnpooledServiceNames,
                 tracesInternPoolSaturations     = traces?.InternPoolSaturations,
             });
-        }).RequireAuthorization();
+        }).RequireAuthorization(AuthServiceExtensions.PolicyManager);
     }
 
     /// <summary>A store's state as the API spells it — a constant per state, so a poll formats nothing.</summary>

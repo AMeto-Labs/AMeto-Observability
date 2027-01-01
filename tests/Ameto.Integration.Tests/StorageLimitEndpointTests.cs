@@ -11,9 +11,9 @@ using Microsoft.Extensions.DependencyInjection;
 namespace Ameto.Integration.Tests;
 
 /// <summary>
-/// <c>/api/storage-limit</c>: any signed-in user may read the limit and what the disk holds; only
-/// an administrator may set it, since a smaller limit removes stored events for good; a size no
-/// limit can have, or a reserve the disk cannot hold, is refused whole with the field's name.
+/// <c>/api/storage-limit</c>: only an administrator reads the limit and what the disk holds, and
+/// only they set it, since a smaller limit removes stored events for good; a size no limit can
+/// have, or a reserve the disk cannot hold, is refused whole with the field's name.
 /// <c>/api/storage-limit/plan</c> tells an administrator what a limit would remove, in the same
 /// refusals, and neither saves the limit nor removes a file.
 /// </summary>
@@ -33,9 +33,9 @@ public sealed class StorageLimitEndpointTests : IClassFixture<AmetoWebAppFactory
     private const long Roomy = 1L << 50;
 
     [Fact]
-    public async Task A_viewer_reads_the_limit_and_a_disk_bar_that_adds_up()
+    public async Task The_limit_is_read_with_a_disk_bar_that_adds_up()
     {
-        var status = await ClientAs("viewer").GetFromJsonAsync<JsonElement>("/api/storage-limit");
+        var status = await ClientAs("admin").GetFromJsonAsync<JsonElement>("/api/storage-limit");
 
         Assert.True(status.GetProperty("maxLogBytes").GetInt64() >= 0);
         Assert.True(status.GetProperty("logBytes").GetInt64() >= 0);
@@ -64,11 +64,11 @@ public sealed class StorageLimitEndpointTests : IClassFixture<AmetoWebAppFactory
     public async Task The_damaged_files_set_aside_are_said_apart_from_the_logs_they_are_counted_in()
     {
         string aside = Path.Combine(_factory.Services.GetRequiredService<ServerOptions>().DataDirectory, "segments", "0-998-1-2.seg.corrupt");
-        long before = (await ClientAs("viewer").GetFromJsonAsync<JsonElement>("/api/storage-limit")).GetProperty("logBytes").GetInt64();
+        long before = (await ClientAs("admin").GetFromJsonAsync<JsonElement>("/api/storage-limit")).GetProperty("logBytes").GetInt64();
         await File.WriteAllBytesAsync(aside, new byte[3000]);
         try
         {
-            var status = await ClientAs("viewer").GetFromJsonAsync<JsonElement>("/api/storage-limit");
+            var status = await ClientAs("admin").GetFromJsonAsync<JsonElement>("/api/storage-limit");
 
             Assert.Equal(3000, status.GetProperty("quarantinedBytes").GetInt64());
             Assert.Equal(before + 3000, status.GetProperty("logBytes").GetInt64());
@@ -88,7 +88,7 @@ public sealed class StorageLimitEndpointTests : IClassFixture<AmetoWebAppFactory
             store.Apply(new StorageLimitRun(
                 at, true, 1000, 500, 0, 0, new long[StorageLimitState.Levels], new StorageLimitUnkept(at, false, 231, 40, false, 5_000)));
 
-            var unkept = (await ClientAs("viewer").GetFromJsonAsync<JsonElement>("/api/storage-limit")).GetProperty("unkept");
+            var unkept = (await ClientAs("admin").GetFromJsonAsync<JsonElement>("/api/storage-limit")).GetProperty("unkept");
             Assert.Equal(at, unkept.GetProperty("at").GetDateTimeOffset());
             Assert.False(unkept.GetProperty("size").GetBoolean());
             Assert.Equal(231, unkept.GetProperty("leftLogBytes").GetInt64());
@@ -110,12 +110,14 @@ public sealed class StorageLimitEndpointTests : IClassFixture<AmetoWebAppFactory
     [Theory]
     [InlineData("viewer")]
     [InlineData("manager")]
-    public async Task Only_an_administrator_sets_the_limit(string role)
+    public async Task Only_an_administrator_reads_the_limit_or_sets_it(string role)
     {
-        var resp = await ClientAs(role).PutAsJsonAsync("/api/storage-limit",
+        var read = await ClientAs(role).GetAsync("/api/storage-limit");
+        var set  = await ClientAs(role).PutAsJsonAsync("/api/storage-limit",
             new { enabled = true, maxLogBytes = Roomy, minFreeBytes = 0 });
 
-        Assert.Equal(HttpStatusCode.Forbidden, resp.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, read.StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, set.StatusCode);
     }
 
     [Fact]
@@ -134,7 +136,7 @@ public sealed class StorageLimitEndpointTests : IClassFixture<AmetoWebAppFactory
             Assert.Equal(JsonValueKind.Null, saved.GetProperty("lastRemoval").ValueKind);
             Assert.Equal(JsonValueKind.Null, saved.GetProperty("unkept").ValueKind);
 
-            var read = await ClientAs("viewer").GetFromJsonAsync<JsonElement>("/api/storage-limit");
+            var read = await ClientAs("admin").GetFromJsonAsync<JsonElement>("/api/storage-limit");
             Assert.True(read.GetProperty("enabled").GetBoolean());
             Assert.Equal(Roomy, read.GetProperty("maxLogBytes").GetInt64());
             Assert.Equal(4096, read.GetProperty("minFreeBytes").GetInt64());

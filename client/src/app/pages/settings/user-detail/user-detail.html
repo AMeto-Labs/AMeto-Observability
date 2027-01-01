@@ -55,14 +55,17 @@
             <span class="label">Display name</span>
             <input class="field-input" [ngModel]="editDisplayName()" (ngModelChange)="editDisplayName.set($event)" />
           </label>
-          <label class="field">
-            <span class="label">Role</span>
-            <select class="field-select" [ngModel]="editRole()" (ngModelChange)="editRole.set($event)">
-              <option value="viewer">viewer</option>
-              <option value="manager">manager</option>
-              <option value="admin">admin</option>
-            </select>
-          </label>
+          <div class="role-field">
+            <label class="field">
+              <span class="label">Role</span>
+              <select class="field-select" [ngModel]="editRole()" (ngModelChange)="editRole.set($event)" aria-describedby="role-hint">
+                <option value="viewer">viewer</option>
+                <option value="manager">manager</option>
+                <option value="admin">admin</option>
+              </select>
+            </label>
+            <span class="sublabel" id="role-hint">{{ roleHints[editRole()] }}</span>
+          </div>
           <div class="field">
             <span class="label">View permissions</span>
             @if (editRole() === 'admin') {

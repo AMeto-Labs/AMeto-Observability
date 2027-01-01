@@ -38,7 +38,7 @@ public sealed class McpAuthorizationTests : IClassFixture<RealAuthWebAppFactory>
     }
 
     [Fact]
-    public async Task TheSettingsApi_IsReadByManagers_AndChangedByAdminsOnly()
+    public async Task TheSettingsApi_IsReadAndChangedByAdminsOnly()
     {
         _factory.CreateLocalUser("mcp-manager", "manager-password", "manager");
         _factory.CreateLocalUser("mcp-viewer",  "viewer-password",  "viewer");
@@ -51,7 +51,8 @@ public sealed class McpAuthorizationTests : IClassFixture<RealAuthWebAppFactory>
         {
             Assert.Equal(HttpStatusCode.Unauthorized, await SendAsync(client, HttpMethod.Get, path, bearer: null));
             Assert.Equal(HttpStatusCode.Forbidden,    await SendAsync(client, HttpMethod.Get, path, viewer));
-            Assert.Equal(HttpStatusCode.OK,           await SendAsync(client, HttpMethod.Get, path, manager));
+            Assert.Equal(HttpStatusCode.Forbidden,    await SendAsync(client, HttpMethod.Get, path, manager));
+            Assert.Equal(HttpStatusCode.OK,           await SendAsync(client, HttpMethod.Get, path, admin));
         }
 
         var profile = new { name = "by role" };

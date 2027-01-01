@@ -7,12 +7,12 @@ namespace Ameto.Server;
 /// <summary>
 /// Maps the storage limit endpoints:
 ///   GET /api/storage-limit — the limit, what the log files and the disk take now, and what the
-///                            limit has done (any signed-in user)
+///                            limit has done (admin)
 ///   PUT /api/storage-limit — sets the limit (admin)
 ///   POST /api/storage-limit/plan — what a limit would remove if it were saved now; saves and
 ///                            removes nothing (admin)
 ///
-/// The mutation is admin-only for retention's reason: a smaller limit removes stored events for
+/// All of it is the administrator's, for retention's reason: a smaller limit removes stored events for
 /// good, at the next look of the limit's service — within a minute. That is why the page asks
 /// first, with the plan's numbers, whenever the limit to be saved removes a file the one in force
 /// keeps.
@@ -27,7 +27,7 @@ public static class StorageLimitEndpointMapper
         app.MapGet("/api/storage-limit", (
             StorageLimitStore store, StorageEngine storage, RetentionStore retention, ServerOptions options) =>
             Results.Ok(Status(store, storage, retention, options, DateTimeOffset.UtcNow)))
-            .RequireAuthorization();
+            .RequireAuthorization(AuthServiceExtensions.PolicyAdmin);
 
         app.MapPut("/api/storage-limit", IResult (
             StorageLimitRequest body, StorageLimitStore store, StorageEngine storage, RetentionStore retention, ServerOptions options) =>

@@ -5,8 +5,8 @@ namespace Ameto.Integration.Tests;
 
 /// <summary>
 /// Retention writes delete stored signal data and cannot be undone: shortening a window and
-/// running enforcement drops every segment past the new horizon. Reading the policy is
-/// harmless and stays open to any signed-in user; changing it or running it is admin-only.
+/// running enforcement drops every segment past the new horizon. The policy is an administrator's
+/// to read as to change: docs/ROLES.md.
 /// </summary>
 public sealed class RetentionAuthorizationTests : IClassFixture<AmetoWebAppFactory>
 {
@@ -20,11 +20,14 @@ public sealed class RetentionAuthorizationTests : IClassFixture<AmetoWebAppFacto
         return client;
     }
 
-    [Fact]
-    public async Task Viewer_MayReadTheRetentionPolicy()
+    [Theory]
+    [InlineData("viewer",  HttpStatusCode.Forbidden)]
+    [InlineData("manager", HttpStatusCode.Forbidden)]
+    [InlineData("admin",   HttpStatusCode.OK)]
+    public async Task OnlyAnAdmin_ReadsTheRetentionPolicy(string role, HttpStatusCode expected)
     {
-        var resp = await ClientAs("viewer").GetAsync("/api/retention");
-        Assert.Equal(HttpStatusCode.OK, resp.StatusCode);
+        var resp = await ClientAs(role).GetAsync("/api/retention");
+        Assert.Equal(expected, resp.StatusCode);
     }
 
     [Theory]

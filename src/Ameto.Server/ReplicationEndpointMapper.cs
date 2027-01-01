@@ -3,6 +3,7 @@ using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Options;
 using Ameto.Replication;
+using Ameto.Server.Auth;
 using Ameto.Storage;
 
 namespace Ameto.Server;
@@ -11,14 +12,14 @@ public static class ReplicationEndpointMapper
 {
     /// <summary>
     /// Maps replication endpoints:
-    ///   GET  /api/replication/nodes                          — list this node and its known peers + health
+    ///   GET  /api/replication/nodes                          — list this node and its known peers + health (manager)
     /// and, only when Replication.Enabled = true:
     ///   POST /api/replication/ping                           — peer probe (bidirectional presence)
     ///   POST /api/replication/segments/{nodeId}/{segmentId}  — receive a replicated .seg file
     /// </summary>
     public static void MapReplicationEndpoints(this WebApplication app)
     {
-        // ── Node list (authenticated — management use) ────────────────────────
+        // ── Node list (manager+: the state of the servers, and their addresses) ─
         // Mapped without a cluster too, where the list is empty; a node of a cluster always lists
         // itself. Left out, the path fell through to the SPA, and its answer was 200 and a page.
         app.MapGet("/api/replication/nodes",
@@ -38,7 +39,7 @@ public static class ReplicationEndpointMapper
                         local,
                     };
                 }));
-            }).RequireAuthorization();
+            }).RequireAuthorization(AuthServiceExtensions.PolicyManager);
 
         var opts = app.Services.GetService<IOptions<ReplicationOptions>>()?.Value;
         if (opts is null || !opts.Enabled) return;
