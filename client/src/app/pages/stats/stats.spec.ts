@@ -97,7 +97,8 @@ const viewport = (phone: boolean) => ({ phone: signal(phone), tablet: signal(fal
 /** What the user may read, which may change while the page is open. */
 const has = signal(0);
 const user = (scopes: number) => { has.set(scopes); return { can: (p: number) => (has() & p) === p }; };
-const EVERY_SCOPE = ViewPermission.Logs | ViewPermission.Metrics | ViewPermission.Traces | ViewPermission.Stats;
+const Logs = ViewPermission.Logs, Metrics = ViewPermission.Metrics, Traces = ViewPermission.Traces, Stats = ViewPermission.Stats;
+const EVERY_SCOPE = Logs | Metrics | Traces | Stats;
 
 async function mount(api: ApiStub, phone = false, scopes = EVERY_SCOPE): Promise<{ fixture: ComponentFixture<StatsComponent>; el: HTMLElement; router: Router }> {
   vi.useFakeTimers({ toFake: ['Date'] });
@@ -122,7 +123,7 @@ async function mount(api: ApiStub, phone = false, scopes = EVERY_SCOPE): Promise
 }
 
 /** The page reached through the router at `url` — a deep link, a reload — so the store reads its query string. */
-async function mountAt(api: ApiStub, url: string, phone = false): Promise<{ el: HTMLElement; cmp: StatsComponent }> {
+async function mountAt(api: ApiStub, url: string, phone = false, scopes = EVERY_SCOPE): Promise<{ el: HTMLElement; cmp: StatsComponent }> {
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(NOW);
   TestBed.configureTestingModule({
@@ -130,7 +131,7 @@ async function mountAt(api: ApiStub, url: string, phone = false): Promise<{ el: 
       provideZonelessChangeDetection(),
       provideRouter([{ path: 'stats', component: StatsComponent }]),
       { provide: ApiService, useValue: api },
-      { provide: AuthService, useValue: user(EVERY_SCOPE) },
+      { provide: AuthService, useValue: user(scopes) },
       { provide: ViewportService, useValue: viewport(phone) },
       { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider(icons) },
     ],
@@ -311,32 +312,47 @@ describe('Statistics — the three bands', () => {
   });
 });
 
-describe('Statistics — the links to the pages of the signals', () => {
-  for (const [name, scope] of [['Logs', ViewPermission.Logs], ['Metrics', ViewPermission.Metrics], ['Traces', ViewPermission.Traces]] as const) {
-    it(`are that of ${name} alone for whoever may read only ${name}`, async () => {
-      const { el } = await mount(stubApi(), false, ViewPermission.Stats | scope);
-      expect([...el.querySelectorAll('a.sh-open')].map(a => a.getAttribute('aria-label'))).toEqual([`Open ${name}`]);
+describe('Statistics — of the signals the user may read', () => {
+  const bands = (el: HTMLElement) => [...el.querySelectorAll('.bands > *')].map(b => b.tagName.toLowerCase().replace('app-stats-', ''));
+  const tabs = (el: HTMLElement) => [...el.querySelectorAll('.ph-tab')].map(t => t.textContent!.trim() + (t.getAttribute('aria-selected') === 'true' ? '*' : ''));
+  const asked = (api: ApiStub) => Object.entries(api).filter(([, f]) => (f as ReturnType<typeof vi.fn>).mock.calls.length).map(([name]) => name);
+
+  for (const [name, scope, requests] of [
+    ['logs', Logs, ['getEventCounts', 'getStats']], ['metrics', Metrics, ['getMetricStats']], ['traces', Traces, ['getTraceStats', 'getLatency']],
+  ] as const)
+    it(`has the band of ${name} alone, and asks for nothing else`, async () => {
+      const api = stubApi();
+      const { el } = await mount(api, false, Stats | scope);
+      expect([bands(el), asked(api)]).toEqual([[name], requests]);
     });
-  }
 
-  it('go with the scope, and the columns drawn before lead nowhere: they keep their figures', async () => {
-    const { fixture, el, router } = await mount(stubApi());
-    has.set(ViewPermission.Stats | ViewPermission.Metrics);
+  it('loses a band with its scope, while the page is open', async () => {
+    const { fixture, el } = await mount(stubApi());
+    expect(bands(el)).toEqual(['logs', 'metrics', 'traces']);
+    has.set(Stats | Metrics | Traces);
     await fixture.whenStable();
-    const column = el.querySelector<HTMLElement>('app-stats-logs button.bar')!, bucket = column.title.split('\n')[0];
-    expect([bucket.length > 0, column.getAttribute('aria-label')]).toEqual([true, bucket]);
-    await click(fixture, column);
-    expect(router.navigate).not.toHaveBeenCalled();
-
-    const other = el.querySelector('app-stats-metrics button.bar')!;
-    expect(other.getAttribute('aria-label')).toMatch(/^Open this bucket in Metrics: /);
-    await click(fixture, other);
-    expect(router.navigate).toHaveBeenCalledWith(['/metrics'], expect.anything());
+    expect(bands(el)).toEqual(['metrics', 'traces']);
   });
 
-  it('are three for whoever may read every signal', async () => {
-    const { el } = await mount(stubApi());
-    expect([...el.querySelectorAll('a.sh-open')].map(a => a.getAttribute('aria-label'))).toEqual(['Open Logs', 'Open Metrics', 'Open Traces']);
+  it('says so when there is none', async () => {
+    const api = stubApi();
+    const { el } = await mount(api, false, Stats);
+    expect([text(el.querySelector('.bands')!).trim(), asked(api)]).toEqual(['No statistics to show: you have no access to logs, metrics or traces', []]);
+  });
+
+  it('has their tabs on a phone, the first one open', async () => {
+    const { fixture, el } = await mount(stubApi(), true, Stats | Metrics | Traces);
+    expect([tabs(el), el.querySelectorAll('app-stats-metrics, app-stats-logs, app-stats-traces').length]).toEqual([['Metrics*', 'Traces'], 1]);
+    await click(fixture, el.querySelectorAll('.ph-tab')[1]);
+    expect([tabs(el), !!el.querySelector('app-stats-traces'), !!el.querySelector('app-stats-metrics')]).toEqual([['Metrics', 'Traces*'], true, false]);
+  });
+
+  it('opens the first one from an address with the tab of another, and has no tabs for one', async () => {
+    const two = await mountAt(stubApi(), '/stats?tab=traces', true, Stats | Logs | Metrics);
+    expect([tabs(two.el), !!two.el.querySelector('app-stats-logs')]).toEqual([['Logs*', 'Metrics'], true]);
+    TestBed.resetTestingModule();
+    const one = await mountAt(stubApi(), '/stats?tab=traces', true, Stats | Metrics);
+    expect([tabs(one.el), !!one.el.querySelector('app-stats-metrics')]).toEqual([[], true]);
   });
 });
 

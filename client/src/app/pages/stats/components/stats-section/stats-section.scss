@@ -188,9 +188,8 @@
   cursor: pointer;
   transition: filter .1s, background .1s;
 }
-button.bar:disabled { cursor: default; }
-button.bar:enabled:hover { background: var(--surface-hover); }
-button.bar:enabled:hover .fill { filter: brightness(1.2); }
+button.bar:hover { background: var(--surface-hover); }
+button.bar:hover .fill { filter: brightness(1.2); }
 .fill {
   width: 100%;
   min-height: 1px;

@@ -20,7 +20,7 @@ export const SIGNAL_ROUTE: Readonly<Record<StatsSignal, string>> = {
   logs: '/events', metrics: '/metrics', traces: '/traces',
 };
 
-/** The scope each of those pages asks for. */
+/** The scope each of those pages asks for, and the server for the figures of its band. */
 export const SIGNAL_SCOPE: Readonly<Record<StatsSignal, ViewPermission>> = {
   logs: ViewPermission.Logs, metrics: ViewPermission.Metrics, traces: ViewPermission.Traces,
 };

@@ -7,12 +7,10 @@
     } @else {
       <span class="sh-sub">{{ state() === 'loading' ? 'loading…' : meta().description }}</span>
     }
-    @if (canOpen()) {
-      <a class="sh-open" [routerLink]="route()" [queryParams]="openParams()" [attr.aria-label]="'Open ' + meta().title">
-        <span class="sh-open-txt">Open {{ meta().title }}</span>
-        <lucide-icon name="external-link" [size]="11" />
-      </a>
-    }
+    <a class="sh-open" [routerLink]="route()" [queryParams]="openParams()" [attr.aria-label]="'Open ' + meta().title">
+      <span class="sh-open-txt">Open {{ meta().title }}</span>
+      <lucide-icon name="external-link" [size]="11" />
+    </a>
   </div>
 
   <div class="band">
@@ -58,7 +56,7 @@
           <div class="bars">
             @for (b of bars(); track b.startMs) {
               <button type="button" class="bar" [title]="b.title" [attr.aria-label]="barLabel(b)"
-                      [disabled]="!canOpen()" (click)="bucketOpen.emit(b)">
+                      (click)="bucketOpen.emit(b)">
                 <span class="fill" [style.height.%]="b.heightPct">
                   @for (s of b.segments; track $index) {
                     <span class="sg" [style.flexGrow]="s.weight" [style.background]="s.color"></span>
