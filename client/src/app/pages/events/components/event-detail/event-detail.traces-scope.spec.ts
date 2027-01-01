@@ -9,14 +9,15 @@ import { ApiService } from '../../../../core/services/api.service';
 import { AuthService } from '../../../../core/services/auth.service';
 import { EventDetailComponent } from './event-detail';
 
-/** "Find in traces" of a property: in the menu, and in the sheet of a touch screen, for those who may read traces. */
-describe('Event detail — Find in traces', () => {
+/** The ways from a log to its trace and to others: for those who may read traces. Whoever may not has the rest of the details. */
+describe('Event detail — the ways to traces', () => {
   let fixture: ComponentFixture<EventDetailComponent>;
 
-  const EVENT = { '@t': '2026-10-01T09:00:00.0000000Z', '@mt': 'x', '@l': 'Information', id: '1',
+  const EVENT = { '@t': '2026-10-01T09:00:00.0000000Z', '@mt': 'x', '@l': 'Information', '@tr': 'ab'.repeat(16), '@sp': 'cd'.repeat(8), id: '1',
                   props: { Region: 'north', Order: { Id: 5 }, Body: '<Reply><Code>13</Code></Reply>' } } as unknown as EventDto;
 
-  const boot = async (scopes: number, touch: boolean) => {
+  const ALL = ViewPermission.Logs | ViewPermission.Traces;
+  const boot = async (scopes: number, touch: boolean, phone = false) => {
     TestBed.configureTestingModule({
       providers: [
         { provide: LUCIDE_ICONS, multi: true, useValue: new LucideIconProvider(icons) },
@@ -27,6 +28,7 @@ describe('Event detail — Find in traces', () => {
     fixture = TestBed.createComponent(EventDetailComponent);
     fixture.componentRef.setInput('event', EVENT);
     fixture.componentRef.setInput('touch', touch);
+    fixture.componentRef.setInput('phone', phone);
     await fixture.whenStable();
   };
   /** The items of the menu of a property, or of the root of the document in it. */
@@ -34,8 +36,10 @@ describe('Event detail — Find in traces', () => {
     const row = [...(fixture.nativeElement as HTMLElement).querySelectorAll('.d-prop')].find(p => p.querySelector('.d-prop-k')!.textContent === property)!;
     row.querySelector<HTMLElement>(button)!.click();
     await fixture.whenStable();
-    return [...document.querySelectorAll<HTMLElement>('.prop-menu .pm-item, .as-sheet .bs-act')];
+    return all('.prop-menu .pm-item, .as-sheet .bs-act');
   };
+  const all = (selector: string) => [...document.querySelectorAll<HTMLElement>(selector)];
+  const words = (list: HTMLElement[]) => list.map(i => i.textContent!.trim());
   const find = (list: HTMLElement[]) => list.find(i => i.textContent!.trim() === 'Find in traces');
 
   beforeEach(() => vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} }));
@@ -50,7 +54,7 @@ describe('Event detail — Find in traces', () => {
     it(`opens the traces with the value, from ${where}`, async () => {
       const opened: string[] = [];
       vi.stubGlobal('open', (address: string) => { opened.push(decodeURIComponent(address)); return null; });
-      await boot(ViewPermission.Logs | ViewPermission.Traces, touch);
+      await boot(ALL, touch);
       find(await items('Region'))!.click();
       expect(opened).toEqual(['/traces?ql={ .Region = "north" }']);
     });
@@ -63,8 +67,50 @@ describe('Event detail — Find in traces', () => {
   }
 
   it('is not offered for an object, or for a node of a document', async () => {
-    await boot(ViewPermission.Logs | ViewPermission.Traces, false);
+    await boot(ALL, false);
     for (const list of [await items('Order'), await items('Body', '.dv-menu')])
       expect([list.length > 2, find(list)]).toEqual([true, undefined]);
+  });
+
+  /** The tabs, and the items of the menus of TraceId and of SpanId. */
+  const ways = async () => {
+    const menus = [];
+    for (const name of ['TraceId', 'SpanId']) {
+      all(`[aria-label="${name} actions"]`)[0].click();
+      await fixture.whenStable();
+      menus.push(words(all('.ctx-menu button')));
+    }
+    return [words(all('.ev-tabs button')), ...menus];
+  };
+
+  for (const touch of [false, true]) {
+    const where = touch ? 'on a touch screen' : 'on a desktop';
+
+    it(`are the tab of the trace and an item of both ids ${where}`, async () => {
+      await boot(ALL, touch);
+      expect(await ways()).toEqual([
+        ['Overview', 'JSON', 'Trace', 'Metrics'],
+        ['Find this TraceId', 'Open in Traces page', 'Copy TraceId'],
+        ['Find this SpanId', 'Open parent trace', 'Copy SpanId'],
+      ]);
+    });
+
+    it(`are not there for whoever may not read traces ${where}: the ids are still found by and copied`, async () => {
+      await boot(ViewPermission.Logs, touch);
+      expect(await ways()).toEqual([
+        ['Overview', 'JSON', 'Metrics'],
+        ['Find this TraceId', 'Copy TraceId'],
+        ['Find this SpanId', 'Copy SpanId'],
+      ]);
+    });
+  }
+
+  it('are the TraceId itself on a phone, which is a text for whoever may not read traces', async () => {
+    const id = () => all('.d-id').map(e => [e.tagName, e.textContent!.trim()])[0];
+    await boot(ALL, true, true);
+    expect(id()).toEqual(['A', 'ab'.repeat(16)]);
+    TestBed.resetTestingModule();
+    await boot(ViewPermission.Logs, true, true);
+    expect(id()).toEqual(['SPAN', 'ab'.repeat(16)]);
   });
 });

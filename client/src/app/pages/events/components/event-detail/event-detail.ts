@@ -231,6 +231,9 @@ export class EventDetailComponent {
   private api  = inject(ApiService);
   private auth = inject(AuthService);
 
+  /** Traces are for those who may open the Traces page: for anyone else there is no tab of the trace here, no request, and no way to that page. */
+  readonly canReadTraces = computed(() => this.auth.can(ViewPermission.Traces));
+
   // ── Local state ───────────────────────────────────────────────────────
   detailTab  = signal<'overview' | 'message' | 'json' | 'exception' | 'trace' | 'metrics'>('overview');
   jsonSearch = signal('');
@@ -911,11 +914,11 @@ export class EventDetailComponent {
 
   /**
    * Whether traces may be looked for by it: not by an object or a node of a document, which no condition over spans
-   * reaches, and only by those who may open the Traces page.
+   * reaches, and only by those who may read traces.
    */
   propInTraces = computed(() => {
     const entry = this.propMenu()?.entry;
-    return !!entry && !entry.isStructured && entry.node === undefined && this.auth.can(ViewPermission.Traces);
+    return !!entry && !entry.isStructured && entry.node === undefined && this.canReadTraces();
   });
 
   /** Cross-signal jump: open the Traces page filtered by this attribute. */
