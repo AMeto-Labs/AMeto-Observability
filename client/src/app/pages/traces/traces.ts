@@ -16,7 +16,7 @@ import { copyToClipboard } from '../../shared/utils/clipboard';
 import { gapNote, noSpansGapNote, spansAfterReading } from '../../shared/utils/trace-gap';
 import { ReadAgainComponent } from '../../shared/components/read-again/read-again';
 import { EventDto } from '../../core/models/event.model';
-import { SpanDto, SpanLinkDto, TraceGap, TraceRowDto, TraceStatsDto, rootSpanOf } from '../../core/models/span.model';
+import { SpanDto, SpanLinkDto, TraceGap, TraceRowDto, TraceStatsDto, rootSpanOf, sentStartNano } from '../../core/models/span.model';
 import { StreamEndDto, StreamFrame } from '../../core/models/stream.model';
 import { subHours, formatISO } from 'date-fns';
 import { ServiceGraphComponent } from './service-graph/service-graph';
@@ -2160,12 +2160,14 @@ export class TracesComponent implements OnInit, OnDestroy {
 
     // Bound the query to the trace's own time span (+ buffer) so the executor
     // can skip far segments. Logs are written by the same processes that own
-    // the spans, so their @t falls inside [traceStart, traceEnd].
+    // the spans, so their @t falls inside [traceStart, traceEnd] — or, when the
+    // clock of one was ahead, where its spans were before the server moved
+    // them: it does not move logs.
     let minNs = spans[0].startTimeUnixNano;
     let maxNs = spans[0].startTimeUnixNano + spans[0].durationNanos;
     for (const s of spans) {
       if (s.startTimeUnixNano < minNs) minNs = s.startTimeUnixNano;
-      const end = s.startTimeUnixNano + s.durationNanos;
+      const end = Math.max(s.startTimeUnixNano, sentStartNano(s)) + s.durationNanos;
       if (end > maxNs) maxNs = end;
     }
     const BUF_MS = 60_000;
