@@ -28,7 +28,7 @@ public abstract unsafe class IndexWalk
 
     // Scratch, grown on demand. Keys are the payload's own bytes copied behind their prefix, and
     // numbers are formatted as UTF-8.
-    private readonly PinnedSpanMemoryManager _payload = new();   // MessagePackReader needs a sequence
+    private readonly PinnedSpanMemoryManager _payload = new();   // Expose the pinned payload as contiguous memory
     private byte[] _key = new byte[256];   // accumulated flat (dot-notation) key, UTF-8
     private byte[] _val = new byte[64];    // formatted numeric value (serialised form, prefix at [0..2])
 
@@ -292,7 +292,7 @@ public abstract unsafe class IndexWalk
     // ── Streaming property walk (msgpack → terms, no Dictionary/boxing) ───────
     private void Properties(ReadOnlySpan<byte> payload, uint offset)
     {
-        if (payload.IsEmpty) return;
+        if (payload.IsEmpty || payload is [0x80]) return; // MessagePack empty fixmap
         // Read in place: the hot tier's native arena or the merge's block buffer, pinned for the
         // walk. Nothing is copied.
         fixed (byte* p = payload)
@@ -300,7 +300,7 @@ public abstract unsafe class IndexWalk
             _payload.Set(p, payload.Length);
             try
             {
-                var reader = new MessagePackReader(new ReadOnlySequence<byte>(_payload.Memory));
+                var reader = new MessagePackReader(_payload.Memory);
                 // A payload the reader cannot read either — truncated, or holding a code msgpack
                 // never uses. Not a key that is not a string: that is valid msgpack, and WalkMap
                 // skips its pair rather than ending here.
