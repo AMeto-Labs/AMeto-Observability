@@ -132,7 +132,7 @@ export class StatsSectionComponent {
 
   readonly meta = computed(() => META[this.signal()]);
   readonly route = computed(() => SIGNAL_ROUTE[this.signal()]);
-  /** Whether the user may open the signal's own page. */
+  /** Whether the user may open the signal's own page. The columns may outlive that: they stand until the band is read again. */
   readonly canOpen = computed(() => this.auth.can(SIGNAL_SCOPE[this.signal()]));
   readonly headingId = computed(() => `stats-${this.signal()}`);
   /**
@@ -147,9 +147,10 @@ export class StatsSectionComponent {
     return /restart/i.test(this.errorText()) ? unaffectedHint : `${restartHint} ${unaffectedHint}`;
   });
 
-  /** A bar's accessible name: what the click does, and which bucket it is (the title's first line). */
+  /** A bar's accessible name: what the click does, where it does anything, and which bucket it is (the title's first line). */
   barLabel(bar: ChartBar): string {
-    return `${this.meta().bucketLabel}: ${bar.title.split('\n')[0]}`;
+    const bucket = bar.title.split('\n')[0];
+    return this.canOpen() ? `${this.meta().bucketLabel}: ${bucket}` : bucket;
   }
 
   /** The skeleton's shapes while loading: eight tiles, the bars' outline, six rows. */

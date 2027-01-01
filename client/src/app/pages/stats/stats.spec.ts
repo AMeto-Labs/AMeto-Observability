@@ -94,8 +94,9 @@ function stubApi(over: Partial<ApiStub> = {}): ApiStub {
 /** The ViewportService as a phone or a desktop with a mouse. */
 const viewport = (phone: boolean) => ({ phone: signal(phone), tablet: signal(false), coarse: signal(phone) });
 
-/** The AuthService of a user with these scopes. */
-const user = (scopes: number) => ({ can: (p: number) => (scopes & p) === p });
+/** What the user may read, which may change while the page is open. */
+const has = signal(0);
+const user = (scopes: number) => { has.set(scopes); return { can: (p: number) => (has() & p) === p }; };
 const EVERY_SCOPE = ViewPermission.Logs | ViewPermission.Metrics | ViewPermission.Traces | ViewPermission.Stats;
 
 async function mount(api: ApiStub, phone = false, scopes = EVERY_SCOPE): Promise<{ fixture: ComponentFixture<StatsComponent>; el: HTMLElement; router: Router }> {
@@ -317,6 +318,21 @@ describe('Statistics — the links to the pages of the signals', () => {
       expect([...el.querySelectorAll('a.sh-open')].map(a => a.getAttribute('aria-label'))).toEqual([`Open ${name}`]);
     });
   }
+
+  it('go with the scope, and the columns drawn before lead nowhere: they keep their figures', async () => {
+    const { fixture, el, router } = await mount(stubApi());
+    has.set(ViewPermission.Stats | ViewPermission.Metrics);
+    await fixture.whenStable();
+    const column = el.querySelector<HTMLElement>('app-stats-logs button.bar')!, bucket = column.title.split('\n')[0];
+    expect([bucket.length > 0, column.getAttribute('aria-label')]).toEqual([true, bucket]);
+    await click(fixture, column);
+    expect(router.navigate).not.toHaveBeenCalled();
+
+    const other = el.querySelector('app-stats-metrics button.bar')!;
+    expect(other.getAttribute('aria-label')).toMatch(/^Open this bucket in Metrics: /);
+    await click(fixture, other);
+    expect(router.navigate).toHaveBeenCalledWith(['/metrics'], expect.anything());
+  });
 
   it('are three for whoever may read every signal', async () => {
     const { el } = await mount(stubApi());
