@@ -642,6 +642,23 @@ public sealed class EventGroupsEndpointTests
         Assert.Equal("The messages take more than 16 MB — the rest are counted together.", partial);
     }
 
+    /// <summary>An answer that lacks groups, and whose filter ran out of time on an event as well, says both.</summary>
+    [Fact]
+    public async Task An_answer_that_lacks_groups_says_too_that_a_pattern_ran_out_of_time()
+    {
+        const string Text = "regexMatch(@mt, '^(?=a)(a+)+$')";
+        var filter = CompiledFilter.Compile(Text);
+        Assert.False(filter.Matches(new LogEvent
+        {
+            Id = new EventId(0u, 1u), Timestamp = Origin, Level = LogLevel.Information, MessageTemplate = new string('a', 40) + "!",
+        }));
+        var scan = new LogGroupScan(new Scripted(240, 6), Text, filter, Origin, Origin.AddSeconds(239), LogGroupScan.DefaultBars, maxGroups: 4);
+        await scan.RunAsync(default);
+
+        EventGroupsEndpointMapper.EndingOf(scan, timedOut: false, TimeSpan.FromSeconds(30), out string? partial);
+        Assert.Equal("More than 10,000 distinct messages — the rest are counted together. A pattern ran out of time on some values.", partial);
+    }
+
     [Fact]
     public async Task An_answer_that_stopped_before_the_ranges_start_says_why_or_is_no_answer()
     {

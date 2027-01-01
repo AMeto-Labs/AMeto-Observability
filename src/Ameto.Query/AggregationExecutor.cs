@@ -193,7 +193,7 @@ public sealed class AggregationExecutor(
             timedOut    ? "the query ran out of time — narrow the window or the filter" :
             hitScanCap  ? string.Create(CultureInfo.InvariantCulture, $"more than {scanBudget:N0} events matched — narrow the window or the filter") :
             hitGroupCap ? string.Create(CultureInfo.InvariantCulture, $"more than {AggregationParser.MaxGroups:N0} distinct groups — group by something coarser") :
-            null;
+            filter?.PartialReason;
 
         return new AggregationResult
         {

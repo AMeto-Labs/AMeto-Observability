@@ -599,6 +599,27 @@ public sealed class GroupColumnsTests(AggregationColumnsTests.Store store) : ICl
         finally { await rows.DisposeAsync(); }
     }
 
+    /// <summary>An event that is not to be shown is not one a pattern left undecided: an answer without it is whole.</summary>
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task AHiddenEventDoesNotMakeAnAnswerAPart(bool hidden)
+    {
+        var rows = new PageFilterTests.Store();
+        await rows.InitializeAsync();
+        try
+        {
+            var executor = new QueryExecutor(new Veiled(rows.Engine, _ => hidden, () => long.MaxValue), Microsoft.Extensions.Logging.Abstractions.NullLogger<QueryExecutor>.Instance);
+            var filter   = CompiledFilter.Compile("regexMatch(@mt, '(?=.)request')");
+            filter.Tries!.RunsOutForTest = static (_, _) => true;
+
+            await foreach (var ev in executor.ExecuteAsync(new QueryRequest { Filter = filter.Expression, Prepared = filter, Count = 10_000 }))
+                Assert.Fail("shown: " + ev.MessageTemplate);
+            Assert.Equal(!hidden, filter.PartialReason is not null);
+        }
+        finally { await rows.DisposeAsync(); }
+    }
+
     /// <summary>The store with some of its files shown from an instant on alone.</summary>
     private sealed class Veiled(ISegmentProvider inner, Func<SegmentInfo, bool> hidden, Func<long> shownFrom) : ISegmentProvider
     {

@@ -59,10 +59,14 @@ public sealed class FilterVeil : EventVeil
             throw new FormatException("A filter that compares the time cannot be used to delete events: the range says when.");
         return new FilterVeil(compiled, fromTicks, toTicks);
     }
+
+    internal FilterVeil AsBegun() => Filter.MayRunOutOfTime ? new FilterVeil(Filter.ReadOnce(), _fromTicks, _toTicks) : this;
 }
 
-/// <summary>The storage layer's way to a <see cref="FilterVeil"/>: it keeps a deletion's filter as text, and asks for its veil again after a restart.</summary>
+/// <summary>The storage layer's way to a <see cref="FilterVeil"/>: it keeps a deletion's filter as text, and asks for its veil again after a restart.
+/// A deletion confirmed before a filter that may run out of time was refused counted its events by the rule of its day, a
+/// value a pattern ran out of time on being one it does not match: its veil goes on by that rule.</summary>
 public sealed class FilterVeilCompiler : IEventVeilCompiler
 {
-    public EventVeil Compile(string filter, long fromTicks, long toTicks) => FilterVeil.Of(filter, fromTicks, toTicks);
+    public EventVeil Compile(string filter, long fromTicks, long toTicks) => FilterVeil.Of(filter, fromTicks, toTicks).AsBegun();
 }

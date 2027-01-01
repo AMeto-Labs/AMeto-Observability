@@ -809,6 +809,14 @@ describe('the chart strip', () => {
     expect(all('.vs-sk')).toHaveLength(0);
   });
 
+  it('shows why a count of the whole range is a floor, and hatches nothing', async () => {
+    const reason = 'A pattern ran out of time on some values.';
+    await open(dayFrame({ partial: reason }));
+
+    expect(text('.vs-cap-text')).toBe(`≥ 9\u202F912 events · ${reason}`);
+    expect(el.querySelector('.vs-hatch')).toBeNull();
+  });
+
   it('says so when nothing matches', async () => {
     await open(dayFrame({ total: 0, levels: [] }));
     expect(text('.vs-msg')).toBe('No events match the filter in this range');

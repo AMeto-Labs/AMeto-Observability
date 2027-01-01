@@ -237,6 +237,23 @@ public sealed class EventExportEndpointTests : IClassFixture<AmetoWebAppFactory>
         finally { foreach (var r in unread) r.Dispose(); }
     }
 
+    /// <summary>How many exports there are is a server's own count: two servers in one process do not take each other's places.</summary>
+    [Fact]
+    public void Each_server_counts_its_own_exports()
+    {
+        static QueryGuard Guard(int slots) =>
+            new(Microsoft.Extensions.Options.Options.Create(new ServerOptions { Query = new QueryOptions { MaxConcurrent = slots } }));
+        QueryGuard one = Guard(1), other = Guard(1);
+
+        Assert.True(one.TryEnterExport());
+        Assert.False(one.TryEnterExport());
+        Assert.True(other.TryEnterExport());
+
+        one.LeaveExport();   // one place was taken, and the refused one owes nothing
+        Assert.True(one.TryEnterExport());
+        Assert.False(one.TryEnterExport());
+    }
+
     private async Task<bool> AnyAsync(string service)
     {
         var executor = _factory.Services.GetRequiredService<IQueryExecutor>();

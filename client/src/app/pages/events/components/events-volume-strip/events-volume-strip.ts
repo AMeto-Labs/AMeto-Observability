@@ -79,6 +79,8 @@ export class EventsVolumeStripComponent {
     if (!chart) return state === 'counting' ? 'Counting…' : state === 'done' ? events(0) : '';
     if (state === 'counting') return `Counting… ${fmtFull(chart.total)} so far`;
     if (state === 'partial') {
+      // Counted to its start, and a part all the same: a pattern ran out of time on some values.
+      if (chart.uncounted === 0) return `≥ ${events(chart.total)} · ${this.store.volumeError()}`;
       const reached = fmtPoint(new Date(this.store.volume()!.countedFrom), new Date());
       return `≥ ${events(chart.total)} · counted back to ${reached} · narrow the range to see the rest`;
     }
