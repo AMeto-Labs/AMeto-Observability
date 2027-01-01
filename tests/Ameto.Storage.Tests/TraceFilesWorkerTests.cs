@@ -62,6 +62,7 @@ public sealed class TraceFilesWorkerTests : IAsyncLifetime
         {
             TraceId = s.TraceId, SpanId = s.SpanId, ParentSpanId = s.ParentSpanId, StartTimeUnixNano = s.StartTimeUnixNano, DurationNanos = s.DurationNanos, Name = s.Name,
             ServiceName = s.ServiceName, Kind = s.Kind, Status = s.Status, HttpStatusCode = s.HttpStatusCode, AttributesBytes = s.AttributesBytes.ToArray(),
+            MoreBytes = s.MoreBytes.ToArray(),
         })]);
         _engine.FlushHotTier();
         _sent.AddRange(spans);

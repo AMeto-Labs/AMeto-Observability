@@ -8,7 +8,7 @@ public enum TokenKind
     RegexEq,  // =~  a regular expression; see TraceQLParser for when it is one
     RegexNeq, // !~  its negation
     Attr,     // .key.sub-key  (leading dot consumed, dots in key kept)
-    Ident,    // service / duration / status / name / kind / error / ok / unset / ...
+    Ident,    // service / duration / status / name / kind / error / ok / unset / event:name / event.exception.type / ...
     String,   // "...", '...' or `...`: the text it spells; see TraceQLString
     Number,   // 123, 1.5, -3, -1e3
     Duration, // 1s / 500ms / 1.5m  — Number holds the nanoseconds, the double nearest to what is spelled
@@ -153,10 +153,15 @@ public static class TraceQLLexer
     {
         pos++; // consume '.'
         int start = pos;
-        // Attribute key may contain letters, digits, underscores, hyphens, dots
+        ReadKey(src, ref pos);
+        return new Token(TokenKind.Attr, src[start..pos].ToString());
+    }
+
+    /// <summary>An attribute's key: letters, digits, underscores, hyphens and dots.</summary>
+    private static void ReadKey(ReadOnlySpan<char> src, ref int pos)
+    {
         while (pos < src.Length && (char.IsLetterOrDigit(src[pos]) || src[pos] is '_' or '-' or '.'))
             pos++;
-        return new Token(TokenKind.Attr, src[start..pos].ToString());
     }
 
     // ── Number or duration ─────────────────────────────────────────────────────
@@ -220,6 +225,10 @@ public static class TraceQLLexer
     /// at the dot — <c>service</c>, then an attribute <c>.name</c> where an operator belonged — so
     /// every one of them was a parse error, the Traces page's own "search by key" on a span's
     /// service among them. A dot is taken only when a segment follows it.
+    ///
+    /// <para>BEHIND <c>event</c> there is more to read: <c>event:name</c>, the one colon this grammar knows, and
+    /// the key of an event's attribute, which is read as one behind a dot is: <c>.retry-after</c> has a hyphen,
+    /// and so has <c>event.retry-after</c>.</para>
     /// </summary>
     private static Token ReadIdent(ReadOnlySpan<char> src, ref int pos)
     {
@@ -227,6 +236,13 @@ public static class TraceQLLexer
         while (pos < src.Length)
         {
             char c = src[pos];
+            if (c is '.' or ':' && src[start..pos].Equals("event", StringComparison.OrdinalIgnoreCase)
+                && pos + 1 < src.Length && (char.IsLetterOrDigit(src[pos + 1]) || src[pos + 1] is '_' or '-'))
+            {
+                pos++;
+                ReadKey(src, ref pos);
+                break;
+            }
             if (char.IsLetterOrDigit(c) || c == '_'
                 || (c == '.' && pos + 1 < src.Length && (char.IsLetter(src[pos + 1]) || src[pos + 1] == '_')))
                 pos++;

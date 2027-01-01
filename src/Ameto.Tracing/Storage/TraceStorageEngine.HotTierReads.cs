@@ -114,7 +114,7 @@ public sealed partial class TraceStorageEngine
         run.Ct.ThrowIfCancellationRequested();
         if (!run.PassesHints(span.ParentSpanId, span.DurationNanos, span.Status, span.HttpStatusCode)) return;
         run.Examined++;
-        var asked = draft.Of(spans.Rows, in span, run.AsksWithAttributes);
+        var asked = draft.Of(spans.Rows, in span, run.AsksWithAttributes, run.Evaluator.LooksAtMore);
         if (run.Evaluator.Evaluate(asked) != true) return;
         run.Selected++;
         if (run.Judge(span.TraceId, span.SpanId, ts) == SpanScanRun.Verdict.Keep) run.Add(spans.Rows, in span, asked);

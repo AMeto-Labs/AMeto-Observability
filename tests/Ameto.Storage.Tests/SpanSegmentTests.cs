@@ -163,42 +163,51 @@ public sealed class SpanSegmentTests : IDisposable
     /// <summary>
     /// The file is a format, the tables that go with its pages as much as these: a build must read what another wrote.
     /// Stored without zstd, whose output is the runtime's, the bytes are this code's alone, and a change of them is a
-    /// change of the format: a new version, not a new hash here.
+    /// change of the format: a new version, as <see cref="SpanPageIndex.MoreVersion"/> is one of what an index has of the events,
+    /// and never a new hash here alone.
     /// </summary>
-    [Fact]
-    public void The_bytes_of_a_file_do_not_change()
+    [Theory]
+    [InlineData(false, "8767 C610CFBC88719C41AC770D98EC4964E32EBAD5513E152C60568F0D8AADCC141E",
+                       "5756 24A8B62E6FCA81C4176BED3BBFDF799CB7B034E33D6E9A574FDD76F3ADF6D8F4",
+                       "12687 B9D584151E3CC2DCD691E27BDDA6638CE2AEC8A39F2D57E05844B4077DA1BF2F")]
+    [InlineData(true,  "51801 16AF1243FEE4F025A29056E7222BEED163F28A4C0AA69B5B4DFDFF651E34B411",
+                       "35752 B8F31EC368026CFC3879C108533792A250BF87BFD1D5F3B41B7CB0DC5B1FAD20",
+                       "85996 EDA2A81DE4E75EC486A68C03EF7CD70BA86449E16970FBF160754715AFA6F8A0")]
+    public void The_bytes_of_a_file_do_not_change(bool events, string older, string newer, string merged)
     {
         const long Second = 1_000_000_000L;
-        static SpanRecord Of(int trace, int id, int parent, long start, long duration = 1_500_000, short http = 0)
+        SpanRecord Of(int trace, int id, int parent, long start, long duration = 1_500_000, short http = 0)
         {
             byte[] resource = [0xA4, .. "host"u8, 0xA2, (byte)'n', (byte)('0' + trace % 4)], own = [0xA4, .. "rows"u8, (byte)(id % 100), 0xA2, .. "id"u8, 0xA3, (byte)('a' + trace % 26), (byte)('a' + id % 26), (byte)'z'];
+            var more = new SpanMoreSample
+            {
+                Status = $"no answer, {trace % 2}", DroppedEvents = 2,
+                Events = { new(5, "retry", ("attempt", id), ("hosts", new object?[] { "a", "b" })), SpanMoreSample.Exception(7, "System.TimeoutException", $"No answer in {trace} ms", new string('s', 900 + 40 * trace)) },
+                Links  = { new(new TraceId(7, 7), new SpanId(8)) },
+            };
             return new SpanRecord
             {
                 TraceId = new TraceId(0x0123_4567_89AB_CDEF, (ulong)trace), SpanId = new SpanId((ulong)id), ParentSpanId = new SpanId((ulong)parent), StartTimeUnixNano = RandomSpans.Noon + start,
                 DurationNanos = duration, Name = $"step {id % 5}", ServiceName = $"service-{(trace + id) % 3}", Kind = (SpanKind)(id % 6), Status = id % 7 == 3 ? SpanStatusCode.Error : SpanStatusCode.Ok,
-                HttpStatusCode = http, AttributesBytes = (byte[])[0x83, .. resource, .. own], ResourceBytes = resource.Length,
+                HttpStatusCode = http, AttributesBytes = (byte[])[0x83, .. resource, .. own], ResourceBytes = resource.Length, MoreBytes = events && id % 3 == 1 ? more.Bytes() : default,
             };
         }
 
         // Traces that are whole; one that is longer than a page, one of years, and two without their roots, which are in the second file
         // with the rest of the long one: so it has outlines, calls between its spans and the older ones, and takes back where two were counted.
-        var older = new List<SpanRecord>();
-        for (int t = 1; t <= 10; t++) older.AddRange([Of(t, 1, 0, t * Second, http: 200), Of(t, 2, 1, t * Second + 100), Of(t, 3, 2, t * Second + 200)]);
-        for (int id = 1; id <= 40; id++) older.Add(Of(11, id, id / 3, 5 * Second + id));
-        older.AddRange([Of(12, 2, 1, -600 * Second), Of(13, 2, 1, 600 * Second), Of(14, 1, 0, 0), Of(14, 2, 1, 400 * 86_400L * Second)]);
-        var newer = new List<SpanRecord> { Of(12, 1, 0, 0), Of(12, 3, 2, 1), Of(13, 1, 0, 2), Of(11, 41, 40, 9 * Second) };
-        for (int t = 15; t <= 20; t++) newer.AddRange([Of(t, 1, 0, t * Second, http: 404), Of(t, 2, 1, t * Second + 7, long.MaxValue), Of(t, 3, 1, t * Second + 8, long.MaxValue), Of(t, 4, 1, t * Second + 9, long.MaxValue)]);
+        var first = new List<SpanRecord>();
+        for (int t = 1; t <= 10; t++) first.AddRange([Of(t, 1, 0, t * Second, http: 200), Of(t, 2, 1, t * Second + 100), Of(t, 3, 2, t * Second + 200)]);
+        for (int id = 1; id <= 40; id++) first.Add(Of(11, id, id / 3, 5 * Second + id));
+        first.AddRange([Of(12, 2, 1, -600 * Second), Of(13, 2, 1, 600 * Second), Of(14, 1, 0, 0), Of(14, 2, 1, 400 * 86_400L * Second)]);
+        var second = new List<SpanRecord> { Of(12, 1, 0, 0), Of(12, 3, 2, 1), Of(13, 1, 0, 2), Of(11, 41, 40, 9 * Second) };
+        for (int t = 15; t <= 20; t++) second.AddRange([Of(t, 1, 0, t * Second, http: 404), Of(t, 2, 1, t * Second + 7, long.MaxValue), Of(t, 3, 1, t * Second + 8, long.MaxValue), Of(t, 4, 1, t * Second + 9, long.MaxValue)]);
 
-        var a   = Held(SpanFlush.Write(NewPath(), older.InMemory(), [], null, ZstdCodec.StoredOnly, RandomSpans.Noon + Second, static (_, ex) => throw ex, Small));
-        var b   = Held(SpanFlush.Write(NewPath(), newer.InMemory(), [a], null, ZstdCodec.StoredOnly, RandomSpans.Noon + 2 * Second, static (_, ex) => throw ex, Small, replaced: ["spans-1-2-3-x.trc"]));
+        var a   = Held(SpanFlush.Write(NewPath(), first.InMemory(), [], null, ZstdCodec.StoredOnly, RandomSpans.Noon + Second, static (_, ex) => throw ex, Small));
+        var b   = Held(SpanFlush.Write(NewPath(), second.InMemory(), [a], null, ZstdCodec.StoredOnly, RandomSpans.Noon + 2 * Second, static (_, ex) => throw ex, Small, replaced: ["spans-1-2-3-x.trc"]));
         var one = Held(SpanSegmentMerge.Write(NewPath(), [a, b], ["spans-1-2-3-x.trc"], null, ZstdCodec.StoredOnly, Small));
-        AssertSays(new SpanTruth([.. older, .. newer]), [one]);
-        Assert.Equal(
-        [
-            "8722 9574F4B200FF677F7F5E861CB259DAB9E23700ACFE05D10EA432F9A52655A308",
-            "5738 EE75DACD911AC5074D15EEC96ABE8B4FBCE0B3C4504921356E6E2E7E10D90AE9",
-            "12624 7A29FC4C51541A38184C4B1EE85B6ADFFAB4A11836F74913E26B97E8E6279CFF",
-        ], new[] { a, b, one }.Select(static f => File.ReadAllBytes(f.FilePath)).Select(static bytes => bytes.Length + " " + Convert.ToHexString(SHA256.HashData(bytes))));
+        AssertSays(new SpanTruth([.. first, .. second]), [one]);
+        string[] are = [.. new[] { a, b, one }.Select(static f => File.ReadAllBytes(f.FilePath)).Select(static bytes => bytes.Length + " " + Convert.ToHexString(SHA256.HashData(bytes)))];
+        Assert.True(are.SequenceEqual([older, newer, merged]), string.Join('\n', are));
     }
 
     // ── One file ─────────────────────────────────────────────────────

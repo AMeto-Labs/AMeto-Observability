@@ -99,6 +99,9 @@ internal sealed class SpanPageBuilder : IDisposable
     public TextTable              Services   => _services;
     public PropertyColumnsBuilder Attributes => _attributes;
 
+    /// <summary>What the spans have besides their attributes (<see cref="SpanMore"/>), of those that have something.</summary>
+    public StringColumnBuilder    More       => _more;
+
     /// <summary>The distinct resources of the page, and one of them as the map its pairs make.</summary>
     public int ResourceCount => _resources.Count;
 

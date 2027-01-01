@@ -95,6 +95,27 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
         Assert.Equal(AlertState.Firing, State("split").State);
     }
 
+    /// <summary>A rule may ask about the exceptions of a span, and the text of its status: from memory as from a file.</summary>
+    [Fact]
+    public async Task A_TraceQL_rule_counts_the_spans_with_an_exception()
+    {
+        byte[] timeout = new SpanMoreSample { Events = { SpanMoreSample.Exception(5, "System.TimeoutException", "No answer", "at Bank") } }.Bytes();
+        byte[] other   = new SpanMoreSample { Events = { SpanMoreSample.Exception(5, "System.IO.IOException",   "Gone",      "at Disk") } }.Bytes();
+        Spans(6, status: SpanStatusCode.Error, more: timeout);
+        Spans(3, status: SpanStatusCode.Error, more: other);
+        Spans(9, service: "billing", status: SpanStatusCode.Error);
+        var rule = TraceRule("timeouts", "{ event.exception.type = \"System.TimeoutException\" }", AlertMeasureKind.Count, 5);
+        var any  = TraceRule("failed", "{ event:name = exception }", AlertMeasureKind.Count, 50);
+
+        Assert.Equal((6, 9), (await ValueAsync(rule), await ValueAsync(any)));
+        _traces.FlushHotTier();
+        _traces.WaitForFlushForTest();
+        Assert.Equal((6, 9), (await ValueAsync(rule), await ValueAsync(any)));
+
+        await Check();
+        Assert.Equal("timeouts", Assert.Single(_sent).Rule.Id);
+    }
+
     [Fact]
     public async Task A_rule_split_by_service_reads_each_services_statistics_and_its_spans_when_they_cannot_vouch_alike()
     {
@@ -3831,7 +3852,7 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
     private void Spans(
         int count, string service = "checkout", string name = "GET /pay", SpanStatusCode status = SpanStatusCode.Unset,
         int durationMs = 5, (string Key, string Value)[]? attrs = null, byte[]? blob = null, long agoMs = 60_000,
-        TraceStorageEngine? into = null)
+        TraceStorageEngine? into = null, byte[]? more = null)
     {
         blob ??= attrs is null ? [] : Blob(attrs);
         long start = (_now.ToUnixTimeMilliseconds() - agoMs) * 1_000_000L;
@@ -3844,7 +3865,7 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
                 StartTimeUnixNano = start - (long)id * 1_000_000L,
                 DurationNanos = durationMs * 1_000_000L,
                 Name = name, ServiceName = service, Kind = SpanKind.Server, Status = status,
-                AttributesBytes = blob,
+                AttributesBytes = blob, MoreBytes = more ?? [],
             }));
         }
     }

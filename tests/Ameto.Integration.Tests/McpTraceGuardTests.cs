@@ -20,9 +20,10 @@ public sealed class McpTraceGuardTests
         // One the store keeps for itself, inside its own class, is of no filter; nor is the one that says what a
         // statement of the query language cannot do without: that language's guard has judged the statement, and the
         // adapter puts it beside the filter afterwards. No text of TraceQL gives it, and the test below has it refused.
+        // And one is known to the guard and refused by it: no answer has what it asks about.
         var kinds = typeof(SpanPredicate).Assembly.GetTypes()
             .Where(static t => t.IsSubclassOf(typeof(SpanPredicate)) && !t.IsAbstract && t.DeclaringType != typeof(Ameto.Tracing.Storage.TraceStorageEngine)
-                            && t != typeof(SoughtAttributePredicate))
+                            && t != typeof(SoughtAttributePredicate) && t != typeof(SpanMorePredicate))
             .ToHashSet();
 
         // A kind added to the engine is refused by the guard until someone decides what part of a
@@ -72,6 +73,31 @@ public sealed class McpTraceGuardTests
 
         // The same trees without it are judged and run.
         Assert.NotNull(TraceGuard.PrepareParsed(new OrPredicate(known, new NotPredicate(known)), policy, vault, profile, null).Predicate);
+    }
+
+    /// <summary>
+    /// Of a span's events and the text of its status no answer says anything yet, so a filter on them is refused in words, wherever it stands and whatever the rules are: it would tell
+    /// of a value what a rule on answers does not hide.
+    /// </summary>
+    [Theory]
+    [InlineData("event.exception.type = \"System.TimeoutException\"", "event.exception.type")]
+    [InlineData("event:name = exception",                              "event:name")]
+    [InlineData("event.name =~ \"ex.*\"",                              "event:name")]
+    [InlineData("statusMessage != nil",                                "statusMessage")]
+    public void AFilterOnEventsOrTheStatusText_IsRefusedInWords_WhereverItStands(string condition, string name)
+    {
+        var vault = new TokenVault();
+        foreach (var mode in new[] { McpMaskingMode.Standard, McpMaskingMode.Strict })
+            foreach (string filter in (string[])["{ " + condition + " }", "{ status = error && " + condition + " }", "{ " + condition + " || status = error }", "{ status = error && !(" + condition + ") }"])
+            {
+                var prepared = TraceGuard.PrepareParsed(TraceQLParser.Parse(filter), new MaskingPolicy(mode, [], MaskDetectors.All, new byte[32], vault, McpSignals.Traces), vault, Every, service: null);
+                Assert.Null(prepared.Predicate);
+                Assert.Equal(RefusalKind.Input, prepared.Kind);
+                Assert.Equal($"{name} is not available here: no tool shows a span's events or the text of its status yet. {{ status = error }} finds the spans that failed.", prepared.Error);
+            }
+
+        // An attribute of that name is one.
+        Assert.NotNull(TraceGuard.PrepareParsed(TraceQLParser.Parse("{ .event.exception.type = x }"), new MaskingPolicy(McpMaskingMode.Standard, [], MaskDetectors.All, new byte[32], vault, McpSignals.Traces), vault, Every, null).Predicate);
     }
 
     [Fact]

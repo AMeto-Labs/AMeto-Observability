@@ -124,8 +124,12 @@ public sealed class SpanRowsTests(ITestOutputHelper output)
             map.Clear();
             run.Rows.WriteMap(in row, map);
             Assert.True(bytes.AsSpan().SequenceEqual(map.Written), $"span {at}");
-            Assert.Equal(SpanQuestions.Text(record), SpanQuestions.Text(draft.Of(run.Rows, in row, attributes: true)));
-            Assert.Equal(SpanQuestions.Text(run.Rows.RecordOf(in row, attributes: false)), SpanQuestions.Text(draft.Of(run.Rows, in row, attributes: false)));
+            var asked = draft.Of(run.Rows, in row, attributes: true, more: true);
+            Assert.Equal(SpanQuestions.Text(record), SpanQuestions.Text(asked));
+            Assert.True(more.AsSpan().SequenceEqual(asked.MoreBytes.Span), $"span {at}");
+            asked = draft.Of(run.Rows, in row, attributes: false, more: false);
+            Assert.Equal(SpanQuestions.Text(run.Rows.RecordOf(in row, attributes: false)), SpanQuestions.Text(asked));
+            Assert.True(asked.MoreBytes.IsEmpty);
             Assert.True(run.Rows.RecordOf(in row, attributes: false).AttributesBytes.IsEmpty);
             at++;
         }
@@ -178,6 +182,20 @@ public sealed class SpanRowsTests(ITestOutputHelper output)
             pairs.Add((System.Text.Encoding.UTF8.GetString(map.Slice(start, length)), map[from..at].ToArray()));
         }
         return at == map.Length ? pairs : null;
+    }
+
+    /// <summary>The length that is kept says so, and not the bytes: those of the attributes may end as those of a span that has more.</summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(3)]
+    [InlineData(7)]
+    public void A_span_may_have_attributes_alone(int length)
+    {
+        byte[] bytes = [1, 2, 3, 1, 0, 0, 0];
+        Assert.Equal(length, SpanTail.LengthOf(length, more: 0));
+        Assert.Equal(bytes[..length], SpanTail.Attributes(bytes.AsSpan(0, length), length).ToArray());
+        Assert.True(SpanTail.More(bytes.AsSpan(0, length), length).IsEmpty);
+        Assert.True(SpanTail.More(bytes.AsMemory(0, length), length).IsEmpty);
     }
 
     /// <summary>Of a name that is there twice both come, for the last is the one that counts; and of more than fifteen pairs the header is a longer one.</summary>
@@ -524,9 +542,9 @@ public sealed class SpanRowsTests(ITestOutputHelper output)
         }
     }
 
-    // ── A filter that does not look at attributes ─────────────────────────────
+    // ── A filter that does not look at attributes, or at what there is beside them ─────
 
-    /// <summary>For a span in memory a filter is given the attributes only when it says it may look at them, and answers as if it had them.</summary>
+    /// <summary>For a span in memory a filter is given the attributes, and its events, only when it says it may look at them, and answers as if it had them.</summary>
     [Theory]
     [InlineData(1)]
     [InlineData(2)]
@@ -536,22 +554,24 @@ public sealed class SpanRowsTests(ITestOutputHelper output)
         var spans = new RandomSpans(seed).Next(60, RandomSpans.Noon, 60).InMemory();
         using var whole = new SpanDraft();
         using var bare  = new SpanDraft();
-        int looking = 0, not = 0, selected = 0;
+        int selected = 0;
+        var filters  = new int[4];
         for (int i = 0; i < 3_000; i++)
         {
-            var filter    = SpanQuestions.Filter(rng, rng.Next(4));
-            var evaluator = new SpanPredicateEvaluator(filter);
-            if (evaluator.LooksAtAttributes) { looking++; continue; }
-            not++;
+            var  filter     = SpanQuestions.Filter(rng, rng.Next(4));
+            var  evaluator  = new SpanPredicateEvaluator(filter);
+            bool attributes = evaluator.LooksAtAttributes, more = evaluator.LooksAtMore;
+            filters[(attributes ? 1 : 0) + (more ? 2 : 0)]++;
+            if (attributes && more) continue;
             for (int k = 0; k < 20; k++)
             {
                 int at  = rng.Next(spans.Count);
-                var its = evaluator.Evaluate(whole.Of(spans.Rows, in spans[at], attributes: true));
-                Assert.Equal(its, evaluator.Evaluate(bare.Of(spans.Rows, in spans[at], attributes: false)));
+                var its = evaluator.Evaluate(whole.Of(spans.Rows, in spans[at], attributes: true, more: true));
+                Assert.Equal(its, evaluator.Evaluate(bare.Of(spans.Rows, in spans[at], attributes, more)));
                 if (its == true) selected++;
             }
         }
-        Assert.True(looking > 500 && not > 500 && selected > 1_000, $"{looking} look at them and {not} do not, {selected} spans selected");
+        Assert.True(filters.Min() > 200 && selected > 1_000, $"{string.Join(", ", filters)} filters look at neither, at the attributes, at the events, at both; {selected} spans selected");
     }
 
     /// <summary>And it does not say so without need: the attributes of each span in memory would be put together for it.</summary>

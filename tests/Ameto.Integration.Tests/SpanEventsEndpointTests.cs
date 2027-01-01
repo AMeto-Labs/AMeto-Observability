@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -94,7 +95,33 @@ public sealed class SpanEventsEndpointTests : IClassFixture<AmetoWebAppFactory>
             string both = (await Get($"/api/traces/compare?a={trace}&b={trace}")).Body, flames = (await Get($"/api/traces/{trace}/flamegraph")).Body;
             Assert.Equal((4, 2), (Regex.Count(both, "\"spanId\""), Regex.Count(flames, "\"spanId\"")));
             Assert.All(new[] { both, flames }, static answer => Assert.DoesNotMatch("statusMessage|eventCount|\"events\"|\"exception\"|linkCount", answer));
+
+            // And a search finds the trace by any of it.
+            foreach (var (filter, found) in new[]
+                     {
+                         ("event.exception.type = \"system.timeoutexception\"", true), ("event.exception.message =~ \".*did not.*\"", true), ("event:name = retry.scheduled && event.retry.attempt < 2", true),
+                         ("statusMessage = \"The bank did not answer\"", true), ("event.exception.stacktrace =~ \"(?s).*Orders.PayAsync.*\"", true), ("event.exception.type != nil && status = error", true),
+                         ("event.exception.type = \"System.IO.IOException\"", false), ("event.exception.type != \"System.TimeoutException\"", false), ("statusMessage = nil && status = error", false), (".exception.type != nil", false),
+                     })
+                Assert.True(found == (await Traces("{ service = orders && " + filter + " }")).Contains(trace), $"{where}: {filter}");
         }
+    }
+
+    /// <summary>The traces a TraceQL query lists of the last hour.</summary>
+    private async Task<string?[]> Traces(string query)
+    {
+        using var response = await _client.PostAsJsonAsync("/api/traces/query", new { query, from = DateTimeOffset.UtcNow.AddHours(-1).ToString("O"), to = DateTimeOffset.UtcNow.ToString("O"), limit = 100 });
+        string body = await response.Content.ReadAsStringAsync();
+        Assert.True(response.StatusCode == HttpStatusCode.OK, body);
+        return [.. JsonSerializer.Deserialize<JsonElement>(body).EnumerateArray().Select(static row => row.GetProperty("traceId").GetString())];
+    }
+
+    [Fact]
+    public async Task What_cannot_be_asked_of_an_event_is_refused_in_words()
+    {
+        using var response = await _client.PostAsJsonAsync("/api/traces/query", new { query = "{ event:timeSinceStart > 1s }" });
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Contains("event:name is its name, and an attribute of it is written with a dot, as in event.exception.type", await response.Content.ReadAsStringAsync());
     }
 
     /// <summary>A span whose events are all gone says that it had some: who sent it dropped them, or they were bytes nobody can read.</summary>

@@ -216,6 +216,8 @@ internal sealed class SpanColumnFilter : IDisposable
             case RegexPredicate { Target: RegexTarget.Attribute } regex:
                 return new Attributes(regex.KeyUtf8!, new Matched(regex, wanted));
 
+            case SpanMorePredicate m:           return new Mores(m, wanted);
+
             default:                            return new Spans(p, wanted);
         }
 
@@ -400,6 +402,9 @@ internal sealed class SpanColumnFilter : IDisposable
 
         /// <summary>False when no value the page has under the name gives the answer.</summary>
         public virtual bool May(SpanPageIndex index) => true;
+
+        /// <summary>Whether a text that is too long to have an entry (<see cref="SpanPageIndex.LongestFiled"/>) may give the answer.</summary>
+        public virtual bool MayBeLong => true;
     }
 
     private sealed class Compared : Question
@@ -428,6 +433,10 @@ internal sealed class SpanColumnFilter : IDisposable
             if (value.IsNumber) _number = value.Number;
             _asksRange = number && !equal;
             _asksEntry = equal && (number || !value.IsNumber);
+
+            // Texts equal but for their case have as many UTF-16 units, and a unit is three bytes at the most. A number may have any
+            // number of zeros before it.
+            MayBeLong  = number || value.StringVal?.Length > SpanPageIndex.LongestFiled / 3;
             if (number) _entry = SpanTerms.Number(bucket, _number);
             else if (_asksEntry)
             {
@@ -447,6 +456,8 @@ internal sealed class SpanColumnFilter : IDisposable
         public override bool Keeps(in SpanAttrValue value) => AttributePredicate.CompareAttr(in value, _op, in _value) == _wanted;
 
         public override bool AsksValues => _asksEntry || _asksRange;
+
+        public override bool MayBeLong { get; }
 
         public override bool May(SpanPageIndex index)
         {
@@ -594,6 +605,62 @@ internal sealed class SpanColumnFilter : IDisposable
             PageValueKind.False   => new() { Kind = SpanAttrKind.Boolean },
             _                     => new() { Kind = SpanAttrKind.Null },
         };
+    }
+
+    /// <summary>
+    /// A question about the spans' events, or the texts of their status: asked once of what several spans have alike. The rows without
+    /// any of it all give one answer, and where that is not the wanted one the page need not say what the others have.
+    /// </summary>
+    private sealed class Mores : Node
+    {
+        private readonly SpanMorePredicate _asked;
+        private readonly Question?         _question;      // of a value that gives the span the answer; none when any does, as to a test for nil
+        private readonly ulong             _bucket;
+        private readonly bool              _wanted, _ofNone;
+
+        public Mores(SpanMorePredicate asked, bool wanted) : base(asked.Asked is RegexPredicate ? Cost.Dear : Cost.Attribute)
+        {
+            _asked  = asked;
+            _wanted = wanted;
+            _ofNone = asked.Ask(default) == wanted;
+            _bucket = asked.Field switch
+            {
+                SpanMoreField.StatusText => SpanTerms.StatusText,
+                SpanMoreField.EventName  => SpanTerms.EventName,
+                _                        => SpanTerms.EventKey(asked.KeyUtf8),
+            };
+            _question = asked.Asked switch
+            {
+                AttributePredicate a         => Compared.WithAttribute(_bucket, a.Op, a.Value, wanted),
+                AttributePresencePredicate   => null,
+                RegexPredicate regex         => new Matched(regex, wanted),
+                _                            => throw new ArgumentException($"A {asked.Asked.GetType().Name} is not asked of one value.", nameof(asked)),
+            };
+        }
+
+        public override bool AsksIndex => !_ofNone;
+
+        public override bool May(in PageEntry page, SpanPageIndex? index) =>
+            _ofNone || index is not { KnowsMore: true }
+            || (index.MayHold(_bucket) && (_question is null || _question.May(index) || (_question.MayBeLong && index.Disowns(SpanTerms.Unfiled(_bucket)))));
+
+        public override void Narrow(SpanColumnFilter of, SpanPage page, Span<ulong> rows)
+        {
+            var have     = page.RowsWithMore;
+            var verdicts = Span<byte>.Empty;
+            for (int w = 0; w < rows.Length; w++)
+            {
+                ulong with = have.IsEmpty ? 0 : have[w];
+                if (!_ofNone) rows[w] &= with;
+                for (ulong left = rows[w] & with; left != 0; left &= left - 1)
+                {
+                    if (verdicts.IsEmpty) verdicts = Cleared(of._verdicts, page.MoreSlots);
+                    int slot = page.MoreSlotOf((w << 6) + BitOperations.TrailingZeroCount(left));
+                    if (verdicts[slot] == 0) verdicts[slot] = _asked.Ask(page.MoreAt(slot)) == _wanted ? Kept : Dropped;
+                    if (verdicts[slot] == Dropped) rows[w] &= ~(left & (0 - left));
+                }
+            }
+        }
     }
 
     // ── What another language cannot do without ───────────────────────────────────────
