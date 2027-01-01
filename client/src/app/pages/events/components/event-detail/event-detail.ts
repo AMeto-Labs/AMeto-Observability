@@ -14,7 +14,6 @@ import { EventDto, levelShort } from '../../../../core/models/event.model';
 import { SpanDto, TraceGap } from '../../../../core/models/span.model';
 import { BottomSheetComponent } from '../../../../shared/components/bottom-sheet/bottom-sheet';
 import { MetricSeriesDto } from '../../../../core/models/metric.model';
-import { UserPreferencesService } from '../../../../core/services/user-preferences.service';
 import { ApiService } from '../../../../core/services/api.service';
 import { AuthService } from '../../../../core/services/auth.service';
 import { ViewPermission } from '../../../../core/models/auth.model';
@@ -286,7 +285,6 @@ export class EventDetailComponent {
   private metricsSubRef?: any;
 
   private sanitizer = inject(DomSanitizer);
-  private prefs = inject(UserPreferencesService);
   private vcr = inject(ViewContainerRef);
   private jvActions = inject(JsonViewerActions);
   private contextMenu = inject(ContextMenuService);
@@ -578,14 +576,6 @@ export class EventDetailComponent {
   allProps = computed(() => buildProps(this.event().props ?? {}, this.event()['@service']));
 
   hasException  = computed(() => !!this.event()['@x']);
-
-  overviewCustomItems = computed(() => {
-    const props = this.event().props ?? {};
-    return this.prefs.overviewCustomProps()
-      .map(k => ({ key: k, value: props[k] }))
-      .filter(it => it.value !== undefined && it.value !== null && String(it.value).length > 0)
-      .map(it => ({ key: it.key, value: formatInline(it.value) }));
-  });
 
   metricItems = computed(() => Object.entries(this.event().props ?? {})
     .filter(([, v]) => typeof v === 'number')

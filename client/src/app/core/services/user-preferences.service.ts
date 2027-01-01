@@ -1,6 +1,7 @@
 import { Injectable, computed, signal } from '@angular/core';
 
-const OVERVIEW_PROPS_KEY = 'Ameto-events-overview-custom-props';
+/** Of a setting that is gone (properties repeated in the Overview of an event): only removed here. */
+const OLD_OVERVIEW_PROPS_KEY = 'Ameto-events-overview-custom-props';
 
 const DRAWER_WIDTH_KEY = 'Ameto-events-drawer-width';
 const DRAWER_MIN = 400;
@@ -20,11 +21,6 @@ const SPAN_DETAIL_DEFAULT = 268;
 
 @Injectable({ providedIn: 'root' })
 export class UserPreferencesService {
-  private _overviewCustomProps = signal<string[]>(this.loadOverviewProps());
-
-  overviewCustomProps = computed(() => this._overviewCustomProps());
-  overviewCustomPropsCsv = computed(() => this._overviewCustomProps().join(', '));
-
   /** Persisted width (px) of the events detail drawer — restored on every visit. */
   private _drawerWidth = signal<number>(this.loadDrawerWidth());
   drawerWidth = computed(() => this._drawerWidth());
@@ -33,15 +29,8 @@ export class UserPreferencesService {
   private _spanDetailHeight = signal<number>(this.loadSpanDetailHeight());
   spanDetailHeight = computed(() => this._spanDetailHeight());
 
-  setOverviewCustomPropsFromCsv(csv: string): void {
-    const parsed = Array.from(new Set(
-      csv
-        .split(',')
-        .map(v => v.trim())
-        .filter(v => v.length > 0)
-    ));
-    this._overviewCustomProps.set(parsed);
-    localStorage.setItem(OVERVIEW_PROPS_KEY, JSON.stringify(parsed));
+  constructor() {
+    try { localStorage.removeItem(OLD_OVERVIEW_PROPS_KEY); } catch { /* private mode */ }
   }
 
   /**
@@ -66,18 +55,6 @@ export class UserPreferencesService {
     this._spanDetailHeight.set(clamped);
     if (persist) {
       try { localStorage.setItem(SPAN_DETAIL_HEIGHT_KEY, String(clamped)); } catch { /* quota / private mode */ }
-    }
-  }
-
-  private loadOverviewProps(): string[] {
-    try {
-      const raw = localStorage.getItem(OVERVIEW_PROPS_KEY);
-      if (!raw) return [];
-      const parsed = JSON.parse(raw);
-      if (!Array.isArray(parsed)) return [];
-      return parsed.filter((v): v is string => typeof v === 'string' && v.trim().length > 0);
-    } catch {
-      return [];
     }
   }
 

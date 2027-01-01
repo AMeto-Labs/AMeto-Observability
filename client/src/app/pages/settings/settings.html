@@ -23,9 +23,6 @@
       @if (has('dashboards')) {
         <app-dashboards-section [hidden]="activeTab() !== 'dashboards'" />
       }
-      @if (has('events')) {
-        <app-events-section [hidden]="activeTab() !== 'events'" />
-      }
       @if (has('retention')) {
         <app-retention-section [hidden]="activeTab() !== 'retention'" />
       }

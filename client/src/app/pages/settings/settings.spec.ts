@@ -17,13 +17,13 @@ import { SettingsComponent } from './settings';
 import { SettingsTabId } from './settings-tab';
 
 const TABS: Record<'manager' | 'admin', string[]> = {
-  manager: ['Dashboards', 'Events', 'API Keys'],
-  admin:   ['Dashboards', 'Events', 'Retention', 'Users', 'API Keys', 'AI / MCP', 'Updates'],
+  manager: ['Dashboards', 'API Keys'],
+  admin:   ['Dashboards', 'Retention', 'Users', 'API Keys', 'AI / MCP', 'Updates'],
 };
 const SECTIONS: Record<'manager' | 'admin', string[]> = {
-  manager: ['app-dashboards-section', 'app-events-section', 'app-api-keys-section'],
+  manager: ['app-dashboards-section', 'app-api-keys-section'],
   // AI / MCP is loaded the first time its tab is opened.
-  admin:   ['app-dashboards-section', 'app-events-section', 'app-retention-section', 'app-users-section',
+  admin:   ['app-dashboards-section', 'app-retention-section', 'app-users-section',
             'app-api-keys-section', 'app-updates-section'],
 };
 
@@ -87,6 +87,13 @@ describe('Settings, by role', () => {
     address.next(convertToParamMap({ tab: 'diagnostics' }));
     await f.whenStable();
     expect(open(f)).toEqual(['app-dashboards-section']);
+  });
+
+  it.each(['manager', 'admin'] as const)('an old link to the Events tab, which is gone, opens the first tab: %s', async role => {
+    const f = await shown(role, 'events');
+    expect(tabs(f)).toEqual(TABS[role]);
+    expect(open(f)).toEqual(['app-dashboards-section']);
+    expect(page(f).querySelector('.settings-tab.active')!.textContent!.trim()).toBe('Dashboards');
   });
 
   it('a tab is opened by a click, and by the address after it', async () => {

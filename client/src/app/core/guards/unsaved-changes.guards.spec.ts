@@ -17,7 +17,7 @@ describe('leaving a page with unsaved changes', () => {
   const session = signal(true);
   const asked = vi.fn(() => false);   // "Cancel"
   const route = {} as ActivatedRouteSnapshot, state = {} as RouterStateSnapshot;
-  const settings = { isDirty: () => true, dirtyTabsList: () => ['events'] } as unknown as SettingsComponent;
+  const settings = { isDirty: () => true, dirtyTabsList: () => ['retention'] } as unknown as SettingsComponent;
 
   const leaves: Record<string, () => unknown> = {
     'Settings':       () => settingsDeactivateGuard(settings, route, state, state),

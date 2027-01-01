@@ -1,4 +1,4 @@
-export type SettingsTabId = 'dashboards' | 'events' | 'retention' | 'users' | 'api-keys' | 'ai-mcp' | 'updates';
+export type SettingsTabId = 'dashboards' | 'retention' | 'users' | 'api-keys' | 'ai-mcp' | 'updates';
 
 export interface SettingsTab {
   id: SettingsTabId;
@@ -11,7 +11,6 @@ export interface SettingsTab {
 /** Ordered definition of all Settings tabs, each the role's that may use it (docs/ROLES.md). */
 export const SETTINGS_TABS: readonly SettingsTab[] = [
   { id: 'dashboards', label: 'Dashboards', icon: 'layout-dashboard', role: 'manager' },
-  { id: 'events',     label: 'Events',     icon: 'list',             role: 'manager' },
   // Saving a window and running enforcement delete stored data for good.
   { id: 'retention',  label: 'Retention',  icon: 'database',         role: 'admin' },
   { id: 'users',      label: 'Users',      icon: 'users',            role: 'admin' },
