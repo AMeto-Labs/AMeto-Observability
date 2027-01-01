@@ -10,7 +10,8 @@ Three things make it different from handing an assistant a read API key:
 - **The assistant gets tools, not the REST API.** Six read-only log tools, four
   [trace tools](#trace-tools), and the tools you publish yourself: a saved query with parameters,
   which the assistant calls by name. Answers are written for a model: grouped by message template,
-  cut to a size budget, with a cursor to continue.
+  cut to a size budget, with a cursor to continue. Where an admin allows it, the assistant also
+  [saves queries](#saved-queries) for the people who use Ameto.
 - **Confidential values are hidden on the way out.** Field rules and value detectors replace them
   with tokens before an answer leaves the server — in events and in spans alike. The store, its
   indexes and the UI are untouched.
@@ -89,7 +90,7 @@ ones are kept.
 | Connection | The endpoint's address and its switch, a ready snippet per client, the last 24 hours in four figures, and the server-wide [limits](#limits). |
 | Profiles | The [profiles](#profiles): a list, and the card of one — its tools in a group per signal, services, masking mode and limits. A key is shown once, when a profile is created or its key rotated. |
 | Masking | The [field rules](#field-rules) with the signals each applies to and how often each hid a value in the last day, the [rule packs](#rule-packs), what a span or a series never has hidden, the [detectors](#detectors), the token secret, and a preview: one real event — or span — as it is stored next to the same one as an answer would carry it, with what hid each value. |
-| Tools | A switch per built-in tool for the whole server, by signal, the [published tools](#published-tools) with their editor and its test run, and the tool list one profile's key is offered. |
+| Tools | A switch per built-in tool for the whole server, in a group per signal and one for the [saved queries](#saved-queries), the [published tools](#published-tools) with their editor and its test run, and the tool list one profile's key is offered. |
 | Activity | [The record of calls](#the-record-of-calls), newest first, by signal if asked, and one call taken apart: arguments, the filter — or the TraceQL — as written, what was hidden and by what. |
 
 Everything the page does goes through the [settings API](#settings-api) below.
@@ -100,11 +101,11 @@ A profile is a key and what that key may do.
 
 | Setting | Default | Meaning |
 |---------|---------|---------|
-| Tools | the six log tools | Which tools the profile is offered. A tool that is switched off is not in its tool list and cannot be called. The [trace tools](#trace-tools) are each profile's own choice: a new profile is not given them. |
+| Tools | the six log tools | Which tools the profile is offered. A tool that is switched off is not in its tool list and cannot be called. The [trace tools](#trace-tools) and those of the [saved queries](#saved-queries) are each profile's own choice: a new profile is not given them. In Settings the switch of a whole group leaves a tool marked `writes` as it is: what saves something is switched on by itself. |
 | Tools mode | built-in and published | `publishedOnly` offers no built-in tool: the profile can call the [published tools](#published-tools) it was granted and nothing else. |
 | Services | all | The services whose events and spans the profile sees. Events and spans of other services are neither returned nor counted. |
 | Masking | Standard | `standard` or `strict` — see [Hidden values](#hidden-values). One mode for every signal. |
-| Free-form filters | on | Off withdraws `logs_search`, `logs_aggregate`, `logs_query` and `traces_search`, the tools that take a filter the assistant writes. |
+| Free-form filters | on | Off withdraws `logs_search`, `logs_aggregate`, `logs_query`, `traces_search` and `queries_save`, the tools that take a filter the assistant writes. |
 | Rows per call | 200 | The most rows one answer returns: events, or the traces of a trace search. |
 | Time window | 24 h | The widest window one call may ask for. A wider one is narrowed to its most recent part, and the answer says so. |
 | Calls per minute | 30 | Counted per calendar minute; every call counts, one that is refused included. A call past it is refused with the seconds left. |
@@ -132,6 +133,8 @@ the server's instructions to a profile with log tools alone say nothing about tr
 | `logs_query` | A table of fields of events, or of values picked from each group of events — out of a JSON or an XML body too, and by a subquery. For a profile with `traces_search` as well, of spans and of events and spans together. See [Queries](#queries). |
 | `logs_context` | One event in full, the events of its service just before and after it, and the events of its trace. |
 | `logs_fields` | The properties found in recent events: how often, which type, sample values, whether hidden — `= only` for a field hidden in every service the profile reads, `= only, no token` for one that some of them show as stored (see [Tokens](#tokens)). Ends with a filter-syntax reference. |
+| `queries_save` | Keeps a query by name for people to open and run. Off until an admin switches it on. See [Saved queries](#saved-queries). |
+| `queries_list` | The queries the profile has saved. |
 
 A built-in tool can be switched off for the whole server (Settings → AI / MCP → Tools, or
 `disabledTools` in `PUT /api/mcp/settings`). It is then offered to no profile, whatever the
@@ -243,6 +246,40 @@ select @tr, first(@name where @duration > 500) as slow, first(@mt where @l = 'Er
 - While the trace store is reading its disk after a start, or could not read a part of it, the answer says
   so, also of a trace asked for by its id, `@tr = '…'`; after it has shut down such a query is refused, and
   one that reads events alone is not.
+
+### Saved queries
+
+With `queries_save` the assistant keeps a query, under a name, for the people who use Ameto. They find it on
+the **Query** page in the list **From AI**, with the profile's name and the time it was saved, open it, run it,
+and save a copy of their own if they want to change it. It is one list for everybody, of which each sees the
+queries over what they may read: the Logs scope for a query of events, Traces for one of spans. An admin
+removes a query from it.
+
+**Nobody's assistant saves anything until an admin allows it.** `queries_save` and `queries_list` are switched
+on in a profile by name, and `queries_save` goes with its free-form filters. A query over events is saved by a
+profile that has a tool which reads the logs, and one over spans by a profile with `traces_search`: saving
+opens no signal.
+
+**A query is judged before it is kept, as one that `logs_query` runs**, and refused in the same words. What is
+kept is the text as the assistant wrote it, but for its conditions, which are written out anew where they have
+to say something else:
+
+- **A token becomes the value it stands for**, where a search would take it, and nowhere else. People run the
+  query with their own rights and are shown the values, and a token means nothing on the Query page. A token
+  the server no longer remembers is refused: the assistant runs the search again and saves with the new one.
+- **The services of a limited profile are written into the query**, and into its subqueries:
+  `and @service in ['payments', 'orders']`, unless it names some of them itself. One that asks for
+  another service is refused, and the assistant is told which it may ask for. A query of a profile that
+  sees every service is given nothing.
+- **Plain words** become the conditions the search ran with: on the message template and the exception.
+
+The assistant reads its queries back with `queries_list`, its own and no other profile's, **by the rules of
+that moment**: a value a rule or a detector hides is a token again, also one a person's rule hides since. Where
+the profile sees less than it did — a service was taken from it, or the spans — the text is not shown.
+
+A profile keeps at most 50 queries. One saved under a name it has used, in any case, takes the place of
+that query. A query outlives its profile and keeps its name. Each save is in
+[the record of calls](#the-record-of-calls), with what it saved.
 
 ### What an answer looks like
 
@@ -1072,6 +1109,8 @@ asked only about the spans the profile sees.
   of the same kind as a guessed equality. So is what a refusal tells: a token compared with a
   field no rule hides is let through only when its value is a card number, an IIN or an email
   address, so whether a value hidden by a rule has one of those shapes can be told.
+- **A saved query shows people the value a token stood for.** That is what it is for: whoever opens it may
+  read the field on the Logs page too. It is not shown to an assistant again, but by the rules above.
 - **Built-in fields are never hidden**: the timestamp, level, service, trace and span ids, event
   references. Of a span: its ids, service, kind, status, start and duration — and its name, but
   for a rule on `@name` for traces.
@@ -1092,8 +1131,9 @@ asked only about the spans the profile sees.
 | AI searches at once | 2 | A third call waits up to 10 s for a place, then is refused. |
 | Filter or query | 4 000 characters | Fixed. Parentheses nest at most 32 deep. |
 | Arguments of one call | 6 000 characters of JSON | Fixed. |
+| Saved queries of a profile | 50 | Fixed. A query as it is kept has at most 8 000 characters. |
 
-The last two are what the record of calls keeps of a call, whole. A call is refused rather than
+The two before the last are what the record of calls keeps of a call, whole. A call is refused rather than
 run with more than its record holds, so there is no part of a filter past the record's reach.
 
 An AI call that reads logs also takes one of the server's search slots and runs under the search
@@ -1137,10 +1177,11 @@ Every call is written to the log store as an event of the service `ameto-mcp`, w
 | `ToolId` | Which tool of that name the call was to: `built-in`, a published tool's id — the one the profile was granted under that name, else one it was not, whose call is refused; so that the calls of a published tool saved under a name a later build gave a built-in tool are told apart from the built-in one's —, or `none` for a name no tool had: such a call is not counted for a tool published under that name later. Absent only on a record an earlier build wrote, which is read by its name. |
 | `Signal` | `logs` or `traces`: what the tool reads. A published tool reads logs. A call of `logs_query` is one of `logs`, whatever its query reads: that is in `Filter`. A record written before there were other signals has none, and was a log call. |
 | `Status` | `OK`, `Trimmed` (cut to the budget, a table whose scan stopped early, or a trace search its filter's patterns stopped after it had moved), `Refused`, `Timed out`, `Failed` |
-| `Events`, `Masked`, `Tokens`, `ElapsedMs` | Events returned, values hidden, estimated size, time taken. |
+| `Events`, `Masked`, `Tokens`, `ElapsedMs` | Events returned — or queries saved or listed —, values hidden, estimated size, time taken. |
 | `MaskedBy` | Values hidden, by what hid them: `rules` (a field rule) and `strict` (Strict mode) count by field path, `detectors` by detector id — `cardNumber`, `email`, `phone`, `iin`, `secret`, `iban`, plus `unscannable` and `tooDeep` for a text or a value hidden whole because it could not be looked through. `ruleIds` counts the same values as `rules`, by the id of the rule that decided. |
 | `Arguments` | As the assistant sent them, whole: a token stays a token. |
 | `Filter` | The filter a search asked with. For a published tool, its template with the call's arguments in place — what the arguments alone do not show. As written and whole: a token in it is still a token, and the filter with the value in the token's place is not kept anywhere. Absent when the call had no filter. |
+| `Saved` | What the call saved for people: `query “Slow payments”`. Absent on a call that saved nothing. |
 | `Refusal` | Why a refused call was refused. |
 | `RefusalKind` | The same in one word: `input` (the arguments: a filter that does not parse, an unknown parameter, a bad cursor or time, a cursor handed on by another search), `limit` (calls per minute, AI searches at once, the server's search slots, the 10 000 spans one answer reads of a trace), `masking` (a hidden field asked about in a way that would spell it out, or a token nobody was given), `scope` (a tool, a service, an event, a trace or a span the profile does not reach), `unavailable` (the log store, or for a trace tool the trace store, has shut down — or, for `traces_get`, the trace store was not whole while the call read it, and what it asked for was not in what it read). An alert rule on `RefusalKind = 'masking'` watches for an assistant probing hidden values. |
 | `Repeats` | On a call refused because the profile's minute was spent: which such refusal of that minute it is, from `1`. Only the 1st, 2nd, 4th, 8th… are written down, so a client that keeps asking fills no store, and the last record of a minute says about how many calls there were. Absent on every other call. |
@@ -1155,6 +1196,12 @@ assistant typed, and may contain a value typed in full.
 write the record of a call that was never made. Nothing is dropped; the name says how it came.
 
 ## Upgrading and rolling back
+
+**Upgrading to the build where the assistant saves queries** lets no profile save anything: `queries_save` and
+`queries_list` are off in the profiles there are and in a new one, until an admin switches them on. A
+published tool saved under one of these names keeps it, as below. A build before this one does not know the two
+tools, and a profile that has them is saved in its Settings only without them; the queries stay in the
+database, and are in the list again when this build is back.
 
 **Upgrading to the build where `logs_query` reads spans** changes something for the profiles that have both
 `logs_query` and `traces_search`, and for no other: they may ask `from spans`. Such a query shows spans of the

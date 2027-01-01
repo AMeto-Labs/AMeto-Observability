@@ -414,6 +414,17 @@ The queries a user keeps by name. Every route is held to the caller's own; a que
 
 **Errors:** `400` when the name (up to 120 characters) or the query (up to 8 000) is missing or too long; `404` when the caller has no such query; `409` when the caller already has one of that name, in any case, or has 200 of them.
 
+### Queries from AI: `/api/query/ai`
+
+The queries an AI profile saved for people over MCP (`queries_save`, see [MCP.md](MCP.md#saved-queries)). One list for everybody; each sees the queries over what they may read. To keep one of your own, save a copy: `POST /api/query/saved`.
+
+**Auth:** a signed-in user with the right to the logs or to the traces; to remove one, `admin`.
+
+| Route | Answer |
+|-------|--------|
+| `GET /api/query/ai` | `[ { id, name, query, profile, savedAt } ]`, the last saved first. `profile` is the name of the profile that saved it. |
+| `DELETE /api/query/ai/{id}` | `204`; `404` when there is no such query |
+
 ### `GET /api/events/live` (SSE live tail)
 
 **Auth:** JWT Bearer (or `?access_token=`).
