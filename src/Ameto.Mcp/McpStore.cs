@@ -20,6 +20,16 @@ namespace Ameto.Mcp;
 public sealed class McpSnapshot
 {
     public required McpSettings                  Settings { get; init; }
+
+    /// <summary>
+    /// Whether the store could read the secret the tokens are made with. Without it there are no
+    /// tokens to answer with, and the AI endpoint is closed (<see cref="McpStore.UnreadableSecret"/>).
+    /// </summary>
+    public required bool                         SecretReadable { get; init; }
+
+    /// <summary>Whether the AI endpoint answers: it is switched on, and the secret of its tokens could be read.</summary>
+    public bool IsOpen => Settings.Enabled && SecretReadable;
+
     public required IReadOnlyList<McpProfile>    Profiles { get; init; }
     public required IReadOnlyList<McpMaskRule>   Rules    { get; init; }
 
@@ -74,13 +84,19 @@ public sealed class McpSnapshot
 public sealed class McpStore
 {
     private const string KeyPrefix = "mcp_";
+    private const int    SecretLength = 32;
+
+    /// <summary>What is wrong when the tokens' secret cannot be read, and what helps: the sentence an admin is given.</summary>
+    public const string UnreadableSecret =
+        "The secret of the masking tokens cannot be read: it was made with another master key, or it is damaged. " +
+        "Start the server with the old key, or make a new secret under Settings, AI / MCP, Masking: every token changes with it.";
 
     private readonly string            _connStr;
     private readonly ISecretProtector  _protector;
     private readonly ILogger<McpStore> _logger;
     private readonly Lock              _gate = new();
 
-    private byte[]               _secret;
+    private byte[]?              _secret;            // null: there is one, and it cannot be read
     private DateTimeOffset       _secretCreatedAt;
     private volatile McpSnapshot _snapshot;
 
@@ -107,6 +123,7 @@ public sealed class McpStore
 
         InitSchema();
         (_secret, _secretCreatedAt) = LoadOrCreateSecret();
+        if (_secret is null) _logger.LogWarning("{Problem} Until then the AI endpoint is closed.", UnreadableSecret);
         SeedDefaultRulesOnce();
         _snapshot = Load();
     }
@@ -444,7 +461,7 @@ public sealed class McpStore
         {
             // Stored before it is put to use: if the write fails, the secret in force is still
             // the one on disk, and the tokens handed out now are the tokens after a restart.
-            byte[] secret = RandomNumberGenerator.GetBytes(32);
+            byte[] secret = RandomNumberGenerator.GetBytes(SecretLength);
             var createdAt = DateTimeOffset.UtcNow;
             Atomically(() => WriteSecret(secret, createdAt));
 
@@ -456,20 +473,26 @@ public sealed class McpStore
         }
     }
 
-    private (byte[] Secret, DateTimeOffset CreatedAt) LoadOrCreateSecret()
+    /// <summary>
+    /// The secret in the database, or a new one where the database has none yet. One that is there and cannot
+    /// be read — the master key is another than it was encrypted with, or the value is damaged — is null and
+    /// stays as it is: the server runs with the AI endpoint closed. A new secret in its place would change
+    /// every token without anyone having asked, and the old key could not bring the old tokens back.
+    /// </summary>
+    private (byte[]? Secret, DateTimeOffset CreatedAt) LoadOrCreateSecret()
     {
-        string? stored = ReadSetting("token_secret");
-        if (!string.IsNullOrEmpty(stored))
+        if (ReadSetting("token_secret") is { } stored)
         {
-            // A secret that cannot be decrypted (the master key changed) fails the start loudly:
-            // silently minting another would change every token without anyone having asked.
-            byte[] secret = Convert.FromBase64String(_protector.Unprotect(stored));
+            // Unprotect answers a value it cannot decrypt with an empty string: no bytes, which is not a secret.
+            byte[]? secret = new byte[SecretLength];
+            if (!Convert.TryFromBase64String(_protector.Unprotect(stored), secret, out int length) || length != SecretLength)
+                secret = null;
             var createdAt = DateTimeOffset.TryParse(ReadSetting("token_secret_created_at"), CultureInfo.InvariantCulture,
                                                     DateTimeStyles.RoundtripKind, out var at) ? at : DateTimeOffset.UtcNow;
             return (secret, createdAt);
         }
 
-        byte[] fresh = RandomNumberGenerator.GetBytes(32);
+        byte[] fresh = RandomNumberGenerator.GetBytes(SecretLength);
         var now = DateTimeOffset.UtcNow;
         WriteSecret(fresh, now);
         return (fresh, now);
@@ -652,18 +675,23 @@ public sealed class McpStore
             }
         }
 
+        // A policy needs a secret to be made at all. While the store has none to give it, random bytes of
+        // this snapshot's own: no answer leaves the server then.
+        byte[] secret = _secret ?? RandomNumberGenerator.GetBytes(SecretLength);
+
         return new McpSnapshot
         {
             Settings       = settings,
+            SecretReadable = _secret is not null,
             Tools          = tools,
             Profiles       = profiles,
             Rules          = rules,
-            Standard       = new MaskingPolicy(McpMaskingMode.Standard, rules, settings.Detectors, _secret, Vault),
-            Strict         = new MaskingPolicy(McpMaskingMode.Strict,   rules, settings.Detectors, _secret, Vault),
-            TracesStandard = new MaskingPolicy(McpMaskingMode.Standard, rules, settings.Detectors, _secret, Vault, McpSignals.Traces),
-            TracesStrict   = new MaskingPolicy(McpMaskingMode.Strict,   rules, settings.Detectors, _secret, Vault, McpSignals.Traces),
-            MetricsStandard = new MaskingPolicy(McpMaskingMode.Standard, rules, settings.Detectors, _secret, Vault, McpSignals.Metrics),
-            MetricsStrict   = new MaskingPolicy(McpMaskingMode.Strict,   rules, settings.Detectors, _secret, Vault, McpSignals.Metrics),
+            Standard       = new MaskingPolicy(McpMaskingMode.Standard, rules, settings.Detectors, secret, Vault),
+            Strict         = new MaskingPolicy(McpMaskingMode.Strict,   rules, settings.Detectors, secret, Vault),
+            TracesStandard = new MaskingPolicy(McpMaskingMode.Standard, rules, settings.Detectors, secret, Vault, McpSignals.Traces),
+            TracesStrict   = new MaskingPolicy(McpMaskingMode.Strict,   rules, settings.Detectors, secret, Vault, McpSignals.Traces),
+            MetricsStandard = new MaskingPolicy(McpMaskingMode.Standard, rules, settings.Detectors, secret, Vault, McpSignals.Metrics),
+            MetricsStrict   = new MaskingPolicy(McpMaskingMode.Strict,   rules, settings.Detectors, secret, Vault, McpSignals.Metrics),
             ByKeyHash      = profiles.ToFrozenDictionary(static p => p.KeyHash, StringComparer.Ordinal),
             ById           = profiles.ToFrozenDictionary(static p => p.Id, StringComparer.Ordinal),
         };
@@ -854,13 +882,14 @@ public sealed class McpStore
         "INSERT INTO mcp_settings (key, value) VALUES (@k, @v) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         ("@k", key), ("@v", value));
 
+    /// <summary>A setting's value, or null where there is no such row; a row whose value is no text is there, and is empty.</summary>
     private string? ReadSetting(string key)
     {
         using var conn = Open();
         using var cmd  = conn.CreateCommand();
         cmd.CommandText = "SELECT value FROM mcp_settings WHERE key = @k";
         cmd.Parameters.AddWithValue("@k", key);
-        return cmd.ExecuteScalar() as string;
+        return cmd.ExecuteScalar() is { } value ? value as string ?? "" : null;
     }
 
     /// <summary>The connection and transaction the writes of one change share; see <see cref="Atomically"/>.</summary>

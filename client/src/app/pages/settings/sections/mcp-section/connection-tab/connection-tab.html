@@ -4,7 +4,7 @@
       <div class="m-row between">
         <span class="m-sub">AI clients connect to this address with a profile key. Answers are masked on the server before they leave it.</span>
         <span class="m-row tight m-fixed">
-          <span class="state" [class.on]="enabled()">{{ enabled() ? 'Enabled' : 'Disabled' }}</span>
+          <span class="state" [class.on]="state() === 'Enabled'">{{ state() }}</span>
           <button
             type="button"
             class="m-sw"

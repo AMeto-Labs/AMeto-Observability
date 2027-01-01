@@ -371,7 +371,10 @@ Evaluating on a degraded store reads the window it failed to load as a quiet one
 
 The endpoint answers nobody until an admin creates an AI profile: every request without a profile key is a `401`. Everything else about it — profiles and their keys, the masking rules, the detectors, the limits, a switch that answers `503` without a restart — is set in **Settings → AI / MCP** and kept in `Ameto.db`, not in this file. See [MCP.md](MCP.md).
 
-The secret the masking tokens are made with is generated on first start and stored in `Ameto.db`, encrypted with the master key (`Ameto:MasterKey`). A server started with a different master key cannot read it and refuses to start, rather than minting a new secret and changing every token.
+The secret the masking tokens are made with is generated on first start and stored in `Ameto.db`, encrypted with the master key (`Ameto:MasterKey`, otherwise `secret.key` in the data directory). A server started with a different master key cannot read it, and a damaged value cannot be read either. The server starts all the same and keeps `/mcp` closed: the endpoint answers `503` whether or not it is switched on. A warning at the start and a line in **Settings → AI / MCP** say so. Two things help:
+
+- **Start the server with the old master key.** The secret in `Ameto.db` is kept as it was, so the tokens are the same as before.
+- **Make a new secret**: **Rotate secret** under **Settings → AI / MCP → Masking**, or `POST /api/mcp/secret/rotate`. Every token changes, and the endpoint, if it is switched on, opens at once. The server never does this by itself.
 
 ---
 

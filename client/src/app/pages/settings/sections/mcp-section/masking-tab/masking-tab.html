@@ -264,7 +264,11 @@
           Rotate secret
         </button>
       </div>
-      <span class="m-hint">The secret in use was created on {{ secretSince() }}.</span>
+      @if (store.secretUnreadable()) {
+        <span class="m-hint">The secret created on {{ secretSince() }} cannot be read. It is kept as it is until you rotate it.</span>
+      } @else {
+        <span class="m-hint">The secret in use was created on {{ secretSince() }}.</span>
+      }
     </app-section>
   </div>
 </div>

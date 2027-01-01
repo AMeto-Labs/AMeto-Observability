@@ -13,6 +13,10 @@ A script that reads `GET /api/diagnostics` or `GET /api/replication/nodes` needs
 or delete. Keys that exist go on working with the rights they have, so look through **Settings → API Keys** after the
 upgrade: the list says who made each key and what it covers.
 
+**AI endpoint:** `/mcp` answers `503` while the server cannot read the secret its masking tokens are made with, as after a
+change of the master key. If your AI clients get a `503` after the upgrade, **Settings → AI / MCP** says why and what
+helps: the old master key, or a new secret, which changes every token.
+
 **Installed on Linux with `install.sh`? Do not uninstall with the script of 1.1.0 or earlier: it deletes the data even if
 you answer N.** That script also ignored `--port` and `--data`: the server listens on 5341 and its data is in
 `/opt/ameto/data`, whatever the script printed.

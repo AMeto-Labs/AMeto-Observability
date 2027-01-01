@@ -1421,7 +1421,7 @@ The window is in the address in UTC, to the second (`cfrom=2027-01-01T07:10:30Z`
 **Auth:** `Authorization: Bearer <profile key>`. A profile key is created under Settings → AI / MCP and is accepted on `/mcp` only: it is not an API key and opens no other route. An API key or a user's token is not a profile key.
 
 **Response `401 Unauthorized`:** no profile key, or one that belongs to no profile.  
-**Response `503 Service Unavailable`:** the endpoint is switched off in Settings.
+**Response `503 Service Unavailable`:** the endpoint is switched off in Settings, or the server cannot read the secret its masking tokens are made with ([CONFIGURATION.md](CONFIGURATION.md#ai-endpoint-ametomcp)); `error` says which.
 
 Registered only when `Ameto:Mcp:Enabled` is `true` (the default).
 

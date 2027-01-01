@@ -18,6 +18,7 @@ const OVERVIEW: McpOverview = {
   path: '/mcp',
   enabled: true,
   signals: ['logs', 'traces'],
+  secretReadable: true,
   secretCreatedAt: '2026-11-10T08:00:00Z',
   limits: { responseBudgetTokens: 8000, maxWindowMinutes: 10080, maxEvents: 500, callsPerMinute: 60, maxConcurrent: 2 },
   detectors: [
@@ -390,6 +391,55 @@ describe('Settings → AI / MCP', () => {
     el<HTMLButtonElement>(f, '[role=alert] button').click();
     await land(f);
     expect(text(f)).toContain('MCP endpoint');
+  });
+
+  it('says on every tab that the endpoint is closed while the tokens\' secret cannot be read, and what helps', async () => {
+    const f = await open('connection', { overview: { ...OVERVIEW, secretReadable: false } });
+    const said = (): string => el(f, '.m-closed').textContent!.replace(/\s+/g, ' ');
+    expect(said()).toContain('The AI endpoint is closed');
+    expect(said()).toContain('another master key');
+    expect(said()).toContain('Start the server with the old key');
+    expect(said()).toContain('every token changes');
+
+    // The switch stays as it was set; what is said beside it is what a client finds.
+    expect(el(f, '[aria-label="MCP endpoint enabled"]').getAttribute('aria-checked')).toBe('true');
+    expect(el(f, 'app-mcp-connection-tab .state').textContent).toBe('Closed');
+    expect(el(f, 'app-mcp-connection-tab .state').classList).not.toContain('on');
+
+    await show(f, 'Profiles');
+    expect(said()).toContain('The AI endpoint is closed');
+  });
+
+  it('says nothing of the secret while it can be read', async () => {
+    const f = await open('connection');
+    expect(all(f, '.m-closed')).toEqual([]);
+    expect(el(f, 'app-mcp-connection-tab .state').textContent).toBe('Enabled');
+    expect(el(f, 'app-mcp-connection-tab .state').classList).toContain('on');
+  });
+
+  it('a new secret opens the endpoint, and the preview refused without one is taken', async () => {
+    const f = await open('masking', { overview: { ...OVERVIEW, secretReadable: false } });
+    http.expectOne('/api/mcp/preview').flush('{"error":"The secret of the masking tokens cannot be read."}', BUSY);
+    await settle(f);
+    expect(el(f, '#mcp-preview-error').textContent).toBe('The secret of the masking tokens cannot be read.');
+    expect(text(f)).toContain('cannot be read. It is kept as it is until you rotate it.');
+
+    button(f, 'Rotate secret', 'app-mcp-masking-tab').click();
+    await settle(f);
+    button(f, 'Rotate secret', '.modal').click();
+    await settle(f);
+    http.expectOne({ method: 'POST', url: '/api/mcp/secret/rotate' }).flush({ secretCreatedAt: '2027-01-01T09:00:00Z' });
+    await settle(f);
+
+    http.expectOne('/api/mcp/preview').flush(JSON.stringify(PREVIEW));
+    await settle(f);
+    expect(all(f, '#mcp-preview-error')).toEqual([]);
+    expect(text(f)).toContain('2 values replaced: 1 by field rules, 1 by detectors.');
+    expect(all(f, '.m-closed')).toEqual([]);
+    expect(text(f)).toContain('The secret in use was created on');
+
+    await show(f, 'Connection');
+    expect(el(f, 'app-mcp-connection-tab .state').textContent).toBe('Enabled');
   });
 
   it('the key dialog takes no place in the section\'s column, so no gap is put before it', async () => {
