@@ -418,15 +418,32 @@ public sealed class SegmentWriter : IDisposable
     public static int[] ComputeSortOrder(HotTierSegment hot)
     {
         int count = hot.Count;
-        var order = new int[count];
-        if (count <= 1)
-        {
-            if (count == 1) order[0] = 0;
-            return order;
-        }
+        var order = Identity(count);
+        if (count > 1 && !IsAscending(hot, count)) Sort(hot, order);
+        return order;
+    }
 
+    // A level split can enumerate an already ordered tier directly. Avoid a temporary
+    // int per event (an LOH allocation for large tiers) while keeping the public API dense.
+    internal static int[]? OrderForSplit(HotTierSegment hot)
+    {
+        int count = hot.Count;
+        if (count <= 1 || IsAscending(hot, count)) return null;
+        var order = Identity(count);
+        Sort(hot, order);
+        return order;
+    }
+
+    private static int[] Identity(int count)
+    {
+        var order = new int[count];
         for (int i = 0; i < count; i++) order[i] = i;
-        if (IsAscending(hot, count)) return order;
+        return order;
+    }
+
+    private static void Sort(HotTierSegment hot, int[] order)
+    {
+        int count = order.Length;
 
         SortKey[] keys = ArrayPool<SortKey>.Shared.Rent(count);
         try
@@ -438,7 +455,6 @@ public sealed class SegmentWriter : IDisposable
             }
 
             order.AsSpan().Sort(new SortKeyComparer(keys));
-            return order;
         }
         finally
         {

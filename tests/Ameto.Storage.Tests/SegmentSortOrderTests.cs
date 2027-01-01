@@ -240,10 +240,13 @@ public sealed class SegmentSortOrderTests
     /// same events, same levels, same relative order — and report each level's length, because
     /// the array it returns is longer than that.
     /// </summary>
-    [Fact]
-    public void SplitByLevel_PartitionsExactly_AndReportsItsOwnLength()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SplitByLevel_PartitionsExactly_AndReportsItsOwnLength(bool reversed)
     {
         var rows = MakeRows(5_000, seed: 21);
+        if (reversed) rows.Reverse();
         var pool = new StringInternPool();
         using var hot = BuildTier(rows, pool);
         int[] order = SegmentWriter.ComputeSortOrder(hot);
@@ -257,7 +260,9 @@ public sealed class SegmentSortOrderTests
 
         var perLevel = new int[6][];
         var counts   = new int[6];
-        StorageEngine.SplitOrderByLevel(hot, order, perLevel, counts);
+        var splitOrder = SegmentWriter.OrderForSplit(hot);
+        Assert.Equal(reversed, splitOrder is not null);
+        StorageEngine.SplitOrderByLevel(hot, splitOrder, perLevel, counts);
         try
         {
             Assert.Equal(order.Length, counts.Sum());

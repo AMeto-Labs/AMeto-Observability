@@ -191,7 +191,7 @@ internal sealed partial class SpanIngestionEndpoint : ISpanIngester, ISpanSink
             HttpStatusCode     = httpStatusCode,
             ResourceByteLength = SpanHeader.ResourceLength(resourceBytes),
         };
-        if (_ring.TryEnqueueRaw(in fields, nameUtf8, serviceIdx, serviceUtf8, msgpackAttributes, more))
+        if (_ring.TryEnqueueRaw(in fields, nameUtf8, serviceIdx, serviceUtf8, msgpackAttributes, more, batchWake: true))
         {
             if (ahead != 0) batch.Moved++;
             return true;
