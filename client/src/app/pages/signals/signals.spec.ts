@@ -197,6 +197,21 @@ describe('the alert rules list', () => {
     expect(cards[2].querySelector('.split-pill')).not.toBeNull();
   });
 
+  it('writes a rule that counts traces as the search whose traces it counts', () => {
+    const count: AlertRule = {
+      ...base, source: 'Trace', threshold: 10, measure: { kind: 'Count', property: null },
+      filter: '{ service = "checkout" && status = error && name =~ ".*pay.*" && duration >= 200ms }',   // stored beside the search
+      traceSearch: { service: 'checkout', name: 'pay', status: 'Error', minDurationMs: 200, maxDurationMs: null, httpStatus: null },
+    };
+    const { el, page } = setup({ rules: [{ ...count, id: 'c' }, { ...count, id: 'every', filter: '', traceSearch: {} }] });
+    expect(page.condition({ ...count, traceSearch: {} }).what).toBe('traces');
+    expect([...el.querySelectorAll('.rule-cond')].map(c => [...c.children].map(part => part.textContent!.trim()))).toEqual([
+      ['traces “pay” · checkout · Error · ≥ 200 ms', '≥ 10', 'window 5m'],
+      ['traces', '≥ 10', 'window 5m'],
+    ]);
+    expect(el.querySelector('.split-pill')).toBeNull();
+  });
+
   it('says a trace rule is passed by when reading its spans outruns its share of a check, and what reads fewer', () => {
     const since = new Date(Date.now() - 2 * 60_000).toISOString();
     const tql: AlertRule = { ...base, id: 't', source: 'Trace', filter: '{ status = error }', measure: { kind: 'Count', property: null } };
@@ -263,15 +278,19 @@ describe('the alert rules list', () => {
     const skipped = { reason: 'partial' as const, since };
     const tql: AlertRule = { ...base, id: 't', source: 'Trace', filter: '{ status = error }', measure: { kind: 'Count', property: null }, threshold: 20_000 };
     const log: AlertRule = { ...base, id: 'l', filter: "@l = 'Error'" };
-    const { el } = setup({ rules: [tql, log], states: [
+    const count: AlertRule = { ...tql, id: 'c', traceSearch: { status: 'Error' } };
+    const { el } = setup({ rules: [tql, log, count], states: [
       { ruleId: 't', state: 'Firing', lastValue: 30_000, evaluatedAt: since, skipped },
       { ruleId: 'l', state: 'Ok', lastValue: 0, evaluatedAt: since, skipped },
+      { ruleId: 'c', state: 'Ok', lastValue: 0, evaluatedAt: since, skipped },
     ] });
-    const [trace, logs] = [...el.querySelectorAll('.rule-error')].map(e => e.textContent?.replace(/\s+/g, ' ').trim() ?? '');
+    const [trace, logs, traces] = [...el.querySelectorAll('.rule-error')].map(e => e.textContent?.replace(/\s+/g, ' ').trim() ?? '');
     expect(trace).toBe('No verdict for 5 min: each check read only part of the window, and that part cannot decide this rule. '
       + 'It keeps its state until a check reads the window whole. A narrower filter or a shorter window reads fewer spans.');
     expect(logs).toBe('No verdict for 5 min: each check read only part of the window, and that part cannot decide this rule. '
       + 'It keeps its state until a check reads the window whole.');
+    // The fields do not make the list of a window any shorter to read.
+    expect(traces).toBe(`${logs} A shorter window reads fewer traces.`);
   });
 
   it('says how many of its groups a rule\'s checks leave with no verdict while they decide the others', () => {

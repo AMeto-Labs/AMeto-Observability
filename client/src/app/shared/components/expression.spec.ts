@@ -36,6 +36,12 @@ describe('query highlighting', () => {
     expect(parts).toContainEqual({ text: '"GET /status', kind: 'string' });
   });
 
+  it('keeps TraceQL event names distinct from event attributes', () => {
+    const parts = expressionParts("{ event:name = 'exception' && event.exception.type != nil }", 'traceql');
+    expect(parts).toContainEqual({ text: 'event:name', kind: 'clause' });
+    expect(parts).toContainEqual({ text: 'event.exception.type', kind: 'name' });
+  });
+
   it('recognises unquoted metric label values, alternatives and alert aggregation', () => {
     const text = 'http.calls · rate · service=api|web,code=503,active=false · group by route';
     const parts = expressionParts(text, 'metrics');

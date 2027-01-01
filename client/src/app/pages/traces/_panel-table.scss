@@ -1,5 +1,5 @@
-// The table of the span panel: its tags (traces.scss), its events and its links (span-more.scss). A mixin, for each of
-// the two components has styles of its own.
+// The table of the span panel: its tags (traces.scss), its events and its links (span-more.scss), and the button of a
+// value's menu. Mixins, for each of the two components has styles of its own.
 @mixin panel-table {
   width: 100%;
   border-collapse: collapse;
@@ -25,3 +25,25 @@
     color: var(--text-primary);
   }
 }
+
+// Always visible, matching the Events detail property button (.d-menu-btn).
+@mixin menu-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  margin-right: 5px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  vertical-align: middle;
+  transition: color 0.12s, background 0.12s, border-color 0.12s;
+
+  &:hover, &.open { background: var(--bg-main); color: var(--text-primary); border-color: var(--border); }
+}
+
+@mixin menu-button-coarse { width: 24px; height: 24px; color: var(--text-secondary); }

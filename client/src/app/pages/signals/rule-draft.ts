@@ -1,8 +1,9 @@
 import {
   AlertChannel, AlertComparator, AlertMeasureKind, AlertPreviewResult, AlertRule, AlertRuleUpsertRequest, AlertSeverity,
-  AlertSource, TraceMetricKind,
+  AlertSource, AlertTraceSearch, TraceMetricKind,
 } from '../../core/models/alert.model';
 import { metricFiltersText } from '../../shared/utils/metric-filters';
+import { TraceFilterFields, asTheListReads } from '../../shared/utils/traceql';
 
 /** What a stored secret comes back as: the server keeps the stored value when it gets this back. */
 export const SECRET_MASK = '********';
@@ -71,8 +72,18 @@ export interface RuleDraft {
   labels: Record<string, string> | null;
   // Trace
   /**
+   * The fields of the Traces page's Filter mode, of a rule that counts the traces the page lists for them: it
+   * has no filter, measure or keys. Null for every other rule.
+   */
+  traceSearch: TraceFilterFields | null;
+  /**
+   * Of a stored rule that counts traces: its search, as it is sent, and the TraceQL text that the server wrote
+   * beside it. It goes back with that search, as a server of an earlier release reads nothing else of the rule.
+   */
+  near: { search: string; filter: string } | null;
+  /**
    * A trace rule saved before TraceQL rules: a service (or every one) and a statistic, kept as it is.
-   * Every other trace rule is a TraceQL rule — a filter, a measure and keys.
+   * Every other trace rule without a search is a TraceQL rule — a filter, a measure and keys.
    */
   legacyTrace: boolean;
   service: string;
@@ -93,7 +104,7 @@ export function blankDraft(): RuleDraft {
     filter: '', noData: false, measureKind: 'Count', measureProperty: '',
     groupBy: [], perGroup: true, maxGroups: DEFAULT_MAX_GROUPS,
     metric: '', aggregation: 'quantile', quantile: 0.95, labels: null,
-    legacyTrace: false, service: '', traceMetric: 'ErrorRatePct',
+    traceSearch: null, near: null, legacyTrace: false, service: '', traceMetric: 'ErrorRatePct',
     template: '', channels: [],
   };
 }
@@ -111,7 +122,8 @@ export function ruleToDraft(r: AlertRule): RuleDraft {
     comparator: r.comparator, threshold: r.threshold,
     windowSeconds: secondsOf(r.window, 300), forSeconds: secondsOf(r.for, 0), cooldownSeconds: secondsOf(r.cooldown, 900),
     repeatSeconds: secondsOf(r.repeatInterval, 0), escalateSeconds: secondsOf(r.escalateAfter, 0),
-    filter: r.filter ?? '', noData: r.noData,
+    // The text that is stored beside a search is not the rule's own (near).
+    filter: r.traceSearch ? '' : r.filter ?? '', noData: r.noData,
     measureKind: r.measure?.kind ?? 'Count', measureProperty: r.measure?.property ?? '',
     // A log rule's group-by splits it only with a measure or a split (the server's rule): keys a
     // rule saved before measures existed carries, and never read, are not shown as a split — and
@@ -125,6 +137,8 @@ export function ruleToDraft(r: AlertRule): RuleDraft {
     // The server stores an aggregation in lower case; one stored before it did reads as the same.
     metric: r.metric ?? '', aggregation: (r.aggregation || 'last').toLowerCase(), quantile: r.quantile ?? 0.95,
     labels: r.labels ? { ...r.labels } : null,
+    traceSearch: r.traceSearch ? fieldsOfSearch(r.traceSearch) : null,
+    near: r.traceSearch ? { search: JSON.stringify(searchOfFields(fieldsOfSearch(r.traceSearch))), filter: r.filter ?? '' } : null,
     legacyTrace: r.source === 'Trace' && !r.measure,
     service: r.service ?? '', traceMetric: r.traceMetric,
     template: r.template ?? '',
@@ -137,15 +151,45 @@ export function isPlainCount(d: RuleDraft): boolean {
   return d.measureKind === 'Count' && !d.measureProperty.trim() && d.groupBy.length === 0;
 }
 
-/** A trace rule set by a TraceQL filter and a measure — every trace rule but one saved before them. */
+/**
+ * A trace rule set by a TraceQL filter and a measure — every one that neither counts traces nor was saved
+ * before such rules.
+ */
 export function isTraceQuery(d: RuleDraft): boolean {
-  return d.source === 'Trace' && !d.legacyTrace;
+  return d.source === 'Trace' && !d.legacyTrace && !d.traceSearch;
+}
+
+/** A trace rule that counts the traces the Traces page lists for its fields. */
+export function isTraceCount(d: RuleDraft): boolean {
+  return d.source === 'Trace' && !!d.traceSearch;
+}
+
+/** A rule's search as the fields of the Traces page. */
+export function fieldsOfSearch(s: AlertTraceSearch): TraceFilterFields {
+  return {
+    service: s.service ?? '', name: s.name ?? '', status: s.status ?? '',
+    minMs: s.minDurationMs ?? null, maxMs: s.maxDurationMs ?? null, http: s.httpStatus ?? '',
+  };
+}
+
+function searchOfFields(f: TraceFilterFields): AlertTraceSearch {
+  return {
+    service: asTheListReads(f.service) || null, name: asTheListReads(f.name) || null, status: f.status || null,
+    minDurationMs: f.minMs, maxDurationMs: f.maxMs, httpStatus: f.http || null,
+  };
 }
 
 export function draftToRequest(d: RuleDraft): AlertRuleUpsertRequest {
   const log = d.source === 'Log';
   const tql = isTraceQuery(d);
   const legacyTrace = d.source === 'Trace' && d.legacyTrace;
+  const traceSearch = d.source === 'Trace' && d.traceSearch ? searchOfFields(d.traceSearch) : null;
+  /**
+   * As long as the search is the stored one, what is stored beside it goes with it: when a page that was open
+   * while the server went back to an earlier release turns the rule off, it stays the rule that it is there. For
+   * another search the server writes the text anew.
+   */
+  const near = traceSearch && d.near?.search === JSON.stringify(traceSearch) ? d.near.filter : undefined;
   /** The rules a group-by splits: a log rule, a TraceQL rule, a metric rule. */
   const keyed = (log || tql || d.source === 'Metric') && d.groupBy.length > 0;
   return {
@@ -153,7 +197,7 @@ export function draftToRequest(d: RuleDraft): AlertRuleUpsertRequest {
     comparator: d.comparator, threshold: +d.threshold,
     windowSeconds: +d.windowSeconds, forSeconds: +d.forSeconds, cooldownSeconds: +d.cooldownSeconds,
     repeatSeconds: +d.repeatSeconds, escalateSeconds: +d.escalateSeconds,
-    filter: log || tql ? d.filter : undefined,
+    filter: log || tql ? d.filter : near,
     stringEscapes: true,
     noData: log ? d.noData : undefined,
     // Sent for every split, a count's included: on a log rule a group-by takes effect with a
@@ -161,6 +205,7 @@ export function draftToRequest(d: RuleDraft): AlertRuleUpsertRequest {
     // TraceQL rule always has one: it is what makes it one.
     measure: log && !isPlainCount(d) ? { kind: d.measureKind, property: d.measureProperty.trim() || null }
       : tql ? { kind: d.measureKind, property: null }
+      : near !== undefined ? { kind: 'Count', property: null }
       : undefined,
     groupBy: keyed ? [...d.groupBy] : undefined,
     perGroup: keyed ? d.perGroup : undefined,
@@ -171,6 +216,7 @@ export function draftToRequest(d: RuleDraft): AlertRuleUpsertRequest {
     labels: d.source === 'Metric' && d.labels ? { ...d.labels } : undefined,
     service: legacyTrace ? d.service : undefined,
     traceMetric: legacyTrace ? d.traceMetric : undefined,
+    traceSearch,
     template: d.template || undefined,
     channels: d.channels.map(draftToChannel),
   };
@@ -184,10 +230,11 @@ export function ruleToRequest(r: AlertRule): AlertRuleUpsertRequest {
 /**
  * The rule as validate and the preview need it: its definition and condition, without the
  * channels and template — nothing to read there, and no secret typed into a channel goes out
- * with every keystroke.
+ * with every keystroke — and without the text that is stored beside a search: only a save is held against the
+ * stored rule, and elsewhere a text that another release wrote would be taken for a filter of the rule's own.
  */
 export function definitionOnly(req: AlertRuleUpsertRequest): AlertRuleUpsertRequest {
-  return { ...req, channels: [], template: undefined };
+  return { ...req, channels: [], template: undefined, ...(req.traceSearch ? { filter: undefined, measure: undefined } : {}) };
 }
 
 /**

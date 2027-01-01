@@ -4,7 +4,7 @@ import { LucideAngularModule } from 'lucide-angular';
 import { SpanDto, SpanLinkDto } from '../../../core/models/span.model';
 import { ReadAgainComponent } from '../../../shared/components/read-again/read-again';
 import { copyToClipboard } from '../../../shared/utils/clipboard';
-import { WholeSpan } from './whole-span';
+import { WholeSpan, goesOn } from './whole-span';
 
 /** What of a span has a tab of its own beside its tags and its logs. */
 export type SpanMoreTab = 'exception' | 'events' | 'links';
@@ -33,6 +33,17 @@ interface Thrown { type: string; message: string; stack: string; at: number | nu
 
 interface Pair { key: string; value: string; }
 
+/** A value of an event whose menu is asked for, to find the spans that have it as well. */
+export interface EventValueAsked {
+  ev: Event;
+  key: string;
+  value: string;
+  /** Not when this is the beginning of a text whose rest is not here: no span has such a value. */
+  isWhole: boolean;
+  /** What was clicked. Given back in `asking`, it is drawn with its menu open. */
+  of: object;
+}
+
 /**
  * WHAT A SPAN SAYS BESIDES ITS ATTRIBUTES, a tab at a time: the exceptions it recorded, all its events, the spans of other
  * traces it is linked with. The brief its trace brought is shown until the whole is read, and stays when that fails.
@@ -49,10 +60,12 @@ export class SpanMoreComponent {
   readonly span  = input.required<SpanDto>();
   readonly whole = input.required<WholeSpan>();
   readonly tab   = input.required<SpanMoreTab>();
+  readonly asking = input<object | null>(null);
 
   /** The row of an exception was clicked: its stack is on the other tab. */
   readonly exceptionAsked = output<void>();
   readonly linkAsked      = output<SpanLinkDto>();
+  readonly valueAsked     = output<EventValueAsked>();
   readonly readAgain      = output<void>();
 
   private readonly read = computed(() => {
@@ -114,6 +127,23 @@ export class SpanMoreComponent {
   });
 
   protected readonly offsetLabel = offsetLabel;
+
+  // ── From a value to the spans that have it ────────────────────────────────
+
+  /** The type of an exception, or its words where it has none. */
+  askThrown(ev: Event, thrown: Thrown): void {
+    this.ask(ev, thrown, thrown.type ? { key: TYPE, value: thrown.type } : { key: MESSAGE, value: thrown.message });
+  }
+
+  askPair(ev: Event, pair: Pair): void {
+    if (ev.type === 'click' && getSelection()?.isCollapsed === false) return;   // its text was being selected
+    ev.preventDefault();                                                       // the space bar would scroll the tab
+    this.ask(ev, pair, pair);
+  }
+
+  private ask(ev: Event, of: object, { key, value }: Pair): void {
+    this.valueAsked.emit({ ev, of, key, value, isWhole: !!this.read() || !goesOn(value) });
+  }
 }
 
 /** `System.TimeoutException: The bank did not answer`, or the one of the two there is. */

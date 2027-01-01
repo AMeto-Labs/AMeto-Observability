@@ -15,9 +15,10 @@ import {
   MaintenanceWindow, AlertGroupState, AlertSkip,
 } from '../../core/models/alert.model';
 import { serverSentence } from '../../shared/utils/unavailable';
-import { fmtThreshold, fmtValue, measureText, ruleToRequest, traceMeasureText, traceMeasureUnit } from './rule-draft';
+import { fieldsOfSearch, fmtThreshold, fmtValue, measureText, ruleToRequest, traceMeasureText, traceMeasureUnit } from './rule-draft';
 import { channelsPhrase, forgetNote, forgetRefusal, hasPagerDuty } from './forget-group';
 import { metricFiltersText } from '../../shared/utils/metric-filters';
+import { searchWords } from '../../shared/utils/traceql';
 
 interface MaintDraft { name: string; days: boolean[]; startTime: string; durationMinutes: number; maxSeverity: string; }
 
@@ -315,7 +316,10 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
    */
   skippedText(r: AlertRule, s: AlertSkip): string {
     if (s.reason === 'partial') {
-      const fewer = r.source === 'Trace' ? ' A narrower filter or a shorter window reads fewer spans.' : '';
+      // A count of traces reads the whole list of its window, whatever is asked of it.
+      const fewer = r.traceSearch ? ' A shorter window reads fewer traces.'
+                  : r.source === 'Trace' ? ' A narrower filter or a shorter window reads fewer spans.'
+                  : '';
       if (s.groups) {
         // Some groups decided, some not: how many the last check left, of the groups the rule tracks.
         const total = this.stateOf(r.id)?.groupsTotal;
@@ -402,6 +406,9 @@ export class SignalsPageComponent implements OnInit, OnDestroy {
 
   /** The rule's condition in the language of its source: `avg(Elapsed) where … by @service ≥ 50`. */
   condition(r: AlertRule): { what: string; where: string | null; by: string | null } {
+    // The traces the Traces page lists for the rule's search, in the words its name has them:
+    // `traces “pay” · checkout · Error · ≥ 200 ms`.
+    if (r.traceSearch) return { what: `traces ${searchWords(fieldsOfSearch(r.traceSearch)).join(' · ')}`.trim(), where: null, by: null };
     if (r.source === 'Log') {
       const m = measureText(r.measure?.kind, r.measure?.property);
       // Keys split a log rule only with a measure or a split — a rule saved before either existed counts as a whole.

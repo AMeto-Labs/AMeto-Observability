@@ -1,29 +1,36 @@
 /**
- * TraceQL as the Traces page writes it, for the places that hand its search to an alert rule: the
- * page's own suggestions, and its Filter mode spelled as TraceQL. Nothing here reads TraceQL — the
- * server's parser does, for the page and for a rule alike.
+ * The search of the Traces page, for the places that share it with an alert rule: what its TraceQL field
+ * suggests, and the fields of its Filter mode, as the page's address has them, as words, and as TraceQL.
+ * Nothing here reads TraceQL — the server's parser does, for the page and for a rule alike.
  */
 
 /**
- * The TraceQL vocabulary the Ctrl+Space autocomplete offers: intrinsics and the root test, common
- * OTel span attributes (dotted), status/kind enum values, and the comparison/boolean operators —
- * the regular-expression pair among them. The popup completes the word under the caret and shows
- * the first 40 candidates; an operator is no word, so it is offered only with nothing typed, as
- * one of the first 40 — keep the list within them.
+ * The TraceQL vocabulary the Ctrl+Space autocomplete offers: intrinsics and the root test, what a
+ * span says besides its attributes, common OTel span attributes (dotted), status/kind enum values,
+ * and the comparison/boolean operators — the regular-expression pair among them. The popup completes
+ * the word under the caret ({@link TRACEQL_WORD}) and shows the first 40 candidates; an operator is no
+ * word, so it is offered only with nothing typed, as one of the first 40. What stands behind the
+ * operators is offered to whoever begins to type it.
  */
 export const TRACEQL_TOKENS: readonly string[] = [
   // intrinsics; `nestedSetParent < 0` is the root test
   'status', 'duration', 'name', 'service', 'kind', 'nestedSetParent',
+  // the span's events, a recorded exception among them, and the text of its status
+  'event:name', 'event.exception.type', 'event.exception.message', 'statusMessage',
   // common span / resource attributes
-  '.http.status_code', '.http.request.method', '.http.route', '.http.target', '.http.url',
-  '.http.response.status_code', '.rpc.method', '.rpc.service', '.db.system', '.db.statement',
-  '.db.name', '.net.peer.name', '.messaging.system', '.error',
+  '.http.status_code', '.http.request.method', '.http.route', '.http.response.status_code',
+  '.rpc.method', '.rpc.service', '.db.system', '.db.statement', '.messaging.system', '.error',
   // enum values
   'error', 'ok', 'unset',
   'server', 'client', 'producer', 'consumer', 'internal',
   // operators / duration units
   '&&', '||', '=', '!=', '=~', '!~', '>', '>=', '<', '<=', 'ms', 's',
+  // less common attributes, past the first 40
+  '.http.target', '.http.url', '.db.name', '.net.peer.name',
 ];
+
+/** The word of a query under the caret, which a suggestion replaces: a name has dots and hyphens in it, and `event:name` a colon. */
+export const TRACEQL_WORD = /[.A-Za-z_][A-Za-z0-9_.:-]*$/;
 
 /**
  * What a trace rule may split by, as TraceQL names it: the span's fields, then the common
@@ -32,6 +39,14 @@ export const TRACEQL_TOKENS: readonly string[] = [
 export const TRACEQL_KEYS: readonly string[] = [
   'service', 'name', 'kind', 'status', ...TRACEQL_TOKENS.filter(t => t.startsWith('.')),
 ];
+
+/**
+ * An attribute of a span's event as a query names it: `event.` and its key. Null for one that no query can ask for: a key with a
+ * sign that no name has in TraceQL, and `name`, for `event.name` is how the event itself is called.
+ */
+export function eventAttribute(key: string): string | null {
+  return /^[\p{L}\p{Nd}_-][\p{L}\p{Nd}_.-]*$/u.test(key) && key.toLowerCase() !== 'name' ? `event.${key}` : null;
+}
 
 /**
  * A text as a TraceQL string: in double quotes, what they cannot hold as it is escaped by Go's
@@ -65,12 +80,12 @@ export function nameCondition(name: string): string {
 }
 
 /** A duration bound as a TraceQL condition: the number of milliseconds as the page sends it to the list. */
-export function durationCondition(op: '>=' | '<=', ms: number): string {
+function durationCondition(op: '>=' | '<=', ms: number): string {
   return `duration ${op} ${String(ms)}ms`;
 }
 
 /** The condition that asks for a trace's root span: what makes a count of spans a count of traces. */
-export const ROOT_CONDITION = 'nestedSetParent < 0';
+const ROOT_CONDITION = 'nestedSetParent < 0';
 
 /**
  * The Traces page's Filter mode, field by field, as its bar holds them. The list reads a service and a
@@ -94,6 +109,60 @@ export interface TraceFilterFields {
   http: string;
 }
 
+/** No field is set: every trace. */
+export const NO_FILTERS: Readonly<TraceFilterFields> = { service: '', name: '', status: '', minMs: null, maxMs: null, http: '' };
+
+/** The statuses the list reads, as it names them. */
+export const TRACE_STATUSES: readonly string[] = ['Unset', 'Ok', 'Error'];
+
+/** What the HTTP menu offers: a class or one code. */
+export const TRACE_HTTP_STATUSES: readonly string[] = ['2xx', '4xx', '5xx', '400', '401', '403', '404', '500', '502', '503'];
+
+/** The names that the fields have in the page's address. */
+type FilterParams = Record<'svc' | 'name' | 'status' | 'http' | 'min' | 'max', string | null>;
+
+/**
+ * The fields as the page's address has them: null for one that is not set, and for a bound whose text is no
+ * number.
+ */
+export function filtersToParams(f: TraceFilterFields): FilterParams {
+  const bound = (ms: number | null) => ms != null && Number.isFinite(ms) ? String(ms) : null;
+  return { svc: f.service || null, name: f.name || null, status: f.status || null, http: f.http || null, min: bound(f.minMs), max: bound(f.maxMs) };
+}
+
+/**
+ * The fields off an address. A status or an HTTP status that the list does not know stands as it is, for the
+ * list to refuse.
+ */
+export function filtersFromParams(q: { get(name: string): string | null }): TraceFilterFields {
+  return {
+    service: q.get('svc') ?? '', name: q.get('name') ?? '', status: statusFromUrl(q.get('status')),
+    minMs: boundFromUrl(q.get('min')), maxMs: boundFromUrl(q.get('max')), http: (q.get('http') ?? '').trim(),
+  };
+}
+
+/**
+ * A Min or Max ms off the page's address: the number it spells, or null — no bound — for a blank
+ * value (`?max=%20`, and `?max=+`, which an address reads as a space) and for text that spells no
+ * finite number (`?max=abc`). `+text` made the first 0, "at most 0 ms", and the second NaN, which
+ * went to the server and back into the address.
+ */
+function boundFromUrl(text: string | null): number | null {
+  const t = text?.trim();
+  if (!t) return null;
+  const ms = +t;
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * A status off the page's address, as the status menu names it: the list reads its three names in
+ * any case, and the menu only as they are. Any other text stands as it is, for the list to refuse.
+ */
+function statusFromUrl(text: string | null): string {
+  const t = text?.trim() ?? '';
+  return TRACE_STATUSES.find(s => s.toLowerCase() === t.toLowerCase()) ?? t;
+}
+
 /**
  * A service or a name as the list reads it: none when blank, else the text as it is, spaces around it
  * included — the server trims neither (`NullIfEmpty`), so `pay ` lists the roots whose name holds
@@ -103,38 +172,25 @@ export function asTheListReads(text: string): string {
   return text.trim() ? text : '';
 }
 
-/** A Filter mode search spelled as TraceQL, and what the rule made of it counts. */
-export interface TraceQLFromFilters {
-  query: string;
-  /**
-   * 'traces': the query asks for each trace's root span, and a rule on it counts the traces the list
-   * shows (but for a status, which it reads off the root). 'spans': it does not — a service, a status
-   * alone, or nothing — and a rule counts spans, each of which meets every condition on its own.
-   */
-  counts: 'traces' | 'spans';
-}
-
 /**
- * The Filter mode's fields as TraceQL. The list shows TRACES: by their root span's name, duration and
- * HTTP code, and by a service or an error on any of their spans. A query matches SPANS, each of which
- * meets every condition on its own. So the root's fields go over with the root test first
- * ({@link ROOT_CONDITION}), and the query matches one span a trace, its root — but not beside a
- * service: a service deep in the traces has no root span, and a rule on such a query would count 0
- * for ever. A minimum of 0 bounds nothing, and adds the root test alone: the list leaves out a trace
- * whose root it has not read, at any bound. Then, in the bar's order, the service and the status as
- * they are, the name as the list matches it ({@link nameCondition}), the durations inclusive, as
- * the page sends them ({@link durationCondition}), and an HTTP class as the range of codes it stands
- * for. '' when no field is set.
+ * The Filter mode's fields as TraceQL, as near to them as it comes: for the history of searches, and to go on
+ * from in TraceQL. The list shows TRACES: by their root span's name, duration and HTTP code, and by a service
+ * or an error on any of their spans. A query matches SPANS, each of which meets every condition on its own. So
+ * the root's fields go over with the root test first ({@link ROOT_CONDITION}), and the query matches one span a
+ * trace, its root — but not beside a service: a service deep in the traces has no root span, and the query
+ * would find nothing. A minimum of 0 bounds nothing, and adds the root test alone: the list leaves out a trace
+ * whose root it has not read, at any bound. Then, in the bar's order, the service and the status as they are,
+ * the name as the list matches it ({@link nameCondition}), the durations inclusive, as the page sends them
+ * ({@link durationCondition}), and an HTTP class as the range of codes it stands for. '' when no field is set.
  *
  * <p>Asked only of a search the list takes ({@link listRefuses}): an HTTP status that is neither a
  * code nor a class goes over as nothing.</p>
  */
-export function traceqlFromFilters(f: TraceFilterFields): TraceQLFromFilters {
+export function traceqlFromFilters(f: TraceFilterFields): string {
   const parts: string[] = [];
   const service = asTheListReads(f.service), name = asTheListReads(f.name), http = f.http.trim();
-  const counts = !service && (!!name || f.minMs != null || f.maxMs != null || !!http) ? 'traces' : 'spans';
 
-  if (counts === 'traces') parts.push(ROOT_CONDITION);
+  if (!service && (name || f.minMs != null || f.maxMs != null || http)) parts.push(ROOT_CONDITION);
   if (service) parts.push(`service = ${tqlString(service)}`);
   if (f.status) parts.push(`status = ${f.status.toLowerCase()}`);
   if (name) parts.push(nameCondition(name));
@@ -144,7 +200,7 @@ export function traceqlFromFilters(f: TraceFilterFields): TraceQLFromFilters {
   if (cls) parts.push(`.http.status_code >= ${cls[1]}00 && .http.status_code < ${+cls[1] + 1}00`);
   else if (/^\d+$/.test(http)) parts.push(`.http.status_code = ${http}`);
 
-  return { query: parts.length ? `{ ${parts.join(' && ')} }` : '', counts };
+  return parts.length ? `{ ${parts.join(' && ')} }` : '';
 }
 
 /** The longest a span can last, `long.MaxValue` nanoseconds. */
@@ -190,11 +246,11 @@ export function listRefuses(f: TraceFilterFields): boolean {
 }
 
 /**
- * A rule's name from the search, as the bar shows its fields, in its order: `Traces: “pay”, checkout,
- * Error, ≥ 200 ms, 5xx` — the name in quotes, a duration as typed. It is the notification's title.
- * '' when no field is set.
+ * The fields that are set in words, in the order of the bar: `“pay”`, `checkout`, `Error`, `≥ 200 ms`, `5xx` —
+ * the name in quotes, a duration as typed. The server writes them the same way in a notification
+ * (`AlertTraceSearch.Words`).
  */
-export function ruleNameFromFilters(f: TraceFilterFields): string {
+export function searchWords(f: TraceFilterFields): string[] {
   const parts: string[] = [];
   const name = asTheListReads(f.name), service = asTheListReads(f.service), http = f.http.trim();
   if (name) parts.push(`“${name}”`);
@@ -205,7 +261,16 @@ export function ruleNameFromFilters(f: TraceFilterFields): string {
   else if (min != null) parts.push(`≥ ${min} ms`);
   else if (max != null) parts.push(`≤ ${max} ms`);
   if (http) parts.push(http);
-  return parts.length ? `Traces: ${parts.join(', ')}` : '';
+  return parts;
+}
+
+/**
+ * A rule's name from the search, and so the title of its notifications:
+ * `Traces: “pay”, checkout, Error, ≥ 200 ms, 5xx`.
+ */
+export function ruleNameFromFilters(f: TraceFilterFields): string {
+  const words = searchWords(f);
+  return words.length ? `Traces: ${words.join(', ')}` : 'All traces';
 }
 
 const STATUS_SHOWN: Readonly<Record<string, string>> = { error: 'Error', ok: 'OK', unset: 'Unset' };
@@ -219,8 +284,8 @@ const LONGEST_WINDOW_SECONDS = Math.floor(2_147_483_647 / 60) * 60;
 /**
  * The window for a minimum duration, in seconds: twice the minimum, up to the next whole minute, once
  * that is longer than the 5 minutes a new rule watches; null below, and past the longest window a rule
- * can have. A span is counted by its start and arrives once it has ended, so a span longer than the
- * window is never counted live (А-В).
+ * can have. A trace is counted by the start of its root span, which arrives once it has ended: one longer than the
+ * window is never counted (А-В).
  */
 export function windowForMinimum(minMs: number | null): number | null {
   if (minMs == null || !(minMs * 2 > DEFAULT_WINDOW_SECONDS * 1000)) return null;

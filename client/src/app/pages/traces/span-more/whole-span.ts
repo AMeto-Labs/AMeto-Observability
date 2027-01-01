@@ -41,10 +41,12 @@ export class WholeSpanStore {
   }
 }
 
-/** The server ends a text it has cut short with this. */
-const GOES_ON = '…';
+/** Whether a text of the brief goes on in the whole: the server ends one it has cut short with this. */
+export function goesOn(text: string): boolean {
+  return text.endsWith('…');
+}
 
 function saysMore(span: SpanDto): boolean {
   // A count of 0 says something too: how many of them were left out, and by whom.
-  return span.eventCount !== undefined || span.linkCount !== undefined || !!span.statusMessage?.endsWith(GOES_ON);
+  return span.eventCount !== undefined || span.linkCount !== undefined || goesOn(span.statusMessage ?? '');
 }

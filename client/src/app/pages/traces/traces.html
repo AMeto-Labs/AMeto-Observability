@@ -209,6 +209,7 @@
                 <input class="tql-input"
                        [(ngModel)]="traceqlInput"
                        [appSuggestInput]="traceqlSuggestions"
+                       [suggestPrefixRe]="traceqlWord"
                        (suggestSubmit)="runTraceQLUser()"
                        placeholder='{ .http.status_code = 500 && duration > 500ms }'
                        spellcheck="false"
@@ -233,8 +234,8 @@
           </div>
           <div class="tql-hints">
             <span class="tql-hint-label">Press <kbd>Ctrl</kbd>+<kbd>Space</kbd> for suggestions · Examples:</span>
-            @for (example of traceqlExamples; track example) {
-              <button class="tql-hint-chip" (click)="traceqlInput = example"><app-expression dialect="traceql" [text]="example" /></button>
+            @for (example of traceqlExamples; track example.query) {
+              <button class="tql-hint-chip" (click)="traceqlInput = example.query"><app-expression dialect="traceql" [text]="example.label" /></button>
             }
           </div>
         }
@@ -693,7 +694,7 @@
                   @if (span.status === 'Error') {
                     <div class="sd-field sd-field--status">
                       <span class="sd-key">
-                        <button class="tag-menu-btn" (click)="openFieldMenu($event, 'Status', statusText(span) || span.status, null, null)" title="Copy">
+                        <button class="tag-menu-btn" (click)="openStatusMenu($event, span)" [title]="statusText(span) ? 'Filter / copy' : 'Copy'">
                           <lucide-icon name="list-filter" [size]="12" />
                         </button>
                         Status
@@ -787,9 +788,9 @@
                   </div>
 
                   @if (moreTab(); as tab) {
-                    <app-span-more class="tags-wrap" [span]="span" [whole]="wholeSpan.of(span)" [tab]="tab"
+                    <app-span-more class="tags-wrap" [span]="span" [whole]="wholeSpan.of(span)" [tab]="tab" [asking]="attrMenu()?.of ?? null"
                                    (exceptionAsked)="activeSpanTab = 'exception'" (linkAsked)="openLink($event)"
-                                   (readAgain)="wholeSpan.read(span)" />
+                                   (valueAsked)="openEventMenu($event)" (readAgain)="wholeSpan.read(span)" />
                   }
 
                   @if (activeSpanTab === 'tags') {
@@ -925,8 +926,8 @@
   </div>
 </div>
 
-<!-- Span-attribute context menu (opened from the Tags table). Shared with the
-     Events page; closes on outside click / Escape (document handlers below). -->
+<!-- Context menu of a value of the span: of a tag, of a field on the left, of an event. Shared with
+     the Events page; closes on outside click / Escape (document handlers below). -->
 @if (attrMenu(); as m) {
   <app-property-menu
     [x]="m.x" [y]="m.y" [propKey]="m.key" [propValue]="m.value"

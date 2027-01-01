@@ -31,8 +31,8 @@ const LEGACY: AlertRule = {
 };
 
 /**
- * The rule editor for trace and metric rules, against a stubbed API: what the Traces and Metrics
- * pages hand it, the TraceQL parser's word under a filter it refuses, the road the server names,
+ * The rule editor for trace and metric rules, against a stubbed API: what the Traces page's TraceQL
+ * and the Metrics page hand it, the TraceQL parser's word under a filter it refuses, the road the server names,
  * a read stopped at its span limit, a rule of the old kind written as TraceQL, and the label
  * filter and split of a metric rule.
  */
@@ -90,142 +90,32 @@ describe('the rule editor, for trace and metric rules', () => {
 
   // ── From the Traces page ──────────────────────────────────────────────────
 
-  // The words under the filter, as the design canvas has them («Алерты», Alerts-from-traces).
-  const COUNTS_TRACES = 'This rule counts traces, as the Traces page lists them: it reads each trace\'s root span.';
-  const COUNTS_SPANS = "The Traces page's filter lists traces — by their root span's name, duration and HTTP code, and by a service or an "
-    + 'error on any of their spans. This rule counts spans, each of which meets every condition on its own.';
-  const ROOT_FIELDS = '{ nestedSetParent < 0 && name =~ ".*pay.*" && duration >= 200ms && .http.status_code >= 500 && .http.status_code < 600 }';
+  it('completes a condition on an event in the filter, as the Traces page does', async () => {
+    const { fixture, ed, el } = setup({}, { from: 'traces', q: '{ status = error }' });
+    await fixture.whenStable();
+    fixture.detectChanges();
+    const input = tqlInput(el)!;
+    type(input, '{ event:');                               // with the colon no part of the word, any name would do behind it
+    input.dispatchEvent(new KeyboardEvent('keydown', { ctrlKey: true, code: 'Space' }));
+    await fixture.whenStable();
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
+    expect([input.value, ed.draft().filter]).toEqual(['{ event:name', '{ event:name']);
+  });
 
   it('takes the Traces page\'s search as typed, counts its spans and reads them at once', async () => {
     const q = '{ service = "checkout" && name =~ ".*GET /pay.*" }';
-    const { fixture, ed, el } = setup({}, {
-      from: 'traces', mode: 'filter', q, counts: 'spans', service: 'checkout', name: 'Traces: “GET /pay”, checkout' });
+    const { fixture, ed, el } = setup({}, { from: 'traces', q });
     await fixture.whenStable();
     fixture.detectChanges();
 
     const d = ed.draft();
     expect([d.source, d.legacyTrace, d.filter, d.measureKind, d.groupBy, d.perGroup]).toEqual(['Trace', false, q, 'Count', [], true]);
-    expect([d.name, d.windowSeconds]).toEqual(['Traces: “GET /pay”, checkout', 300]);
+    expect([d.name, d.windowSeconds]).toEqual(['{ service = "checkout" && name =~ ".*GET /pay.*…', 300]);
     expect([...el.querySelectorAll('.pill')].map(text)).toContain('from Traces');
     expect(tqlInput(el)!.value).toBe(q);
     expect(previews.length).toBe(1);
     expect(previews[0]).toMatchObject({ source: 'Trace', filter: q, measure: { kind: 'Count', property: null }, channels: [] });
-    expect([previews[0].service, previews[0].traceMetric]).toEqual([undefined, undefined]);
-
-    // A service: the rule counts its spans, each meeting every condition itself, and the words name it.
-    expect(text(el.querySelector('.filter-mode'))).toBe("The Traces page lists traces: by their root span's name, duration and HTTP code, "
-      + 'and by a service or an error on any of their spans. This rule counts the spans of “checkout” that meet every condition themselves.');
-    expect(el.querySelector('.window-note')).toBeNull();
-
-    // Another service in the filter: the words name none, and say that the rule counts spans.
-    type(tqlInput(el)!, '{ service = "web" && name =~ ".*GET /pay.*" }');
-    fixture.detectChanges();
-    expect(text(el.querySelector('.filter-mode'))).toBe(COUNTS_SPANS);
-  });
-
-  it('names a service with spaces around it as the filter holds it, as the list reads it', async () => {
-    const q = '{ service = " checkout" && name =~ ".*pay .*" }';
-    const { fixture, el } = setup({}, {
-      from: 'traces', mode: 'filter', q, counts: 'spans', service: ' checkout', name: 'Traces: “pay ”,  checkout' });
-    await fixture.whenStable();
-    fixture.detectChanges();
-    expect(text(el.querySelector('.filter-mode'))).toContain('This rule counts the spans of “ checkout” that meet every condition themselves.');
-  });
-
-  it('says that a rule of the root\'s fields counts the traces the list shows, while its filter asks for roots', async () => {
-    const { fixture, ed, el } = setup({}, {
-      from: 'traces', mode: 'filter', q: ROOT_FIELDS, counts: 'traces', name: 'Traces: “pay”, ≥ 200 ms, 5xx' });
-    await fixture.whenStable();
-    fixture.detectChanges();
-    expect([ed.draft().filter, ed.draft().name]).toEqual([ROOT_FIELDS, 'Traces: “pay”, ≥ 200 ms, 5xx']);
-    expect(text(el.querySelector('.filter-mode'))).toBe(COUNTS_TRACES);
-
-    type(tqlInput(el)!, '{ name =~ ".*pay.*" }');
-    fixture.detectChanges();
-    expect(text(el.querySelector('.filter-mode'))).toBe(COUNTS_SPANS);
-  });
-
-  it('says where a status beside the root\'s fields makes the rule\'s count and the list differ', async () => {
-    for (const [status, words] of [
-      ['Error', 'The page also lists a trace in which another span failed and the root did not; this rule does not count it.'],
-      ['Ok',    'The page leaves out a trace in which another span failed and the root is OK; this rule counts it.'],
-      ['Unset', 'The page leaves out a trace in which another span failed and the root is Unset; this rule counts it.'],
-    ]) {
-      const q = `{ nestedSetParent < 0 && status = ${status.toLowerCase()} && name =~ ".*pay.*" }`;
-      const { fixture, el } = setup({}, { from: 'traces', mode: 'filter', q, counts: 'traces', status, name: `Traces: “pay”, ${status}` });
-      fixture.detectChanges();
-      expect([status, text(el.querySelector('.filter-mode'))]).toEqual([status, `${COUNTS_TRACES} ${words}`]);
-      TestBed.resetTestingModule();
-    }
-  });
-
-  it('says that the rule counts spans for a status alone, or no search, in the words it always had', async () => {
-    for (const query of [{ q: '{ status = error }', status: 'Error' }, {}] as Record<string, string>[]) {
-      const { fixture, ed, el } = setup({}, { from: 'traces', mode: 'filter', counts: 'spans', ...query });
-      fixture.detectChanges();
-      expect(text(el.querySelector('.filter-mode'))).toBe(COUNTS_SPANS);
-      expect(ed.draft().name).toBe(query['q'] ? '{ status = error }' : 'all spans');
-      TestBed.resetTestingModule();
-    }
-  });
-
-  // An address from before this hand-over: the marks it named are gone, with the guesses they made.
-  it('has no mark of a name taken whole, nor of a field left out, even from an address that names one', async () => {
-    const { fixture, el } = setup({}, {
-      from: 'traces', mode: 'filter', q: '{ service = "checkout" && name = "pay" }', inexact: 'pay', dropped: 'max,http' });
-    fixture.detectChanges();
-    expect([el.querySelector('.inexact'), el.querySelector('.dropped'), el.querySelector('.field-msg.warn')]).toEqual([null, null, null]);
-    expect(text(el.querySelector('.filter-mode'))).toBe(COUNTS_SPANS);
-  });
-
-  // A span is counted by its start and arrives once it has ended: one longer than the window is never
-  // counted live (AlertTraceRuleTests). Twice the minimum, up to a whole minute.
-  it('widens the window for a long minimum duration, and says why while the window and the bound are the search\'s', async () => {
-    const q = '{ nestedSetParent < 0 && duration >= 600000ms }';
-    const { fixture, ed, el } = setup({}, { from: 'traces', mode: 'filter', q, counts: 'traces', min: '600000', name: 'Traces: ≥ 600000 ms' });
-    await fixture.whenStable();
-    fixture.detectChanges();
-    const window = el.querySelector<HTMLSelectElement>('select[aria-label="Window"]')!;
-    const WORDS = "Twice the Traces filter's minimum duration, 10 min: a span counts only once it has ended, and one longer than the window never does.";
-    expect(ed.draft().windowSeconds).toBe(1200);
-    expect(text(window.selectedOptions[0])).toBe('20 min');
-    expect(text(el.querySelector('.window-note'))).toBe(WORDS);
-    expect(previews[0]).toMatchObject({ windowSeconds: 1200 });
-
-    ed.patch({ windowSeconds: 1800 });
-    fixture.detectChanges();
-    expect(el.querySelector('.window-note')).toBeNull();
-    ed.patch({ windowSeconds: 1200 });
-    fixture.detectChanges();
-    expect(text(el.querySelector('.window-note'))).toBe(WORDS);
-
-    type(tqlInput(el)!, '{ nestedSetParent < 0 && duration >= 700000ms }');
-    fixture.detectChanges();
-    expect(el.querySelector('.window-note')).toBeNull();
-  });
-
-  it('names a minimum as a length of time where it is whole seconds, and in milliseconds where not', async () => {
-    for (const [min, seconds, shown] of [['200000', 420, '200 s'], ['150001.5', 360, '150001.5 ms'], ['3600000', 7200, '1 h']] as const) {
-      const q = `{ nestedSetParent < 0 && duration >= ${min}ms }`;
-      const { fixture, ed, el } = setup({}, { from: 'traces', mode: 'filter', q, counts: 'traces', min });
-      fixture.detectChanges();
-      expect([min, ed.draft().windowSeconds, text(el.querySelector('.window-note'))]).toEqual([min, seconds,
-        `Twice the Traces filter's minimum duration, ${shown}: a span counts only once it has ended, and one longer than the window never does.`]);
-      TestBed.resetTestingModule();
-    }
-  });
-
-  it('keeps the window of a new rule for a minimum it holds twice, and for an address that is no Filter mode search', async () => {
-    for (const query of [
-      { from: 'traces', mode: 'filter', q: '{ nestedSetParent < 0 && duration >= 150000ms }', min: '150000' },
-      { from: 'traces', mode: 'filter', q: '{ nestedSetParent < 0 }', min: 'abc' },
-      { from: 'traces', q: '{ duration >= 600000ms }', min: '600000' },
-    ] as Record<string, string>[]) {
-      const { fixture, ed, el } = setup({}, query);
-      fixture.detectChanges();
-      expect([query, ed.draft().windowSeconds, el.querySelector('.window-note')]).toEqual([query, 300, null]);
-      TestBed.resetTestingModule();
-    }
+    expect([previews[0].service, previews[0].traceMetric, previews[0].traceSearch]).toEqual([undefined, undefined, null]);
   });
 
   it('starts from every span when the Traces page had no search', async () => {
@@ -233,8 +123,6 @@ describe('the rule editor, for trace and metric rules', () => {
     await wait(400);   // past the check: no word on an empty filter while it is being checked
     fixture.detectChanges();
     expect([ed.draft().filter, ed.draft().name]).toEqual(['', 'all spans']);
-    expect(el.querySelector('.inexact')).toBeNull();
-    expect(el.querySelector('.filter-mode')).toBeNull();   // a TraceQL search: the page's set and the rule's are the same spans
     expect(previews[0]).toMatchObject({ source: 'Trace', filter: '', measure: { kind: 'Count', property: null } });
     expect(el.textContent).toContain("The filter is empty: every span of the window. Read from the window's per-service statistics.");
   });
@@ -631,6 +519,7 @@ describe('the rule editor, for trace and metric rules', () => {
     ed.patch({ groupBy: ['name'] });                // a log property called name: its values
     expect(warned()).toBe(true);
     ed.setSource('Trace');
+    ed.setTraceMode('traceql');
     ed.patch({ groupBy: ['service', 'name', 'status'] });   // a span's own fields
     expect(warned()).toBe(false);
     ed.patch({ groupBy: ['Level'] });               // no field of a span: an attribute's values
@@ -642,6 +531,7 @@ describe('the rule editor, for trace and metric rules', () => {
     ed.patch({ filter: "@l = 'Error'", measureKind: 'Avg', measureProperty: 'Elapsed', groupBy: ['RequestPath'] });
 
     ed.setSource('Trace');
+    ed.setTraceMode('traceql');
     const t = () => { const d = ed.draft(); return [d.filter, d.measureKind, d.measureProperty, d.groupBy]; };
     expect(t()).toEqual(['', 'Count', '', []]);   // a log filter is not TraceQL, a property not an attribute
     ed.patch({ filter: '{ status = error }', measureKind: 'P95', groupBy: ['.http.route'] });

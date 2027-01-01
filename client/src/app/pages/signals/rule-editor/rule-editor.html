@@ -12,11 +12,11 @@
     </div>
     <div class="hdr-actions">
       <a class="btn-secondary" routerLink="/signals">Cancel</a>
-      <button type="button" class="btn-secondary" (click)="sendTest()" [disabled]="!draft().channels.length || !canSave()"
+      <button type="button" class="btn-secondary" (click)="sendTest()" [disabled]="!draft().channels.length || !canSave() || !!unreadBound()"
               title="Send a test notification through this rule's channels">
         <lucide-icon name="send" [size]="12" /> Send test
       </button>
-      <button type="button" class="btn-primary" (click)="save()" [disabled]="!draft().name.trim() || saving() || !canSave()"
+      <button type="button" class="btn-primary" (click)="save()" [disabled]="!draft().name.trim() || saving() || !canSave() || !!unreadBound()"
               [title]="canSave() ? '' : 'Rules are written by an admin'">
         {{ draft().id ? 'Save' : 'Create' }}
       </button>
@@ -156,32 +156,78 @@
             <span>A rule saved before TraceQL rules: one service — or every one — and one statistic, as it was saved.
               @if (canSave()) { <button type="button" class="link" (click)="rewriteAsTraceQL()">Write it as TraceQL</button> to filter it further or split it by groups@if (draft().traceMetric !== 'SpanCount') {; a window with no span then has no value, where this rule reads 0}. }</span></p>
         } @else {
-          <div class="fld">
-            <div class="lbl-row"><span>Filter</span><span class="hint">TraceQL, as on the Traces page · the same suggestions · empty: every span</span></div>
-            <div class="filter-frame" [class.bad]="filterError()">
-              <lucide-icon name="braces" [size]="13" class="filter-icon" />
-              <app-expression dialect="traceql" [text]="draft().filter">
-                <input #tqlInput class="frame-input code" [ngModel]="draft().filter" (ngModelChange)="patch({ filter: $event })" [appSuggestInput]="traceqlTokens"
-                       (suggestSubmit)="runPreview()" placeholder='{ status = error && .http.route = "/pay" }' aria-label="TraceQL filter"
-                       [attr.aria-invalid]="filterError() ? 'true' : null" spellcheck="false" autocomplete="off" />
-              </app-expression>
-              <span class="kbd-hint">Ctrl+Space</span>
-            </div>
-            <div class="chips examples">
-              <span class="hint">Examples:</span>
-              @for (x of traceExamples; track x) { <button type="button" class="chip" (click)="useExample(x)"><code><app-expression dialect="traceql" [text]="x" /></code></button> }
-            </div>
-            @if (filterError(); as err) {
-              <p class="field-msg bad" role="alert"><lucide-icon name="circle-alert" [size]="12" /> {{ err }}</p>
-            } @else if (check().state === 'checking') {
-              <p class="field-msg">Checking…</p>
-            } @else if (check().state === 'ok') {
-              <p class="field-msg ok"><lucide-icon name="check" [size]="12" /> Valid</p>
-            }
-            @if (filterModeNote(); as note) {
-              <p class="field-msg note filter-mode" role="note"><lucide-icon name="info" [size]="12" /> <span>{{ note }}</span></p>
-            }
+          <div class="seg how" role="radiogroup" aria-label="How the traces are searched">
+            <button type="button" role="radio" [attr.aria-checked]="isTraceCount()" [class.on]="isTraceCount()" (click)="setTraceMode('filter')">
+              <lucide-icon name="sliders-horizontal" [size]="11" /> Filter</button>
+            <button type="button" role="radio" [attr.aria-checked]="isTraceQL()" [class.on]="isTraceQL()" (click)="setTraceMode('traceql')">
+              <lucide-icon name="terminal" [size]="11" /> TraceQL</button>
           </div>
+          @if (draft().traceSearch; as search) {
+            <div class="tf">
+              <label class="fld wide"><span>Operation</span>
+                <input [ngModel]="search.name" (ngModelChange)="setSearch({ name: $event })" (keyup.enter)="runPreview()"
+                       placeholder="Operation / span name" spellcheck="false" autocomplete="off" /></label>
+              <label class="fld"><span>Service</span>
+                <select [ngModel]="search.service" (ngModelChange)="setSearch({ service: $event })">
+                  <option value="">All services</option>
+                  @for (s of serviceChoices(); track s) { <option [value]="s">{{ s }}</option> }
+                </select></label>
+              <label class="fld"><span>Status</span>
+                <select [ngModel]="search.status" (ngModelChange)="setSearch({ status: $event })">
+                  <option value="">All statuses</option>
+                  <option value="Ok">OK</option>
+                  <option value="Error">Error</option>
+                  <!-- A status and a code the menus do not offer are shown as they are, not replaced. -->
+                  @if (search.status && search.status !== 'Ok' && search.status !== 'Error') { <option [value]="search.status">{{ search.status }}</option> }
+                </select></label>
+              <label class="fld"><span>Min ms</span>
+                <input #minMs type="number" min="0" step="any" [ngModel]="search.minMs" (ngModelChange)="setBound('minMs', $event, minMs)"
+                       (keyup.enter)="runPreview()" placeholder="Min ms" [class.bad]="unreadBound() === 'Min ms'" [attr.aria-invalid]="unreadBound() === 'Min ms' || null" /></label>
+              <label class="fld"><span>Max ms</span>
+                <input #maxMs type="number" min="0" step="any" [ngModel]="search.maxMs" (ngModelChange)="setBound('maxMs', $event, maxMs)"
+                       (keyup.enter)="runPreview()" placeholder="Max ms" [class.bad]="unreadBound() === 'Max ms'" [attr.aria-invalid]="unreadBound() === 'Max ms' || null" /></label>
+              <label class="fld wide"><span>HTTP</span>
+                <select [ngModel]="search.http" (ngModelChange)="setSearch({ http: $event })">
+                  <option value="">All HTTP</option>
+                  @for (code of httpStatuses; track code) { <option [value]="code">{{ code }}</option> }
+                  @if (search.http && !httpStatuses.includes(search.http)) { <option [value]="search.http">{{ search.http }}</option> }
+                </select></label>
+            </div>
+            @if (unreadBound(); as bound) {
+              <p class="field-msg bad" role="alert"><lucide-icon name="circle-alert" [size]="12" /> {{ bound }} is not a number: write it as 250, 0.5 or 1e-3</p>
+            } @else if (searchError(); as err) {
+              <p class="field-msg bad" role="alert"><lucide-icon name="circle-alert" [size]="12" /> {{ err }}</p>
+            }
+            <p class="field-msg note counts-traces"><lucide-icon name="info" [size]="12" />
+              Counts traces: the ones the Traces page lists for these fields, every one of them.</p>
+          } @else {
+            <div class="fld">
+              <div class="lbl-row"><span>Filter</span><span class="hint">TraceQL, as on the Traces page · the same suggestions · empty: every span</span></div>
+              <div class="filter-frame" [class.bad]="filterError()">
+                <lucide-icon name="braces" [size]="13" class="filter-icon" />
+                <app-expression dialect="traceql" [text]="draft().filter">
+                  <input #tqlInput class="frame-input code" [ngModel]="draft().filter" (ngModelChange)="patch({ filter: $event })" [appSuggestInput]="traceqlTokens" [suggestPrefixRe]="traceqlWord"
+                         (suggestSubmit)="runPreview()" placeholder='{ status = error && .http.route = "/pay" }' aria-label="TraceQL filter"
+                         [attr.aria-invalid]="filterError() ? 'true' : null" spellcheck="false" autocomplete="off" />
+                </app-expression>
+                <span class="kbd-hint">Ctrl+Space</span>
+              </div>
+              <div class="chips examples">
+                <span class="hint">Examples:</span>
+                @for (x of traceExamples; track x) { <button type="button" class="chip" (click)="useExample(x)"><code><app-expression dialect="traceql" [text]="x" /></code></button> }
+              </div>
+              @if (filterError(); as err) {
+                <p class="field-msg bad" role="alert"><lucide-icon name="circle-alert" [size]="12" /> {{ err }}</p>
+              } @else if (check().state === 'checking') {
+                <p class="field-msg">Checking…</p>
+              } @else if (check().state === 'ok') {
+                <p class="field-msg ok"><lucide-icon name="check" [size]="12" /> Valid</p>
+              }
+              @if (draft().measureKind === 'Count') {
+                <p class="field-msg note counts-spans"><lucide-icon name="info" [size]="12" /> Counts spans: each one that meets every condition itself.</p>
+              }
+            </div>
+          }
         }
       </section>
 
@@ -284,7 +330,7 @@
         </section>
       }
 
-      @if (isTrace()) {
+      @if (isTrace() && !isTraceCount()) {
         <section class="sec">
           <span class="sct">How the value is read</span>
           <div class="road" [class.on]="road() === 'spans' || road() === 'statsOrSpans'">
@@ -309,7 +355,7 @@
       <section class="sec">
         <span class="sct">Condition</span>
         <div class="cond-row">
-          <span>Alert when the value is</span>
+          <span>{{ isTraceCount() ? 'Alert when the number of traces is' : 'Alert when the value is' }}</span>
           <select [ngModel]="draft().comparator" (ngModelChange)="patch({ comparator: $event })" [disabled]="isLog() && draft().noData" aria-label="Comparison">
             @for (c of comparators; track c.v) { <option [value]="c.v">{{ c.label }}</option> }
           </select>
@@ -381,10 +427,22 @@
           @if (previewStale()) {
             <p class="field-msg warn">The rule has changed since this preview — <button type="button" class="link" (click)="runPreview()">read it again</button></p>
           }
+          @let counted = tracesCounted();
           <p class="pv-now" [class.fires]="p.wouldFire">
-            Now: value <b>{{ withUnit(fmtNum(p.value)) }}</b> {{ cmpLabel(nowComparator(p)) }} {{ withUnit(fmtThreshold(p.threshold)) }} → {{ verdict(p) }}
+            @if (counted) {
+              Now: @if (p.atLeast != null) { at least } <b>{{ fmtNum(counted.traces) }}</b> {{ counted.traces === 1 ? 'trace' : 'traces' }} {{ cmpLabel(nowComparator(p)) }} {{ fmtThreshold(p.threshold) }} → {{ verdict(p).toLowerCase() }}
+            } @else {
+              Now: value <b>{{ withUnit(fmtNum(p.value)) }}</b> {{ cmpLabel(nowComparator(p)) }} {{ withUnit(fmtThreshold(p.threshold)) }} → {{ verdict(p) }}
+            }
           </p>
-          @if (p.spansRead != null || (p.partial && isTrace())) {
+          @if (counted) {
+            @if (p.atLeast != null) {
+              <p class="field-msg warn traces-floor"><lucide-icon name="info" [size]="12" />
+                Some traces of this window could not be read, so the count is a floor. {{ previewFiresAbove()
+                  ? 'Past the threshold it fires; short of it, a check keeps the rule\'s state.'
+                  : 'Above the threshold it does not fire; below it, a check keeps the rule\'s state.' }}</p>
+            }
+          } @else if (p.spansRead != null || (p.partial && isTrace())) {
             <!-- A span read in part is a sample of the window: its measures decide, its count is a floor. -->
             <p class="field-msg warn spans-read"><lucide-icon name="info" [size]="12" />
               <span>@if (p.spansRead != null) { {{ spansReadText(p) }} }
@@ -432,7 +490,7 @@
             } @else {
               <div class="tiles">
                 <div class="tile"><span class="hint">Would have fired</span><b>{{ h.firings }} {{ h.firings === 1 ? 'time' : 'times' }}</b></div>
-                <div class="tile"><span class="hint">Firing in total</span><b>{{ h.firingSeconds ? fmtDuration(h.firingSeconds) : '—' }}</b></div>
+                <div class="tile"><span class="hint">Firing in total</span><b>{{ h.firingSeconds ? fmtTotal(h.firingSeconds) : '—' }}</b></div>
                 <div class="tile"><span class="hint">Past the threshold now</span>
                   <b>@if (p.value == null && (p.partial || p.outsideAtMost)) { no verdict } @else if (p.groups) { {{ pastNow() }} of {{ p.groupsFound }} } @else { {{ p.wouldFire ? 'yes' : 'no' }} }</b></div>
               </div>
@@ -496,6 +554,15 @@
           } @else if (isTraceQL() && check().state !== 'checking' && check().state !== 'error') {
             <p class="hint">The filter is empty: every span of the window. {{ p.road === 'stats'
               ? 'Read from the window\'s per-service statistics.' : '' }}</p>
+          }
+          @if (counted) {
+            <div class="q-box">
+              <div class="lbl-row"><span>The same search on the Traces page</span>
+                <a [routerLink]="['/traces']" [queryParams]="counted.params" target="_blank" rel="noopener" class="open-link">
+                  <lucide-icon name="external-link" [size]="11" /> Open in Traces</a></div>
+              <code class="q">{{ counted.words }}</code>
+              <span class="hint">{{ p.atLeast != null ? 'At least ' : '' }}{{ fmtNum(counted.traces) }} {{ counted.traces === 1 ? 'trace' : 'traces' }} in the last {{ fmtSpan(counted.windowSeconds) }}.</span>
+            </div>
           }
           @if (metricsQuery(); as q) {
             <div class="q-box">

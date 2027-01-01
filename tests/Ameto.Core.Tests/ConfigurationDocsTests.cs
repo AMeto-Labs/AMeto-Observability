@@ -78,6 +78,15 @@ public sealed class ConfigurationDocsTests
             Assert.DoesNotContain(row, doc, StringComparison.Ordinal);
     }
 
+    /// <summary>Notifications have no links until it is set, and nothing on the screens says so: it has to be found here.</summary>
+    [Fact]
+    public void The_address_that_links_begin_with_is_in_the_reference_and_in_both_examples()
+    {
+        Assert.Contains("| `PublicUrl` | string |", Read("docs", "CONFIGURATION.md"), StringComparison.Ordinal);
+        Assert.Contains("# PublicUrl: \"https://", Read("src", "Ameto.Server", "config.yml"), StringComparison.Ordinal);
+        Assert.Contains("# Ameto__PublicUrl: \"https://", Read("install", "docker", "docker-compose.example.yml"), StringComparison.Ordinal);
+    }
+
     /// <summary>
     /// The limits are for an install as a service, and there <c>config.yml</c> is the one an installer
     /// wrote: a key missing from it is a setting its owner never hears of.

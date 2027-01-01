@@ -437,7 +437,7 @@ public sealed class SpanMoreTests : IDisposable
         {
             var said = new JsonObject();
             // A list and a map are answered as nothing, as they are among a span's own attributes.
-            foreach (var (key, value) in pairs) said[key] = value is Array ? "" : Convert.ToString(value, CultureInfo.CurrentCulture) ?? "";
+            foreach (var (key, value) in pairs) said[key] = value is Array ? "" : Convert.ToString(value, CultureInfo.InvariantCulture) ?? "";
             return said;
         }
     }

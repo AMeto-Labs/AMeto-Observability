@@ -55,6 +55,9 @@ services:
       # value here would silently override a BasePath in a mounted config.yml.
       # The proxy must PASS the prefix through, not strip it — see docs/CONFIGURATION.md.
       # Ameto__BasePath: "/ameto"
+      # The address at which people open the server, with the prefix if there is one: an alert on the
+      # number of traces links to them by it. Absent = notifications have no links.
+      # Ameto__PublicUrl: "https://logs.example.com"
 
       # ── TLS (optional — serves HTTPS instead of HTTP when set) ────────────
       # Ameto__SslCertPath: /certs/ameto.pfx

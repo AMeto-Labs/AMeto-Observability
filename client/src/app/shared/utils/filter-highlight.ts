@@ -3,7 +3,7 @@ type Kind = 'clause' | 'keyword' | 'function' | 'name' | 'number' | 'literal' | 
 export interface Part { text: string; kind: Kind; }
 
 // Consume quoted text first, even while the closing quote is still being typed.
-const words = /'(?:[^'\\]|\\[\s\S]|'')*'?|"(?:[^"\\]|\\[\s\S]|"")*"?|\s+|[@.\p{L}_][\p{L}\p{N}_.@]*|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?:ns|us|µs|ms|s|m|h)?\b|&&|\|\||<>|!=|<=|>=|\^=|=~|!~|[\s\S]/gu;
+const words = /'(?:[^'\\]|\\[\s\S]|'')*'?|"(?:[^"\\]|\\[\s\S]|"")*"?|\s+|event:name\b|[@.\p{L}_][\p{L}\p{N}_.@]*|\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?:ns|us|µs|ms|s|m|h)?\b|&&|\|\||<>|!=|<=|>=|\^=|=~|!~|[\s\S]/giu;
 const metricParts = /[=,|·]|[^=,|·]+/g;
 const numeric = /^[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i;
 
@@ -37,7 +37,7 @@ function classify(word: string, dialect: Dialect, next: string): Kind {
   if (/^\d/.test(word)) return 'number';
   if (/^(true|false|null|nil)$/i.test(word)) return 'literal';
   if (dialect === 'traceql') {
-    if (/^(status|duration|name|service|service\.name|span\.name|kind|nestedSetParent)$/i.test(word)) return 'clause';
+    if (/^(event:name|event\.name|statusMessage|status|duration|name|service|service\.name|span\.name|kind|nestedSetParent)$/i.test(word)) return 'clause';
     if (/^(error|ok|unset|server|client|producer|consumer|internal|unspecified)$/i.test(word)) return 'literal';
     if (word === '&&' || word === '||') return 'keyword';
   } else {

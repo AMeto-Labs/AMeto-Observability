@@ -14,8 +14,8 @@ namespace Ameto.Storage.Tests;
 /// <c>TraceDetailShapeTests</c>' fixed fixture through the live endpoint.
 ///
 /// <para>The reference is the old code itself, still in the tree because <c>/api/traces/compare</c>
-/// uses it: <see cref="SpanDto.From"/> decodes the blob into boxed values and stringifies each with
-/// <c>ToString()</c>, and the serialiser writes that dictionary under ASP.NET Core's HTTP JSON
+/// uses it: <see cref="SpanDto.From"/> decodes the blob into boxed values and makes a string of each,
+/// its invariant text, and the serialiser writes that dictionary under ASP.NET Core's HTTP JSON
 /// options (relaxed encoder, camelCase). The hand-written path must match it for every blob the
 /// generator can build: every msgpack value family, keys drawn from a small pool so duplicates are
 /// common (first position, last value), nil and empty keys that collide, ill-formed UTF-8 in keys

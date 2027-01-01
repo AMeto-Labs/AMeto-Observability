@@ -3,6 +3,7 @@
 // stays within the per-stylesheet style budget (angular.json); both files style this one component
 // and traces.ts lists them in cascade order.
 @use 'breakpoints' as bp;
+@use 'panel-table' as *;
 
 // ═════════════════════════════════════════════════════════════════════════════
 // Narrow desktop (900–1279): the same layout, a little less of it.
@@ -663,7 +664,7 @@
 // ═════════════════════════════════════════════════════════════════════════════
 @include bp.coarse-pointer {
   .icon-btn { min-width: 32px; min-height: 32px; }
-  .tag-menu-btn { width: 24px; height: 24px; color: var(--text-secondary); }
+  .tag-menu-btn { @include menu-button-coarse; }
   .copy-icon { padding: 6px; margin: -6px; box-sizing: content-box; }
   .tql-clear { padding: 8px; right: 2px; }
   .stream-stop { height: 32px; }

@@ -268,20 +268,51 @@ public sealed partial class TraceStorageEngine
         finally { ExitEngine(); }
     }
 
+    /// <inheritdoc/>
+    public Task<TraceCount> CountTracesAsync(
+        TraceListFilter filter, DateTimeOffset from, DateTimeOffset to, CancellationToken soon = default, CancellationToken ct = default)
+    {
+        if (ct.IsCancellationRequested) return Task.FromCanceled<TraceCount>(ct);
+        // A closed engine counts nothing, and says so: its zero is not a quiet window's.
+        if (!TryEnterEngine()) return Task.FromResult(new TraceCount(0, Unreadable: true));
+        try
+        {
+            _beforeTraceListScan?.Invoke(ct);
+            bool isLoading = !_store.Loaded.IsCompleted;
+            var  ask       = new TraceListAsk(SpanScan.NanosOf(from), SpanScan.NanosOf(to), filter.Service, filter.Name, filter.Status,
+                                              filter.MinDurationNanos, filter.MaxDurationNanos, Limit: 1, filter.HttpStatus);
+            var count = WalkTraces(ask, nameof(CountTracesAsync), list => list.Count(soon, ct), out bool lacksSome, ct);
+            return Task.FromResult(count with { AskAgain = count.AskAgain || isLoading, Unreadable = count.Unreadable || lacksSome });
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            return Task.FromCanceled<TraceCount>(ct);
+        }
+        finally { ExitEngine(); }
+    }
+
     private TraceListPage ReadTraceList(in TraceListAsk ask, CancellationToken soon, CancellationToken ct)
+    {
+        var page = WalkTraces(ask, nameof(GetTraceListAsync), list => list.Read(soon, ct), out bool lacksSome, ct);
+        return lacksSome ? page with { Unreadable = true } : page;
+    }
+
+    /// <summary>Walks the traces of the store as it is now, those that no file has yet among them.</summary>
+    /// <param name="lacksSome">What the files have of these could not all be read: some are not whole, or are two.</param>
+    private T WalkTraces<T>(in TraceListAsk ask, string reading, Func<TraceListRead, T> walk, out bool lacksSome, CancellationToken ct)
     {
         var lost = _unreadable.Capture();
         using var view = TakeView();
-        _aggregatePassForTest?.Invoke(nameof(GetTraceListAsync));
+        _aggregatePassForTest?.Invoke(reading);
 
         var read = SpanReadSession.Rent();
         UnflushedSpans unflushed;
         try     { unflushed = UnflushedOf(view, read, ct); }
         finally { SpanReadSession.Return(read); }
 
+        lacksSome = unflushed.LacksSome;
         using var list = new TraceListRead(ask, view.Files, unflushed.Traces, _pools, _store.Met, lost);
-        var page = list.Read(soon, ct);
-        return unflushed.LacksSome ? page with { Unreadable = true } : page;
+        return walk(list);
     }
 
     /// <summary>The spans of a view that no file has yet, with what the files have of their traces.</summary>

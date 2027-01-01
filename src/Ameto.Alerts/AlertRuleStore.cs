@@ -328,6 +328,7 @@ public sealed class AlertRuleStore : IDisposable
         Labels      = d.Labels,
         Service     = d.Service,
         TraceMetric = ParseEnum(d.TraceMetric, TraceMetricKind.ErrorRatePct),
+        TraceSearch = d.TraceSearch,
         Channels    = (d.Channels ?? []).Select(UnprotectChannel).ToList(),
         Template    = d.Template,
     };
@@ -358,6 +359,7 @@ public sealed class AlertRuleStore : IDisposable
         Labels          = r.Labels,
         Service         = r.Service,
         TraceMetric     = r.TraceMetric.ToString(),
+        TraceSearch     = r.TraceSearch,
         Channels        = r.Channels.Select(ProtectChannel).ToList(),
         Template        = r.Template,
     };
@@ -451,6 +453,11 @@ internal sealed class AlertRuleDto
     public Dictionary<string,string>? Labels    { get; set; }
     public string?              Service         { get; set; }
     public string?              TraceMetric     { get; set; }
+    /// <summary>
+    /// Of a rule that counts traces, beside the filter and the measure a release without it reads
+    /// (<see cref="AlertRule.TraceSearch"/>).
+    /// </summary>
+    public AlertTraceSearch?    TraceSearch     { get; set; }
     public List<AlertChannel>?  Channels        { get; set; }
     public string?              Template        { get; set; }
 }
