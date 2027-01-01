@@ -543,7 +543,8 @@ up to three times, with no more than sixteen repeats in one query, its subquerie
   without it: `… and @l = 'Error'` is false for an event of another level, `… or @l = 'Error'` is true for an error;
 - the query goes on, and its answer says that it is a part: *a pattern ran out of time on some values* — also when the
   event it ran out on would have come after the last one shown;
-- a live tail goes on without the event and says so in the server's log, once for a connection;
+- a live tail goes on without the event and says so in the server's log, once for a connection; the sixteen
+  repeats last it until it shows another event, or for one look where the filter compares `@t` to a time written out;
 - an alert rule's check counts as read in part.
 
 A filter with such a pattern cannot be used to delete events.

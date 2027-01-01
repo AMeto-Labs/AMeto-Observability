@@ -221,6 +221,8 @@ public sealed class RegexOutOfTimeEndpointTests(RegexOutOfTimeEndpointTests.Host
     [InlineData(Of)]
     [InlineData("@service = 'speller' and not regexMatch(Word, '(a)\\\\1')")]
     [InlineData("regexExtract(Word, '(?=a)(a)', 1) = 'a'")]
+    [InlineData("regexMatch(Word, '(?>a+)b')")]
+    [InlineData("regexMatch(Word, '(?(a)ab|c)')")]
     public async Task A_deletion_by_such_a_filter_is_refused(string filter)
     {
         var (from, to) = await SeedAsync(WithoutOne);
@@ -229,7 +231,7 @@ public sealed class RegexOutOfTimeEndpointTests(RegexOutOfTimeEndpointTests.Host
         var body = await refused.Content.ReadFromJsonAsync<JsonElement>();
         Assert.Equal("filter", body.GetProperty("field").GetString());
         Assert.Equal(
-            "A filter with a lookaround or a backreference cannot be used to delete events: whether it matches may depend on the load.",
+            "A filter whose pattern has a lookaround, a backreference, an atomic group or a condition cannot be used to delete events: whether it matches may depend on the load.",
             body.GetProperty("error").GetString());
     }
 
@@ -273,6 +275,36 @@ public sealed class RegexOutOfTimeEndpointTests(RegexOutOfTimeEndpointTests.Host
             Assert.True(host.Log.OfATail == before + 1, $"{tag}: {host.Log.OfATail - before} lines");
             await cts.CancelAsync();
         }
+    }
+
+    /// <summary>
+    /// A tail that stands still reads the same events at every poll: the polls repeat a value no more together than one
+    /// query may, and each counts for itself what it left undecided. One that has given a row reads other events, by new repeats.
+    /// </summary>
+    [Fact]
+    public void The_polls_of_a_tail_that_stands_still_share_their_repeats()
+    {
+        var filters = new Ameto.Server.EndpointMapper.TailFilters("regexMatch(@mt, '^(?=a)(a+)+$')");
+        var ev = new LogEvent
+        {
+            Id = new Ameto.Core.EventId(0u, 1u), Timestamp = DateTimeOffset.UtcNow, Level = LogLevel.Information, MessageTemplate = "a word",
+        };
+        int reads = 0;
+        int ReadsOfPollAfter(int rows, bool first = false)
+        {
+            var own = filters.ForPollAfter(rows);
+            if (first) own.Tries!.RunsOutForTest = (_, _) => { reads++; return true; };
+            reads = 0;
+            Assert.Null(own.PartialReason);
+            Assert.False(own.Matches(ev));
+            Assert.Equal(1, own.Tries!.Undecided);
+            return reads;
+        }
+
+        // Two repeats of each poll, until the sixteen are spent.
+        Assert.Equal([3, 3, 3, 3, 3, 3, 3, 3, 1, 1], Enumerable.Range(0, 10).Select(i => ReadsOfPollAfter(0, first: i == 0)).ToArray());
+        Assert.Equal(3, ReadsOfPollAfter(5, first: true));
+        Assert.Equal(3, ReadsOfPollAfter(0));
     }
 
     /// <summary>The answers the AI tools give, and the preview an administrator is shown for a filter that finds nothing else.</summary>

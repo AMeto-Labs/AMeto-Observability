@@ -241,13 +241,13 @@ public sealed class CompiledFilter : IPreparedFilter
     /// <summary>
     /// This filter for one read of the events: itself, unless it may run out of time (<see cref="MayRunOutOfTime"/>), and
     /// then a copy that counts for itself. A caller that keeps a filter for many reads — an alert rule between its checks,
-    /// a live tail between its polls — takes one for each: what one read spent, or left undecided, is not the next one's.
+    /// a live tail that has given a row — takes one for each: what one read spent, or left undecided, is not the next one's.
     /// </summary>
     public CompiledFilter ForOneRead() => ForOneRead(repeats: null);
 
     /// <summary>
-    /// As <see cref="ForOneRead()"/>, where the read is one of several a single query makes — the windows of a history
-    /// check: each says for itself that it is a part, and they repeat no more together than one query may.
+    /// As <see cref="ForOneRead()"/>, where the read is one of several that repeat no more together than one query may —
+    /// the windows of a history check, the polls of a live tail over the same events: each says for itself that it is a part.
     /// </summary>
     public CompiledFilter ForPartOfARead() => ForOneRead(_tries?.Repeats);
 

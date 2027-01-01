@@ -1,5 +1,5 @@
 import { TestBed } from '@angular/core/testing';
-import { provideZonelessChangeDetection } from '@angular/core';
+import { NO_ERRORS_SCHEMA, provideZonelessChangeDetection } from '@angular/core';
 import { provideHttpClient } from '@angular/common/http';
 import { HttpTestingController, provideHttpClientTesting } from '@angular/common/http/testing';
 import { provideRouter } from '@angular/router';
@@ -151,9 +151,28 @@ describe('Events page — exporting', () => {
     const page = await render();
     expect([page.tickedNote(), page.tickedMost()]).toEqual(['1 selected', false]);
     for (let i = 1; i < EXPORT_MAX - 1; i++) page.store.toggleSelection({ ...ROWS[0], id: 'e' + i });
-    expect([page.tickedNote(), page.tickedMost()]).toEqual(['1999 selected', false]);
+    expect([page.tickedNote(), page.tickedMost()]).toEqual(['1,999 selected', false]);
     page.store.toggleSelection(ROWS[0]);
     expect([page.tickedNote(), page.tickedMost()]).toEqual(['2,000 selected, the most an export takes', true]);
+  });
+
+  it('shows that in the bar under the list, which makes room for it', async () => {
+    configure();
+    TestBed.overrideComponent(EventsComponent, { set: { imports: [], schemas: [NO_ERRORS_SCHEMA] } });   // the page's own template, its parts left out
+    const fixture = TestBed.createComponent(EventsComponent);
+    await fixture.whenStable();
+    const { store } = fixture.componentInstance;
+    const bar = async () => {
+      await fixture.whenStable();
+      const el = fixture.nativeElement.querySelector('.events-footer') as HTMLElement;
+      return [el.querySelector('.ev-footer-ticked')?.textContent, el.classList.contains('has-ticks'), el.classList.contains('ticked-most')];
+    };
+
+    expect(await bar()).toEqual([undefined, false, false]);
+    for (let i = 1; i < EXPORT_MAX; i++) store.toggleSelection({ ...ROWS[0], id: 'e' + i });
+    expect(await bar()).toEqual(['1,999 selected', true, false]);
+    store.toggleSelection(ROWS[0]);
+    expect(await bar()).toEqual(['2,000 selected, the most an export takes', true, true]);
   });
 
   it('says why an export failed and keeps the selection', async () => {

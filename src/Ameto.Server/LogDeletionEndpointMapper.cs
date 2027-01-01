@@ -42,7 +42,7 @@ public static class LogDeletionEndpointMapper
     internal static TimeSpan PreviewTimeout = TimeSpan.FromMinutes(10);
 
     private const string MayDependOnTheLoad =
-        "A filter with a lookaround or a backreference cannot be used to delete events: whether it matches may depend on the load.";
+        "A filter whose pattern has a lookaround, a backreference, an atomic group or a condition cannot be used to delete events: whether it matches may depend on the load.";
 
     public static void MapLogDeletionEndpoints(this WebApplication app)
     {
