@@ -180,6 +180,16 @@ public sealed class AlertRule
     // ── Trace source ──────────────────────────────────────────────────────────
     public string?                Service     { get; init; }
     public TraceMetricKind        TraceMetric { get; init; } = TraceMetricKind.ErrorRatePct;
+    /// <summary>
+    /// A search of the Traces page's Filter mode: the rule counts the traces the page lists for it, every one of them
+    /// (<see cref="IsTraceCount"/>). Null on any other rule.
+    ///
+    /// <para>SUCH A RULE HAS A <see cref="Filter"/> AND A <see cref="Measure"/> TOO, which nothing reads here: the near search
+    /// in TraceQL (<see cref="AlertTraceSearch.NearQuery"/>) and a count. They are for a release that does not know this field
+    /// — one that is gone back to, a page that was open over the upgrade — which then counts the spans it always counted for
+    /// such a search.</para>
+    /// </summary>
+    public AlertTraceSearch?      TraceSearch { get; init; }
 
     // ── Notification ────────────────────────────────────────────────────────────
     public IReadOnlyList<AlertChannel> Channels { get; init; } = [];
@@ -236,7 +246,11 @@ public sealed class AlertRule
     /// are not read now either.
     /// </summary>
     [JsonIgnore]
-    public bool IsTraceQuery => Source == AlertSource.Trace && Measure is not null;
+    public bool IsTraceQuery => Source == AlertSource.Trace && Measure is not null && TraceSearch is null;
+
+    /// <summary>A trace rule that counts traces, by the fields the Traces page lists them by (<see cref="TraceSearch"/>).</summary>
+    [JsonIgnore]
+    public bool IsTraceCount => Source == AlertSource.Trace && TraceSearch is not null;
 
     /// <summary>A rule with one incident per group: a log rule read as a select, a TraceQL rule, or a metric rule, split by its keys.</summary>
     [JsonIgnore]
@@ -251,7 +265,7 @@ public sealed class AlertRule
     public bool ReadsGroups => IsLogAggregation || IsTraceQuery || IsPerGroup;
 
     /// <summary>
-    /// The rule's value is a count of what the window holds — events, spans — so a group the window
+    /// The rule's value is a count of what the window holds — events, spans, traces — so a group the window
     /// holds none of is at 0, and a count read in part is a floor. A metric's value never is.
     /// </summary>
     [JsonIgnore]

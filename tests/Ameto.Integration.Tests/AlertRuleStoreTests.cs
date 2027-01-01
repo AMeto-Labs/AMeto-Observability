@@ -111,6 +111,39 @@ public sealed class AlertRuleStoreTests : IDisposable
         Assert.Equal((@"{ .a = `x\ty` }", @"{ .a = ""x\ty"" }"), Filters(NewStore(), "turned"));
     }
 
+    /// <summary>
+    /// A rule that counts traces is kept whole, and its row has what a release without such rules reads: a filter and a count.
+    /// Turned off by that release, which writes what it knows, it is the rule that release had, and no search is made up for
+    /// it.
+    /// </summary>
+    [Fact]
+    public void ARuleThatCountsTraces_IsKeptWithItsSearch_AndWithWhatAnEarlierReleaseReads()
+    {
+        var search = new AlertTraceSearch { Service = "checkout", Name = @"/pay\d", Status = "Error", MinDurationMs = 0.1, MaxDurationMs = 1e6, HttpStatus = "5xx" };
+        var near   = search.NearQuery();
+        foreach (var (id, of) in new[] { ("fields", search), ("all", new AlertTraceSearch()) })
+            NewStore().Upsert(new AlertRule
+            {
+                Id = id, Name = id, Source = AlertSource.Trace, TraceSearch = of, Filter = of.NearQuery(), Measure = new AlertMeasure(),
+            });
+
+        var store = NewStore();
+        Assert.Equal((search, true, false), (store.GetById("fields")!.TraceSearch, store.GetById("fields")!.IsTraceCount, store.GetById("fields")!.IsTraceQuery));
+        Assert.Equal((new AlertTraceSearch(), true), (store.GetById("all")!.TraceSearch, store.GetById("all")!.IsTraceCount));
+        Assert.Equal((near, null), Filters(store, "fields"));
+        using (var row = System.Text.Json.JsonDocument.Parse(Data().Single(r => r.StartsWith("fields ", StringComparison.Ordinal)).Split(' ', 3)[2]))
+        {
+            Assert.Equal((near, "Count"), (row.RootElement.GetProperty("Filter").GetString(), row.RootElement.GetProperty("Measure").GetProperty("Kind").GetString()));
+            Assert.Equal(["Service", "Name", "Status", "MinDurationMs", "MaxDurationMs", "HttpStatus"],
+                row.RootElement.GetProperty("TraceSearch").EnumerateObject().Select(p => p.Name));
+        }
+
+        SaveAsBefore("fields", near);
+        store = NewStore();
+        Assert.Equal((null, false, true), (store.GetById("fields")!.TraceSearch, store.GetById("fields")!.IsTraceCount, store.GetById("fields")!.IsTraceQuery));
+        Assert.Equal((near, null), Filters(store, "fields"));
+    }
+
     private static (string?, string?) Filters(AlertRuleStore store, string id) =>
         (store.GetById(id)!.Filter, store.GetById(id)!.FilterBeforeEscapes);
 

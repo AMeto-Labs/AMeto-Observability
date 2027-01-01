@@ -64,6 +64,10 @@ var serverOptions = AmetoSection.Get<ServerOptions>() ?? new ServerOptions();
 // one clear line, not half-configure a pipeline that then serves the UI from the wrong place.
 var basePath = UrlBasePath.Parse(serverOptions.BasePath);
 
+// Where people open this server, for the links in its notifications. What is not an address is named
+// at startup, and there are no links then.
+var publicUrl = PublicAddress.Read(serverOptions.PublicUrl);
+
 // ── Processors and memory (Ameto:Limits) ──────────────────────────────────────
 // ABOVE EVERY REGISTRATION: the budgets and the widths of the whole server are read once, many of
 // them into static fields, so a limit applied after the first of them is a limit that one never saw.
@@ -227,7 +231,7 @@ if (enableAlerts)
     builder.Services.AddAmetoAlerts(serverOptions.DataDirectory, new Ameto.Alerts.AlertEvaluatorOptions
     {
         EvaluateOnDegradedStore = builder.Configuration.GetValue("Ameto:Alerts:EvaluateOnDegradedStore", false),
-    });
+    }, publicUrl);
     // A rule's read of the log store takes a search slot like any search (QueryGuard), so the
     // checks queue with the Logs page rather than beside it.
     builder.Services.AddSingleton<Ameto.Alerts.IAlertSearchGate, QueryGuardAlertGate>();
@@ -495,6 +499,11 @@ app.Lifetime.ApplicationStarted.Register(() =>
             "Base path: {BasePath} — the UI and every endpoint also answer under this prefix. " +
             "Paths at the root keep working, so health checks and existing senders are unaffected.",
             basePath.PathBase);
+    if (publicUrl is null && !string.IsNullOrWhiteSpace(serverOptions.PublicUrl))
+        logger.LogWarning(
+            "Ameto:PublicUrl is not an address that a link can begin with, and it is ignored{Setting}. " +
+            "Write it as a browser shows it, as in https://logs.example.com. Notifications have no links.",
+            serverOptions.PublicUrl.Contains('@') ? "" : $": \"{serverOptions.PublicUrl}\"");   // a password may stand before the @
     if (repOpts.Enabled && string.IsNullOrEmpty(repOpts.Secret))
         logger.LogWarning(
             "Replication is enabled but Ameto:Replication:Secret is not set — peer endpoints " +

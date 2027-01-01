@@ -231,6 +231,11 @@ public sealed class AlertGroup : IEquatable<AlertGroup>
 public enum AlertReadRoad
 {
     /// <summary>
+    /// The list of traces, walked as the Traces page's is, for a rule that counts them (<see cref="AlertRule.IsTraceCount"/>).
+    /// No limit of spans or rows.
+    /// </summary>
+    Traces,
+    /// <summary>
     /// The window's per-service statistics, for a rule they can answer: every span that started in
     /// the window, counted with no span limit — exact when they could place every span they counted
     /// by its start and read the whole window; otherwise they say what they could not vouch for
@@ -338,6 +343,9 @@ public sealed class AlertReading
 
     /// <summary>What a notification and the server log say of <see cref="UnreadData"/>.</summary>
     public const string DataUnreadReason = "part of the window's trace data could not be read";
+
+    /// <summary>What they say of a count that stopped when the rule's budget was over.</summary>
+    public const string OutOfTimeReason = "its evaluation budget expired";
 
     /// <summary>
     /// A statistics read that could not place every span it counted by its own start: how many of the

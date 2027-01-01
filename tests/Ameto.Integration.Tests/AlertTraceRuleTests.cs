@@ -22,7 +22,7 @@ namespace Ameto.Integration.Tests;
 /// checks at that moment through <see cref="AlertEvaluator.EvaluateOnceAsync(DateTimeOffset, CancellationToken)"/>;
 /// no timed loop runs.
 /// </summary>
-public sealed class AlertTraceRuleTests : IAsyncLifetime
+public sealed partial class AlertTraceRuleTests : IAsyncLifetime
 {
     private readonly string _root = Path.Combine(Path.GetTempPath(), "Ameto-alerttrace-" + Guid.NewGuid().ToString("N"));
     private readonly ConcurrentQueue<AlertFiredEvent> _sent = new();
@@ -63,14 +63,15 @@ public sealed class AlertTraceRuleTests : IAsyncLifetime
     private readonly List<TraceStorageEngine> _moreTraces = [];
 
     private AlertEvaluator NewEvaluator(
-        IAlertSearchGate? gate = null, ITraceStatsProvider? traces = null, ITraceProvider? spans = null, TimeProvider? time = null)
+        IAlertSearchGate? gate = null, ITraceStatsProvider? traces = null, ITraceProvider? spans = null, TimeProvider? time = null,
+        ITraceSummaryProvider? lists = null)
     {
         AlertEvaluator.NoTimedLoopForTest.Value = true;
         var ev = new AlertEvaluator(
             _store, new AlertDispatcher(NullLogger<AlertDispatcher>.Instance), _persist,
             AlertHeaderCountTests.ThrowingProxy.For<IQueryExecutor>(),
             null!,   // the log engine: no rule here reads it
-            _metrics, traces ?? _traces, _log, time: time, searchGate: gate, traces: spans);
+            _metrics, traces ?? _traces, _log, time: time, searchGate: gate, traces: spans, traceLists: lists);
         ev._onDispatchForTest = _sent.Enqueue;
         return ev;
     }
