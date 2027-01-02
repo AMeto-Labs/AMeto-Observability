@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Security.Cryptography;
 using Ameto.Core;
@@ -21,6 +22,7 @@ public sealed class ReleaseDownloadTests : IDisposable
     private readonly StubGitHub _github = new();
     private readonly WatchtowerUpdater _watchtower = new(new ServerOptions(), NullLogger<WatchtowerUpdater>.Instance);
     private readonly UpdateChecker _checker;
+    private Func<Process?> _setup = static () => throw new InvalidOperationException("no setup in this test");
     private readonly ReleaseAsset _file = new($"ameto-test-{Guid.NewGuid():N}.tar.gz", "https://github.test/file");
     private readonly ReleaseAsset _sums = new("SHA256SUMS.txt", "https://github.test/sums");
 
@@ -33,6 +35,8 @@ public sealed class ReleaseDownloadTests : IDisposable
         {
             Clock     = _clock,
             Downloads = new ReleaseDownloader(_github, _clock, NullLogger.Instance),
+            StartSetup     = _ => _setup(),
+            RunningVersion = "1.0.7.161",
         };
     }
 
@@ -65,7 +69,15 @@ public sealed class ReleaseDownloadTests : IDisposable
     {
         public WindowsFactAttribute()
         {
-            if (!OperatingSystem.IsWindows()) Skip = "a file is held closed to others on Windows alone";
+            if (!OperatingSystem.IsWindows()) Skip = "a file is held closed to others, and setup.exe runs, on Windows alone";
+        }
+    }
+
+    private sealed class WindowsTheoryAttribute : TheoryAttribute
+    {
+        public WindowsTheoryAttribute()
+        {
+            if (!OperatingSystem.IsWindows()) Skip = "setup.exe runs on Windows alone";
         }
     }
 
@@ -305,6 +317,60 @@ public sealed class ReleaseDownloadTests : IDisposable
         Assert.False(File.Exists(SavedAt));
     }
 
+    /// <summary>Setup fills its folder while the server runs, and may give up there, as on a full disk: no restart comes then to end the wait.</summary>
+    [WindowsTheory, InlineData(5, "Setup ended with code 5, and 1.0.7.161 goes on."), InlineData(0, "Setup has ended, but it did not replace this server")]
+    public async Task A_setup_that_ends_while_the_server_lives_is_a_failed_update_that_can_be_tried_again(int code, string reason)
+    {
+        await Ended(Start());
+        Process setup = null!;
+        _setup = () => setup = WaitingSetup(code);
+
+        Assert.True(_checker.TryInstall().Ok);
+        Assert.Equal(UpdatePhase.Installing, _checker.Phase);   // for as long as setup is at work
+        Assert.False(_checker.Setup.IsCompleted);
+        setup.StandardInput.Close();
+        await Ended(_checker.Setup);
+
+        Assert.Equal(UpdatePhase.Failed, _checker.Phase);
+        Assert.Contains(reason, _checker.DownloadError, StringComparison.Ordinal);
+        await Ended(Start());   // the button again
+        Assert.Equal(UpdatePhase.Ready, _checker.Phase);
+    }
+
+    /// <summary>The way of every update that goes well: setup has the service stopped, and ends after it.</summary>
+    [WindowsFact]
+    public async Task A_server_that_setup_has_stopped_tells_of_no_failure()
+    {
+        await Ended(Start());
+        _setup = static () => WaitingSetup(0);
+
+        Assert.True(_checker.TryInstall().Ok);
+        _life.StopApplication();
+        await Ended(_checker.Setup);
+
+        Assert.Equal(UpdatePhase.Installing, _checker.Phase);
+        Assert.Null(_checker.DownloadError);
+    }
+
+    /// <summary>Windows need not give the process it has started, and then its end is not seen.</summary>
+    [WindowsFact]
+    public async Task A_setup_that_cannot_be_watched_is_given_ten_minutes()
+    {
+        await Ended(Start());
+        _setup = static () => null;
+
+        Assert.True(_checker.TryInstall().Ok);
+        long limit = Environment.TickCount64 + 10_000;
+        while (_clock.ActiveTimers == 0) { Assert.True(Environment.TickCount64 < limit, "nothing waits"); await Task.Delay(5); }
+        _clock.Advance(UpdateChecker.SetupDeadline - TimeSpan.FromSeconds(1));
+        Assert.Equal(UpdatePhase.Installing, _checker.Phase);
+        _clock.Advance(TimeSpan.FromSeconds(1));
+        await Ended(_checker.Setup);
+
+        Assert.Equal(UpdatePhase.Failed, _checker.Phase);
+        Assert.Contains("10 minutes ago, and 1.0.7.161 still runs", _checker.DownloadError, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task The_reason_keeps_the_host_and_the_cause_and_tells_a_proxy_from_the_server()
     {
@@ -329,6 +395,10 @@ public sealed class ReleaseDownloadTests : IDisposable
     }
 
     // ── helpers ───────────────────────────────────────────────────────────────
+
+    /// <summary>A program that ends with this code once its input is closed, which disposing it does too.</summary>
+    private static Process WaitingSetup(int code) => Process.Start(
+        new ProcessStartInfo("cmd.exe", $"/c \"set /p wait= & exit {code}\"") { RedirectStandardInput = true, CreateNoWindow = true })!;
 
     private Task Start() => Task.Run(() => _checker.DownloadWorkerAsync("v1.0.7.162", _file, _sums));
 

@@ -40,6 +40,12 @@ public sealed class UpdateChecker(
     /// <summary>A download that has not ended by then is given up, whatever still comes.</summary>
     private static readonly TimeSpan DownloadDeadline = TimeSpan.FromMinutes(15);
 
+    /// <summary>
+    /// How long setup may take where its end cannot be seen. Less than the 12 minutes the page waits, so that it shows
+    /// the reason of this server and not its own.
+    /// </summary>
+    internal static readonly TimeSpan SetupDeadline = TimeSpan.FromMinutes(10);
+
     private readonly UpdatesOptions _opts = options.Updates;
 
     // Snapshot state — written by the check loop, read by the endpoints.
@@ -73,6 +79,9 @@ public sealed class UpdateChecker(
     internal TimeProvider Clock { get; init; } = TimeProvider.System;
 
     internal ReleaseDownloader Downloads { get; init; } = new(new SocketsHttpHandler(), TimeProvider.System, logger);
+
+    /// <summary>Starts setup.exe; a test starts something harmless in its place.</summary>
+    internal Func<ProcessStartInfo, Process?> StartSetup { get; init; } = Process.Start;
 
     /// <summary>True when a click can replace this container: it is one, and there is a Watchtower to ask.</summary>
     public bool CanUpdateContainer => InContainer && watchtower.Configured;
@@ -315,8 +324,9 @@ public sealed class UpdateChecker(
     /// <summary>
     /// Phase 2 — the admin's explicit approval.
     /// Windows: launches the already-downloaded, verified installer silently; it
-    /// stops the service, replaces the binaries and starts it again (this process
-    /// dies mid-way, which is expected).
+    /// puts the new version beside this one, stops the service, changes the two and starts
+    /// it again (this process dies mid-way, which is expected, and is told apart from a setup
+    /// that gave up before: <see cref="WatchSetupAsync"/>).
     /// Linux (systemd): puts the files of the verified tar.gz in the place of the program
     /// (<see cref="InPlaceUpdate"/>) and exits non-zero — Restart=on-failure brings up the new build.
     /// Docker: there is no phase 1; Watchtower pulls the image and replaces the container.
@@ -358,7 +368,7 @@ public sealed class UpdateChecker(
             if (OperatingSystem.IsWindows())
             {
                 logger.LogInformation("Launching installer {Path} for {Tag}", path, _dlVersion);
-                Process.Start(new ProcessStartInfo
+                var setup = StartSetup(new ProcessStartInfo
                 {
                     FileName        = path,
                     Arguments       = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART",
@@ -368,6 +378,7 @@ public sealed class UpdateChecker(
                     UseShellExecute = Environment.UserInteractive,
                     CreateNoWindow  = true,
                 });
+                Setup = Task.Run(() => WatchSetupAsync(setup));
                 return (true, $"Installing {_dlVersion} — the server will restart shortly.");
             }
 
@@ -389,6 +400,53 @@ public sealed class UpdateChecker(
             logger.LogWarning(ex, "Installer launch failed");
             return (false, $"Install failed: {ex.Message}");
         }
+    }
+
+    /// <summary>The last setup that was started: over when it came to nothing or the server is stopping.</summary>
+    internal Task Setup { get; private set; } = Task.CompletedTask;
+
+    /// <summary>
+    /// Setup stops this server before the new version takes its place. So when setup has ended and the server is still
+    /// here, as after a full disk, nothing came of it: the phase turns to Failed with the reason, and the page offers the
+    /// button again.
+    /// </summary>
+    /// <param name="setup">Null where Windows started it and gave no process to wait for.</param>
+    private async Task WatchSetupAsync(Process? setup)
+    {
+        var stopping = lifetime.ApplicationStopping;
+        int? code = null;
+        try
+        {
+            if (setup is not null)
+            {
+                try
+                {
+                    using (setup)
+                    {
+                        await setup.WaitForExitAsync(stopping).ConfigureAwait(false);
+                        code = setup.ExitCode;
+                    }
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    logger.LogDebug(ex, "The end of setup cannot be seen");
+                }
+            }
+            if (code is null) await Task.Delay(SetupDeadline, Clock, stopping).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) { /* the service is being stopped */ }
+        if (stopping.IsCancellationRequested) return;   // for the new version, or by somebody: nobody is left to tell
+
+        _dlError = code switch
+        {
+            null => $"Setup was started {SetupDeadline.TotalMinutes:0} minutes ago, and {RunningVersion} still runs.",
+            // A server that was started by hand is not the service, which is what setup installs.
+            0    => $"Setup has ended, but it did not replace this server: {RunningVersion} still runs. Is it the service that Windows starts?",
+            _    => $"Setup ended with code {code}, and {RunningVersion} goes on. The disk may be full, or another setup at work. " +
+                    "Run setup.exe by hand to see the reason.",
+        };
+        _phase = UpdatePhase.Failed;
+        logger.LogWarning("The update did not take: {Reason}", _dlError);
     }
 
     /// <summary>
