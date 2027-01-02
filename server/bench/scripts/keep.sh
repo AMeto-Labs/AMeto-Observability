@@ -2,7 +2,8 @@
 # Makes the kept directories (server/bench/fixtures) again: each release over an empty directory, then the answers of v1.1.2:
 #   keep.sh <bench binary> <releases> <work directory> <fixtures>
 # `releases` is what get-release.sh made, with the build of commit 1879538a beside them (docs/rust/BENCH.md says how).
-# Takes eight minutes: two of the servers wait for the roll-up of metrics, which comes every five.
+# Takes fourteen minutes: two of the servers wait for the roll-up of metrics, which comes every five. The first pass makes points of
+# five minutes, the second one points of an hour out of them: a directory of each.
 set -euo pipefail
 bench=$1 releases=$2 work=$3 fixtures=$4
 expected=$releases/v1.1.2
@@ -16,7 +17,7 @@ one() { # tag, port, seconds of background work, settings of the release…
 }
 
 running=()
-one v1.1.2 18810 330 & running+=($!)
+one v1.1.2 18810 640 & running+=($!)
 # Trace segments of version 4 were written by a setting alone.
 one v1.0.7.84 18820 330 --setting Ameto__Traces__SegmentFormatV4=true & running+=($!)
 one v1.0.2 18830 0 & running+=($!)

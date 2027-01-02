@@ -124,7 +124,8 @@ const FILTERS: &[&str] = &[
     "toTimeString(DurationTicks) >= '00:00:01'",
     "toHexString(StatusCode) = '0x1f4'",
     "bucket(Elapsed, 0.1) > 500",
-    "offsetIn('Asia/Almaty', StartedAt) = 180000000000",
+    "offsetIn('Asia/Tokyo', StartedAt) = 324000000000",
+    "offsetIn('Europe/Berlin', StartedAt) < 72000000000",
     "offsetIn('UTC', StartedAt) = 0",
     "arrived(@id) > 0 and @l = 'Fatal'",
     // Together.
@@ -321,7 +322,7 @@ pub fn reading(w: &Window) -> Vec<Step> {
         ("three of them", "", ("limit", "3")),
         ("of errors", "@l in ['Error', 'Fatal']", ("limit", "50")),
         ("new ones", "", ("newOnly", "true")),
-        ("of a filter with a question inside", "@tr in (select @tr)", ("limit", "5")),
+        ("of a filter with a question inside", "@tr in (select @tr where @l = 'Error')", ("limit", "5")),
     ] {
         all.push(get(
             format!("groups: {name}"),
@@ -336,18 +337,18 @@ pub fn reading(w: &Window) -> Vec<Step> {
             q("/api/events/aggregate", &[("filter", query), ("from", &w.from), ("to", &w.to)]),
         ));
     }
-    for filter in ["@l = 'Error'", "", "select count(*) group by @l", "@tr in (select @tr)"] {
+    for filter in ["@l = 'Error'", "", "select count(*) group by @l", "@tr in (select @tr where @l = 'Error')"] {
         all.push(get(named("validate", filter), ADMIN, q("/api/events/validate", &[("filter", filter)])));
     }
     all.push(get(
         "validate for a tail",
         ADMIN,
-        q("/api/events/validate", &[("filter", "@tr in (select @tr)"), ("live", "true")]),
+        q("/api/events/validate", &[("filter", "@tr in (select @tr where @l = 'Error')"), ("live", "true")]),
     ));
     // Parentheses may be nested a hundred deep; a chain may be longer.
     let nested = |depth: usize| format!("{}StatusCode = 500{}", "(".repeat(depth), ")".repeat(depth));
-    let chain = vec!["StatusCode = 500"; 300].join(" or ");
-    for (name, filter) in [("a hundred deep", nested(100)), ("too deep", nested(101)), ("three hundred in a row", chain)] {
+    let chain = vec!["Code = 500"; 250].join(" or ") + " or UserId = 7";
+    for (name, filter) in [("a hundred deep", nested(100)), ("too deep", nested(101)), ("a long chain", chain)] {
         all.push(get(format!("filter: {name}"), ADMIN, events(&[("filter", &filter), ("count", "2")])));
         all.push(get(format!("validate: {name}"), ADMIN, q("/api/events/validate", &[("filter", &filter)])));
         let count = format!("select count(*) where {filter}");
@@ -357,6 +358,7 @@ pub fn reading(w: &Window) -> Vec<Step> {
             q("/api/events/aggregate", &[("filter", &count), ("from", &w.from), ("to", &w.to)]),
         ));
     }
+    all.push(get("an address too long", ADMIN, q("/api/events/validate", &[("filter", &"a".repeat(9_000))])));
     all.push(get(
         "validate with a window",
         ADMIN,
@@ -463,6 +465,12 @@ pub fn deleting(w: &Window) -> Vec<Step> {
         get("deletions: none yet", ADMIN, "/api/events/deletions"),
         post("deletions: a filter that says nothing", ADMIN, "/api/events/deletions/preview", &preview("*")),
         post("deletions: a filter of the time", ADMIN, "/api/events/deletions/preview", &preview("@t > '2026-11-02'")),
+        post(
+            "deletions: a filter with a question inside",
+            ADMIN,
+            "/api/events/deletions/preview",
+            &preview("@tr in (select @tr where @l = 'Error')"),
+        ),
         post("deletions: no range", ADMIN, "/api/events/deletions/preview", &json!({ "filter": "@l = 'Debug'" })),
         post(
             "deletions: a field nobody knows",

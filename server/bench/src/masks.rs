@@ -10,7 +10,7 @@ const PACKED: &str = "sizes of packed files: two writers of the same rows do not
 const SERIES: &str = "series come in the order of a hash table whose seed the C# server draws at each start";
 const SUMMED: &str = "summed over series in that order, so the last digits move";
 const SENT_NOW: &str = "an id of an event sent during the run holds the time it came at";
-const IN_THE_BACKGROUND: &str = "counted in the background from a minute after the start on, while the requests go on";
+const IN_THE_BACKGROUND: &str = "each log file gets a count of its events in the background, from a minute after the start on";
 const FIRST_START: &str = "made by the first start over a directory of a release that did not have it";
 const RANDOM: &str = "drawn anew for each sign-in, so that nobody can guess it";
 const ITS_VERSION: &str = "each release says its own";
@@ -57,6 +57,8 @@ pub const MASKS: &[Mask] = &[
     mask("step: mcp: hello", "result.serverInfo.version", Kind::Text, ITS_VERSION),
     mask("GET /api/replication/nodes", "[].lastSeenUtc", Kind::Time, SAID_NOW),
     mask("POST /api/replication/ping", "timestamp", Kind::Time, SAID_NOW),
+    mask("* /api/storage-limit", "logBytes", Kind::Number, IN_THE_BACKGROUND),
+    mask("* /api/storage-limit", "disk.logsBytes", Kind::Number, IN_THE_BACKGROUND),
     mask("* /api/storage-limit", "disk.path", Kind::Text, PLACE),
     mask("* /api/storage-limit", "disk.totalBytes", Kind::Number, THE_DISK),
     mask("* /api/storage-limit", "disk.freeBytes", Kind::Number, THE_DISK),
@@ -96,6 +98,7 @@ pub const MASKS: &[Mask] = &[
     mask("GET /api/mcp/activity", "calls.[].at", Kind::Time, MADE_NOW),
     mask("GET /api/mcp/activity", "calls.[].afterTs", Kind::Text, "the same time, as .NET counts it"),
     mask("GET /api/mcp/activity", "calls.[].elapsedMs", Kind::Number, TOOK),
+    mask("POST /api/mcp/tools/test", "text", Kind::Cursor, THE_PAGE),
     mask("POST /api/mcp/tools/test", "elapsedMs", Kind::Number, TOOK),
     mask("* /api/mcp/profiles", "**.createdAt", Kind::Time, MADE_NOW),
     mask("* /api/mcp/profiles/{id}", "**.createdAt", Kind::Time, MADE_NOW),

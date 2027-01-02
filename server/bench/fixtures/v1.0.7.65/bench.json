@@ -1,0 +1,143 @@
+{
+  "release": "v1.0.7.65",
+  "start": 1793577600000000000,
+  "scale": 1,
+  "sent": 11536,
+  "vars": {
+    "id:blocked": "51b664d7e27442938cceb92361494f58",
+    "id:domain": "54185fdf4b4c486abcbb9e9ea2e25301",
+    "id:key:all": "31267a6e673e421e921ecbb30db7fdf3",
+    "id:key:read-logs": "310ddbde0fb34c8db587e1bc0d6ee2cf",
+    "id:key:read-metrics": "e3f10a15f3e84f34a7a1f4cdb55ce82a",
+    "id:key:read-traces": "fd162cabb1324d9db5b4d9c9a2049ee7",
+    "id:key:write": "ca1acb4829a24ed09308921d32e8e63a",
+    "id:key:write-logs": "c1551efbafb6441f82faebbaa8da96b6",
+    "id:logs-only": "7e66396c0e854f00aec64ca22571a4ca",
+    "id:maintenance": "e56379c3",
+    "id:manager": "a6b64d71cfe448ebb757b65fdc0480ed",
+    "id:oauth-user": "22b8c71da02245fc81e236faf53bee9e",
+    "id:rule:count": "f60706f1",
+    "id:rule:groups": "700627b7",
+    "id:rule:metrics": "a8dfe64e",
+    "id:rule:silence": "825e1246",
+    "id:rule:trace-count": "68b6d3f8",
+    "id:silence": "0026f384",
+    "id:viewer": "2121e35ab40a42f08656f8643d68714e",
+    "key:all": "bench-key-writes-and-reads-everything",
+    "key:read-logs": "bench-key-reads-logs-000000000001",
+    "key:read-metrics": "bench-key-reads-metrics-000000001",
+    "key:read-traces": "bench-key-reads-traces-0000000001",
+    "key:write": "bench-key-writes-everything-000001",
+    "key:write-logs": "bench-key-writes-logs-00000000001"
+  },
+  "refused": [
+    "block: PATCH /api/users/«id:blocked»/blocked answered 405 ",
+    "id:rule:traces: POST /api/alerts/ answered 400 {\"error\":\"Invalid filter: Unexpected '-' at pos 17 — the filter was already complete here. Join clauses with 'and' / 'or'.\"}",
+    "terms of services: PUT /api/retention/services answered 405 ",
+    "storage limit: PUT /api/storage-limit answered 405 ",
+    "query of the admin: POST /api/query/saved answered 405 ",
+    "history query of the admin: POST /api/search-history answered 400 {\"error\":\"Unknown scope 'query'. Expected one of: logs, traces, metrics.\"}",
+    "query of the manager: POST /api/query/saved answered 405 ",
+    "history query of the manager: POST /api/search-history answered 400 {\"error\":\"Unknown scope 'query'. Expected one of: logs, traces, metrics.\"}",
+    "query of the viewer: POST /api/query/saved answered 405 ",
+    "history query of the viewer: POST /api/search-history answered 400 {\"error\":\"Unknown scope 'query'. Expected one of: logs, traces, metrics.\"}",
+    "mcp settings: PUT /api/mcp/settings answered 405 ",
+    "mcp tool: POST /api/mcp/tools answered 405 ",
+    "mcp profile: POST /api/mcp/profiles answered 405 ",
+    "mcp profile, strict: POST /api/mcp/profiles answered 405 ",
+    "mcp rule: POST /api/mcp/rules answered 405 ",
+    "mcp rule of traces: POST /api/mcp/rules answered 405 "
+  ],
+  "formats": [
+    [
+      "SQLite (Ameto.db)",
+      "3",
+      1
+    ],
+    [
+      "log WAL",
+      "4",
+      1
+    ],
+    [
+      "log segment (.seg)",
+      "7",
+      6
+    ],
+    [
+      "metric WAL",
+      "1",
+      1
+    ],
+    [
+      "metric segment (.mts)",
+      "3",
+      7
+    ],
+    [
+      "other (bin)",
+      "-",
+      1
+    ],
+    [
+      "other (db-shm)",
+      "-",
+      1
+    ],
+    [
+      "other (db-wal)",
+      "-",
+      1
+    ],
+    [
+      "other (key)",
+      "-",
+      1
+    ],
+    [
+      "other (log)",
+      "-",
+      1
+    ],
+    [
+      "other (manifest)",
+      "-",
+      1
+    ],
+    [
+      "other (pool)",
+      "-",
+      2
+    ],
+    [
+      "other (stats)",
+      "-",
+      1
+    ],
+    [
+      "other (svcgraph)",
+      "-",
+      1
+    ],
+    [
+      "other (tix)",
+      "-",
+      1
+    ],
+    [
+      "other (tracesum)",
+      "-",
+      1
+    ],
+    [
+      "span WAL (spans.wal)",
+      "2",
+      1
+    ],
+    [
+      "trace segment (.trc)",
+      "3",
+      1
+    ]
+  ]
+}

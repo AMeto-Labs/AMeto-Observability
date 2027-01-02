@@ -112,3 +112,65 @@ async fn one(a: &Path, b: Option<&Path>, directory: &Path, work: &Path, port: u1
     }
     Ok((first.len(), text, differences.is_empty()))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+    use crate::inspect;
+
+    /// The directories `scripts/keep.sh` made.
+    fn kept() -> Vec<(PathBuf, Directory)> {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+        let all: Vec<PathBuf> = std::fs::read_dir(fixtures).expect("the fixtures").map(|e| e.expect("an entry").path()).collect();
+        assert!(all.len() >= 7, "{all:?}");
+        all.into_iter().map(|path| (path.clone(), Directory::read(&path).expect("its facts"))).collect()
+    }
+
+    #[test]
+    fn a_kept_directory_has_the_files_its_facts_name() {
+        // The facts and the answers lie beside the archive.
+        let beside = |kind: &str| matches!(kind, "other (json)" | "other (gz)");
+        for (path, known) in kept() {
+            let found: Vec<_> = inspect::versions(&path).unwrap().into_iter().map(|((k, v), (n, _))| (k, v, n)).collect();
+            let found: Vec<_> = found.into_iter().filter(|(k, ..)| !beside(k)).collect();
+            let named: Vec<_> = known.formats.into_iter().filter(|(k, ..)| !beside(k)).collect();
+            assert_eq!(found, named, "{}", path.display());
+        }
+    }
+
+    /// The table of `docs/rust/PLAN.md`: a file of each version v1.1.2 reads, and of the trace segments it only names.
+    #[test]
+    fn every_version_has_a_file_that_is_kept() {
+        let all: BTreeSet<(String, String)> =
+            kept().into_iter().flat_map(|(_, known)| known.formats).map(|(kind, version, _)| (kind, version)).collect();
+        for (kind, versions) in [
+            ("log segment (.seg)", "4 5 6 7 8"),
+            ("log WAL", "3 4 5 6"),
+            ("template journal", "1"),
+            ("metric segment (.mts)", "2 3"),
+            ("metric WAL", "1 2"),
+            ("trace segment (.trc)", "2 3 4 5"),
+            ("span WAL (spans.wal)", "1 2 3"),
+            ("span log", "5"),
+        ] {
+            for version in versions.split(' ') {
+                assert!(all.contains(&(kind.to_string(), version.to_string())), "no {kind} of version {version}: {all:?}");
+            }
+        }
+    }
+
+    /// A list that was changed without `scripts/keep.sh` after it compares nothing where it has grown.
+    #[test]
+    fn every_request_has_its_kept_answer() {
+        for (path, known) in kept() {
+            let answers = load(&path.join(KEPT_ANSWERS)).expect("the answers");
+            let have: Vec<(&str, &str)> = answers.iter().map(|a| (a.name.as_str(), a.asks.as_str())).collect();
+            let list = list::all(&known.scene(), None);
+            let want: Vec<(&str, String)> = list.iter().map(|s| (s.name.as_str(), s.asks())).collect();
+            let want: Vec<(&str, &str)> = want.iter().map(|(n, a)| (*n, a.as_str())).collect();
+            assert!(have == want, "{}: the answers are of another list", path.display());
+        }
+    }
+}

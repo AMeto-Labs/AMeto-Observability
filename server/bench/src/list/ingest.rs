@@ -293,15 +293,7 @@ pub fn sending(now: Instant) -> Vec<Step> {
                 until: "the last one",
             },
         ),
-        Step::new(
-            "live: a question inside",
-            VIEWER,
-            What::Live {
-                call: Call::get(q("/api/events/live", &[("filter", "@tr in (select @tr)")])),
-                send: live(now.plus(HOUR)),
-                until: "}",
-            },
-        ),
+        get("live: a question inside", VIEWER, q("/api/events/live", &[("filter", "@tr in (select @tr where @l = 'Error')")])),
         Step::new(
             "live: a tail from a moment, of two levels",
             VIEWER,

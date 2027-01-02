@@ -1,0 +1,130 @@
+{
+  "release": "v1.0.7.37",
+  "start": 1793577600000000000,
+  "scale": 1,
+  "sent": 11536,
+  "vars": {
+    "id:blocked": "45d3345f9bf546babfe0ccebe1a11aa5",
+    "id:domain": "275f4e2ddc9d44edb4bd4ad2af656f2e",
+    "id:key:all": "5c3b52fd44b04b16a13e86900e8a058f",
+    "id:key:read-logs": "5b5819e5e42b46f798a625938c31fde1",
+    "id:key:read-metrics": "589f2cc20eaa42cbbebae454cc033780",
+    "id:key:read-traces": "7b1537b128f14da19341423c7cbb74c7",
+    "id:key:write": "db57aef4a6a34ba28a18943107d9c98b",
+    "id:key:write-logs": "5e26cdbea4c74bd588df2684b80d1ea5",
+    "id:logs-only": "ea9c3dbaab964c42a9caec30abdcfb0c",
+    "id:maintenance": "01928687",
+    "id:manager": "11c71cae80c6453f91455da9c20b9a8b",
+    "id:oauth-user": "b308090babbd41e1a35ba9a1799f9841",
+    "id:rule:count": "26fbda8b",
+    "id:rule:groups": "1baaa269",
+    "id:rule:metrics": "50326f31",
+    "id:rule:silence": "b2e5e55e",
+    "id:rule:trace-count": "831fe50b",
+    "id:rule:traces": "04189079",
+    "id:silence": "fe767a85",
+    "id:viewer": "ddb7c6d0608a45d99dad3f57b5001536",
+    "key:all": "bench-key-writes-and-reads-everything",
+    "key:read-logs": "bench-key-reads-logs-000000000001",
+    "key:read-metrics": "bench-key-reads-metrics-000000001",
+    "key:read-traces": "bench-key-reads-traces-0000000001",
+    "key:write": "bench-key-writes-everything-000001",
+    "key:write-logs": "bench-key-writes-logs-00000000001"
+  },
+  "refused": [
+    "block: PATCH /api/users/«id:blocked»/blocked answered 405 ",
+    "terms of services: PUT /api/retention/services answered 405 ",
+    "storage limit: PUT /api/storage-limit answered 405 ",
+    "query of the admin: POST /api/query/saved answered 405 ",
+    "query of the manager: POST /api/query/saved answered 405 ",
+    "query of the viewer: POST /api/query/saved answered 405 ",
+    "mcp settings: PUT /api/mcp/settings answered 405 ",
+    "mcp tool: POST /api/mcp/tools answered 405 ",
+    "mcp profile: POST /api/mcp/profiles answered 405 ",
+    "mcp profile, strict: POST /api/mcp/profiles answered 405 ",
+    "mcp rule: POST /api/mcp/rules answered 405 ",
+    "mcp rule of traces: POST /api/mcp/rules answered 405 "
+  ],
+  "formats": [
+    [
+      "SQLite (Ameto.db)",
+      "3",
+      1
+    ],
+    [
+      "log WAL",
+      "3",
+      1
+    ],
+    [
+      "log segment (.seg)",
+      "5",
+      1
+    ],
+    [
+      "metric WAL",
+      "1",
+      1
+    ],
+    [
+      "metric segment (.mts)",
+      "3",
+      7
+    ],
+    [
+      "other (bin)",
+      "-",
+      1
+    ],
+    [
+      "other (db-shm)",
+      "-",
+      1
+    ],
+    [
+      "other (db-wal)",
+      "-",
+      1
+    ],
+    [
+      "other (key)",
+      "-",
+      1
+    ],
+    [
+      "other (log)",
+      "-",
+      1
+    ],
+    [
+      "other (pool)",
+      "-",
+      2
+    ],
+    [
+      "other (stats)",
+      "-",
+      1
+    ],
+    [
+      "other (svcgraph)",
+      "-",
+      1
+    ],
+    [
+      "other (tracesum)",
+      "-",
+      1
+    ],
+    [
+      "span WAL (spans.wal)",
+      "1",
+      1
+    ],
+    [
+      "trace segment (.trc)",
+      "3",
+      1
+    ]
+  ]
+}

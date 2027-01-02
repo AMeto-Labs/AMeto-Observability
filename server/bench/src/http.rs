@@ -156,7 +156,8 @@ impl Client {
             Ok(result) => result,
             Err(_) => Err(anyhow::anyhow!("no whole answer within {} s", ANSWER.as_secs())),
         };
-        if result.is_err() {
+        // A server that says it closes the connection may be a moment late in doing so.
+        if result.as_ref().map_or(true, |a| a.header("connection").is_some_and(|c| c.eq_ignore_ascii_case("close"))) {
             self.connection = None;
         }
         result.with_context(|| format!("{} {}", call.method, short(&call.path)))

@@ -6,6 +6,8 @@ use std::path::Path;
 
 use anyhow::Result;
 
+use crate::archive;
+
 /// The formats the C# server writes: the magic number a file begins with, and where its version stands.
 const FORMATS: [(u32, &str, usize, usize); 11] = [
     (0x5244_4C47, "log segment (.seg)", 4, 2),
@@ -29,32 +31,48 @@ pub fn kind_of(head: &[u8]) -> Option<(&'static str, u32)> {
     Some((name, bytes.iter().rev().fold(0, |n, &b| n << 8 | u32::from(b))))
 }
 
-/// Every version found under `root`, with how many files are of it and their size.
-pub fn versions(root: &Path) -> Result<BTreeMap<(String, String), (usize, u64)>> {
-    let mut all = BTreeMap::new();
+/// Kind and version of files, with how many there are of them and their size.
+pub type Versions = BTreeMap<(String, String), (usize, u64)>;
+
+/// Every version found under `root`, in a packed directory (`data.zip`) of it as well.
+pub fn versions(root: &Path) -> Result<Versions> {
+    let mut all = Versions::new();
     walk(root, &mut all)?;
     Ok(all)
 }
 
-fn walk(directory: &Path, all: &mut BTreeMap<(String, String), (usize, u64)>) -> Result<()> {
+fn walk(directory: &Path, all: &mut Versions) -> Result<()> {
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
         if entry.file_type()?.is_dir() {
             walk(&entry.path(), all)?;
-            continue;
+        } else if name == "data.zip" {
+            archive::each(&entry.path(), |path, size, file| {
+                add(all, path.rsplit('/').next().unwrap_or(path), size, &head(file)?);
+                Ok(())
+            })?;
+        } else {
+            let head = head(&mut std::fs::File::open(entry.path())?)?;
+            add(all, &name, entry.metadata()?.len(), &head);
         }
-        let mut head = [0; 64];
-        let read = std::fs::File::open(entry.path())?.read(&mut head)?;
-        let size = entry.metadata()?.len();
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let key = match kind_of(&head[..read]) {
-            Some((kind, version)) => (kind.to_string(), version.to_string()),
-            None if head.starts_with(b"SQLite format 3") => (format!("SQLite ({name})"), "3".into()),
-            None => (format!("other ({})", name.rsplit_once('.').map_or(name.as_str(), |(_, e)| e)), "-".into()),
-        };
-        let found = all.entry(key).or_insert((0, 0));
-        found.0 += 1;
-        found.1 += size;
     }
     Ok(())
+}
+
+fn head(file: &mut dyn Read) -> Result<Vec<u8>> {
+    let mut head = Vec::new();
+    file.take(64).read_to_end(&mut head)?;
+    Ok(head)
+}
+
+fn add(all: &mut Versions, name: &str, size: u64, head: &[u8]) {
+    let key = match kind_of(head) {
+        Some((kind, version)) => (kind.to_string(), version.to_string()),
+        None if head.starts_with(b"SQLite format 3") => (format!("SQLite ({name})"), "3".into()),
+        None => (format!("other ({})", name.rsplit_once('.').map_or(name, |(_, e)| e)), "-".into()),
+    };
+    let found = all.entry(key).or_insert((0, 0));
+    found.0 += 1;
+    found.1 += size;
 }
