@@ -63,8 +63,17 @@ public sealed unsafe class HotTierSegment : IDisposable, IHotTierReader
     /// <summary>Bytes occupied by the header array at the start of every chunk.</summary>
     private static readonly long ChunkHeaderBytes = (long)ChunkEventCapacity * LogEventHeader.SizeOf;
 
-    /// <summary>Total NativeMemory bytes allocated per chunk.</summary>
+    /// <summary>Address range of one chunk: what it may come to hold (<see cref="CommitStepBytes"/> is what it takes at a time).</summary>
     private static readonly long ChunkTotalBytes  = ChunkHeaderBytes + ChunkPayloadBytes;
+
+    /// <summary>
+    /// How much more of a chunk, or of an exception block, is committed each time the events reach past
+    /// what it has (Windows; elsewhere pages are lazy by themselves). A chunk taken whole charged the
+    /// process 9 MB the moment its tier was made, and a tier's first exception 8 MB more, though most
+    /// tiers of a quiet server are flushed by their age with a few hundred kilobytes in them. One
+    /// system call per some 600 ordinary events.
+    /// </summary>
+    internal const int CommitStepBytes = 256 * 1024;
 
     // ── Capacity planning (used by StorageEngine to size its RAM budgets) ──────
     //
@@ -116,6 +125,7 @@ public sealed unsafe class HotTierSegment : IDisposable, IHotTierReader
 
     // Store arena base pointers as nuint (avoids pointer-in-class-field restriction).
     private readonly nuint[]    _chunkArenas;
+    private readonly SlabArena?[] _chunkMemory;     // what the pointers above point into, committed as the events arrive
     private readonly long[]     _chunkPayloadTails; // bytes written into each chunk's payload area
     // Per-event message-template strings (managed). Parallel to the header array of
     // each chunk; allocated lazily on first write into the chunk. Holding the string
@@ -181,6 +191,7 @@ public sealed unsafe class HotTierSegment : IDisposable, IHotTierReader
     /// <summary>One block of the arena: its native memory, its size, and the view readers get it through.</summary>
     private struct ExceptionBlock
     {
+        public SlabArena?       Memory;  // owns what Ptr points at; committed as the exceptions arrive
         public nuint            Ptr;
         public int              Bytes;   // ExceptionBlockBytes, or the one exception a larger block holds
         public ArenaBlockMemory View;
@@ -237,12 +248,32 @@ public sealed unsafe class HotTierSegment : IDisposable, IHotTierReader
     public bool IsFrozen => _frozen;
 
     /// <summary>
-    /// Total native (off-GC-heap) bytes currently committed by this segment: every allocated chunk
-    /// reserves <see cref="ChunkTotalBytes"/>, every exception block <see cref="ExceptionBlockBytes"/>
-    /// (or the one exception a larger block holds). Lets live diagnostics attribute process RSS to
-    /// the hot tier vs. the managed heap instead of guessing.
+    /// The native (off-GC-heap) address range of this segment: <see cref="ChunkTotalBytes"/> for every
+    /// chunk, <see cref="ExceptionBlockBytes"/> for every exception block (or the one exception a larger
+    /// block holds). The most its chunks and blocks may come to cost; what they cost now is
+    /// <see cref="CommittedBytes"/>.
     /// </summary>
     public long AllocatedBytes => (long)_chunksAllocated * ChunkTotalBytes + Volatile.Read(ref _excAllocated);
+
+    /// <summary>
+    /// The native bytes this segment is charged for: what its chunks and exception blocks have committed
+    /// so far. Lets live diagnostics attribute the process's memory to the hot tier vs. the managed heap
+    /// instead of guessing. Where nothing is committed on demand (everything but Windows) the pages are
+    /// lazy and uncounted, and this is <see cref="AllocatedBytes"/>, the upper bound it always was.
+    /// </summary>
+    public long CommittedBytes
+    {
+        get
+        {
+            long total = 0;
+            for (int i = 0; i < _chunksAllocated; i++)
+                if (_chunkMemory[i] is { } chunk) total += chunk.IsCommitOnDemand ? chunk.CommittedBytes : ChunkTotalBytes;
+            var blocks = _excBlocks;
+            for (int b = 0; b < blocks.Length; b++)
+                if (blocks[b].Memory is { } block) total += block.IsCommitOnDemand ? block.CommittedBytes : blocks[b].Bytes;
+            return total;
+        }
+    }
 
     /// <summary>Bytes of exception msgpack the tier holds (counted in the payload bytes <see cref="IsFull"/> tests).</summary>
     public long ExceptionBytes => Volatile.Read(ref _excBytes);
@@ -292,6 +323,7 @@ public sealed unsafe class HotTierSegment : IDisposable, IHotTierReader
         _maxChunks = (int)Math.Ceiling((double)maxEvents / ChunkEventCapacity) + 1;
 
         _chunkArenas       = new nuint[_maxChunks];
+        _chunkMemory       = new SlabArena?[_maxChunks];
         _chunkPayloadTails = new long[_maxChunks];
         _chunkTemplates    = new string?[]?[_maxChunks];
         _chunkServices     = new string?[]?[_maxChunks];
@@ -299,7 +331,7 @@ public sealed unsafe class HotTierSegment : IDisposable, IHotTierReader
         _chunkMinTicks     = new long[_maxChunks];
         _chunkMaxTicks     = new long[_maxChunks];
 
-        // Eagerly allocate first chunk only (~10 MB instead of 256 MB).
+        // The first chunk only, and of it the address range only: its memory comes with the events.
         AllocChunk(0);
     }
 
@@ -408,8 +440,8 @@ public sealed unsafe class HotTierSegment : IDisposable, IHotTierReader
             return false;
 
         // ── The managed side arrays, rented BEFORE anything is stored — and the exception block,
-        //    allocated before it too. A rent (a 128 KB array) or a block (8 MB native) is the step
-        //    below that can throw, and a write that throws must have stored nothing: its caller takes
+        //    allocated before it too, and the memory the event is about to fill, committed before it. A rent
+        //    (a 128 KB array), a block (8 MB native) or a commit is the step below that can throw, and a write that throws must have stored nothing: its caller takes
         //    it for "nothing written" and tries the event again. The template used to be stored ahead
         //    of the second rent, and a rent that ran out of memory left it in the slot — where the next
         //    event written there, with no template of its own, read it as its own.
@@ -420,6 +452,8 @@ public sealed unsafe class HotTierSegment : IDisposable, IHotTierReader
         // exception's own when it is longer than that (the tail left in the old block is lost to it).
         if (excLen > 0 && (_excBlockCount == 0 || _excTail + excLen > ExceptionBlockBytes))
             AllocExceptionBlock(Math.Max(excLen, ExceptionBlockBytes));
+        if (excLen > 0) Commit(_excBlocks[_excBlockCount - 1].Memory!, _excTail + excLen);
+        Commit(_chunkMemory[ci]!, ChunkHeaderBytes + _chunkPayloadTails[ci] + payloadLen);
 
         // ── Write payload ────────────────────────────────────────────────────
         byte* dest = ChunkPayloadPtr(ci) + _chunkPayloadTails[ci];
@@ -666,13 +700,15 @@ public sealed unsafe class HotTierSegment : IDisposable, IHotTierReader
 
     private void AllocChunk(int ci)
     {
-        // Alloc (not AllocZeroed): zeroing touches every page of the chunk, making the
-        // whole 8 MB payload area resident even when small events fill only a fraction of
-        // it — a ~3× RSS blow-up per hot tier. Uninitialised memory is safe here because
-        // a header/payload slot is fully written before Interlocked.Increment(_count)
-        // publishes it, and readers never touch a slot at index >= _count. Only pages we
-        // actually write become resident.
-        _chunkArenas[ci]       = (nuint)NativeMemory.Alloc((nuint)ChunkTotalBytes);
+        // Not zeroed: zeroing touches every page of the chunk, making the whole 8 MB payload
+        // area resident even when small events fill only a fraction of it — a ~3× RSS blow-up
+        // per hot tier. Uninitialised memory is safe here because a header/payload slot is
+        // fully written before Interlocked.Increment(_count) publishes it, and readers never
+        // touch a slot at index >= _count. Only pages we actually write become resident, and on
+        // Windows only steps we reach are charged (CommitStepBytes).
+        var memory             = SlabArena.Create((nuint)ChunkTotalBytes, CommitStepBytes, reserve: true, disableHugePages: false);
+        _chunkMemory[ci]       = memory;
+        _chunkArenas[ci]       = (nuint)memory.Base;
         _chunkPayloadTails[ci] = 0;
         // Empty zone: the first write narrows both bounds to its timestamp. Set here, before
         // the chunk's first event is published, so a reader never sees a chunk without them.
@@ -680,6 +716,24 @@ public sealed unsafe class HotTierSegment : IDisposable, IHotTierReader
         _chunkMaxTicks[ci]     = long.MinValue;
         _chunksAllocated++;
     }
+
+    /// <summary>
+    /// Makes the first <paramref name="endOffset"/> bytes of a chunk or a block writable. A comparison for
+    /// all but the event that reaches past the last step. Refused — the machine has no memory left to
+    /// charge — is the <see cref="OutOfMemoryException"/> allocating the chunk whole would have thrown,
+    /// and like it comes before anything of the event is stored: the next write asks again.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void Commit(SlabArena memory, long endOffset)
+    {
+        if (!memory.TryEnsureCommitted((nuint)endOffset)) ThrowNoMemory();
+    }
+
+    [System.Diagnostics.CodeAnalysis.DoesNotReturn]
+    private static void ThrowNoMemory() => throw new OutOfMemoryException("The hot tier could not commit memory for the next event.");
+
+    /// <summary>Test hook: the memory of chunk <paramref name="ci"/>, so that a test can make its next commit fail.</summary>
+    internal SlabArena ChunkMemoryForTest(int ci) => _chunkMemory[ci]!;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private LogEventHeader* ChunkHeadersPtr(int ci) => (LogEventHeader*)_chunkArenas[ci];
@@ -765,7 +819,8 @@ public sealed unsafe class HotTierSegment : IDisposable, IHotTierReader
         {
             if (_chunkArenas[i] != 0)
             {
-                NativeMemory.Free((void*)_chunkArenas[i]);
+                _chunkMemory[i]!.Dispose();
+                _chunkMemory[i] = null;
                 _chunkArenas[i] = 0;
             }
             // Hand the managed slot arrays back. Nobody can still be reading them: the
@@ -796,7 +851,7 @@ public sealed unsafe class HotTierSegment : IDisposable, IHotTierReader
             // The view first: a LogEvent that still holds one (a consumer that kept a row past the
             // snapshot without OwnRawBytes) then throws on its next touch rather than read freed memory.
             _excBlocks[b].View.Invalidate();
-            NativeMemory.Free((void*)_excBlocks[b].Ptr);
+            _excBlocks[b].Memory!.Dispose();
             _excBlocks[b] = default;
         }
         _excBlockCount = 0;
@@ -807,15 +862,15 @@ public sealed unsafe class HotTierSegment : IDisposable, IHotTierReader
     /// One more block for the exception arena, of <paramref name="bytes"/> — <see cref="ExceptionBlockBytes"/>,
     /// or an exception longer than that, which gets a block of its own and is the only thing in it.
     /// Allocated before anything of the event is stored, so an out-of-memory here is a write that
-    /// stored nothing. Alloc, not AllocZeroed, as for a chunk: only the pages written become resident.
+    /// stored nothing. Not zeroed and committed step by step, as a chunk is.
     /// </summary>
     private void AllocExceptionBlock(long bytes)
     {
         _beforeSlotRentForTest?.Invoke(SlotKind.ExceptionBlock);
         if (_excBlockCount == _excBlocks.Length)
             Array.Resize(ref _excBlocks, _excBlocks.Length * 2);   // the old array stays valid for every reader holding it
-        byte* ptr = (byte*)NativeMemory.Alloc((nuint)bytes);
-        _excBlocks[_excBlockCount] = new ExceptionBlock { Ptr = (nuint)ptr, Bytes = (int)bytes, View = new ArenaBlockMemory(ptr, (int)bytes) };
+        var memory = SlabArena.Create((nuint)bytes, CommitStepBytes, reserve: true, disableHugePages: false);
+        _excBlocks[_excBlockCount] = new ExceptionBlock { Memory = memory, Ptr = (nuint)memory.Base, Bytes = (int)bytes, View = new ArenaBlockMemory(memory.Base, (int)bytes) };
         _excBlockCount++;
         Volatile.Write(ref _excAllocated, _excAllocated + bytes);
         _excTail = 0;
