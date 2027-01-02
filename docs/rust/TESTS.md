@@ -16,16 +16,16 @@ than its words say here is no reason to leave it out: the words are a summary, t
 | Part | to port | bench | not needed | stays C# |
 |---|---:|---:|---:|---:|
 | 2, Reading | 6 |  | 1 |  |
-| 3, Logs | 284 | 18 | 41 |  |
-| 4, Metrics | 52 | 1 | 5 |  |
+| 3, Logs | 288 | 14 | 41 |  |
+| 4, Metrics | 53 |  | 5 |  |
 | 5, Traces | 108 | 1 | 9 |  |
 | 6, Sign-in and settings | 30 | 3 |  |  |
 | 7, Alerts | 24 | 2 |  |  |
-| 8, MCP | 36 | 2 |  |  |
+| 8, MCP | 37 | 1 |  |  |
 | 9, Replication | 4 |  |  |  |
 | 10, Delivery | 7 | 1 |  |  |
 | none |  |  |  | 4 |
-| **all** | 551 | 28 | 56 | 4 |
+| **all** | 557 | 22 | 56 | 4 |
 
 ## Part 2: Reading
 
@@ -106,7 +106,7 @@ than its words say here is no reason to leave it out: the words are a summary, t
 | `FilterEvalProbe` | Perf | not needed | Times FilterEvaluator.Matches in nanoseconds, no behaviour asserted |
 | `FilterEvaluatorCompletenessTests` | Query | not needed | Every parser node has an evaluator arm: Rust match exhaustiveness checks it at compile time |
 | `FilterEvaluatorTests` | Query | to port | Operators, functions and fields of the filter language against events (evaluator internals) |
-| `FilterNestingEndpointTests` | Integration | bench | A filter nested too deep is refused, a long chain is not |
+| `FilterNestingEndpointTests` | Integration | to port | Ten thousand parentheses, a run of `not`, a rule of fifty thousand clauses: refused or answered, and never the end of the stack |
 | `FilterNestingLimitTests` | Query | to port | Nesting past the limit is refused instead of overflowing the stack |
 | `FilterParserTests` | Query | to port | Filter text parses to the expected tree, operators and errors (parser internals) |
 | `FilterRefusesNonsenseTests` | Query | to port | Typos and unknown operators are refused, never silently reinterpreted (parser internals) |
@@ -160,7 +160,7 @@ than its words say here is no reason to leave it out: the words are a summary, t
 | `IngestTemplatePoolExhaustionTests` | Integration | to port | Events keep their template once the intern pool is full, before and after flush |
 | `IngestTruncatedBodyTests` | Integration | to port | A body the client cut off ingests nothing (declared length, aborted send) |
 | `IngestWriteAndSpillTests` | Storage | to port | Engine ingest, swap, flush, spill, despill, replay and shutdown behaviour under faults |
-| `IngestionQueryIntegrationTests` | Integration | bench | Events sent and read again |
+| `IngestionQueryIntegrationTests` | Integration | to port | Events sent and read again; with replication off its addresses lead to the client's page |
 | `IngestionTests` | Integration | bench | `POST /api/events`: nothing, one, many, no list, too large |
 | `InternPoolRulesProbe` | Perf | not needed | Times intern pool hits and misses; its limits are held by the StringInternPool tests |
 | `LargeArrayPoolTests` | Storage | not needed | The .NET large-array pool: sharing and trimming; any Rust buffer cache needs its own bound test |
@@ -234,7 +234,7 @@ than its words say here is no reason to leave it out: the words are a summary, t
 | `OtlpGrpcMessageSegmentTests` | Integration | to port | Uncompressed gRPC message read at its offset for logs, traces, metrics |
 | `OtlpGzipTests` | Integration | to port | Gzip inflate: truncated, trailing bytes, bombs, limit, out of memory |
 | `OtlpHttpGzipTests` | Integration | to port | Gzip OTLP on six paths: ingest, 413/415/400, memory cost of bombs, throttled warning |
-| `OtlpHttpOversizedBodyStatusTests` | Integration | bench | 413 for a body over the limit, before and after it is inflated |
+| `OtlpHttpOversizedBodyStatusTests` | Integration | to port | 413 for a body over the limit that comes in chunks, with no length said first |
 | `OtlpInflateGateTests` | Integration | to port | Only N gzip bodies inflated at once: waiting, cancellation, 503, slots never leaked |
 | `OtlpJsonFuzzTests` | Integration | to port | Generated JSON bodies: property map size counted exactly and reads back |
 | `OtlpJsonMemberOrderTests` | Perf | to port | OTLP/JSON reads the same whatever order object members come in, logs and traces |
@@ -281,7 +281,7 @@ than its words say here is no reason to leave it out: the words are a summary, t
 | `PropertyProbeTests` | Query | to port | A predicate reads one property, same answers as the map, without building it |
 | `QueryDeadlineTests` | Integration | to port | Per-poll budget of the live tail and cancel by client leaving |
 | `QueryDocsTests` | Query | to port | Every example in docs/FILTER_EXPRESSIONS.md parses (parser test) |
-| `QueryEndpointTests` | Integration | bench | `GET /api/query` over events and spans, refusals, scopes |
+| `QueryEndpointTests` | Integration | to port | `GET /api/query` over events and spans, refusals, scopes; an answer too large for one piece arrives whole |
 | `QueryFieldSampleTests` | Integration | to port | Field names offered by the Query page read back; samples bounded (unit) |
 | `QueryGuardTests` | Integration | to port | Search slots are never lost on failed or cancelled waits; counts take half |
 | `QueryTests` | Integration | bench | `GET /api/events`: filter, count, direction, cursor |
@@ -423,7 +423,7 @@ than its words say here is no reason to leave it out: the words are a summary, t
 | `MetricReaderPoolTests` | Storage | to port | Large blocks are freed after a read and the compressed one before series are walked |
 | `MetricReaderRangeTests` | Storage | to port | Range filtering during decode keeps inherited histogram buckets and skips other points |
 | `MetricReaderStreamingProbe` | Storage | to port | Series are read as a stream, holding far less than the whole file |
-| `MetricResponseShapeTests` | Integration | bench | The bytes of every answer about metrics, NaN and infinity among them |
+| `MetricResponseShapeTests` | Integration | to port | The bytes of every answer about metrics; NaN and a label named twice past the first flush of a large one |
 | `MetricRewriteBackoffTests` | Storage | to port | Failing rewrites back off, bad sources are left out and own outputs are not re-merged |
 | `MetricRewriteBudgetTests` | Storage | to port | Rewrites are bounded by bytes, clipped at retention and take turns with trace merges |
 | `MetricRewriteChunkTests` | Storage | to port | Chunked rewrite leaves no output on a bad or vanished source and keeps last series bounds |
@@ -662,7 +662,7 @@ than its words say here is no reason to leave it out: the words are a summary, t
 | `McpPublishedToolTests` | Integration | to port | Published tools: list-changed notices, sessions, parameters as values, usage and audit records |
 | `McpQueryToolTests` | Integration | to port | logs_query tables show nothing a search hides; tokens and refs chained between calls |
 | `McpSavedQueryTests` | Integration | to port | queries_save/list and /api/query/ai: who may save and see, limits; checks the store inside |
-| `McpSignalSettingsTests` | Integration | bench | Settings, rules, packs and preview for logs and traces |
+| `McpSignalSettingsTests` | Integration | to port | Settings, rules, packs and preview for logs and traces; the preview of a span reads a full day page by page |
 | `McpSignalStoreTests` | Integration | to port | AI settings database from an earlier build: read, restart, rollback to that build |
 | `McpSilenceTests` | Integration | to port | Two services differing only in hidden values get identical answers to any query (property test) |
 | `McpSpanNameQueryTests` | Integration | to port | An @name rule hides span names from tables and plain words; token reused in later queries |
