@@ -4344,25 +4344,17 @@ internal sealed class MetricMeta
     public ConcurrentDictionary<string, ConcurrentDictionary<string, byte>> LabelValues { get; } =
         new(StringComparer.Ordinal);
 
-    // Cardinality tracking sits on the ingest hot path — it runs once per data point, on
-    // every OTLP request, from every Kestrel thread at once. A HashSet behind a Monitor
-    // serialised all of them on one lock per metric name, and a CPU profile of the stand
-    // showed the contention (Monitor.Enter_Slowpath under MetricStorageEngine.Ingest).
-    // The steady state is "this series was already seen" — exporters re-send the same
-    // series every interval — so make that case a lock-free read and pay only for a
-    // genuinely new series. Count is tracked separately because ConcurrentDictionary.Count
-    // takes every lock in the table.
-    private readonly ConcurrentDictionary<int, byte> _seriesHashes = new();
-    private int _trackedCount;
+    // Every new series of the hot tier asks this, from every Kestrel thread at once, and the steady
+    // state is "already seen" — exporters re-send the same series every interval — so that case is a
+    // read without a lock, and so is a metric that has reached its cap.
+    private readonly SeriesHashes _seriesHashes = new();
 
-    public int Cardinality => Volatile.Read(ref _trackedCount);
+    public int Cardinality => _seriesHashes.Count;
 
     public void AddSeries(int labelSetHash)
     {
-        if (_seriesHashes.ContainsKey(labelSetHash)) return;                   // hot path, no lock
-        if (Volatile.Read(ref _trackedCount) >= _maxTrackedSeries) return;
-        if (_seriesHashes.TryAdd(labelSetHash, 0))
-            Interlocked.Increment(ref _trackedCount);
+        if (_seriesHashes.Contains(labelSetHash) || _seriesHashes.Count >= _maxTrackedSeries) return;
+        _seriesHashes.Add(labelSetHash, _maxTrackedSeries);
     }
 }
 
