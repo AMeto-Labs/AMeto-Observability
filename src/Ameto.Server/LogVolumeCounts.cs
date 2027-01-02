@@ -78,9 +78,15 @@ internal readonly record struct CountsCacheKey(long MinBucket, long MaxBucket, i
 /// <see cref="CountsCacheKey"/> with a short TTL. Absorbs the burst of identical requests that a
 /// range-tab toggle or periodic client refresh produces, so the header scan runs at most once per
 /// window per TTL window. Thread-safe.
+///
+/// <para>An answer past its time is let go with the next one that comes, at the latest a TTL later. It
+/// used to stay until there were <see cref="MaxEntries"/> of them: a page that asks for its counts every
+/// few seconds asks for a new window each time, so a server held 256 answers, 4 MB, of which it would
+/// never give one again.</para>
 /// </summary>
-public sealed class LogVolumeCountsCache
+public sealed class LogVolumeCountsCache(TimeProvider? time = null)
 {
+    private readonly TimeProvider _time = time ?? TimeProvider.System;
     private static readonly TimeSpan Ttl        = TimeSpan.FromSeconds(20);
     private const           int      MaxEntries = 256;
 
@@ -90,7 +96,7 @@ public sealed class LogVolumeCountsCache
 
     internal bool TryGet(in CountsCacheKey key, out EventCountsResponse payload)
     {
-        if (_entries.TryGetValue(key, out var e) && e.ExpiresTicks > DateTime.UtcNow.Ticks)
+        if (_entries.TryGetValue(key, out var e) && e.ExpiresTicks > Now())
         {
             payload = e.Payload;
             return true;
@@ -99,7 +105,13 @@ public sealed class LogVolumeCountsCache
         return false;
     }
 
-    private int _generation;
+    private int  _generation;
+    private long _nextPrune;
+
+    private long Now() => _time.GetUtcNow().UtcTicks;
+
+    /// <summary>Answers held, past their time or not.</summary>
+    internal int Count => _entries.Count;
 
     /// <summary>
     /// Read before an answer is counted and given to <see cref="Set"/> with it: an answer counted
@@ -110,8 +122,13 @@ public sealed class LogVolumeCountsCache
     internal void Set(in CountsCacheKey key, EventCountsResponse payload, int generation)
     {
         if (generation != Volatile.Read(ref _generation)) return;
-        if (_entries.Count >= MaxEntries) PruneExpired();
-        _entries[key] = new Entry(DateTime.UtcNow.Add(Ttl).Ticks, payload);
+        long now = Now();
+        if (now >= Volatile.Read(ref _nextPrune) || _entries.Count >= MaxEntries)
+        {
+            Volatile.Write(ref _nextPrune, now + Ttl.Ticks);
+            PruneExpired(now);
+        }
+        _entries[key] = new Entry(now + Ttl.Ticks, payload);
         // Cleared between the look and the store: the entry went in after the clearing.
         if (generation != Volatile.Read(ref _generation)) _entries.TryRemove(key, out _);
     }
@@ -126,9 +143,8 @@ public sealed class LogVolumeCountsCache
         _entries.Clear();
     }
 
-    private void PruneExpired()
+    private void PruneExpired(long now)
     {
-        long now = DateTime.UtcNow.Ticks;
         foreach (var kv in _entries)
             if (kv.Value.ExpiresTicks <= now)
                 _entries.TryRemove(kv.Key, out _);
