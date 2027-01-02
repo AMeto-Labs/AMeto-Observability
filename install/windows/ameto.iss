@@ -54,6 +54,7 @@
 #define ExeName        "Ameto.Server.exe"
 #define FolderA        "program-a"
 #define FolderB        "program-b"
+#define StartTries     4
 
 [Setup]
 ; A stable AppId keeps upgrades/uninstall pointing at the same install across
@@ -156,6 +157,7 @@ const
   // has no local const sections; a leading #13#10 on a code line would also be
   // misread by the ISPP preprocessor as a directive, so we reference NL instead.
   NL = #13#10;
+  NotStartedCode  = 10;        // Inno has 1 to 8 for itself
   MaxLauncherSize = 1048576;   // the server as one file, as setup installed it up to 1.1.1, has 100 times that
 
 var
@@ -173,6 +175,7 @@ var
   NotSwitched:    Boolean; // the launcher could not take the place of the old one
   WasOneFile:     Boolean; // the server was one file, with its pages and two libraries beside it
   Ended:          Boolean; // setup has come to its last step
+  NotStarted:     Boolean; // all is in its place, and the service does not run
 
 function IsValidPort(const S: String): Boolean;
 var
@@ -511,10 +514,28 @@ begin
   Sleep(1500);
 end;
 
-procedure StartService;
+function ServiceRuns: Boolean;
 begin
-  RunHidden(ExpandConstant('{sys}\net.exe'), 'start {#ServiceName}');
+  { 0 from a service that runs, 1062 (ERROR_SERVICE_NOT_ACTIVE) or 1061 from one that does not, or not yet. }
+  Result := RunHidden(ExpandConstant('{sys}\sc.exe'), 'interrogate {#ServiceName}') = 0;
+end;
+
+{ Whether the service runs then. Windows gives it 30 s to report, and a new version starts from some four hundred files
+  that are new to the machine: where a scanner looks at each, that may be too short. The next start finds them read, and
+  nobody but setup would try it: the failure actions of the service are for one that has run. }
+function StartService: Boolean;
+var
+  Attempt, Code: Integer;
+begin
   Stopped := False;
+  for Attempt := 1 to {#StartTries} do
+  begin
+    if Attempt > 1 then Sleep(3000);
+    Code   := RunHidden(ExpandConstant('{sys}\net.exe'), 'start {#ServiceName}');
+    Result := ServiceRuns;
+    if Result then Exit;
+    Log(Format('The service {#ServiceName} did not start, try %d of %d: net start ended with %d', [Attempt, {#StartTries}, Code]));
+  end;
 end;
 
 { ── The two folders of the program (see the top of this file) ─────────────── }
@@ -649,14 +670,17 @@ begin
 end;
 
 { What is of the version before: its folder, or what the server as one file had beside it. Not where that version is
-  still the one that runs: somebody has told setup to go on without the launcher. }
+  still the one that runs: somebody has told setup to go on without the launcher. And its folder only once the new one
+  runs; else the next setup removes it. }
 procedure RemoveOldProgram;
 var
   InUse: String;
 begin
   if not FolderInUse(InUse) or (InUse <> NewFolder) then Exit;
-  if NewFolder = '{#FolderA}' then RemoveFolder('{#FolderB}') else RemoveFolder('{#FolderA}');
   if WasOneFile then RemoveProgram(ProgramFolder('') + '\program.txt', ExpandConstant('{app}'), True);
+  if NotStarted then
+    Log('The new version does not run, so the folder of the one before stays.')
+  else if NewFolder = '{#FolderA}' then RemoveFolder('{#FolderB}') else RemoveFolder('{#FolderA}');
 end;
 
 { Setup that ends before its last step, as on a file it cannot replace, leaves no stopped server behind. And the server
@@ -755,6 +779,13 @@ begin
   else
     Result := 'The log does not show the start of the server yet. A new installation makes a password for ' +
               'admin as it starts, and writes it to the log, in a line with "RANDOM password":' + NL + LogFile;
+end;
+
+{ For who runs setup without its windows: all is installed, and the server is down. }
+function GetCustomSetupExitCode: Integer;
+begin
+  Result := 0;
+  if NotStarted then Result := NotStartedCode;
 end;
 
 procedure CurPageChanged(CurPageID: Integer);
@@ -856,10 +887,15 @@ begin
 
   { Start (or restart, after an upgrade stop) the service. }
   StartedAt := GetDateTimeString('yyyy-mm-dd hh:nn:ss', '-', ':');
-  StartService;
+  NotStarted := not StartService;
   RemoveOldProgram;
 
-  if not WizardSilent then LoginNote := ReadLoginNote(AddBackslash(ServerDataDir(ConfigPath, DataDir)) + 'logs\', StartedAt);
+  if NotStarted then
+    LoginNote := 'But the service {#ServiceName} does not run: it was started {#StartTries} times and did not report to Windows in time, ' +
+                 'or ended. Start it again under Services, or with "net start {#ServiceName}". Its log is in' + NL +
+                 AddBackslash(ServerDataDir(ConfigPath, DataDir)) + 'logs'
+  else if not WizardSilent then
+    LoginNote := ReadLoginNote(AddBackslash(ServerDataDir(ConfigPath, DataDir)) + 'logs\', StartedAt);
 end;
 
 { Resolve the (possibly custom) data dir up-front, before any uninstall step. }
