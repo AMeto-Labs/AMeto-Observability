@@ -330,7 +330,7 @@ public sealed partial class SegmentReader : ISegmentReader
         // segment was O(segment size) in view reads — the cost that decides whether large
         // segments are cheap to open, and Open is on the query hot path.
         int idxBytes = blockCount * BlockIndexStride;
-        byte[] rented = ArrayPool<byte>.Shared.Rent(Math.Max(idxBytes, 1));
+        byte[] rented = LargeArrayPool<byte>.Shared.Rent(Math.Max(idxBytes, 1));
         try
         {
             if (idxBytes > 0) _view.ReadArray(_blockIndexOffset + 4, rented, 0, idxBytes);
@@ -346,7 +346,7 @@ public sealed partial class SegmentReader : ISegmentReader
                 _blocks[i] = (offset, BinaryPrimitives.ReadInt64LittleEndian(entry.Slice(8, 8)));
             }
         }
-        finally { ArrayPool<byte>.Shared.Return(rented); }
+        finally { LargeArrayPool<byte>.Shared.Return(rented); }
 
         _groups = ReadGroupDirectory(slot0, filePath);
         GroupsCoverBlocks = CoverBlocks(_groups, blockCount);
@@ -418,7 +418,7 @@ public sealed partial class SegmentReader : ISegmentReader
 
         var groups = new SegmentIndexGroup[count];
         int bytes  = count * GroupEntrySize;
-        byte[] rented = ArrayPool<byte>.Shared.Rent(bytes);
+        byte[] rented = LargeArrayPool<byte>.Shared.Rent(bytes);
         try
         {
             _view.ReadArray(directoryOffset + 4, rented, 0, bytes);
@@ -438,7 +438,7 @@ public sealed partial class SegmentReader : ISegmentReader
                     BloomOffset:    BinaryPrimitives.ReadInt64LittleEndian(e.Slice(48, 8)));
             }
         }
-        finally { ArrayPool<byte>.Shared.Return(rented); }
+        finally { LargeArrayPool<byte>.Shared.Return(rented); }
         return groups;
     }
 
@@ -989,7 +989,7 @@ public sealed partial class SegmentReader : ISegmentReader
     /// The seam is the honest replacement: a validated, honest frame reaches the grow, and the
     /// seam fails the rent there.
     /// </summary>
-    internal Func<int, byte[]> _rentBlockBuffer = static size => ArrayPool<byte>.Shared.Rent(size);
+    internal Func<int, byte[]> _rentBlockBuffer = static size => LargeArrayPool<byte>.Shared.Rent(size);
 
     internal int ReadBlockInto(int index, ref byte[] buffer)
     {
@@ -1011,7 +1011,7 @@ public sealed partial class SegmentReader : ISegmentReader
             // to two renters at once, so the failure is one buffer's contents appearing in an
             // unrelated reader's block. Holding both for the length of a copy costs one block.
             byte[] grown = _rentBlockBuffer(needed);
-            if (buffer.Length > 0) ArrayPool<byte>.Shared.Return(buffer);
+            if (buffer.Length > 0) LargeArrayPool<byte>.Shared.Return(buffer);
             buffer = grown;
         }
 
@@ -1169,7 +1169,7 @@ public sealed partial class SegmentReader : ISegmentReader
     {
         if (offset <= 0) return default;
         uint len  = (uint)ReadInt32At(offset);
-        var  data = ArrayPool<byte>.Shared.Rent((int)len);
+        var  data = LargeArrayPool<byte>.Shared.Rent((int)len);
         _view.ReadArray(offset + 4, data, 0, (int)len);
         return new PooledSection(data, (int)len);
     }
@@ -1253,7 +1253,7 @@ public readonly struct PooledSection : IDisposable
 
     public void Dispose()
     {
-        if (_rented is not null) ArrayPool<byte>.Shared.Return(_rented);
+        if (_rented is not null) LargeArrayPool<byte>.Shared.Return(_rented);
     }
 }
 

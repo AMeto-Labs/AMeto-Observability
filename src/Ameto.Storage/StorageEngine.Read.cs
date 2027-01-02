@@ -17,7 +17,7 @@ public sealed partial class StorageEngine
         => _segments.GetOverlapping(from?.UtcTicks ?? long.MinValue, to?.UtcTicks ?? long.MaxValue);
 
     /// <summary>
-    /// Total native bytes held by the hot tier right now: the live segment plus
+    /// Total native bytes the hot tier is charged for right now: the live segment plus
     /// any frozen segments still being drained to cold storage during a flush
     /// overlap. This is process RSS that lives outside the GC heap.
     /// </summary>
@@ -27,9 +27,9 @@ public sealed partial class StorageEngine
         {
             lock (_frozenLock)
             {
-                long total = _write.Hot.AllocatedBytes;
+                long total = _write.Hot.CommittedBytes;
                 for (int i = 0; i < _frozenHot.Count; i++)
-                    total += _frozenHot[i].Tier.AllocatedBytes;
+                    total += _frozenHot[i].Tier.CommittedBytes;
                 return total;
             }
         }

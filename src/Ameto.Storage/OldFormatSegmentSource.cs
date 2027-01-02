@@ -209,7 +209,7 @@ internal sealed class OldFormatSegmentSource : ISegmentEventSource, IDisposable
         // Every entry is checked here, before a row is handed out, and none is kept: the count is held
         // only to the bytes between the index and the footer, which a torn offset can make most of the
         // file. Read a window at a time, the index costs the same whatever it claims to be.
-        byte[] rented = ArrayPool<byte>.Shared.Rent(IndexWindowBytes);
+        byte[] rented = LargeArrayPool<byte>.Shared.Rent(IndexWindowBytes);
         try
         {
             int perWindow = IndexWindowBytes / stride;
@@ -221,7 +221,7 @@ internal sealed class OldFormatSegmentSource : ISegmentEventSource, IDisposable
                     RequireBlockAt(BinaryPrimitives.ReadInt64LittleEndian(rented.AsSpan(i * stride, 8)), first + i);
             }
         }
-        finally { ArrayPool<byte>.Shared.Return(rented); }
+        finally { LargeArrayPool<byte>.Shared.Return(rented); }
     }
 
     /// <summary>A block's frame is eight bytes AT its offset, between the header and the index.</summary>
@@ -319,20 +319,20 @@ internal sealed class OldFormatSegmentSource : ISegmentEventSource, IDisposable
         if (_block.Length < unpacked)
         {
             // Rented before the one in hand goes back: a rent that fails leaves the field holding an array that is still ours.
-            byte[] grown = ArrayPool<byte>.Shared.Rent(unpacked);
-            if (_block.Length > 0) ArrayPool<byte>.Shared.Return(_block);
+            byte[] grown = LargeArrayPool<byte>.Shared.Rent(unpacked);
+            if (_block.Length > 0) LargeArrayPool<byte>.Shared.Return(_block);
             _block = grown;
         }
         _blockLength = 0;
 
-        byte[] compressed = ArrayPool<byte>.Shared.Rent(packed);
+        byte[] compressed = LargeArrayPool<byte>.Shared.Rent(packed);
         try
         {
             Fill(compressed.AsSpan(0, packed), at + 8);
             if (LZ4Codec.Decode(compressed, 0, packed, _block, 0, unpacked) != unpacked)
                 throw new InvalidDataException($"Corrupt block {index} at {at} in {_path}");
         }
-        finally { ArrayPool<byte>.Shared.Return(compressed); }
+        finally { LargeArrayPool<byte>.Shared.Return(compressed); }
 
         _layout      = Layout.Parse(_block.AsSpan(0, unpacked), _path, index);
         _blockLength = unpacked;
@@ -361,7 +361,7 @@ internal sealed class OldFormatSegmentSource : ISegmentEventSource, IDisposable
     {
         if (_block.Length > 0)
         {
-            ArrayPool<byte>.Shared.Return(_block);
+            LargeArrayPool<byte>.Shared.Return(_block);
             _block = [];
         }
         _blockLength = 0;

@@ -1629,7 +1629,7 @@ public sealed partial class StorageEngine
                 }
                 finally
                 {
-                    if (rented is not null) System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+                    if (rented is not null) LargeArrayPool<byte>.Shared.Return(rented);
                 }
             }
             while (reader.TryReadNext(out e));

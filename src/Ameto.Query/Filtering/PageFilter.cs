@@ -74,7 +74,7 @@ internal sealed class PageFilter : PageRowFilter
     public override void Narrow(PageColumns page, Span<ulong> rows)
     {
         int words = rows.Length;
-        ulong[] arena = ArrayPool<ulong>.Shared.Rent(2 * words * _root.Depth);
+        ulong[] arena = LargeArrayPool<ulong>.Shared.Rent(2 * words * _root.Depth);
         var scan = new Scan(page, words, arena, Wanted(rows));
         try
         {
@@ -85,7 +85,7 @@ internal sealed class PageFilter : PageRowFilter
         finally
         {
             scan.Release();
-            ArrayPool<ulong>.Shared.Return(arena);
+            LargeArrayPool<ulong>.Shared.Return(arena);
         }
     }
 
@@ -100,7 +100,7 @@ internal sealed class PageFilter : PageRowFilter
         }
 
         int words = rows.Length;
-        ulong[] arena = ArrayPool<ulong>.Shared.Rent(2 * words * _root.Depth);
+        ulong[] arena = LargeArrayPool<ulong>.Shared.Rent(2 * words * _root.Depth);
         var scan = new Scan(page, words, arena, Wanted(rows));
         try
         {
@@ -115,7 +115,7 @@ internal sealed class PageFilter : PageRowFilter
         finally
         {
             scan.Release();
-            ArrayPool<ulong>.Shared.Return(arena);
+            LargeArrayPool<ulong>.Shared.Return(arena);
         }
     }
 
@@ -221,9 +221,9 @@ internal sealed class PageFilter : PageRowFilter
             // Never more characters than bytes, whatever the bytes are.
             if (_chars is null || _chars.Length < utf8.Length)
             {
-                if (_chars is not null) ArrayPool<char>.Shared.Return(_chars);
+                if (_chars is not null) LargeArrayPool<char>.Shared.Return(_chars);
                 _chars = null;
-                _chars = ArrayPool<char>.Shared.Rent(Math.Max(utf8.Length, 256));
+                _chars = LargeArrayPool<char>.Shared.Rent(Math.Max(utf8.Length, 256));
             }
             var status = Utf8.ToUtf16(utf8, _chars, out _, out int written, replaceInvalidSequences: true);
             if (status != OperationStatus.Done) throw new InvalidOperationException($"A text of {utf8.Length} bytes did not decode: {status}.");
@@ -235,9 +235,9 @@ internal sealed class PageFilter : PageRowFilter
         {
             if (_slots is null || _slots.Length < slots)
             {
-                if (_slots is not null) ArrayPool<byte>.Shared.Return(_slots);
+                if (_slots is not null) LargeArrayPool<byte>.Shared.Return(_slots);
                 _slots = null;
-                _slots = ArrayPool<byte>.Shared.Rent(Math.Max(slots, 64));
+                _slots = LargeArrayPool<byte>.Shared.Rent(Math.Max(slots, 64));
             }
             var answers = _slots.AsSpan(0, slots);
             answers.Clear();
@@ -246,8 +246,8 @@ internal sealed class PageFilter : PageRowFilter
 
         public void Release()
         {
-            if (_chars is not null) ArrayPool<char>.Shared.Return(_chars);
-            if (_slots is not null) ArrayPool<byte>.Shared.Return(_slots);
+            if (_chars is not null) LargeArrayPool<char>.Shared.Return(_chars);
+            if (_slots is not null) LargeArrayPool<byte>.Shared.Return(_slots);
             _chars = null;
             _slots = null;
         }
@@ -713,8 +713,8 @@ internal sealed class PageFilter : PageRowFilter
 
             // For each term the rows that MAY hold it, and before them the rows kept whole, which
             // no column shows and which may hold any.
-            ulong[] sets = ArrayPool<ulong>.Shared.Rent((n + 1) * words);
-            bool[]  hits = ArrayPool<bool>.Shared.Rent(n);
+            ulong[] sets = LargeArrayPool<ulong>.Shared.Rent((n + 1) * words);
+            bool[]  hits = LargeArrayPool<bool>.Shared.Rent(n);
             try
             {
                 Span<ulong> unread = sets.AsSpan(n * words, words);
@@ -820,8 +820,8 @@ internal sealed class PageFilter : PageRowFilter
             }
             finally
             {
-                ArrayPool<ulong>.Shared.Return(sets);
-                ArrayPool<bool>.Shared.Return(hits);
+                LargeArrayPool<ulong>.Shared.Return(sets);
+                LargeArrayPool<bool>.Shared.Return(hits);
             }
         }
     }

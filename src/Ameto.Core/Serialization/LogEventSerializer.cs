@@ -42,7 +42,7 @@ public static class LogEventSerializer
         // being a fresh byte[] per event (~110 MB of gen0 churn on the query path in a
         // 7-minute allocation trace). Safe to return in finally: ReadEvent copies every
         // string, id and raw-property slice into the event's own storage.
-        byte[] rented = ArrayPool<byte>.Shared.Rent(span.Length);
+        byte[] rented = LargeArrayPool<byte>.Shared.Rent(span.Length);
         try
         {
             span.CopyTo(rented);
@@ -51,7 +51,7 @@ public static class LogEventSerializer
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(rented);
+            LargeArrayPool<byte>.Shared.Return(rented);
         }
     }
 
@@ -764,7 +764,7 @@ public static class LogEventSerializer
         if (span.IsEmpty) return null;
         // Pooled copy instead of ToArray() — same reasoning as Deserialize(span) above;
         // ReadMap materialises strings/boxes, nothing references the source buffer after it.
-        byte[] rented = ArrayPool<byte>.Shared.Rent(span.Length);
+        byte[] rented = LargeArrayPool<byte>.Shared.Rent(span.Length);
         try
         {
             span.CopyTo(rented);
@@ -774,7 +774,7 @@ public static class LogEventSerializer
         catch { return null; }
         finally
         {
-            ArrayPool<byte>.Shared.Return(rented);
+            LargeArrayPool<byte>.Shared.Return(rented);
         }
     }
 

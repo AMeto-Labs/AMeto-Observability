@@ -54,6 +54,7 @@ public sealed class FileBoundsConventionTests
         ["PooledBuffers.cs"] = "the buffers columns are written into and unpacked into: each grows to what its user asks for, and "
                              + "ColumnPage asks for a length out of a file only past the page's checksum, MaxRows and MaxStreamBytes",
         ["MetricWriter.cs"] = "writes files rather than reading them",
+        ["PackedPoints.cs"] = "the points of a series between two flushes, packed in memory out of points taken in already; it reads no file",
         ["SpanRows.cs"] = "spans in memory: pieces of one size, arrays of them doubled from their own length, and the bytes of spans that "
                         + "have been taken in already; it reads no file",
         ["SpanTier.cs"] = "the hot tier: an index of the traces with as many places as a constant says; it reads no file",
@@ -84,17 +85,15 @@ public sealed class FileBoundsConventionTests
             "take is Math.Min(SeriesChunk, keys.Count - off) on the line above — the chunk size "
           + "this process chose, over an in-memory key list; the HashSet exempted just above is "
           + "the same `take`",
-        ["MetricStorageEngine.cs:var copy = new List<MetricDataPoint>(_points)"] =
-            "a copy of an in-memory list",
         ["MetricStorageEngine.cs:var slice = new List<MetricDataPoint>(hi - lo)"] =
             "hi and lo are binary-search indices into the hot series' own in-memory point list",
         ["MetricStorageEngine.cs:var result = new List<MetricDataPoint>(count)"] =
             "count is the number of the hot series' own in-memory points found in range, counted above",
-        ["TraceStorageEngine.HotTierReads.cs:_blocks      = ArrayPool<HotBlock>.Shared.Rent(Math.Max(1, flushing.Starts.Blocks + hot.Starts.Blocks))"] =
+        ["TraceStorageEngine.HotTierReads.cs:_blocks      = LargeArrayPool<HotBlock>.Shared.Rent(Math.Max(1, flushing.Starts.Blocks + hot.Starts.Blocks))"] =
             "the scan's hot pass: a block for each 128 spans in memory",
-        ["TraceStorageEngine.HotTierReads.cs:_flushingOut = ArrayPool<HotOutlier>.Shared.Rent(Math.Max(1, OutliersIn(flushing.Starts, fromNano, toNano)))"] =
+        ["TraceStorageEngine.HotTierReads.cs:_flushingOut = LargeArrayPool<HotOutlier>.Shared.Rent(Math.Max(1, OutliersIn(flushing.Starts, fromNano, toNano)))"] =
             "the scan's hot pass: the in-window outliers of the snapshot's in-memory start index, never past its cap (#127)",
-        ["TraceStorageEngine.HotTierReads.cs:_hotOut      = ArrayPool<HotOutlier>.Shared.Rent(Math.Max(1, OutliersIn(hot.Starts,      fromNano, toNano)))"] =
+        ["TraceStorageEngine.HotTierReads.cs:_hotOut      = LargeArrayPool<HotOutlier>.Shared.Rent(Math.Max(1, OutliersIn(hot.Starts,      fromNano, toNano)))"] =
             "the scan's hot pass: the in-window outliers of the live tier's in-memory start index, never past its cap (#127)",
         // The segment files of version 5. Their readers take every column through ColumnPage, which
         // checks the count a column says it has against the bytes it unpacks to; these sizes are of
@@ -118,7 +117,7 @@ public sealed class FileBoundsConventionTests
             "the services of a block of outlines, whose names are unpacked before it says how many there are",
         ["SpanFlush.cs:var ids   = new TraceId[order.TraceCount]"] =
             "the segment WRITER: the traces among the spans being flushed",
-        ["SpanPageIndex.cs:ulong[] old  = _set, grown = ArrayPool<ulong>.Shared.Rent(size)"] =
+        ["SpanPageIndex.cs:ulong[] old  = _set, grown = LargeArrayPool<ulong>.Shared.Rent(size)"] =
             "the index WRITER (SpanPageIndexBuilder): its own set of entries, doubled",
         ["WindowRead.cs:_traces = new double[Math.Max(1, columns)]"] =
             "columns is the resolution the caller asked for; the API clamps it to 1..1000",
@@ -164,7 +163,7 @@ public sealed class FileBoundsConventionTests
     /// and was reported by nobody.</para>
     /// </summary>
     private static readonly Regex AllocHead = new(
-        @"\bArrayPool<[\w.]+\??>\.Shared\.Rent(?=\s*\()"
+        @"\b(?:Large)?ArrayPool<[\w.]+\??>\.Shared\.Rent(?=\s*\()"
       + @"|\.ReadBytes(?=\s*\()"
       + @"|\bnew\s+(?:\w+\.)*(?<type>\w+)",
         RegexOptions.Compiled);
@@ -443,6 +442,7 @@ public sealed class FileBoundsConventionTests
         [
             "        var a = new uint[br.ReadUInt32()];",
             "        var b = ArrayPool<byte>.Shared.Rent((int)br.ReadUInt32());",
+            "        var b = LargeArrayPool<byte>.Shared.Rent((int)br.ReadUInt32());",
             "        uint len = br.ReadUInt32();\n        var c = ArrayPool<byte>.Shared.Rent((int)len);",
             "        uint n = br.ReadUInt32(); FileBounds.RequireCountFits(1, 8, 4, \"x\", \"y\");\n"
           + "        var d = new System.Collections.Generic.List<uint>((int)n);",

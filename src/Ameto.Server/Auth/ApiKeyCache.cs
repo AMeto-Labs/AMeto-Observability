@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Collections.Frozen;
 using System.Security.Cryptography;
 using System.Text;
+using Ameto.Core;
 using Ameto.Ingestion;
 
 namespace Ameto.Server.Auth;
@@ -104,7 +105,7 @@ internal sealed class ApiKeyCache : IApiKeyValidator
         byte[]? rented = null;
         Span<byte> utf8 = maxBytes <= 256
             ? stackalloc byte[256]
-            : (rented = System.Buffers.ArrayPool<byte>.Shared.Rent(maxBytes));
+            : (rented = LargeArrayPool<byte>.Shared.Rent(maxBytes));
 
         try
         {
@@ -116,7 +117,7 @@ internal sealed class ApiKeyCache : IApiKeyValidator
         finally
         {
             if (rented is not null)
-                System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+                LargeArrayPool<byte>.Shared.Return(rented);
         }
     }
 
@@ -130,7 +131,7 @@ internal sealed class ApiKeyCache : IApiKeyValidator
         byte[]? rented = null;
         Span<byte> utf8 = maxBytes <= 256
             ? stackalloc byte[256]
-            : (rented = System.Buffers.ArrayPool<byte>.Shared.Rent(maxBytes));
+            : (rented = LargeArrayPool<byte>.Shared.Rent(maxBytes));
 
         try
         {
@@ -142,7 +143,7 @@ internal sealed class ApiKeyCache : IApiKeyValidator
         finally
         {
             if (rented is not null)
-                System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+                LargeArrayPool<byte>.Shared.Return(rented);
         }
     }
 }

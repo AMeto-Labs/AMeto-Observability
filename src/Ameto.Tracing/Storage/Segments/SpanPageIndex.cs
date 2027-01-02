@@ -100,11 +100,11 @@ internal static class SpanTerms
         var bytes = room.GetSpan(utf8.Length);
         if (Ascii.ToUpper(utf8, bytes, out int done) == OperationStatus.Done) return bytes.Slice(0, done);
 
-        char[] units = ArrayPool<char>.Shared.Rent(utf8.Length);
+        char[] units = LargeArrayPool<char>.Shared.Rent(utf8.Length);
         int count = CaseFold.FoldUtf8(utf8, units);
         bytes = room.GetSpan(Encoding.UTF8.GetMaxByteCount(count));
         int length = Encoding.UTF8.GetBytes(units.AsSpan(0, count), bytes);
-        ArrayPool<char>.Shared.Return(units);
+        LargeArrayPool<char>.Shared.Return(units);
         return bytes.Slice(0, length);
     }
 
@@ -138,7 +138,7 @@ internal sealed class SpanPageIndexBuilder : IDisposable
     private const int RangeRows = 64;
 
     // The distinct entries of the page in hand: open addressing, 0 for an empty place.
-    private ulong[] _set = ArrayPool<ulong>.Shared.Rent(4096);
+    private ulong[] _set = LargeArrayPool<ulong>.Shared.Rent(4096);
     private int _mask = 4095, _count;
 
     private readonly Pooled<ulong>  _rangeKeys   = new();
@@ -179,7 +179,7 @@ internal sealed class SpanPageIndexBuilder : IDisposable
     private void Grow()
     {
         int     size = checked((_mask + 1) * 2);
-        ulong[] old  = _set, grown = ArrayPool<ulong>.Shared.Rent(size);
+        ulong[] old  = _set, grown = LargeArrayPool<ulong>.Shared.Rent(size);
         grown.AsSpan(0, size).Clear();
         int mask = size - 1;
         foreach (ulong entry in old.AsSpan(0, _mask + 1))
@@ -190,7 +190,7 @@ internal sealed class SpanPageIndexBuilder : IDisposable
             grown[at] = entry;
         }
         (_set, _mask) = (grown, mask);
-        ArrayPool<ulong>.Shared.Return(old);
+        LargeArrayPool<ulong>.Shared.Return(old);
     }
 
     /// <summary>Appends to <paramref name="output"/> the index of the page <paramref name="page"/> holds and has not written yet. Returns its length.</summary>
@@ -485,7 +485,7 @@ internal sealed class SpanPageIndexBuilder : IDisposable
     {
         ulong[] old = _set;
         _set = [];
-        if (old.Length > 0) ArrayPool<ulong>.Shared.Return(old);
+        if (old.Length > 0) LargeArrayPool<ulong>.Shared.Return(old);
         _rangeKeys.Dispose();
         _rangeBounds.Dispose();
         _shared.Dispose();

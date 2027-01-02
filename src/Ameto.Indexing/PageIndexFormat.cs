@@ -334,7 +334,7 @@ internal static class PageIndexFormat
         int grams = units.Length - length + 1;
         if (grams < window) return 0;
 
-        ulong[]? rented = grams > 256 ? ArrayPool<ulong>.Shared.Rent(grams) : null;
+        ulong[]? rented = grams > 256 ? LargeArrayPool<ulong>.Shared.Rent(grams) : null;
         Span<ulong> h = rented is null ? stackalloc ulong[256] : rented;
         h = h[..grams];
         for (int i = 0; i < grams; i++) h[i] = Gram(units.Slice(i, length));
@@ -355,7 +355,7 @@ internal static class PageIndexFormat
             }
         }
 
-        if (rented is not null) ArrayPool<ulong>.Shared.Return(rented);
+        if (rented is not null) LargeArrayPool<ulong>.Shared.Return(rented);
         return n;
     }
 

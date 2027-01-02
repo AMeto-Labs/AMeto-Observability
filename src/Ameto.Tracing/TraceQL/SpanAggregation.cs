@@ -1,6 +1,7 @@
 using System.Buffers;
 using System.Globalization;
 using System.Security.Cryptography;
+using Ameto.Core;
 using Ameto.Tracing.Storage;
 
 namespace Ameto.Tracing.TraceQL;
@@ -230,7 +231,7 @@ internal sealed class SpanGroupFolder : IDisposable
     private readonly Dictionary<string, string>? _serviceNamedAs;
     private readonly Dictionary<string, SpanGroupStats> _groups = new(StringComparer.Ordinal);
     private readonly Dictionary<string, SpanGroupStats>.AlternateLookup<ReadOnlySpan<char>> _lookup;
-    private char[] _buf = ArrayPool<char>.Shared.Rent(256);
+    private char[] _buf = LargeArrayPool<char>.Shared.Rent(256);
     private int _len;
 
     public SpanGroupFolder(IReadOnlyList<SpanGroupKey> keys)
@@ -338,7 +339,7 @@ internal sealed class SpanGroupFolder : IDisposable
     public void Dispose()
     {
         if (_buf.Length == 0) return;
-        ArrayPool<char>.Shared.Return(_buf);
+        LargeArrayPool<char>.Shared.Return(_buf);
         _buf = [];
     }
 
@@ -539,9 +540,9 @@ internal sealed class SpanGroupFolder : IDisposable
     private void Ensure(int more)
     {
         if (_len + more <= _buf.Length) return;
-        var bigger = ArrayPool<char>.Shared.Rent(Math.Max(_buf.Length * 2, _len + more));
+        var bigger = LargeArrayPool<char>.Shared.Rent(Math.Max(_buf.Length * 2, _len + more));
         _buf.AsSpan(0, _len).CopyTo(bigger);
-        ArrayPool<char>.Shared.Return(_buf);
+        LargeArrayPool<char>.Shared.Return(_buf);
         _buf = bigger;
     }
 
@@ -737,13 +738,13 @@ public readonly record struct SpanKeyPart(SpanKeyKind Kind, string? Text)
     internal static void HashOf(ReadOnlySpan<char> whole, bool fold, Span<char> hex)
     {
         char[]? upper = null;
-        byte[]  utf8  = ArrayPool<byte>.Shared.Rent(System.Text.Encoding.UTF8.GetMaxByteCount(whole.Length));
+        byte[]  utf8  = LargeArrayPool<byte>.Shared.Rent(System.Text.Encoding.UTF8.GetMaxByteCount(whole.Length));
         try
         {
             ReadOnlySpan<char> text = whole;
             if (fold)
             {
-                upper = ArrayPool<char>.Shared.Rent(whole.Length);
+                upper = LargeArrayPool<char>.Shared.Rent(whole.Length);
                 int u = whole.ToUpperInvariant(upper);
                 text  = upper.AsSpan(0, u);
             }
@@ -754,8 +755,8 @@ public readonly record struct SpanKeyPart(SpanKeyKind Kind, string? Text)
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(utf8);
-            if (upper is not null) ArrayPool<char>.Shared.Return(upper);
+            LargeArrayPool<byte>.Shared.Return(utf8);
+            if (upper is not null) LargeArrayPool<char>.Shared.Return(upper);
         }
     }
 }

@@ -79,10 +79,10 @@ public static class OtlpLogStreamParser
         // The resource's service.name, captured per resource, no further than the sink keeps it; its
         // buffer grows (rent, then return) for a long name, so the one to give back is whatever it holds
         // when the parse ends.
-        var svc  = new ServiceCapture { Buf = ArrayPool<byte>.Shared.Rent(256), Max = ServiceCaptureBytes(sink.MaxServiceNameBytes) };
-        var tmpl = new TemplateScratch { Small = ArrayPool<byte>.Shared.Rent(TemplateScratchBytes) };
-        byte[] trBuf = ArrayPool<byte>.Shared.Rent(32);    // traceId bytes (per record)
-        byte[] spBuf = ArrayPool<byte>.Shared.Rent(16);    // spanId bytes (per record)
+        var svc  = new ServiceCapture { Buf = LargeArrayPool<byte>.Shared.Rent(256), Max = ServiceCaptureBytes(sink.MaxServiceNameBytes) };
+        var tmpl = new TemplateScratch { Small = LargeArrayPool<byte>.Shared.Rent(TemplateScratchBytes) };
+        byte[] trBuf = LargeArrayPool<byte>.Shared.Rent(32);    // traceId bytes (per record)
+        byte[] spBuf = LargeArrayPool<byte>.Shared.Rent(16);    // spanId bytes (per record)
 
         int ingested = 0, dropped = 0;
         try
@@ -115,13 +115,13 @@ public static class OtlpLogStreamParser
             // already in the sink, and a sink that acts on the notification must hear it then too.
             if (ingested > 0) sink.NotifyBatchEnqueued();
 
-            ArrayPool<byte>.Shared.Return(svc.Buf);
-            ArrayPool<byte>.Shared.Return(tmpl.Small);
+            LargeArrayPool<byte>.Shared.Return(svc.Buf);
+            LargeArrayPool<byte>.Shared.Return(tmpl.Small);
             // The large template scratch is the GC's; what it was counted at goes back. A negative
             // count never throws.
             if (tmpl.Charged > 0) sink.ChargeScratch(-tmpl.Charged);
-            ArrayPool<byte>.Shared.Return(trBuf);
-            ArrayPool<byte>.Shared.Return(spBuf);
+            LargeArrayPool<byte>.Shared.Return(trBuf);
+            LargeArrayPool<byte>.Shared.Return(spBuf);
 
             // Scratch a request grew past this is let go, not kept on the thread for the next one
             // (see the protobuf parser).
@@ -694,8 +694,8 @@ public static class OtlpLogStreamParser
             // Rent first, then return — same reasoning as SegmentReader.ReadBlockInto. The buffer is
             // the parse's, returned in its finally, so a throw between the return and the reassignment
             // would have it returned twice and the pool would then lease one array to two owners.
-            byte[] grown = ArrayPool<byte>.Shared.Rent(want);
-            ArrayPool<byte>.Shared.Return(svc.Buf);
+            byte[] grown = LargeArrayPool<byte>.Shared.Rent(want);
+            LargeArrayPool<byte>.Shared.Return(svc.Buf);
             svc.Buf = grown;
         }
         if (!escaped)

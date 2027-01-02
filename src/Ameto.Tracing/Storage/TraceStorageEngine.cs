@@ -638,9 +638,9 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         // per-hold scratch is bounded by a literal the convention scan can read.
         int perHold = Math.Clamp(_maxSpansPerWriteHold, 1, 4_096);
         int scratch = Math.Min(perHold, count);
-        string[] names    = System.Buffers.ArrayPool<string>.Shared.Rent(Math.Min(scratch, 4_096));
-        string[] services = System.Buffers.ArrayPool<string>.Shared.Rent(Math.Min(scratch, 4_096));
-        bool[]   pooled   = System.Buffers.ArrayPool<bool>.Shared.Rent(Math.Min(2 * scratch, 8_192));
+        string[] names    = LargeArrayPool<string>.Shared.Rent(Math.Min(scratch, 4_096));
+        string[] services = LargeArrayPool<string>.Shared.Rent(Math.Min(scratch, 4_096));
+        bool[]   pooled   = LargeArrayPool<bool>.Shared.Rent(Math.Min(2 * scratch, 8_192));
         int  taken   = 0;
         bool entered = false;
         Exception? flushStartFault = null;
@@ -719,9 +719,9 @@ public sealed partial class TraceStorageEngine : ITraceProvider, ITraceStatsProv
         {
             Array.Clear(names, 0, scratch);    // the pool must not keep a tier's strings alive
             Array.Clear(services, 0, scratch);
-            System.Buffers.ArrayPool<string>.Shared.Return(names);
-            System.Buffers.ArrayPool<string>.Shared.Return(services);
-            System.Buffers.ArrayPool<bool>.Shared.Return(pooled);
+            LargeArrayPool<string>.Shared.Return(names);
+            LargeArrayPool<string>.Shared.Return(services);
+            LargeArrayPool<bool>.Shared.Return(pooled);
             if (entered) ExitEngine();
         }
     }
@@ -1610,8 +1610,8 @@ internal ref struct ItemSpanBatch : ISpanBatch
         int max = System.Text.Encoding.UTF8.GetMaxByteCount(s.Length);
         if (scratch is null || scratch.Length < max)
         {
-            if (scratch is not null) System.Buffers.ArrayPool<byte>.Shared.Return(scratch);
-            scratch = System.Buffers.ArrayPool<byte>.Shared.Rent(Math.Max(256, (s.Length + 1) * 3));
+            if (scratch is not null) LargeArrayPool<byte>.Shared.Return(scratch);
+            scratch = LargeArrayPool<byte>.Shared.Rent(Math.Max(256, (s.Length + 1) * 3));
         }
         int n = System.Text.Encoding.UTF8.GetBytes(s, scratch);
         return scratch.AsSpan(0, n);
@@ -1619,8 +1619,8 @@ internal ref struct ItemSpanBatch : ISpanBatch
 
     public void Dispose()
     {
-        if (_nameScratch    is not null) System.Buffers.ArrayPool<byte>.Shared.Return(_nameScratch);
-        if (_serviceScratch is not null) System.Buffers.ArrayPool<byte>.Shared.Return(_serviceScratch);
+        if (_nameScratch    is not null) LargeArrayPool<byte>.Shared.Return(_nameScratch);
+        if (_serviceScratch is not null) LargeArrayPool<byte>.Shared.Return(_serviceScratch);
         _nameScratch = _serviceScratch = null;
     }
 }

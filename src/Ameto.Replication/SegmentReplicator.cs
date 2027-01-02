@@ -160,7 +160,7 @@ public sealed class SegmentReplicator : IDisposable
         try
         {
             await using var stream = await resp.Content.ReadAsStreamAsync(readCts.Token);
-            byte[] rented = System.Buffers.ArrayPool<byte>.Shared.Rent(4096);
+            byte[] rented = LargeArrayPool<byte>.Shared.Rent(4096);
             try
             {
                 int filled = 0;
@@ -182,7 +182,7 @@ public sealed class SegmentReplicator : IDisposable
                 if (truncated) body += " …(body read timed out)";
                 return body.Length == 0 ? "(empty body)" : body;
             }
-            finally { System.Buffers.ArrayPool<byte>.Shared.Return(rented); }
+            finally { LargeArrayPool<byte>.Shared.Return(rented); }
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {

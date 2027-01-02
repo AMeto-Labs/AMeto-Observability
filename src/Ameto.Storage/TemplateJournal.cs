@@ -195,7 +195,7 @@ public sealed class TemplateJournal
     {
         int        most   = Encoding.UTF8.GetMaxByteCount(text.Length);
         byte[]?    rented = null;
-        Span<byte> utf8   = most <= 1024 ? stackalloc byte[1024] : rented = ArrayPool<byte>.Shared.Rent(most);
+        Span<byte> utf8   = most <= 1024 ? stackalloc byte[1024] : rented = LargeArrayPool<byte>.Shared.Rent(most);
         try
         {
             // An unpaired surrogate is written as U+FFFD, which is what bytes that are no UTF-8 decode to.
@@ -206,7 +206,7 @@ public sealed class TemplateJournal
         }
         finally
         {
-            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+            if (rented is not null) LargeArrayPool<byte>.Shared.Return(rented);
         }
     }
 

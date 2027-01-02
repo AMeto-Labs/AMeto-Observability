@@ -1496,7 +1496,7 @@ public sealed partial class StorageEngine
             // Returned only here: each level's array is read by the write it was handed to,
             // and that write runs inside the loop, so nothing below still holds one.
             for (int lvl = 0; lvl < LevelSegmentSlots; lvl++)
-                if (perLevel[lvl] is { } a) ArrayPool<int>.Shared.Return(a);
+                if (perLevel[lvl] is { } a) LargeArrayPool<int>.Shared.Return(a);
         }
 
         // ── MARKER LAST. Every level is on disk and fsynced (SegmentWriter.Finalise flushes to
@@ -1528,7 +1528,7 @@ public sealed partial class StorageEngine
     internal static void SplitOrderByLevel(HotTierSegment hot, int[]? order, int[]?[] perLevel, int[] counts)
     {
         int length = order?.Length ?? hot.Count; // null denotes the identity permutation
-        var levels = ArrayPool<byte>.Shared.Rent(length);
+        var levels = LargeArrayPool<byte>.Shared.Rent(length);
         try
         {
             for (int oi = 0; oi < length; oi++)
@@ -1540,7 +1540,7 @@ public sealed partial class StorageEngine
             }
 
             for (int lvl = 0; lvl < LevelSegmentSlots; lvl++)
-                if (counts[lvl] > 0) perLevel[lvl] = ArrayPool<int>.Shared.Rent(counts[lvl]);
+                if (counts[lvl] > 0) perLevel[lvl] = LargeArrayPool<int>.Shared.Rent(counts[lvl]);
 
             Span<int> fill = stackalloc int[LevelSegmentSlots];
             for (int oi = 0; oi < length; oi++)
@@ -1551,7 +1551,7 @@ public sealed partial class StorageEngine
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(levels);
+            LargeArrayPool<byte>.Shared.Return(levels);
         }
     }
 

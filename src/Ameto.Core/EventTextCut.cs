@@ -227,7 +227,7 @@ public static class EventTextCut
         // mapped log: it is walked where it lies, pinned for the walk (PinnedSpanMemoryManager), and not
         // copied. A copy would be megabytes rented for every such event, and kept by the pool after it.
         PinnedSpanMemoryManager view = _view ??= new PinnedSpanMemoryManager();
-        byte[] dest = ArrayPool<byte>.Shared.Rent(limit);   // last of what may fail before the try: nothing is rented and not returned
+        byte[] dest = LargeArrayPool<byte>.Shared.Rent(limit);   // last of what may fail before the try: nothing is rented and not returned
         try
         {
             fixed (byte* bytes = payload)
@@ -239,7 +239,7 @@ public static class EventTextCut
         }
         catch
         {
-            ArrayPool<byte>.Shared.Return(dest);
+            LargeArrayPool<byte>.Shared.Return(dest);
             throw;
         }
         finally

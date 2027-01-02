@@ -1,3 +1,4 @@
+using Ameto.Core;
 using System.Buffers;
 using System.Runtime.CompilerServices;
 
@@ -46,7 +47,7 @@ internal static class SpanScanOverSearch
         var to   = DateTimeOffset.FromUnixTimeMilliseconds(Math.DivRem(scan.ToNano,   1_000_000L, out long tr) + (tr > 0 ? 1 : 0));
 
         // A selected span is a reference in a rented array: a growing list would allocate as the spans come.
-        var  held     = ArrayPool<SpanRecord>.Shared.Rent(FirstHold);
+        var  held     = LargeArrayPool<SpanRecord>.Shared.Rent(FirstHold);
         int  count    = 0;
         long examined = 0;
         try
@@ -86,7 +87,7 @@ internal static class SpanScanOverSearch
         }
         finally
         {
-            ArrayPool<SpanRecord>.Shared.Return(held, clearArray: true);
+            LargeArrayPool<SpanRecord>.Shared.Return(held, clearArray: true);
         }
     }
 
@@ -122,9 +123,9 @@ internal static class SpanScanOverSearch
     /// <summary>A rented array twice the size, the <paramref name="count"/> spans held copied over, the old one returned.</summary>
     private static SpanRecord[] Grown(SpanRecord[] held, int count)
     {
-        var grown = ArrayPool<SpanRecord>.Shared.Rent(count * 2);
+        var grown = LargeArrayPool<SpanRecord>.Shared.Rent(count * 2);
         held.AsSpan(0, count).CopyTo(grown);
-        ArrayPool<SpanRecord>.Shared.Return(held, clearArray: true);
+        LargeArrayPool<SpanRecord>.Shared.Return(held, clearArray: true);
         return grown;
     }
 }

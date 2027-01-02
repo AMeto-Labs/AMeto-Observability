@@ -1,3 +1,4 @@
+using Ameto.Core;
 using System.Buffers;
 using System.Numerics;
 
@@ -727,7 +728,7 @@ public sealed class MetricAggregator : IMetricAggregator
     private static void Grow<T>(ref T[] array, int needed, bool clear)
     {
         if (array.Length >= needed) return;
-        var bigger = ArrayPool<T>.Shared.Rent(Math.Max(needed, Math.Max(16, array.Length * 2)));
+        var bigger = LargeArrayPool<T>.Shared.Rent(Math.Max(needed, Math.Max(16, array.Length * 2)));
         array.AsSpan().CopyTo(bigger);
         Return(array, clear);
         array = bigger;
@@ -735,7 +736,7 @@ public sealed class MetricAggregator : IMetricAggregator
 
     private static void Return<T>(T[] array, bool clear)
     {
-        if (array.Length > 0) ArrayPool<T>.Shared.Return(array, clearArray: clear);
+        if (array.Length > 0) LargeArrayPool<T>.Shared.Return(array, clearArray: clear);
     }
 
     /// <summary>
@@ -780,7 +781,7 @@ public sealed class MetricAggregator : IMetricAggregator
                 return new Grouping(labels, groupOf);
             }
 
-            var scratch = ArrayPool<string>.Shared.Rent(2 * MaxReducedPairs);
+            var scratch = LargeArrayPool<string>.Shared.Rent(2 * MaxReducedPairs);
             try
             {
                 return Build(series, groupBy, scratch);
@@ -788,7 +789,7 @@ public sealed class MetricAggregator : IMetricAggregator
             finally
             {
                 Array.Clear(scratch);
-                ArrayPool<string>.Shared.Return(scratch);
+                LargeArrayPool<string>.Shared.Return(scratch);
             }
         }
 
@@ -918,8 +919,8 @@ public sealed class MetricAggregator : IMetricAggregator
             int size = Math.Max(64, (int)BitOperations.RoundUpToPowerOf2((uint)Math.Max(1, (_count + 1) * 4)));
             Return(_keys, clear: false);
             Return(_cells, clear: false);
-            _keys  = ArrayPool<long>.Shared.Rent(size);
-            _cells = ArrayPool<int>.Shared.Rent(size);
+            _keys  = LargeArrayPool<long>.Shared.Rent(size);
+            _cells = LargeArrayPool<int>.Shared.Rent(size);
             _cells.AsSpan(0, size).Clear();
             _mask  = size - 1;
 

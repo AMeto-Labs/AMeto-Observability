@@ -866,7 +866,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
                 var logged = items;
 
                 walEpoch     = _wal.SeriesEpoch;      // read BEFORE the first resolution
-                seriesIndex  = ArrayPool<uint>.Shared.Rent(items.Length);
+                seriesIndex  = LargeArrayPool<uint>.Shared.Rent(items.Length);
                 int resolvedCount = 0;
 
                 for (int i = 0; i < items.Length; i++)
@@ -881,8 +881,8 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
                             // First refusal: the accepted set stops being the batch, so it has to
                             // be compacted — and the original ordinal of every survivor carried,
                             // because the exemplar pass indexes its handover by THAT.
-                            accepted   = ArrayPool<MetricIngestItem>.Shared.Rent(items.Length);
-                            accOrdinal = ArrayPool<int>.Shared.Rent(items.Length);
+                            accepted   = LargeArrayPool<MetricIngestItem>.Shared.Rent(items.Length);
+                            accOrdinal = LargeArrayPool<int>.Shared.Rent(items.Length);
                             items[..i].CopyTo(accepted);
                             for (int j = 0; j < i; j++) accOrdinal[j] = j;
                             accCount = i;
@@ -925,7 +925,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
                         // Rented, not allocated: an exemplar-carrying batch is a steady-state shape,
                         // not a one-off, and this must not put a per-batch array in front of the GC.
                         int ordinal  = accOrdinal is null ? j : accOrdinal[j];
-                        resolved   ??= ArrayPool<HotSeries?>.Shared.Rent(items.Length);
+                        resolved   ??= LargeArrayPool<HotSeries?>.Shared.Rent(items.Length);
                         resolved[ordinal] = series;
                         if (ordinal > lastResolved) lastResolved = ordinal;
                     }
@@ -987,7 +987,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
             if (resolved is not null)
             {
                 if (!exemplarsConsumed && lastResolved >= 0) resolved.AsSpan(0, lastResolved + 1).Clear();
-                ArrayPool<HotSeries?>.Shared.Return(resolved, clearArray: false);
+                LargeArrayPool<HotSeries?>.Shared.Return(resolved, clearArray: false);
             }
 
             // The same argument for the compaction array, on the rarer path that rented one:
@@ -999,12 +999,12 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
             if (accepted is not null)
             {
                 accepted.AsSpan(0, accCount).Clear();
-                ArrayPool<MetricIngestItem>.Shared.Return(accepted, clearArray: false);
+                LargeArrayPool<MetricIngestItem>.Shared.Return(accepted, clearArray: false);
             }
             if (accOrdinal is not null)
-                ArrayPool<int>.Shared.Return(accOrdinal, clearArray: false);
+                LargeArrayPool<int>.Shared.Return(accOrdinal, clearArray: false);
             if (seriesIndex is not null)
-                ArrayPool<uint>.Shared.Return(seriesIndex, clearArray: false);
+                LargeArrayPool<uint>.Shared.Return(seriesIndex, clearArray: false);
         }
     }
 
@@ -1119,17 +1119,17 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
                     // every newest-first answer.
                     if (ex.TimestampUnixNano > futureLimit) continue;
 
-                    run ??= ArrayPool<ExemplarSample>.Shared.Rent(64);
+                    run ??= LargeArrayPool<ExemplarSample>.Shared.Rent(64);
                     if (runCount == run.Length)
                     {
                         // A run as long as the ring cannot keep more than the ring holds anyway.
                         if (runCount >= ring.Capacity) FlushExemplarRun(ring, run, ref runCount);
                         else
                         {
-                            var bigger = ArrayPool<ExemplarSample>.Shared.Rent(run.Length * 2);
+                            var bigger = LargeArrayPool<ExemplarSample>.Shared.Rent(run.Length * 2);
                             run.AsSpan(0, runCount).CopyTo(bigger);
                             Array.Clear(run, 0, runCount);
-                            ArrayPool<ExemplarSample>.Shared.Return(run);
+                            LargeArrayPool<ExemplarSample>.Shared.Return(run);
                             run = bigger;
                         }
                     }
@@ -1152,7 +1152,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
             if (run is not null)
             {
                 Array.Clear(run, 0, runCount);
-                ArrayPool<ExemplarSample>.Shared.Return(run);
+                LargeArrayPool<ExemplarSample>.Shared.Return(run);
             }
         }
     }
@@ -1391,19 +1391,19 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
     }
 
     /// <summary>
-    /// What one point weighs in the tier, in the unit the memory budget is spent in.
+    /// What one point is charged against the tier's budget, which decides when the tier is flushed.
     ///
     /// <para>A POINT COUNT IS THE WRONG UNIT and that is the whole reason this exists: a
-    /// 16-bucket histogram point carries its own <c>long[]</c> and is 4.3x a scalar point
-    /// (measured: 346 B against 185 B resident), so the same 500 000-point ceiling is 20 MB of
-    /// gauges or 84 MB of histograms — on a host that was never asked how much it had.</para>
+    /// 16-bucket histogram point is several scalar points of work and of file, so the same
+    /// 500 000-point ceiling is a different tier for gauges and for histograms — on a host that was
+    /// never asked how much it had.</para>
     ///
-    /// <para><see cref="HotPointBytes"/> is the marginal cost of a scalar point, not the 40 bytes
-    /// <see cref="MetricDataPoint"/> measures: the points live in a <see cref="List{T}"/> that
-    /// grows by doubling, so a series holding N points owns between N and 2N slots. Measured at
-    /// 300 points a series (capacity 512): 75 B a point including the series' own share. The
-    /// bucket array, by contrast, is exact — the reconnaissance's gauge-to-histogram delta was
-    /// 153 B a point for 16 buckets against the 152 B this computes.</para>
+    /// <para><b>No longer a point's weight, since the tier packs its points.</b> These are
+    /// the bytes of a point as an object: 40 in a list that grows by doubling, and its own
+    /// <c>long[]</c>. In <see cref="PackedPoints"/> it takes some ten or twenty. The charge has stayed,
+    /// because it is the cadence of the flushes, and so the number and the size of the files, that is
+    /// reckoned in it: charged at its real weight, a tier of the same budget would hold five times the
+    /// points, for no less memory and a flush five times as long.</para>
     /// </summary>
     internal const int HotPointBytes       = 64;
     private  const int BucketArrayOverhead = 24;   // object header + length, on 64-bit
@@ -1685,9 +1685,9 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
 
     /// <summary>
     /// The query, for a caller that reads only <paramref name="fields"/>. With
-    /// <see cref="MetricPointFields.NoBuckets"/> the COLD read builds no bucket arrays (the hot
-    /// tier's points carry references to arrays that exist anyway, and are left as they are) —
-    /// every other field, series and point is the same answer.
+    /// <see cref="MetricPointFields.NoBuckets"/> no bucket arrays are built, neither for the points of
+    /// the files nor for those the hot tier holds packed: every other field, series and point is the
+    /// same answer.
     /// </summary>
     public async IAsyncEnumerable<MetricSeries> QueryAsync(
         string             metricName,
@@ -1709,7 +1709,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
             if (!MatchesLabels(key.Labels, labelMatchers)) continue;
             ct.ThrowIfCancellationRequested();
 
-            var points = series.GetPoints(fromNano, toNano);
+            var points = series.GetPoints(fromNano, toNano, buckets: fields != MetricPointFields.NoBuckets);
             if (points.Count == 0) continue;
 
             yield return new MetricSeries
@@ -1995,11 +1995,9 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
 
                     foreach (var (k, v) in _hot)
                     {
-                        // FromDrain, not the list constructor: the order is the series' own answer,
-                        // so nothing walks the points a second time under this lock.
-                        var points = v.Drain(out bool outOfOrder);
-                        if (points.Count > 0)
-                            snapshot.Add((k, HotSeries.FromDrain(points, v.Bounds, outOfOrder)));
+                        // The points as they are, packed: nothing walks them under this lock.
+                        if (v.Drain() is { } points)
+                            snapshot.Add((k, HotSeries.FromDrain(points, v.Bounds)));
                         else if (v.LastAppendUtcTicks < staleBefore)
                             (stale ??= []).Add(k);
                     }
@@ -2078,8 +2076,8 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
                         long nowTicks = _time.GetUtcNow().UtcTicks;
                         foreach (var (key, snap) in snapshot)
                         {
-                            // The snapshot's list is the one Drain handed over, and `live`'s is the
-                            // fresh one it left behind — two different lists, which is what makes
+                            // The snapshot's points are the ones Drain handed over, and `live`'s are
+                            // whatever came since — two different arrays, which is what makes
                             // appending into one while reading the other sound. GetOrAdd rather
                             // than a lookup because the stale sweep above may have evicted the key.
                             var live = _hot.GetOrAdd(key, static k => new HotSeries(k.Labels));
@@ -3524,7 +3522,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
     private static List<MetricDataPoint> StableSortedByTimestamp(List<MetricDataPoint> pts)
     {
         var src  = CollectionsMarshal.AsSpan(pts);
-        var keys = ArrayPool<(long Ts, int Index)>.Shared.Rent(src.Length);
+        var keys = LargeArrayPool<(long Ts, int Index)>.Shared.Rent(src.Length);
         try
         {
             for (int i = 0; i < src.Length; i++) keys[i] = (src[i].TimestampUnixNano, i);
@@ -3533,7 +3531,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
             for (int i = 0; i < src.Length; i++) sorted.Add(src[keys[i].Index]);
             return sorted;
         }
-        finally { ArrayPool<(long, int)>.Shared.Return(keys); }
+        finally { LargeArrayPool<(long, int)>.Shared.Return(keys); }
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
@@ -3592,7 +3590,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
         else if (points is MetricDataPoint[] array) all = array;
         else
         {
-            rented = ArrayPool<MetricDataPoint>.Shared.Rent(points.Count);
+            rented = LargeArrayPool<MetricDataPoint>.Shared.Rent(points.Count);
             for (int i = 0; i < points.Count; i++) rented[i] = points[i];
             all = rented.AsSpan(0, points.Count);
         }
@@ -3631,7 +3629,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
         }
         finally
         {
-            if (rented is not null) ArrayPool<MetricDataPoint>.Shared.Return(rented, clearArray: true);
+            if (rented is not null) LargeArrayPool<MetricDataPoint>.Shared.Return(rented, clearArray: true);
         }
     }
 
@@ -3701,8 +3699,8 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static List<MetricDataPoint> DownsampleUnsorted(ReadOnlySpan<MetricDataPoint> all, long bucketNanos, bool takeLast)
     {
-        var order  = ArrayPool<(long Key, int Index)>.Shared.Rent(all.Length);
-        var bucket = ArrayPool<MetricDataPoint>.Shared.Rent(all.Length);
+        var order  = LargeArrayPool<(long Key, int Index)>.Shared.Rent(all.Length);
+        var bucket = LargeArrayPool<MetricDataPoint>.Shared.Rent(all.Length);
         try
         {
             for (int i = 0; i < all.Length; i++) order[i] = (all[i].TimestampUnixNano / bucketNanos * bucketNanos, i);
@@ -3722,8 +3720,8 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
         }
         finally
         {
-            ArrayPool<(long, int)>.Shared.Return(order);
-            ArrayPool<MetricDataPoint>.Shared.Return(bucket, clearArray: true);
+            LargeArrayPool<(long, int)>.Shared.Return(order);
+            LargeArrayPool<MetricDataPoint>.Shared.Return(bucket, clearArray: true);
         }
     }
 
@@ -4346,42 +4344,33 @@ internal sealed class MetricMeta
     public ConcurrentDictionary<string, ConcurrentDictionary<string, byte>> LabelValues { get; } =
         new(StringComparer.Ordinal);
 
-    // Cardinality tracking sits on the ingest hot path — it runs once per data point, on
-    // every OTLP request, from every Kestrel thread at once. A HashSet behind a Monitor
-    // serialised all of them on one lock per metric name, and a CPU profile of the stand
-    // showed the contention (Monitor.Enter_Slowpath under MetricStorageEngine.Ingest).
-    // The steady state is "this series was already seen" — exporters re-send the same
-    // series every interval — so make that case a lock-free read and pay only for a
-    // genuinely new series. Count is tracked separately because ConcurrentDictionary.Count
-    // takes every lock in the table.
-    private readonly ConcurrentDictionary<int, byte> _seriesHashes = new();
-    private int _trackedCount;
+    // Every new series of the hot tier asks this, from every Kestrel thread at once, and the steady
+    // state is "already seen" — exporters re-send the same series every interval — so that case is a
+    // read without a lock, and so is a metric that has reached its cap.
+    private readonly SeriesHashes _seriesHashes = new();
 
-    public int Cardinality => Volatile.Read(ref _trackedCount);
+    public int Cardinality => _seriesHashes.Count;
 
     public void AddSeries(int labelSetHash)
     {
-        if (_seriesHashes.ContainsKey(labelSetHash)) return;                   // hot path, no lock
-        if (Volatile.Read(ref _trackedCount) >= _maxTrackedSeries) return;
-        if (_seriesHashes.TryAdd(labelSetHash, 0))
-            Interlocked.Increment(ref _trackedCount);
+        if (_seriesHashes.Contains(labelSetHash) || _seriesHashes.Count >= _maxTrackedSeries) return;
+        _seriesHashes.Add(labelSetHash, _maxTrackedSeries);
     }
 }
 
 internal sealed class HotSeries
 {
     /// <summary>
-    /// The most slots a drained series carries into its next life. A series that held 500 000
-    /// points used to keep a 500 000-slot array until the process died (see <see cref="Drain"/>);
-    /// carrying the FULL drained count instead would only shorten that to one flush interval,
-    /// and at 2 000 series x 300 points it measured 4 333 B still held per series. So the carry
-    /// is capped at a fill a steady exporter actually reaches between flushes — 15-second
-    /// scrapes across a 60-second cadence is four points — and a burst re-grows by doubling from
-    /// there, which costs a handful of small arrays and no retention at all.
+    /// The most bytes a drained series sets aside for its next life, as many as its points just took
+    /// below that. A series that held 500 000 points used to keep a 500 000-slot array until the process
+    /// died (see <see cref="Drain"/>); carrying the full size instead would only shorten that to one
+    /// flush interval. This is the fill a steady exporter reaches between flushes, and a burst re-grows
+    /// by doubling from there.
     /// </summary>
-    private const int MaxCarriedCapacity = 16;
+    private const int MaxCarriedBytes = 256;
 
-    private List<MetricDataPoint> _points;
+    private PackedPoints?                  _points;    // null while the series holds none
+    private readonly List<MetricDataPoint>? _list;     // instead of the above, in a series built over somebody's list
     private readonly object _lock = new();
 
     /// <summary>
@@ -4409,59 +4398,44 @@ internal sealed class HotSeries
     public MetricMeta? Meta { get; set; }
 
     /// <summary>
-    /// A new series starts with NO array, not with 64 slots. Sixty-four
-    /// <see cref="MetricDataPoint"/>s is 2 560 B reserved the moment a label set is first seen,
-    /// and the deployments this round exists for have tens of thousands of series that carry
-    /// four points a flush: 38 741 of them is ~99 MB of reservation for ~6 MB of points. The
-    /// list grows by doubling from its first add, which is a handful of small arrays per series
-    /// per flush and nothing that survives one.
+    /// A new series holds nothing until its first point: the deployments this exists for have tens of
+    /// thousands of series that carry four points a flush, and whatever is set aside for each is set
+    /// aside that many times.
     /// </summary>
-    public HotSeries(LabelSet labels)
-    {
-        _points = [];
-        Labels  = labels;
-    }
+    public HotSeries(LabelSet labels) => Labels = labels;
 
     /// <summary>
     /// A series over a list somebody else built — the rollup's batch, a test's. Nothing says that
-    /// list is in order, and <see cref="GetPoints"/> is how <c>MetricWriter</c> reads it, so the
-    /// order is established here with one pass, not assumed. (The drain's snapshot, whose list is
-    /// in ARRIVAL order, is built by <see cref="FromDrain"/> with the order the series reported.)
+    /// list is in order, and <c>MetricWriter</c> wants it so, so the order is established here with one
+    /// pass, not assumed. (The drain's snapshot is built by <see cref="FromDrain"/> over points that know
+    /// their own order.)
     /// </summary>
     public HotSeries(List<MetricDataPoint> points, double[]? bounds = null)
     {
-        _points = points;
-        Bounds  = bounds;
+        _list     = points;
+        Bounds    = bounds;
         _snapshot = true;   // a list somebody else built: nothing appends to it
 
         ReadOnlySpan<MetricDataPoint> all = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(points);
         for (int i = 1; i < all.Length; i++)
-            if (all[i].TimestampUnixNano < all[i - 1].TimestampUnixNano) { _outOfOrder = true; break; }
+            if (all[i].TimestampUnixNano < all[i - 1].TimestampUnixNano) { _listOutOfOrder = true; break; }
     }
 
-    private HotSeries(List<MetricDataPoint> points, double[]? bounds, bool outOfOrder)
+    private HotSeries(PackedPoints points, double[]? bounds)
     {
-        _points     = points;
-        Bounds      = bounds;
-        _outOfOrder = outOfOrder;
-        _snapshot   = true;
+        _points   = points;
+        Bounds    = bounds;
+        _snapshot = true;
     }
 
     /// <summary>
-    /// The flush's snapshot of a series: the list <see cref="Drain"/> handed over, with the order
-    /// Drain REPORTED for it rather than one found by walking it again.
-    ///
-    /// <para>The public constructor walks every point to learn whether the list is sorted, and
-    /// the drain calls this once per series while holding <c>_snapshotLock</c>'s WRITE lock —
-    /// the one lock ingest cannot get past — so a 500 000-point tier paid a second full pass over
-    /// its points there, for a fact the series already held: <see cref="_outOfOrder"/> is set by
-    /// exactly the <see cref="Append"/> whose timestamp goes backwards on the list being drained,
-    /// and cleared only when Drain starts a fresh one, so it IS "this list is unsorted", the
-    /// question the walk asked. The walking constructor stays for lists nobody has vouched for —
-    /// the rollup's batch, the tests'.</para>
+    /// The flush's snapshot of a series: the points <see cref="Drain"/> handed over, as they are. They
+    /// know whether they are in order (<see cref="PackedPoints.IsOutOfOrder"/>, set by exactly the
+    /// <see cref="Append"/> whose timestamp goes backwards), so nothing walks them to find out: the drain
+    /// calls this once per series under <c>_snapshotLock</c>'s WRITE lock, the one lock ingest cannot get
+    /// past.
     /// </summary>
-    public static HotSeries FromDrain(List<MetricDataPoint> drained, double[]? bounds, bool outOfOrder) =>
-        new(drained, bounds, outOfOrder);
+    public static HotSeries FromDrain(PackedPoints drained, double[]? bounds) => new(drained, bounds);
 
     /// <summary>
     /// THE ONE <see cref="LabelSet"/> INSTANCE THIS SERIES IS KNOWN BY — the same object the
@@ -4487,7 +4461,7 @@ internal sealed class HotSeries
     public long LastAppendUtcTicks => Volatile.Read(ref _lastAppendUtcTicks);
 
     /// <summary>Points held right now — 0 immediately after a <see cref="Drain"/>.</summary>
-    public int PointCount { get { lock (_lock) return _points.Count; } }
+    public int PointCount { get { lock (_lock) return _list?.Count ?? _points?.Count ?? 0; } }
 
     /// <summary>
     /// Filed in the engine's name index. Set once, under <c>_snapshotLock</c>, and never cleared:
@@ -4496,14 +4470,8 @@ internal sealed class HotSeries
     /// </summary>
     public bool Indexed { get; set; }
 
-    /// <summary>
-    /// Some point in <see cref="_points"/> is older than one appended before it. Points arrive in
-    /// the order <c>Ingest</c> sees them, which is chronological for a single exporter and not for
-    /// two interleaving on one series (or a retried batch), so <see cref="GetPoints"/> can only
-    /// binary-search the range while this is false. Cleared by <see cref="Drain"/>, which starts an
-    /// empty list. Read and written under <see cref="_lock"/>.
-    /// </summary>
-    private bool _outOfOrder;
+    /// <summary>Some point of <see cref="_list"/> is older than the one before it. The packed points know this of themselves.</summary>
+    private readonly bool _listOutOfOrder;
 
     /// <summary>
     /// Built over a list somebody handed over — the drain's (<see cref="FromDrain"/>), a rewrite's
@@ -4512,105 +4480,92 @@ internal sealed class HotSeries
     /// </summary>
     private readonly bool _snapshot;
 
-    public void Append(MetricDataPoint p, double[]? bounds, long nowUtcTicks)
+    private int _carry;   // what the first array of the next life is made for
+
+    public void Append(in MetricDataPoint p, double[]? bounds, long nowUtcTicks)
     {
         lock (_lock)
         {
             if (bounds is not null && Bounds is null) Bounds = bounds;
-            int n = _points.Count;
-            if (n > 0 && p.TimestampUnixNano < _points[n - 1].TimestampUnixNano) _outOfOrder = true;
-            _points.Add(p);
+            (_points ??= new PackedPoints(_carry)).Add(in p);
         }
         Volatile.Write(ref _lastAppendUtcTicks, nowUtcTicks);
     }
 
     /// <summary>
-    /// Hands the flush the list itself and starts this series over on a fresh one.
+    /// Hands the flush the points themselves and starts this series over; null when it holds none.
     ///
-    /// <para>It used to copy — <c>new List&lt;MetricDataPoint&gt;(_points)</c> then
-    /// <c>_points.Clear()</c> — which paid for the snapshot twice over. Once in allocation: a
-    /// second full copy of every point, per flush, on the path that already holds the engine's
-    /// write lock. And once, permanently, in retention: <see cref="List{T}.Clear"/> does not
-    /// shrink the backing array, so the series kept an array sized to the largest burst it had
-    /// ever seen for the life of the process, whether or not it ever reported again. Measured at
-    /// 12 565 B retained per series by a tier holding ZERO points — 54 % of the burst's heap
-    /// surviving the drain, which on the sandbox's 38 741 series is ~470 MB of gen2 nothing can
-    /// reclaim, in a container whose GC heap limit is 384 MB.</para>
+    /// <para>Nothing is copied, and nothing of a burst is kept: a list cleared in place held on to an array
+    /// sized to the largest burst the series had ever seen for the life of the process, 54 % of the burst's
+    /// heap surviving the drain on a tier holding ZERO points.</para>
     ///
-    /// <para>The handover is safe because the caller owns what it is given: the drained list goes
-    /// into a snapshot <see cref="HotSeries"/> that nothing else can reach, and the restore path
-    /// on a failed write appends into THIS object's new list while reading that one — two
-    /// different lists, which is the invariant the copy used to provide by brute force.</para>
-    ///
-    /// <para><paramref name="outOfOrder"/> is whether the list handed over is out of timestamp
-    /// order — hand it to <see cref="FromDrain"/>, which then need not walk the list to find
-    /// out.</para>
+    /// <para>The handover is safe because the caller owns what it is given: the drained points go into a
+    /// snapshot <see cref="HotSeries"/> that nothing else can reach, and the restore path on a failed write
+    /// appends into THIS object's new points while reading those.</para>
     /// </summary>
-    public List<MetricDataPoint> Drain(out bool outOfOrder)
+    public PackedPoints? Drain()
     {
         lock (_lock)
         {
             var drained = _points;
-            outOfOrder  = _outOfOrder;
-            _points     = new List<MetricDataPoint>(Math.Min(drained.Count, MaxCarriedCapacity));
-            _outOfOrder = false;
+            _carry  = Math.Min(drained?.Length ?? 0, MaxCarriedBytes);
+            _points = null;
             return drained;
         }
     }
 
     /// <summary>
-    /// The points in <c>[fromNano, toNano]</c>, oldest first, in a list the caller owns — the
-    /// query's answer and the writer's input (<c>MetricWriter</c>) alike.
-    ///
-    /// <para>This was <c>Where().OrderBy().ToList()</c> under the series lock: a filter over every
-    /// point, a full stable sort of a list that is ALREADY in order for every exporter alone on its
-    /// series, and a list grown by doubling. Now, while no append has gone backwards
-    /// (<see cref="_outOfOrder"/>), the range is found with two binary searches and copied once
-    /// into a list of exactly its size. An out-of-order series takes the slow path, which keeps
-    /// the old answer exactly: the in-range points ordered by timestamp, ties in arrival order.</para>
+    /// The points in <c>[fromNano, toNano]</c>, oldest first and, of one timestamp, in arrival order, in a
+    /// list the caller owns. Packed points are read after the lock is let go (see <see cref="PackedPoints"/>),
+    /// so a query holds no exporter back while it reads.
     /// </summary>
-    public List<MetricDataPoint> GetPoints(long fromNano, long toNano)
+    /// <param name="fromNano">The first timestamp asked for.</param>
+    /// <param name="toNano">The last one.</param>
+    /// <param name="buckets">False for a caller that reads no bucket counts: none are built for it.</param>
+    public List<MetricDataPoint> GetPoints(long fromNano, long toNano, bool buckets = true)
     {
+        PackedPoints.View view;
         lock (_lock)
         {
-            ReadOnlySpan<MetricDataPoint> all = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_points);
-            if (_outOfOrder) return SortedSlice(all, fromNano, toNano);
-
-            int lo = FirstAtOrAfter(all, fromNano);
-            int hi = toNano == long.MaxValue ? all.Length : FirstAtOrAfter(all, toNano + 1);
-            if (hi <= lo) return [];
-
-            var slice = new List<MetricDataPoint>(hi - lo);
-            slice.AddRange(all[lo..hi]);
-            return slice;
+            if (_list is not null) return Slice(System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_list), fromNano, toNano);
+            if (_points is null) return [];
+            view = _points.AsView();
         }
+        return view.Read(fromNano, toNano, buckets);
+    }
+
+    private List<MetricDataPoint> Slice(ReadOnlySpan<MetricDataPoint> all, long fromNano, long toNano)
+    {
+        if (_listOutOfOrder) return SortedSlice(all, fromNano, toNano);
+
+        int lo = FirstAtOrAfter(all, fromNano);
+        int hi = toNano == long.MaxValue ? all.Length : FirstAtOrAfter(all, toNano + 1);
+        if (hi <= lo) return [];
+
+        var slice = new List<MetricDataPoint>(hi - lo);
+        slice.AddRange(all[lo..hi]);
+        return slice;
     }
 
     /// <summary>
-    /// Every point, oldest first, for <c>MetricWriter</c> — IN PLACE when the list is in order,
-    /// which is every series but one two exporters interleave on; an out-of-order list comes back
-    /// as the sorted copy <see cref="GetPoints"/> would have made. The writer used to call
-    /// <see cref="GetPoints"/> twice per series (the file's time range, then the serialisation):
-    /// two full copies of every point it wrote, 2.4 MB per 512-series file of 60 points.
+    /// Every point, oldest first, for <c>MetricWriter</c>: a list somebody built IN PLACE when it is in
+    /// order and as a sorted copy when not, packed points read into <paramref name="scratch"/>, which the
+    /// writer keeps from one series to the next. The span is good until the next series is read into it.
     ///
-    /// <para><b>Only for a series nothing appends to.</b> The span is over this series' own list
-    /// and is read after the lock is released. The writer's input always is such a series: the
-    /// drain's snapshot (<see cref="FromDrain"/> — its list was handed over, and the live series
-    /// took a fresh one) or a rewrite's batch; never a series in <c>_hot</c>.</para>
+    /// <para><b>Only for a series nothing appends to.</b> The writer's input always is such a series: the
+    /// drain's snapshot (<see cref="FromDrain"/>) or a rewrite's batch; never a series in <c>_hot</c>.</para>
     /// </summary>
-    internal ReadOnlySpan<MetricDataPoint> PointsForWrite()
+    internal ReadOnlySpan<MetricDataPoint> PointsForWrite(PackedPoints.Scratch scratch)
     {
-        // The rule above, checked where it can be (#106 review, F3): a live series' list grows
+        // The rule above, checked where it can be (#106 review, F3): a live series' list grew
         // under the span — torn points written with no error.
         System.Diagnostics.Debug.Assert(_snapshot,
-            "PointsForWrite on a live series: its list can grow under the span the writer reads");
-        lock (_lock)
-        {
-            ReadOnlySpan<MetricDataPoint> all = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_points);
-            return _outOfOrder
-                ? System.Runtime.InteropServices.CollectionsMarshal.AsSpan(SortedSlice(all, long.MinValue, long.MaxValue))
-                : all;
-        }
+            "PointsForWrite on a live series: it can grow while the writer reads, and the file would not say what it left out");
+        if (_list is null) return _points is null ? default : _points.AsView().Read(scratch);
+        ReadOnlySpan<MetricDataPoint> all = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_list);
+        return _listOutOfOrder
+            ? System.Runtime.InteropServices.CollectionsMarshal.AsSpan(SortedSlice(all, long.MinValue, long.MaxValue))
+            : all;
     }
 
     /// <summary>First index whose timestamp is at or after <paramref name="nano"/>; the span is sorted.</summary>
@@ -4657,7 +4612,7 @@ internal sealed class HotSeries
     public MetricDataPoint? GetLatest()
     {
         lock (_lock)
-            return _points.Count > 0 ? _points[^1] : null;
+            return _list is { Count: > 0 } list ? list[^1] : _points is { Count: > 0 } points ? points.Last : null;
     }
 }
 

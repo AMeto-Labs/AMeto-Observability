@@ -6,6 +6,7 @@ using System.Text.Json;
 using Ameto.Core;
 using Ameto.Server;
 using Ameto.Storage;
+using Ameto.Testing;
 using MessagePack;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -525,6 +526,22 @@ public sealed class LogDeletionEndpointTests : IClassFixture<AmetoWebAppFactory>
         cache.Set(key, answer, cache.Generation);
         Assert.True(cache.TryGet(key, out var kept));
         Assert.Same(answer, kept);
+    }
+
+    /// <summary>A page that asks every few seconds asks for another window each time: what it was told before is not kept for ever.</summary>
+    [Fact]
+    public void An_answer_past_its_time_is_let_go_with_the_next_one()
+    {
+        var clock = new ManualTimeProvider();
+        var cache = new LogVolumeCountsCache(clock);
+        for (int i = 0; i < 100; i++)
+        {
+            cache.Set(new CountsCacheKey(MinBucket: i, MaxBucket: i + 10, BucketSeconds: 900, Service: null), new EventCountsResponse { Total = i }, cache.Generation);
+            clock.Advance(TimeSpan.FromSeconds(5));
+        }
+        Assert.InRange(cache.Count, 1, 9);   // twenty seconds of answers, and as many again until the next look
+        Assert.True(cache.TryGet(new CountsCacheKey(MinBucket: 97, MaxBucket: 107, BucketSeconds: 900, Service: null), out var fresh));
+        Assert.Equal(97, fresh.Total);
     }
 
     [Fact]

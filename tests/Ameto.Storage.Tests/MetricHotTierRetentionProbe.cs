@@ -31,7 +31,7 @@ public sealed class MetricHotTierRetentionProbe
     private readonly ITestOutputHelper _out;
     public MetricHotTierRetentionProbe(ITestOutputHelper o) => _out = o;
 
-    private const int SeriesCount = 2_000;
+    private const int SeriesCount = 500;       // few, with many points each: the points are ten bytes apiece, and a series' name and labels are not the subject
     private const int ChunkPoints = 10_000;   // one OTLP export's worth
 
     /// <summary>
@@ -44,7 +44,7 @@ public sealed class MetricHotTierRetentionProbe
     /// </summary>
     private static readonly int PointsPerSeries = (int)Math.Clamp(
         new MetricsOptions().EffectiveHotTierBytes * 3 / 4 / (SeriesCount * (long)MetricStorageEngine.HotPointBytes),
-        20, 400);
+        80, 1_600);
 
     [Fact]
     public async Task RetainedByAnEmptyTier_IsAFractionOfThePeak()
@@ -66,17 +66,17 @@ public sealed class MetricHotTierRetentionProbe
         _out.WriteLine($"  still held by an empty tier: {held    / 1048576.0,7:N1} MB  = {held / (double)SeriesCount,6:N0} B/series "
                      + $"(bracket {w.HeldMin(1) / 1048576.0:N1} .. {w.HeldMax(1) / 1048576.0:N1} MB)");
         _out.WriteLine($"  survived the drain         : {100.0 * held / peak,6:N1} %");
-        _out.WriteLine($"  released by the drain      : {released / 1048576.0,7:N1} MB against {points * 40L / 1048576.0:N1} MB of point structs");
+        _out.WriteLine($"  released by the drain      : {released / 1048576.0,7:N1} MB against {points * 10L / 1048576.0:N1} MB of packed points");
 
         // FLOOR-FREE OUTRIGHT, AND THE SHARPER OF THE TWO. Both readings are of the same process
         // seconds apart with the same engine in them, so no baseline appears in this figure at
-        // all. A drain must hand back at least the points it drained — 40 B a MetricDataPoint,
-        // before the list slack that is the actual subject here. With the arrays retained the
-        // heap after the drain was HIGHER than with the burst in it (measured on the revert:
-        // -0.8 MB "released"), because the snapshot's copy and the series' own array were live at
-        // once and only the copy went away.
-        Assert.True(released > points * 32L,
-            $"the drain released {released / 1048576.0:N1} MB of a {points * 40L / 1048576.0:N1} MB "
+        // all. A drain must hand back at least the points it drained — ten bytes each, packed,
+        // before the slack of the array they are in, which is the actual subject here. With the
+        // arrays retained the heap after the drain was HIGHER than with the burst in it (measured
+        // on the revert, when a point was 40 B of a list: -0.8 MB "released"). Half of the points is
+        // the bound: a flush leaves a megabyte of its own buffers in the pools, which is in both figures.
+        Assert.True(released > points * 4L,
+            $"the drain released {released / 1048576.0:N1} MB of a {points * 10L / 1048576.0:N1} MB "
           + "burst — the series are still holding their point arrays");
 
         // The round's bound: what an empty tier still holds must be under a quarter of the peak.
@@ -934,6 +934,7 @@ public sealed class MetricHotTierRetentionProbe
 
     private static void Feed(MetricStorageEngine engine, long baseNano)
     {
+        var random = new Random(7);      // no two values alike: a point takes the eight bytes of its value and two more
         var chunk = new List<MetricIngestItem>(ChunkPoints);
         for (int p = 0; p < PointsPerSeries; p++)
         {
@@ -946,7 +947,7 @@ public sealed class MetricHotTierRetentionProbe
                     Unit              = "ms",
                     Labels            = Labels(s),
                     TimestampUnixNano = baseNano + p * 15_000_000_000L,
-                    ScalarValue       = p,
+                    ScalarValue       = random.NextDouble(),
                 });
                 if (chunk.Count < ChunkPoints) continue;
                 Flush(engine, chunk);

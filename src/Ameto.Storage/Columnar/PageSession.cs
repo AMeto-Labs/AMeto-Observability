@@ -73,8 +73,8 @@ internal sealed class PageSession
         int words = (rows + 63) >> 6;
         if (_rowBits.Length < words)
         {
-            ulong[] grown = ArrayPool<ulong>.Shared.Rent(words);
-            if (_rowBits.Length > 0) ArrayPool<ulong>.Shared.Return(_rowBits);
+            ulong[] grown = LargeArrayPool<ulong>.Shared.Rent(words);
+            if (_rowBits.Length > 0) LargeArrayPool<ulong>.Shared.Return(_rowBits);
             _rowBits = grown;
         }
         var bits = _rowBits.AsSpan(0, words);
@@ -91,8 +91,8 @@ internal sealed class PageSession
         int words = (rows + 63) >> 6;
         if (_sureBits.Length < words)
         {
-            ulong[] grown = ArrayPool<ulong>.Shared.Rent(words);
-            if (_sureBits.Length > 0) ArrayPool<ulong>.Shared.Return(_sureBits);
+            ulong[] grown = LargeArrayPool<ulong>.Shared.Rent(words);
+            if (_sureBits.Length > 0) LargeArrayPool<ulong>.Shared.Return(_sureBits);
             _sureBits = grown;
         }
         _sureBits.AsSpan(0, words).Clear();
@@ -110,8 +110,8 @@ internal sealed class PageSession
         if (_stored.Length < length)
         {
             // Rented before the old one goes back: a rent that fails must leave this still owning it.
-            byte[] grown = ArrayPool<byte>.Shared.Rent(length);
-            if (_stored.Length > 0) ArrayPool<byte>.Shared.Return(_stored);
+            byte[] grown = LargeArrayPool<byte>.Shared.Rent(length);
+            if (_stored.Length > 0) LargeArrayPool<byte>.Shared.Return(_stored);
             _stored = grown;
         }
         return _stored;
@@ -131,17 +131,17 @@ internal sealed class PageSession
         session.Columns.Release();
         if (session._rowBits.Length > 0)
         {
-            ArrayPool<ulong>.Shared.Return(session._rowBits);
+            LargeArrayPool<ulong>.Shared.Return(session._rowBits);
             session._rowBits = [];
         }
         if (session._sureBits.Length > 0)
         {
-            ArrayPool<ulong>.Shared.Return(session._sureBits);
+            LargeArrayPool<ulong>.Shared.Return(session._sureBits);
             session._sureBits = [];
         }
         if (session._stored.Length > 0)
         {
-            ArrayPool<byte>.Shared.Return(session._stored);
+            LargeArrayPool<byte>.Shared.Return(session._stored);
             session._stored = [];
         }
         if (Interlocked.Increment(ref _idle) <= MaxIdle)

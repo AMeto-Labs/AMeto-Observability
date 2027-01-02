@@ -40,7 +40,7 @@ public static class HotTierScan
     {
         // Rented here, inside the frame the finally below protects, so a throw anywhere in
         // the collection (the predicate, a growth) still returns it.
-        var buf = ArrayPool<Candidate>.Shared.Rent(256);
+        var buf = LargeArrayPool<Candidate>.Shared.Rent(256);
         try
         {
             int n = Collect(current, frozen, pool, fromTicks, toTicks, afterTsTicks, afterIdRaw, forward, levels, headerPredicate, ref buf);
@@ -78,7 +78,7 @@ public static class HotTierScan
         }
         finally
         {
-            ArrayPool<Candidate>.Shared.Return(buf);
+            LargeArrayPool<Candidate>.Shared.Return(buf);
         }
     }
 
@@ -152,9 +152,9 @@ public static class HotTierScan
 
     private static void Grow(ref Candidate[] buf)
     {
-        var bigger = ArrayPool<Candidate>.Shared.Rent(buf.Length * 2);
+        var bigger = LargeArrayPool<Candidate>.Shared.Rent(buf.Length * 2);
         buf.AsSpan().CopyTo(bigger);
-        ArrayPool<Candidate>.Shared.Return(buf);
+        LargeArrayPool<Candidate>.Shared.Return(buf);
         buf = bigger;
     }
 

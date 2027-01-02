@@ -1,4 +1,5 @@
 using System.Buffers;
+using Ameto.Core;
 
 namespace Ameto.Tracing.Storage;
 
@@ -30,9 +31,9 @@ public sealed partial class TraceStorageEngine
         {
             _flushing    = flushing;
             _hot         = hot;
-            _blocks      = ArrayPool<HotBlock>.Shared.Rent(Math.Max(1, flushing.Starts.Blocks + hot.Starts.Blocks));
-            _flushingOut = ArrayPool<HotOutlier>.Shared.Rent(Math.Max(1, OutliersIn(flushing.Starts, fromNano, toNano)));
-            _hotOut      = ArrayPool<HotOutlier>.Shared.Rent(Math.Max(1, OutliersIn(hot.Starts,      fromNano, toNano)));
+            _blocks      = LargeArrayPool<HotBlock>.Shared.Rent(Math.Max(1, flushing.Starts.Blocks + hot.Starts.Blocks));
+            _flushingOut = LargeArrayPool<HotOutlier>.Shared.Rent(Math.Max(1, OutliersIn(flushing.Starts, fromNano, toNano)));
+            _hotOut      = LargeArrayPool<HotOutlier>.Shared.Rent(Math.Max(1, OutliersIn(hot.Starts,      fromNano, toNano)));
 
             _n  = AddBlocks(_blocks, 0,  run: 0, flushing.Count, flushing.Starts, fromNano, toNano);
             _n  = AddBlocks(_blocks, _n, run: 1, hot.Count,      hot.Starts,      fromNano, toNano);
@@ -96,9 +97,9 @@ public sealed partial class TraceStorageEngine
         public readonly void Return()
         {
             _draft.Dispose();
-            ArrayPool<HotBlock>.Shared.Return(_blocks);
-            ArrayPool<HotOutlier>.Shared.Return(_flushingOut);
-            ArrayPool<HotOutlier>.Shared.Return(_hotOut);
+            LargeArrayPool<HotBlock>.Shared.Return(_blocks);
+            LargeArrayPool<HotOutlier>.Shared.Return(_flushingOut);
+            LargeArrayPool<HotOutlier>.Shared.Return(_hotOut);
         }
     }
 
