@@ -874,3 +874,53 @@ jobs:
         uses: ./.github/actions/remember-passed
         with:
           mark: ${{ steps.seen.outputs.mark }}
+
+  # THE SERVER IN RUST, AND ONLY WHEN THE RELEASE TOUCHES IT.
+  #
+  # The checked-out commit is a merge in both cases this file runs for (a release's pull request, and
+  # main after it), and its first parent is what main was: the difference is what the release brings.
+  # Nothing here waits for these two jobs, and they wait for nobody.
+  rust-changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      server: ${{ steps.look.outputs.server }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 2
+      - id: look
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git diff --quiet HEAD^1 HEAD -- server; then server=false; else server=true; fi
+          echo "server=$server" | tee -a "$GITHUB_OUTPUT"
+
+  rust:
+    name: rust (${{ matrix.os }})
+    needs: rust-changes
+    if: ${{ needs.rust-changes.outputs.server == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+      - name: Has this job already passed on these files?
+        id: seen
+        uses: ./.github/actions/already-passed
+        with:
+          name: rust-${{ matrix.os }}
+      - if: ${{ steps.seen.outputs.passed != 'true' }}
+        uses: ./.github/actions/rust-checks
+      # The last step, and only after tests that ran and passed.
+      - name: Remember that this job passed on these files
+        if: ${{ success() && steps.seen.outputs.passed != 'true' }}
+        uses: ./.github/actions/remember-passed
+        with:
+          mark: ${{ steps.seen.outputs.mark }}
