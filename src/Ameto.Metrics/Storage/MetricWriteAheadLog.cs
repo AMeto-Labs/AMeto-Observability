@@ -1307,7 +1307,7 @@ internal sealed unsafe partial class MetricWriteAheadLog : IDisposable
     {
         if (items.IsEmpty) return;
 
-        uint[] rented = ArrayPool<uint>.Shared.Rent(items.Length);
+        uint[] rented = LargeArrayPool<uint>.Shared.Rent(items.Length);
         try
         {
             long epoch = SeriesEpoch;
@@ -1315,7 +1315,7 @@ internal sealed unsafe partial class MetricWriteAheadLog : IDisposable
             AppendResolved(items, rented.AsSpan(0, items.Length), epoch);
             PreGrowIfClaimed();
         }
-        finally { ArrayPool<uint>.Shared.Return(rented); }
+        finally { LargeArrayPool<uint>.Shared.Return(rented); }
     }
 
     /// <summary>
@@ -1382,7 +1382,7 @@ internal sealed unsafe partial class MetricWriteAheadLog : IDisposable
         ulong   crcGeneration = 0;
         if (_checksummed && !preResolved.IsEmpty)
         {
-            crcs          = ArrayPool<uint>.Shared.Rent(items.Length);
+            crcs          = LargeArrayPool<uint>.Shared.Rent(items.Length);
             crcGeneration = Volatile.Read(ref _generation);
         }
 
@@ -1422,7 +1422,7 @@ internal sealed unsafe partial class MetricWriteAheadLog : IDisposable
                 lock (_resizeLock) GrowTo(needed);
             }
         }
-        finally { if (crcs is not null) ArrayPool<uint>.Shared.Return(crcs); }
+        finally { if (crcs is not null) LargeArrayPool<uint>.Shared.Return(crcs); }
     }
 
     /// <summary>
@@ -2569,8 +2569,8 @@ internal sealed unsafe partial class MetricWriteAheadLog : IDisposable
                     {
                         if (scratch is null || scratch.Length < len)
                         {
-                            if (scratch is not null) ArrayPool<byte>.Shared.Return(scratch);
-                            scratch = ArrayPool<byte>.Shared.Rent((int)len);
+                            if (scratch is not null) LargeArrayPool<byte>.Shared.Return(scratch);
+                            scratch = LargeArrayPool<byte>.Shared.Rent((int)len);
                         }
                         body = scratch;
                     }
@@ -2614,7 +2614,7 @@ internal sealed unsafe partial class MetricWriteAheadLog : IDisposable
                 cleanEnd = fs.Position;   // this record parsed whole; the boundary is here
             }
         }
-        finally { if (scratch is not null) ArrayPool<byte>.Shared.Return(scratch); }
+        finally { if (scratch is not null) LargeArrayPool<byte>.Shared.Return(scratch); }
 
         return bodies;
     }

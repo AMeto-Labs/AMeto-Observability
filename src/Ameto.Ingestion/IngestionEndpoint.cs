@@ -954,7 +954,7 @@ public sealed class IngestionEndpoint
         }
         finally
         {
-            if (cutTemplate is not null) ArrayPool<byte>.Shared.Return(cutTemplate);
+            if (cutTemplate is not null) LargeArrayPool<byte>.Shared.Return(cutTemplate);
         }
         return true;
     }
@@ -973,7 +973,7 @@ public sealed class IngestionEndpoint
     private ReadOnlySpan<byte> CutTemplate(ReadOnlySpan<byte> templateUtf8, out byte[]? rented, out int was)
     {
         rented = null;   // the caller's only once the cut is done: a cut that throws leaves it nothing to return
-        byte[] cut = ArrayPool<byte>.Shared.Rent(_maxMessageBytes);
+        byte[] cut = LargeArrayPool<byte>.Shared.Rent(_maxMessageBytes);
         int    length;
         try
         {
@@ -982,7 +982,7 @@ public sealed class IngestionEndpoint
         }
         catch
         {
-            ArrayPool<byte>.Shared.Return(cut);
+            LargeArrayPool<byte>.Shared.Return(cut);
             throw;
         }
         rented = cut;
@@ -1011,7 +1011,7 @@ public sealed class IngestionEndpoint
         catch (Exception ex) when (ex is not OutOfMemoryException) { return exception; }
         if (length == 0)
         {
-            ArrayPool<byte>.Shared.Return(cut);
+            LargeArrayPool<byte>.Shared.Return(cut);
             return exception;
         }
         rented = cut;
@@ -1205,8 +1205,8 @@ public sealed class IngestionEndpoint
         }
         finally
         {
-            if (cutTemplate is not null)  ArrayPool<byte>.Shared.Return(cutTemplate);
-            if (cutException is not null) ArrayPool<byte>.Shared.Return(cutException);
+            if (cutTemplate is not null)  LargeArrayPool<byte>.Shared.Return(cutTemplate);
+            if (cutException is not null) LargeArrayPool<byte>.Shared.Return(cutException);
         }
         return true;
     }

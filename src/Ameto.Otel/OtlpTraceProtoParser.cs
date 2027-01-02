@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Buffers.Text;
 using System.Text;
 using MessagePack;
+using Ameto.Core;
 using Ameto.Tracing;
 
 namespace Ameto.Otel;
@@ -753,7 +754,7 @@ public static class OtlpTraceProtoParser
     {
         // Decoding never yields more chars than there are bytes: an invalid sequence becomes one
         // U+FFFD per maximal invalid subsequence, and a valid sequence is never longer in UTF-16.
-        char[] chars = ArrayPool<char>.Shared.Rent(utf8.Length);
+        char[] chars = LargeArrayPool<char>.Shared.Rent(utf8.Length);
         try
         {
             int n = Encoding.UTF8.GetChars(utf8, chars);
@@ -761,7 +762,7 @@ public static class OtlpTraceProtoParser
         }
         finally
         {
-            ArrayPool<char>.Shared.Return(chars);
+            LargeArrayPool<char>.Shared.Return(chars);
         }
     }
 }

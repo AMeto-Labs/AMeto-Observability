@@ -543,7 +543,7 @@ public sealed partial class StorageEngine
         }
         finally
         {
-            if (rented is not null) System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+            if (rented is not null) LargeArrayPool<byte>.Shared.Return(rented);
         }
     }
 
@@ -604,7 +604,7 @@ public sealed partial class StorageEngine
             if (rented is not null && length == 0)
             {
                 // Well-formed, and nothing a reader takes for an exception: there is no text to keep.
-                System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+                LargeArrayPool<byte>.Shared.Return(rented);
                 rented   = null;
                 readable = false;
             }

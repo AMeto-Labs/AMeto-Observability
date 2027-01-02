@@ -4,9 +4,10 @@ using System.Runtime.InteropServices;
 namespace Ameto.Core;
 
 /// <summary>
-/// The span ring's payload arena: one contiguous address range whose pages are paid for only as
-/// the buffer actually grows into them. (It was written for the log ingest ring, which is gone:
-/// logs are written straight into the store by the request that carries them.)
+/// One contiguous address range whose pages are paid for only as its owner actually grows into them:
+/// the span ring's payload arena, and a chunk or an exception block of the log store's hot tier. (It
+/// was written for the log ingest ring, which is gone: logs are written straight into the store by the
+/// request that carries them.)
 ///
 /// <para>Why this exists. The arena was sized to the back-pressure ceiling — 512 MB by default —
 /// on the assumption stated in the log ingest ring that it was "reserved virtual
@@ -162,7 +163,14 @@ internal sealed unsafe class SlabArena : IDisposable
     /// <paramref name="reserve"/> false takes the plain-allocation path on every platform — the
     /// one Linux always takes — so a test on Windows can reach it.
     /// </summary>
-    internal static SlabArena Create(nuint bytes, nuint commitChunk, bool reserve)
+    /// <param name="bytes">The whole range.</param>
+    /// <param name="commitChunk">How much more is committed at a time.</param>
+    /// <param name="reserve">See above.</param>
+    /// <param name="disableHugePages">
+    /// False leaves a plain allocation on Linux as the allocator gave it, with no <c>madvise</c>: for a
+    /// range that is filled from the start and not in scattered slabs.
+    /// </param>
+    internal static SlabArena Create(nuint bytes, nuint commitChunk, bool reserve, bool disableHugePages = true)
     {
         if (reserve && OperatingSystem.IsWindows())
         {
@@ -176,7 +184,7 @@ internal sealed unsafe class SlabArena : IDisposable
         // fault in on first touch. On Linux it is also opted out of transparent huge pages, one
         // syscall at creation, so that stays true per 4 KB page (see the class remarks).
         byte* plain = (byte*)NativeMemory.Alloc(bytes);
-        int optOut = OperatingSystem.IsLinux()
+        int optOut = disableHugePages && OperatingSystem.IsLinux()
             ? DisableHugePages((nuint)plain, bytes, (nuint)Environment.SystemPageSize)
             : NoHugePageOptOut;
         return new SlabArena(plain, bytes, bytes, reserved: false, committed: bytes, hugePageOptOut: optOut);

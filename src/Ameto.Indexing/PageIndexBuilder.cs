@@ -105,9 +105,9 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
 
     // The pages already ended: their filters end to end, their ranges end to end, and four sizes
     // a page — the fourth the bytes of its ranges, with PageIndexFormat.RangesCut where they were cut.
-    private byte[] _filters = ArrayPool<byte>.Shared.Rent(64 * 1024);
+    private byte[] _filters = LargeArrayPool<byte>.Shared.Rent(64 * 1024);
     private int    _filtersLength;
-    private byte[] _rangeBlocks = ArrayPool<byte>.Shared.Rent(1024);
+    private byte[] _rangeBlocks = LargeArrayPool<byte>.Shared.Rent(1024);
     private int    _rangeBlocksLength;
     private int[]  _sizes = new int[4 * 64];
     private int    _pages;
@@ -283,9 +283,9 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
     /// <summary>A pooled buffer of at least <paramref name="need"/> bytes with the first <paramref name="held"/> of the old one, which goes back to the pool.</summary>
     private static void Grow(ref byte[] buffer, int held, int need)
     {
-        byte[] grown = ArrayPool<byte>.Shared.Rent(Math.Max(need, buffer.Length * 2));
+        byte[] grown = LargeArrayPool<byte>.Shared.Rent(Math.Max(need, buffer.Length * 2));
         buffer.AsSpan(0, held).CopyTo(grown);
-        ArrayPool<byte>.Shared.Return(buffer);
+        LargeArrayPool<byte>.Shared.Return(buffer);
         buffer = grown;
     }
 
@@ -376,8 +376,8 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
         int lead      = checked(4 + PageIndexFormat.HeaderSize + directory + buckets + names + texts);
         int length    = checked(lead - 4 + _filtersLength + _rangeBlocksLength + 4);
 
-        byte[]  head   = ArrayPool<byte>.Shared.Rent(lead);
-        ulong[] sorted = ArrayPool<ulong>.Shared.Rent(Math.Max(1, Math.Max(known, Math.Max(named, texted))));
+        byte[]  head   = LargeArrayPool<byte>.Shared.Rent(lead);
+        ulong[] sorted = LargeArrayPool<ulong>.Shared.Rent(Math.Max(1, Math.Max(known, Math.Max(named, texted))));
         try
         {
             var span = head.AsSpan(0, lead);
@@ -430,8 +430,8 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(head);
-            ArrayPool<ulong>.Shared.Return(sorted);
+            LargeArrayPool<byte>.Shared.Return(head);
+            LargeArrayPool<ulong>.Shared.Return(sorted);
         }
 
         if (_malformedExceptions > 0 && _log is { } log && log.IsEnabled(Microsoft.Extensions.Logging.LogLevel.Warning))
@@ -843,7 +843,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
         if (folded.Length <= MemoWidth)
         {
             int slot = (int)(hash & (MemoSlots - 1));
-            _memo ??= ArrayPool<byte>.Shared.Rent(MemoSlots * MemoWidth);
+            _memo ??= LargeArrayPool<byte>.Shared.Rent(MemoSlots * MemoWidth);
             var kept = _memo.AsSpan(slot * MemoWidth, MemoWidth);
             if (_memoLength[slot] == folded.Length && kept[..folded.Length].SequenceEqual(folded)) return;
             folded.CopyTo(kept);
@@ -892,11 +892,11 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
         _texts.Release();
         _trigrams.Release();
         _grams.Release();
-        ArrayPool<byte>.Shared.Return(_filters);
-        ArrayPool<byte>.Shared.Return(_rangeBlocks);
+        LargeArrayPool<byte>.Shared.Return(_filters);
+        LargeArrayPool<byte>.Shared.Return(_rangeBlocks);
         if (_memo is not null)
         {
-            ArrayPool<byte>.Shared.Return(_memo);   // uncleared: a slot counts only by _memoLength, which every builder starts empty
+            LargeArrayPool<byte>.Shared.Return(_memo);   // uncleared: a slot counts only by _memoLength, which every builder starts empty
             _memo = null;
         }
         _filters     = [];
@@ -1069,7 +1069,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
             {
                 int bytes = PageIndexFormat.FilterBytes(most, bitsPerEntry);
                 if (bytes == 0) return;
-                _bits = ArrayPool<byte>.Shared.Rent(bytes);
+                _bits = LargeArrayPool<byte>.Shared.Rent(bytes);
                 _bits.AsSpan(0, bytes).Clear();
                 _set.WriteTo(_bits.AsSpan(0, bytes), probes);
                 _set.Clear();
@@ -1094,7 +1094,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
         {
             _set.Clear();
             if (_bytes == 0) return;
-            ArrayPool<byte>.Shared.Return(_bits);
+            LargeArrayPool<byte>.Shared.Return(_bits);
             _bits  = [];
             _bytes = 0;
         }
@@ -1121,7 +1121,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
 
         public Set64(int capacity)
         {
-            _slots = ArrayPool<ulong>.Shared.Rent(capacity);
+            _slots = LargeArrayPool<ulong>.Shared.Rent(capacity);
             _mask  = capacity - 1;
             _count = 0;
             _zero  = false;
@@ -1184,7 +1184,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
         {
             ulong[] old      = _slots;
             int     capacity = (_mask + 1) * 2;
-            ulong[] grown    = ArrayPool<ulong>.Shared.Rent(capacity);
+            ulong[] grown    = LargeArrayPool<ulong>.Shared.Rent(capacity);
             grown.AsSpan(0, capacity).Clear();
 
             int mask = capacity - 1;
@@ -1196,7 +1196,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
                 while (grown[i] != 0) i = (i + 1) & mask;
                 grown[i] = hash;
             }
-            ArrayPool<ulong>.Shared.Return(old);
+            LargeArrayPool<ulong>.Shared.Return(old);
             _slots = grown;
             _mask  = mask;
         }
@@ -1230,7 +1230,7 @@ public sealed class PageIndexBuilder : IndexWalk, ISegmentIndexSink, IReadyPageS
 
         public void Release()
         {
-            if (_slots.Length != 0) ArrayPool<ulong>.Shared.Return(_slots);
+            if (_slots.Length != 0) LargeArrayPool<ulong>.Shared.Return(_slots);
             _slots = [];
             _mask  = -1;
             _count = 0;
