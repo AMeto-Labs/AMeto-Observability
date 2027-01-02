@@ -87,6 +87,9 @@ Compression=lzma2/max
 SolidCompression=yes
 ; Program Files + service registration both require elevation.
 PrivilegesRequired=admin
+; One setup at a time: two would fill the same folder, as where somebody runs setup.exe while an update from
+; Settings is at work. Global: that one runs in the session of the services. A silent second one ends with code 1.
+SetupMutex=AmetoSetup,Global\AmetoSetup
 ; .NET 11 supports Windows 10 1607+ / Server 2016+.
 MinVersion=10.0.14393
 
@@ -169,6 +172,7 @@ var
   NewFolder:      String;  // the one of the two that this setup fills
   NotSwitched:    Boolean; // the launcher could not take the place of the old one
   WasOneFile:     Boolean; // the server was one file, with its pages and two libraries beside it
+  Ended:          Boolean; // setup has come to its last step
 
 function IsValidPort(const S: String): Boolean;
 var
@@ -517,18 +521,42 @@ end;
 function MoveFileEx(Existing, New: String; Flags: LongWord): Boolean;
   external 'MoveFileExW@kernel32.dll stdcall';
 
-{ The folder that Ameto.Server.exe starts the server from, in the words of the launcher itself. Empty where there is
-  none, or it is the server of 1.1.1 and earlier or of the zip, which is one file. }
-function FolderInUse: String;
+{ Whether Ameto.Server.exe is the server of 1.1.1 and earlier or of the zip, which is one file. The size is the one in
+  the folder's own entry: a file that somebody holds cannot be opened to ask. }
+function IsOneFile: Boolean;
+var
+  Found: TFindRec;
+begin
+  Result := False;
+  if not FindFirst(ExpandConstant('{app}\{#ExeName}'), Found) then Exit;
+  Result := (Found.SizeHigh > 0) or (Found.SizeLow > MaxLauncherSize);
+  FindClose(Found);
+end;
+
+{ The one of the two folders that Ameto.Server.exe starts the server from, in the words of the launcher itself. Empty
+  where there is no launcher, or the server is one file or beside it, as after install.ps1. False where a launcher is
+  there and does not tell, because somebody holds it or it is damaged: the server may run from either folder then, and
+  neither may be touched. }
+function FolderInUse(var Folder: String): Boolean;
 var
   Launcher: AnsiString;
-  Size: Integer;
+  Attempt: Integer;
 begin
-  Result := '';
-  if not FileSize(ExpandConstant('{app}\{#ExeName}'), Size) or (Size > MaxLauncherSize) then Exit;
-  if not LoadStringFromFile(ExpandConstant('{app}\{#ExeName}'), Launcher) then Exit;
-  if Pos('{#FolderA}\Ameto.Server.dll', Launcher) > 0 then Result := '{#FolderA}';
-  if Pos('{#FolderB}\Ameto.Server.dll', Launcher) > 0 then Result := '{#FolderB}';
+  Result := True;
+  Folder := '';
+  if not FileExists(ExpandConstant('{app}\{#ExeName}')) or IsOneFile then Exit;
+  { A scanner may hold it for a moment. }
+  for Attempt := 1 to 10 do
+  begin
+    if LoadStringFromLockedFile(ExpandConstant('{app}\{#ExeName}'), Launcher) and (Pos('Ameto.Server.dll', Launcher) > 0) then
+    begin
+      if Pos('{#FolderA}\Ameto.Server.dll', Launcher) > 0 then Folder := '{#FolderA}';
+      if Pos('{#FolderB}\Ameto.Server.dll', Launcher) > 0 then Folder := '{#FolderB}';
+      Exit;
+    end;
+    Sleep(500);
+  end;
+  Result := False;
 end;
 
 function ProgramFolder(Param: String): String;
@@ -587,12 +615,18 @@ end;
 { The server runs on while the new one is put beside it. }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Size: Integer;
+  InUse: String;
 begin
-  Result     := '';
-  NewFolder  := '{#FolderA}';
-  if FolderInUse = NewFolder then NewFolder := '{#FolderB}';
-  WasOneFile := FileSize(ExpandConstant('{app}\{#ExeName}'), Size) and (Size > MaxLauncherSize);
+  Result := '';
+  if not FolderInUse(InUse) then
+  begin
+    Result := 'Setup cannot read ' + ExpandConstant('{app}\{#ExeName}') + ', which names the folder the server runs from. ' +
+      'Nothing was changed. Close the program that holds this file and run Setup again. If the file is damaged, stop ' +
+      'the service {#ServiceName}, delete the file and run Setup again.';
+    Exit;
+  end;
+  if InUse = '{#FolderA}' then NewFolder := '{#FolderB}' else NewFolder := '{#FolderA}';
+  WasOneFile := IsOneFile;
   { Of an upgrade that was killed, or of one before the last that could not remove it. }
   RemoveFolder(NewFolder);
 end;
@@ -617,15 +651,20 @@ end;
 { What is of the version before: its folder, or what the server as one file had beside it. Not where that version is
   still the one that runs: somebody has told setup to go on without the launcher. }
 procedure RemoveOldProgram;
+var
+  InUse: String;
 begin
-  if FolderInUse <> NewFolder then Exit;
+  if not FolderInUse(InUse) or (InUse <> NewFolder) then Exit;
   if NewFolder = '{#FolderA}' then RemoveFolder('{#FolderB}') else RemoveFolder('{#FolderA}');
   if WasOneFile then RemoveProgram(ProgramFolder('') + '\program.txt', ExpandConstant('{app}'), True);
 end;
 
-{ Setup that ends before its last step, as on a file it cannot replace, leaves no stopped server behind. }
+{ Setup that ends before its last step, as on a file it cannot replace, leaves no stopped server behind. And the server
+  of 1.1.1 and earlier, where it has started this setup from Settings, waits to be stopped: until then it takes the
+  update to be at work, and offers no other. Setup stopped it always then, so it is started anew here too. }
 procedure DeinitializeSetup;
 begin
+  if WasOneFile and not Ended and not Stopped and WizardSilent and ServiceExists then StopService;
   if Stopped then StartService;
 end;
 
@@ -735,6 +774,7 @@ var
   DataDir, ConfigPath, ExePath, Port, BinPath, StartedAt, OldDir, Args: String;
 begin
   if CurStep <> ssPostInstall then Exit;
+  Ended      := True;
 
   Port       := GetPort('');
   DataDir    := GetDataDir('');
