@@ -189,9 +189,9 @@ public sealed class AlertGroup : IEquatable<AlertGroup>
         {
             if (i > 0) sha.AppendData(separator);
             if (parts[i] is not { } p) { sha.AppendData(absent); continue; }
-            byte[] utf8 = ArrayPool<byte>.Shared.Rent(Encoding.UTF8.GetByteCount(p));
+            byte[] utf8 = LargeArrayPool<byte>.Shared.Rent(Encoding.UTF8.GetByteCount(p));
             try { sha.AppendData(utf8, 0, Encoding.UTF8.GetBytes(p, utf8)); }
-            finally { ArrayPool<byte>.Shared.Return(utf8); }
+            finally { LargeArrayPool<byte>.Shared.Return(utf8); }
         }
         Span<byte> hash = stackalloc byte[32];
         sha.GetHashAndReset(hash);

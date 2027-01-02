@@ -313,7 +313,7 @@ public sealed partial class StringInternPool
         // Decode UTF-8 → chars for the ordinal lookup. Short by nature ⇒ stack; pool the rare long one,
         // and a very long one is decoded into its own string (see DecodeInPlaceBytes).
         if (utf8.Length > DecodeInPlaceBytes) return Intern(Decode(utf8), out canonical, ref share, service);
-        char[]? rented = utf8.Length > 512 ? System.Buffers.ArrayPool<char>.Shared.Rent(utf8.Length) : null;
+        char[]? rented = utf8.Length > 512 ? LargeArrayPool<char>.Shared.Rent(utf8.Length) : null;
         Span<char> chars = rented ?? stackalloc char[utf8.Length];
         int charCount = DecodeInto(utf8, chars);
         var key = chars[..charCount];
@@ -335,7 +335,7 @@ public sealed partial class StringInternPool
         }
         finally
         {
-            if (rented is not null) System.Buffers.ArrayPool<char>.Shared.Return(rented);
+            if (rented is not null) LargeArrayPool<char>.Shared.Return(rented);
         }
     }
 
@@ -363,7 +363,7 @@ public sealed partial class StringInternPool
         if (utf8.IsEmpty) { canonical = string.Empty; return -1; }
 
         if (utf8.Length > DecodeInPlaceBytes) return InternOrCarry(Decode(utf8), out canonical, carryFrom, out carriedFrom);
-        char[]? rented = utf8.Length > 512 ? System.Buffers.ArrayPool<char>.Shared.Rent(utf8.Length) : null;
+        char[]? rented = utf8.Length > 512 ? LargeArrayPool<char>.Shared.Rent(utf8.Length) : null;
         Span<char> chars = rented ?? stackalloc char[utf8.Length];
         int charCount = DecodeInto(utf8, chars);
         var key = chars[..charCount];
@@ -386,7 +386,7 @@ public sealed partial class StringInternPool
         }
         finally
         {
-            if (rented is not null) System.Buffers.ArrayPool<char>.Shared.Return(rented);
+            if (rented is not null) LargeArrayPool<char>.Shared.Return(rented);
         }
     }
 
@@ -515,13 +515,13 @@ public sealed partial class StringInternPool
         if (utf8.IsEmpty) { canonical = null; index = -1; return false; }
 
         if (utf8.Length > DecodeInPlaceBytes) return TryGet(Decode(utf8).AsSpan(), out canonical, out index);
-        char[]? rented = utf8.Length > 512 ? System.Buffers.ArrayPool<char>.Shared.Rent(utf8.Length) : null;
+        char[]? rented = utf8.Length > 512 ? LargeArrayPool<char>.Shared.Rent(utf8.Length) : null;
         Span<char> chars = rented ?? stackalloc char[utf8.Length];
         int charCount = DecodeInto(utf8, chars);
         try { return TryGet(chars[..charCount], out canonical, out index); }
         finally
         {
-            if (rented is not null) System.Buffers.ArrayPool<char>.Shared.Return(rented);
+            if (rented is not null) LargeArrayPool<char>.Shared.Return(rented);
         }
     }
 

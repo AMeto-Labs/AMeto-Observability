@@ -431,7 +431,7 @@ internal sealed unsafe class SpanRingBuffer : IDisposable
         string service = item.ServiceName ?? string.Empty;
         int    max     = (name.Length + service.Length) * 3;
         byte[]? rented = null;
-        Span<byte> buf = max <= 1024 ? stackalloc byte[1024] : (rented = System.Buffers.ArrayPool<byte>.Shared.Rent(max));
+        Span<byte> buf = max <= 1024 ? stackalloc byte[1024] : (rented = LargeArrayPool<byte>.Shared.Rent(max));
         try
         {
             int n = Encoding.UTF8.GetBytes(name, buf);
@@ -443,7 +443,7 @@ internal sealed unsafe class SpanRingBuffer : IDisposable
         }
         finally
         {
-            if (rented is not null) System.Buffers.ArrayPool<byte>.Shared.Return(rented);
+            if (rented is not null) LargeArrayPool<byte>.Shared.Return(rented);
         }
     }
 

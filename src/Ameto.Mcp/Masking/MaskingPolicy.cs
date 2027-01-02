@@ -697,7 +697,7 @@ public sealed partial class MaskingPolicy
     {
         int max = Encoding.UTF8.GetMaxByteCount(text.Length);
         byte[]? rented = null;
-        Span<byte> utf8 = max <= 512 ? stackalloc byte[512] : (rented = ArrayPool<byte>.Shared.Rent(max));
+        Span<byte> utf8 = max <= 512 ? stackalloc byte[512] : (rented = LargeArrayPool<byte>.Shared.Rent(max));
         try
         {
             ulong bits = TokenBits(utf8[..Encoding.UTF8.GetBytes(text, utf8)]);
@@ -706,7 +706,7 @@ public sealed partial class MaskingPolicy
         }
         finally
         {
-            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+            if (rented is not null) LargeArrayPool<byte>.Shared.Return(rented);
         }
     }
 

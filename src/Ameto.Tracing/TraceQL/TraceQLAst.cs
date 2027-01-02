@@ -1,4 +1,5 @@
 using System.Text.RegularExpressions;
+using Ameto.Core;
 
 namespace Ameto.Tracing.TraceQL;
 
@@ -251,7 +252,7 @@ public sealed class AttributePredicate(string key, TraceQLOp op, TraceQLValue va
         {
             var utf8 = v.Utf8.Span;
             char[]? rented = utf8.Length > stack.Length
-                ? System.Buffers.ArrayPool<char>.Shared.Rent(utf8.Length)
+                ? LargeArrayPool<char>.Shared.Rent(utf8.Length)
                 : null;
             try
             {
@@ -262,7 +263,7 @@ public sealed class AttributePredicate(string key, TraceQLOp op, TraceQLValue va
             }
             finally
             {
-                if (rented is not null) System.Buffers.ArrayPool<char>.Shared.Return(rented);
+                if (rented is not null) LargeArrayPool<char>.Shared.Return(rented);
             }
         }
 
@@ -857,7 +858,7 @@ public sealed class RegexPredicate : SpanPredicate
         {
             var utf8 = v.Utf8.Span;
             char[]? rented = utf8.Length > stack.Length
-                ? System.Buffers.ArrayPool<char>.Shared.Rent(utf8.Length)
+                ? LargeArrayPool<char>.Shared.Rent(utf8.Length)
                 : null;
             try
             {
@@ -867,7 +868,7 @@ public sealed class RegexPredicate : SpanPredicate
             }
             finally
             {
-                if (rented is not null) System.Buffers.ArrayPool<char>.Shared.Return(rented);
+                if (rented is not null) LargeArrayPool<char>.Shared.Return(rented);
             }
         }
 

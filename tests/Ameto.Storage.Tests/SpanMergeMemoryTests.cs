@@ -377,7 +377,7 @@ public sealed class SpanMergeMemoryTests(ITestOutputHelper log) : IDisposable
 
     /// <summary>
     /// How much of the arrays this thread took from the shared pools it had not given back, at its most: the pools say
-    /// so themselves, in elements, which for all that is large here are bytes.
+    /// so themselves, the runtime's in elements, which for all that is large here are bytes.
     /// </summary>
     private sealed class RentedBuffers : EventListener
     {
@@ -385,6 +385,16 @@ public sealed class SpanMergeMemoryTests(ITestOutputHelper log) : IDisposable
         private long _now;
 
         public long Most { get; private set; }
+
+        public RentedBuffers() => Ameto.Core.LargeArrays.MovedForTest = Moved;
+
+        public override void Dispose()
+        {
+            Ameto.Core.LargeArrays.MovedForTest = null;
+            base.Dispose();
+        }
+
+        private void Moved(long bytes) => Most = Math.Max(Most, _now += bytes);
 
         protected override void OnEventSourceCreated(EventSource source)
         {

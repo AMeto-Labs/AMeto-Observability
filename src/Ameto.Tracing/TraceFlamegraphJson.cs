@@ -1,3 +1,4 @@
+using Ameto.Core;
 using System.Buffers;
 using System.IO.Pipelines;
 using System.Text.Json;
@@ -206,8 +207,8 @@ internal static class TraceFlamegraphJson
             if (_n == 0) return;
 
             int n = _n;
-            _scratch = ArrayPool<int>.Shared.Rent(5 * n + Math.Min(n + 1, MaxLevels));
-            ulong[] ids = ArrayPool<ulong>.Shared.Rent(n);
+            _scratch = LargeArrayPool<int>.Shared.Rent(5 * n + Math.Min(n + 1, MaxLevels));
+            ulong[] ids = LargeArrayPool<ulong>.Shared.Rent(n);
             try
             {
                 var order   = _scratch.AsSpan(0,     n);
@@ -247,7 +248,7 @@ internal static class TraceFlamegraphJson
                     tail[g] = i;
                 }
             }
-            finally { ArrayPool<ulong>.Shared.Return(ids); }
+            finally { LargeArrayPool<ulong>.Shared.Return(ids); }
             _levels = Math.Min(_root < 0 ? n + 1 : n, MaxLevels);
         }
 
@@ -394,7 +395,7 @@ internal static class TraceFlamegraphJson
         public void Dispose()
         {
             if (_scratch.Length == 0) return;
-            ArrayPool<int>.Shared.Return(_scratch);
+            LargeArrayPool<int>.Shared.Return(_scratch);
             _scratch = [];
         }
     }

@@ -1781,10 +1781,10 @@ internal static class TraceDetailJson
         {
             Span<AttrPair> pairs = count <= StackPairs
                 ? stackalloc AttrPair[StackPairs]
-                : (rented = ArrayPool<AttrPair>.Shared.Rent(count));
+                : (rented = LargeArrayPool<AttrPair>.Shared.Rent(count));
             Span<int> table = slots <= StackSlots
                 ? stackalloc int[StackSlots]
-                : (rentedSlots = ArrayPool<int>.Shared.Rent(slots));
+                : (rentedSlots = LargeArrayPool<int>.Shared.Rent(slots));
             pairs = pairs[..count];
             table = table[..slots];
             var bytes = blob.Span;
@@ -1814,8 +1814,8 @@ internal static class TraceDetailJson
         }
         finally
         {
-            if (rented is not null)      ArrayPool<AttrPair>.Shared.Return(rented);
-            if (rentedSlots is not null) ArrayPool<int>.Shared.Return(rentedSlots);
+            if (rented is not null)      LargeArrayPool<AttrPair>.Shared.Return(rented);
+            if (rentedSlots is not null) LargeArrayPool<int>.Shared.Return(rentedSlots);
         }
     }
 

@@ -123,7 +123,7 @@ internal sealed class SegmentCountsSummary
     {
         int slotsPerBucket = bucketSeconds / ResolutionSeconds;
         int n = _services.Length;
-        int[] ids = ArrayPool<int>.Shared.Rent(Math.Max(n, 1));
+        int[] ids = LargeArrayPool<int>.Shared.Rent(Math.Max(n, 1));
         try
         {
             // Once per service per segment, not per cell: the same UTF-8 road the scan takes per event.
@@ -131,7 +131,7 @@ internal sealed class SegmentCountsSummary
             foreach (ref readonly var c in _cells.AsSpan())
                 agg.AddSummaryCount((long)c.Slot / slotsPerBucket, c.Level, ids[c.Service], c.Count);
         }
-        finally { ArrayPool<int>.Shared.Return(ids); }
+        finally { LargeArrayPool<int>.Shared.Return(ids); }
     }
 
     /// <summary>
@@ -182,13 +182,13 @@ internal sealed class SegmentCountsSummary
     {
         if (ResolutionSeconds != SlotSeconds) throw new InvalidOperationException("A segment file carries the 15-minute summary only.");
         int total = SectionBytes;
-        byte[] buf = ArrayPool<byte>.Shared.Rent(total);
+        byte[] buf = LargeArrayPool<byte>.Shared.Rent(total);
         try
         {
             Write(buf.AsSpan(0, total), FileVersion);
             stream.Write(buf, 0, total);
         }
-        finally { ArrayPool<byte>.Shared.Return(buf); }
+        finally { LargeArrayPool<byte>.Shared.Return(buf); }
     }
 
     /// <summary>The store's form of the summary (v2, any resolution).</summary>
@@ -244,7 +244,7 @@ internal sealed class SegmentCountsSummary
         byte[]? rented = ReadFileSection(filePath, info, out int length);
         if (rented is null) return null;
         try { return Parse(rented.AsSpan(0, length), info); }
-        finally { ArrayPool<byte>.Shared.Return(rented); }
+        finally { LargeArrayPool<byte>.Shared.Return(rented); }
     }
 
     /// <summary>
@@ -256,7 +256,7 @@ internal sealed class SegmentCountsSummary
         byte[]? rented = ReadFileSection(filePath, info, out int length);
         if (rented is null) return false;
         try { return TryAddFrom(rented.AsSpan(0, length), info, agg, bucketSeconds); }
-        finally { ArrayPool<byte>.Shared.Return(rented); }
+        finally { LargeArrayPool<byte>.Shared.Return(rented); }
     }
 
     /// <summary>The file's v1 section in a buffer rented from the shared pool (the caller returns it), or null.</summary>
@@ -295,10 +295,10 @@ internal sealed class SegmentCountsSummary
         if (payload > MaxPayloadBytes || offset + SectionHeaderBytes + payload + 4 > sectionEnd) return null;
 
         int total = (int)(SectionHeaderBytes + payload + 4);
-        byte[] buf = ArrayPool<byte>.Shared.Rent(total);
+        byte[] buf = LargeArrayPool<byte>.Shared.Rent(total);
         if (!ReadExactly(handle, buf.AsSpan(0, total), offset))
         {
-            ArrayPool<byte>.Shared.Return(buf);
+            LargeArrayPool<byte>.Shared.Return(buf);
             return null;
         }
         length = total;
@@ -434,7 +434,7 @@ internal sealed class SegmentCountsSummary
         if (bucketSeconds <= 0 || bucketSeconds % l.Resolution != 0) return false;
         int slotsPerBucket = bucketSeconds / l.Resolution;
 
-        int[] ids = ArrayPool<int>.Shared.Rent(Math.Max(l.ServiceCount, 1));
+        int[] ids = LargeArrayPool<int>.Shared.Rent(Math.Max(l.ServiceCount, 1));
         try
         {
             int pos = l.ServicesAt;
@@ -452,7 +452,7 @@ internal sealed class SegmentCountsSummary
                                     BinaryPrimitives.ReadUInt32LittleEndian(section[(pos + 7)..]));
             }
         }
-        finally { ArrayPool<int>.Shared.Return(ids); }
+        finally { LargeArrayPool<int>.Shared.Return(ids); }
         return true;
     }
 

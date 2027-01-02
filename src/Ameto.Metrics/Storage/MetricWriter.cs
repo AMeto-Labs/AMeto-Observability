@@ -1,3 +1,4 @@
+using Ameto.Core;
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Globalization;
@@ -526,7 +527,7 @@ internal static class MetricWriter
         long nameIdxOffset = HeaderBytes + 8 + compressed.Length;
         int  nameLen       = Encoding.UTF8.GetByteCount(metricName);
         int  tailLen       = 4 + 2 + nameLen + 8 + 4 + 8 + 4;
-        byte[]? rented     = tailLen > StackTailBytes ? ArrayPool<byte>.Shared.Rent(tailLen) : null;
+        byte[]? rented     = tailLen > StackTailBytes ? LargeArrayPool<byte>.Shared.Rent(tailLen) : null;
         try
         {
             Span<byte> tail = (rented is null ? stackalloc byte[StackTailBytes] : rented)[..tailLen];
@@ -542,7 +543,7 @@ internal static class MetricWriter
         }
         finally
         {
-            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+            if (rented is not null) LargeArrayPool<byte>.Shared.Return(rented);
         }
 
         // To the PLATTER, not just to the OS, and before the caller renames this file into
@@ -799,13 +800,13 @@ internal static class MetricWriter
 
         /// <summary>From the pool up to <see cref="MaxPooledBytes"/> (whose buckets never exceed it); allocated above.</summary>
         private static byte[] Take(int size) =>
-            size <= MaxPooledBytes ? ArrayPool<byte>.Shared.Rent(size) : GC.AllocateUninitializedArray<byte>(size);
+            size <= MaxPooledBytes ? LargeArrayPool<byte>.Shared.Rent(size) : GC.AllocateUninitializedArray<byte>(size);
 
         /// <summary>Back to the pool when it is small enough to be worth keeping; left to the collector otherwise.</summary>
         private static void Give(byte[] buf)
         {
             if (buf.Length > MaxPooledBytes) return;
-            ArrayPool<byte>.Shared.Return(buf);
+            LargeArrayPool<byte>.Shared.Return(buf);
             ReturnedToPoolForTest?.Invoke(buf.Length);
         }
     }
@@ -824,14 +825,14 @@ internal static class MetricWriter
     /// removed, by another door.
     /// </summary>
     private static int[] TakeInts(int count) =>
-        (long)count * sizeof(int) <= MaxPooledBytes ? ArrayPool<int>.Shared.Rent(count) : GC.AllocateUninitializedArray<int>(count);
+        (long)count * sizeof(int) <= MaxPooledBytes ? LargeArrayPool<int>.Shared.Rent(count) : GC.AllocateUninitializedArray<int>(count);
 
     /// <summary>Back to the pool when it is small enough to be worth keeping; left to the collector otherwise.</summary>
     private static void GiveInts(int[] array)
     {
         long bytes = (long)array.Length * sizeof(int);
         if (bytes > MaxPooledBytes) return;
-        ArrayPool<int>.Shared.Return(array);
+        LargeArrayPool<int>.Shared.Return(array);
         ReturnedToPoolForTest?.Invoke((int)bytes);
     }
 

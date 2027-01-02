@@ -1,3 +1,4 @@
+using Ameto.Core;
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
@@ -15,7 +16,7 @@ internal sealed class PooledBytes : IBufferWriter<byte>, IDisposable
     private byte[] _buffer;
     private int    _length;
 
-    public PooledBytes(int capacity = 256) => _buffer = ArrayPool<byte>.Shared.Rent(capacity);
+    public PooledBytes(int capacity = 256) => _buffer = LargeArrayPool<byte>.Shared.Rent(capacity);
 
     public int Length => _length;
 
@@ -121,11 +122,11 @@ internal sealed class PooledBytes : IBufferWriter<byte>, IDisposable
 
         long doubled = Math.Min((long)_buffer.Length * 2, Array.MaxLength);
         // Rent first, then return: a rent that throws leaves this buffer as it was.
-        byte[] bigger = ArrayPool<byte>.Shared.Rent((int)Math.Max(need, doubled));
+        byte[] bigger = LargeArrayPool<byte>.Shared.Rent((int)Math.Max(need, doubled));
         _buffer.AsSpan(0, _length).CopyTo(bigger);
         byte[] old = _buffer;
         _buffer = bigger;
-        ArrayPool<byte>.Shared.Return(old);
+        LargeArrayPool<byte>.Shared.Return(old);
     }
 
     public void Dispose()
@@ -133,7 +134,7 @@ internal sealed class PooledBytes : IBufferWriter<byte>, IDisposable
         byte[] old = _buffer;
         _buffer = [];
         _length = 0;
-        if (old.Length > 0) ArrayPool<byte>.Shared.Return(old);
+        if (old.Length > 0) LargeArrayPool<byte>.Shared.Return(old);
     }
 }
 
@@ -183,11 +184,11 @@ internal sealed class Pooled<T> : IDisposable where T : unmanaged
     private void Grow(int need)
     {
         long doubled = Math.Min(Math.Max((long)_items.Length * 2, 16), Array.MaxLength);
-        T[] bigger = ArrayPool<T>.Shared.Rent((int)Math.Max(need, doubled));
+        T[] bigger = LargeArrayPool<T>.Shared.Rent((int)Math.Max(need, doubled));
         _items.AsSpan(0, _count).CopyTo(bigger);
         T[] old = _items;
         _items = bigger;
-        if (old.Length > 0) ArrayPool<T>.Shared.Return(old);
+        if (old.Length > 0) LargeArrayPool<T>.Shared.Return(old);
     }
 
     public void Dispose()
@@ -195,7 +196,7 @@ internal sealed class Pooled<T> : IDisposable where T : unmanaged
         T[] old = _items;
         _items = [];
         _count = 0;
-        if (old.Length > 0) ArrayPool<T>.Shared.Return(old);
+        if (old.Length > 0) LargeArrayPool<T>.Shared.Return(old);
     }
 }
 
@@ -215,7 +216,7 @@ internal sealed class ByteStringSet : IDisposable
 
     private readonly PooledBytes   _arena   = new(1024);
     private readonly Pooled<Entry> _entries = new();
-    private int[] _table = ArrayPool<int>.Shared.Rent(64);   // entry index + 1; 0 is empty
+    private int[] _table = LargeArrayPool<int>.Shared.Rent(64);   // entry index + 1; 0 is empty
     private int   _mask;
 
     [StructLayout(LayoutKind.Sequential)]
@@ -304,7 +305,7 @@ internal sealed class ByteStringSet : IDisposable
     private void Rehash()
     {
         int   size   = checked((_mask + 1) * 2);
-        int[] bigger = ArrayPool<int>.Shared.Rent(size);
+        int[] bigger = LargeArrayPool<int>.Shared.Rent(size);
         bigger.AsSpan(0, size).Clear();
         int mask    = size - 1;
         var entries = _entries.Span;
@@ -317,7 +318,7 @@ internal sealed class ByteStringSet : IDisposable
         int[] old = _table;
         _table = bigger;
         _mask  = mask;
-        ArrayPool<int>.Shared.Return(old);
+        LargeArrayPool<int>.Shared.Return(old);
     }
 
     private static ulong Hash(ReadOnlySpan<byte> s)
@@ -346,6 +347,6 @@ internal sealed class ByteStringSet : IDisposable
         _entries.Dispose();
         int[] old = _table;
         _table = [];
-        if (old.Length > 0) ArrayPool<int>.Shared.Return(old);
+        if (old.Length > 0) LargeArrayPool<int>.Shared.Return(old);
     }
 }

@@ -445,7 +445,7 @@ public sealed class SegmentWriter : IDisposable
     {
         int count = order.Length;
 
-        SortKey[] keys = ArrayPool<SortKey>.Shared.Rent(count);
+        SortKey[] keys = LargeArrayPool<SortKey>.Shared.Rent(count);
         try
         {
             for (int i = 0; i < count; i++)
@@ -458,7 +458,7 @@ public sealed class SegmentWriter : IDisposable
         }
         finally
         {
-            ArrayPool<SortKey>.Shared.Return(keys);
+            LargeArrayPool<SortKey>.Shared.Return(keys);
         }
     }
 

@@ -186,7 +186,7 @@ public static class PropertyPath
         if (path.IndexOf(IndexMarker) < 0) return path;
 
         char[]? rented = path.Length > 256
-            ? System.Buffers.ArrayPool<char>.Shared.Rent(path.Length)
+            ? LargeArrayPool<char>.Shared.Rent(path.Length)
             : null;
         Span<char> buf = rented ?? stackalloc char[256];
         try
@@ -208,7 +208,7 @@ public static class PropertyPath
         }
         finally
         {
-            if (rented is not null) System.Buffers.ArrayPool<char>.Shared.Return(rented);
+            if (rented is not null) LargeArrayPool<char>.Shared.Return(rented);
         }
     }
 }

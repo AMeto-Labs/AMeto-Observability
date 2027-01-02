@@ -1026,14 +1026,14 @@ public static class OtlpTraceStreamParser
             return;
         }
 
-        byte[] rented = ArrayPool<byte>.Shared.Rent(max);
+        byte[] rented = LargeArrayPool<byte>.Shared.Rent(max);
         try
         {
             if (JsonStringText.TryUnescape(reader.ValueSpan, rented, out int n)) promo.Capture(keyKind, rented.AsSpan(0, n));
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(rented);
+            LargeArrayPool<byte>.Shared.Return(rented);
         }
     }
 

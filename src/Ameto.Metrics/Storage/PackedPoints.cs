@@ -3,6 +3,7 @@ using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
+using Ameto.Core;
 
 namespace Ameto.Metrics.Storage;
 
@@ -66,7 +67,7 @@ internal sealed class PackedPoints
         int     buckets = p.BucketCounts?.Length ?? 0;
         int     bound   = MaxFixedBytes + 10 * buckets;
         byte[]? rented  = null;
-        Span<byte> at   = bound <= MaxStackBytes ? stackalloc byte[MaxStackBytes] : (rented = ArrayPool<byte>.Shared.Rent(bound));
+        Span<byte> at   = bound <= MaxStackBytes ? stackalloc byte[MaxStackBytes] : (rented = LargeArrayPool<byte>.Shared.Rent(bound));
 
         // Written aside first and copied at its real size: the bound is ten times what a point takes,
         // and growing the array for it would reserve that much in every series.
@@ -76,7 +77,7 @@ internal sealed class PackedPoints
         long[]? own = p.BucketCounts is null ? null : _lastBuckets?.Length == buckets ? _lastBuckets : new long[buckets];
         // All that can run out of memory is done: from here on the point is in.
         at[..n].CopyTo(_bytes.AsSpan(_length));
-        if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+        if (rented is not null) LargeArrayPool<byte>.Shared.Return(rented);
 
         if (Count > 0 && p.TimestampUnixNano < _last.TimestampUnixNano) IsOutOfOrder = true;
         _step   = unchecked(p.TimestampUnixNano - _last.TimestampUnixNano);

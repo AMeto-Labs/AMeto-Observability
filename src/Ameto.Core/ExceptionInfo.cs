@@ -803,13 +803,13 @@ public sealed class ExceptionInfo
         // road, which then rents from the pool anyway and never touches the reservation.
         Span<char> scratch = needed <= TermScratch
             ? stackalloc char[needed]
-            : (rented = ArrayPool<char>.Shared.Rent(needed));
+            : (rented = LargeArrayPool<char>.Shared.Rent(needed));
         try
         {
             int written = Encoding.UTF8.GetChars(utf8, scratch);
             return scratch[..written].Contains(term, StringComparison.OrdinalIgnoreCase);
         }
-        finally { if (rented is not null) ArrayPool<char>.Shared.Return(rented); }
+        finally { if (rented is not null) LargeArrayPool<char>.Shared.Return(rented); }
     }
 
     /// <summary>

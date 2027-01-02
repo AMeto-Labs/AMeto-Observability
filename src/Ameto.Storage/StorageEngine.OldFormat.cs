@@ -1059,7 +1059,7 @@ public sealed partial class StorageEngine
         private void Return()
         {
             if (_rented is null) return;
-            ArrayPool<byte>.Shared.Return(_rented);
+            LargeArrayPool<byte>.Shared.Return(_rented);
             _rented = null;
         }
 

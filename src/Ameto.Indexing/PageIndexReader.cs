@@ -231,26 +231,26 @@ public sealed class PageIndexQuestion
     private static ulong BucketOf(ReadOnlySpan<char> property)
     {
         int max = Encoding.UTF8.GetMaxByteCount(property.Length);
-        byte[]? rented = max > 512 ? ArrayPool<byte>.Shared.Rent(max) : null;
+        byte[]? rented = max > 512 ? LargeArrayPool<byte>.Shared.Rent(max) : null;
         Span<byte> utf8 = rented is null ? stackalloc byte[512] : rented;
         ulong bucket = PageIndexFormat.Bucket(utf8[..Encoding.UTF8.GetBytes(property, utf8)]);
-        if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+        if (rented is not null) LargeArrayPool<byte>.Shared.Return(rented);
         return bucket;
     }
 
     /// <summary>The value hash of a spelling, folded as the builder folds what it files.</summary>
     internal static ulong ValueOf(ReadOnlySpan<char> form)
     {
-        char[]? rentedUnits = form.Length > 256 ? ArrayPool<char>.Shared.Rent(form.Length) : null;
+        char[]? rentedUnits = form.Length > 256 ? LargeArrayPool<char>.Shared.Rent(form.Length) : null;
         Span<char> units = rentedUnits is null ? stackalloc char[256] : rentedUnits;
         int n = CaseFold.FoldUtf16(form, units);
 
-        byte[]? rentedBytes = n * 3 > 768 ? ArrayPool<byte>.Shared.Rent(n * 3) : null;
+        byte[]? rentedBytes = n * 3 > 768 ? LargeArrayPool<byte>.Shared.Rent(n * 3) : null;
         Span<byte> utf8 = rentedBytes is null ? stackalloc byte[768] : rentedBytes;
         ulong value = PageIndexFormat.Value(utf8[..Encoding.UTF8.GetBytes(units[..n], utf8)]);
 
-        if (rentedBytes is not null) ArrayPool<byte>.Shared.Return(rentedBytes);
-        if (rentedUnits is not null) ArrayPool<char>.Shared.Return(rentedUnits);
+        if (rentedBytes is not null) LargeArrayPool<byte>.Shared.Return(rentedBytes);
+        if (rentedUnits is not null) LargeArrayPool<char>.Shared.Return(rentedUnits);
         return value;
     }
 
@@ -258,8 +258,8 @@ public sealed class PageIndexQuestion
     {
         if (text.Length < 3) return;
 
-        char[] units   = ArrayPool<char>.Shared.Rent(text.Length);
-        bool[] trusted = ArrayPool<bool>.Shared.Rent(text.Length);
+        char[] units   = LargeArrayPool<char>.Shared.Rent(text.Length);
+        bool[] trusted = LargeArrayPool<bool>.Shared.Rent(text.Length);
         try
         {
             int n = PageIndexFormat.FoldAsked(text, shape.FoldFingerprint, units, trusted);
@@ -283,15 +283,15 @@ public sealed class PageIndexQuestion
             int count = n - shape.GramLength + 1;
             if (count < shape.GramWindow) return;
 
-            ulong[] kept = ArrayPool<ulong>.Shared.Rent(count);
+            ulong[] kept = LargeArrayPool<ulong>.Shared.Rent(count);
             int k = PageIndexFormat.KeptGrams(units.AsSpan(0, n), shape.GramLength, shape.GramWindow, kept);
             for (int i = 0; i < k; i++) grams.Add(kept[i]);
-            ArrayPool<ulong>.Shared.Return(kept);
+            LargeArrayPool<ulong>.Shared.Return(kept);
         }
         finally
         {
-            ArrayPool<char>.Shared.Return(units);
-            ArrayPool<bool>.Shared.Return(trusted);
+            LargeArrayPool<char>.Shared.Return(units);
+            LargeArrayPool<bool>.Shared.Return(trusted);
         }
     }
 

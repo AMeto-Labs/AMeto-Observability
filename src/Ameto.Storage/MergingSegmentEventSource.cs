@@ -165,7 +165,7 @@ internal sealed class SegmentEventCursor : IDisposable
     /// <summary>Gives back the block's buffer and everything the page was unpacked into.</summary>
     private void Release()
     {
-        if (_block.Length > 0) { ArrayPool<byte>.Shared.Return(_block); _block = []; }
+        if (_block.Length > 0) { LargeArrayPool<byte>.Shared.Return(_block); _block = []; }
         _blockLen = 0;
         _page?.Dispose();  _page  = null;
         _props?.Dispose(); _props = null;
@@ -359,13 +359,13 @@ internal sealed class Utf8StringComparer : IEqualityComparer<string>,
         int needed = Encoding.UTF8.GetByteCount(value);
         byte[]? rented = null;
         Span<byte> scratch = stackalloc byte[StackScratch];
-        if (needed > StackScratch) scratch = rented = ArrayPool<byte>.Shared.Rent(needed);
+        if (needed > StackScratch) scratch = rented = LargeArrayPool<byte>.Shared.Rent(needed);
         try
         {
             int written = Encoding.UTF8.GetBytes(value, scratch);
             return HashUtf8(scratch[..written]);
         }
-        finally { if (rented is not null) ArrayPool<byte>.Shared.Return(rented); }
+        finally { if (rented is not null) LargeArrayPool<byte>.Shared.Return(rented); }
     }
 
     public string Create(ReadOnlySpan<byte> utf8) => Encoding.UTF8.GetString(utf8);
@@ -384,13 +384,13 @@ internal sealed class Utf8StringComparer : IEqualityComparer<string>,
         char[]? rented = null;
         Span<char> scratch = stackalloc char[StackScratch];
         int needed = Encoding.UTF8.GetMaxCharCount(utf8.Length);
-        if (needed > StackScratch) scratch = rented = ArrayPool<char>.Shared.Rent(needed);
+        if (needed > StackScratch) scratch = rented = LargeArrayPool<char>.Shared.Rent(needed);
         try
         {
             int written = Encoding.UTF8.GetChars(utf8, scratch);
             return other.AsSpan().SequenceEqual(scratch[..written]);
         }
-        finally { if (rented is not null) ArrayPool<char>.Shared.Return(rented); }
+        finally { if (rented is not null) LargeArrayPool<char>.Shared.Return(rented); }
     }
 
     private static int HashUtf8(ReadOnlySpan<byte> utf8)

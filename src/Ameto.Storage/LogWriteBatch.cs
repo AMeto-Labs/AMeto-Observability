@@ -249,7 +249,7 @@ public sealed class LogWriteBatch : IDisposable
             {
                 // Cleared: the records hold template and service references, and a pooled array that
                 // kept them would keep an old request's strings alive for as long as it sat there.
-                ArrayPool<Item>.Shared.Return(_items, clearArray: true);
+                LargeArrayPool<Item>.Shared.Return(_items, clearArray: true);
                 _items = [];
             }
             if (_payload.Length != 0)
@@ -277,7 +277,7 @@ public sealed class LogWriteBatch : IDisposable
                                    Array.MaxLength);
         _budget?.Charge((long)(length - _items.Length) * ItemBytes);
         Item[] bigger;
-        try { bigger = ArrayPool<Item>.Shared.Rent(length); }
+        try { bigger = LargeArrayPool<Item>.Shared.Rent(length); }
         catch
         {
             _budget?.Charge(-(long)(length - _items.Length) * ItemBytes);
@@ -286,7 +286,7 @@ public sealed class LogWriteBatch : IDisposable
         if (_items.Length != 0)
         {
             _items.AsSpan(0, _count).CopyTo(bigger);
-            ArrayPool<Item>.Shared.Return(_items, clearArray: true);
+            LargeArrayPool<Item>.Shared.Return(_items, clearArray: true);
         }
         if (bigger.Length != length) _budget?.Charge((long)(bigger.Length - length) * ItemBytes);   // a pool that rounds differently
         _items = bigger;

@@ -833,17 +833,17 @@ public sealed unsafe class HotTierSegment : IDisposable, IHotTierReader
             if (_chunkTemplates[i] is { } t)
             {
                 _chunkTemplates[i] = null;
-                ArrayPool<string?>.Shared.Return(t, clearArray: true);
+                LargeArrayPool<string?>.Shared.Return(t, clearArray: true);
             }
             if (_chunkServices[i] is { } s)
             {
                 _chunkServices[i] = null;
-                ArrayPool<string?>.Shared.Return(s, clearArray: true);
+                LargeArrayPool<string?>.Shared.Return(s, clearArray: true);
             }
             if (_chunkExcOffsets[i] is { } o)
             {
                 _chunkExcOffsets[i] = null;
-                ArrayPool<long>.Shared.Return(o);   // positions, not references: cleared on rent, which is enough
+                LargeArrayPool<long>.Shared.Return(o);   // positions, not references: cleared on rent, which is enough
             }
         }
         for (int b = 0; b < _excBlockCount; b++)
@@ -916,7 +916,7 @@ public sealed unsafe class HotTierSegment : IDisposable, IHotTierReader
     /// </summary>
     private static T[] RentSlots<T>()
     {
-        var arr = ArrayPool<T>.Shared.Rent(ChunkEventCapacity);
+        var arr = LargeArrayPool<T>.Shared.Rent(ChunkEventCapacity);
         Array.Clear(arr);
         return arr;
     }

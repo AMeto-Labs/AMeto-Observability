@@ -866,7 +866,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
                 var logged = items;
 
                 walEpoch     = _wal.SeriesEpoch;      // read BEFORE the first resolution
-                seriesIndex  = ArrayPool<uint>.Shared.Rent(items.Length);
+                seriesIndex  = LargeArrayPool<uint>.Shared.Rent(items.Length);
                 int resolvedCount = 0;
 
                 for (int i = 0; i < items.Length; i++)
@@ -881,8 +881,8 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
                             // First refusal: the accepted set stops being the batch, so it has to
                             // be compacted — and the original ordinal of every survivor carried,
                             // because the exemplar pass indexes its handover by THAT.
-                            accepted   = ArrayPool<MetricIngestItem>.Shared.Rent(items.Length);
-                            accOrdinal = ArrayPool<int>.Shared.Rent(items.Length);
+                            accepted   = LargeArrayPool<MetricIngestItem>.Shared.Rent(items.Length);
+                            accOrdinal = LargeArrayPool<int>.Shared.Rent(items.Length);
                             items[..i].CopyTo(accepted);
                             for (int j = 0; j < i; j++) accOrdinal[j] = j;
                             accCount = i;
@@ -925,7 +925,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
                         // Rented, not allocated: an exemplar-carrying batch is a steady-state shape,
                         // not a one-off, and this must not put a per-batch array in front of the GC.
                         int ordinal  = accOrdinal is null ? j : accOrdinal[j];
-                        resolved   ??= ArrayPool<HotSeries?>.Shared.Rent(items.Length);
+                        resolved   ??= LargeArrayPool<HotSeries?>.Shared.Rent(items.Length);
                         resolved[ordinal] = series;
                         if (ordinal > lastResolved) lastResolved = ordinal;
                     }
@@ -987,7 +987,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
             if (resolved is not null)
             {
                 if (!exemplarsConsumed && lastResolved >= 0) resolved.AsSpan(0, lastResolved + 1).Clear();
-                ArrayPool<HotSeries?>.Shared.Return(resolved, clearArray: false);
+                LargeArrayPool<HotSeries?>.Shared.Return(resolved, clearArray: false);
             }
 
             // The same argument for the compaction array, on the rarer path that rented one:
@@ -999,12 +999,12 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
             if (accepted is not null)
             {
                 accepted.AsSpan(0, accCount).Clear();
-                ArrayPool<MetricIngestItem>.Shared.Return(accepted, clearArray: false);
+                LargeArrayPool<MetricIngestItem>.Shared.Return(accepted, clearArray: false);
             }
             if (accOrdinal is not null)
-                ArrayPool<int>.Shared.Return(accOrdinal, clearArray: false);
+                LargeArrayPool<int>.Shared.Return(accOrdinal, clearArray: false);
             if (seriesIndex is not null)
-                ArrayPool<uint>.Shared.Return(seriesIndex, clearArray: false);
+                LargeArrayPool<uint>.Shared.Return(seriesIndex, clearArray: false);
         }
     }
 
@@ -1119,17 +1119,17 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
                     // every newest-first answer.
                     if (ex.TimestampUnixNano > futureLimit) continue;
 
-                    run ??= ArrayPool<ExemplarSample>.Shared.Rent(64);
+                    run ??= LargeArrayPool<ExemplarSample>.Shared.Rent(64);
                     if (runCount == run.Length)
                     {
                         // A run as long as the ring cannot keep more than the ring holds anyway.
                         if (runCount >= ring.Capacity) FlushExemplarRun(ring, run, ref runCount);
                         else
                         {
-                            var bigger = ArrayPool<ExemplarSample>.Shared.Rent(run.Length * 2);
+                            var bigger = LargeArrayPool<ExemplarSample>.Shared.Rent(run.Length * 2);
                             run.AsSpan(0, runCount).CopyTo(bigger);
                             Array.Clear(run, 0, runCount);
-                            ArrayPool<ExemplarSample>.Shared.Return(run);
+                            LargeArrayPool<ExemplarSample>.Shared.Return(run);
                             run = bigger;
                         }
                     }
@@ -1152,7 +1152,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
             if (run is not null)
             {
                 Array.Clear(run, 0, runCount);
-                ArrayPool<ExemplarSample>.Shared.Return(run);
+                LargeArrayPool<ExemplarSample>.Shared.Return(run);
             }
         }
     }
@@ -3522,7 +3522,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
     private static List<MetricDataPoint> StableSortedByTimestamp(List<MetricDataPoint> pts)
     {
         var src  = CollectionsMarshal.AsSpan(pts);
-        var keys = ArrayPool<(long Ts, int Index)>.Shared.Rent(src.Length);
+        var keys = LargeArrayPool<(long Ts, int Index)>.Shared.Rent(src.Length);
         try
         {
             for (int i = 0; i < src.Length; i++) keys[i] = (src[i].TimestampUnixNano, i);
@@ -3531,7 +3531,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
             for (int i = 0; i < src.Length; i++) sorted.Add(src[keys[i].Index]);
             return sorted;
         }
-        finally { ArrayPool<(long, int)>.Shared.Return(keys); }
+        finally { LargeArrayPool<(long, int)>.Shared.Return(keys); }
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
@@ -3590,7 +3590,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
         else if (points is MetricDataPoint[] array) all = array;
         else
         {
-            rented = ArrayPool<MetricDataPoint>.Shared.Rent(points.Count);
+            rented = LargeArrayPool<MetricDataPoint>.Shared.Rent(points.Count);
             for (int i = 0; i < points.Count; i++) rented[i] = points[i];
             all = rented.AsSpan(0, points.Count);
         }
@@ -3629,7 +3629,7 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
         }
         finally
         {
-            if (rented is not null) ArrayPool<MetricDataPoint>.Shared.Return(rented, clearArray: true);
+            if (rented is not null) LargeArrayPool<MetricDataPoint>.Shared.Return(rented, clearArray: true);
         }
     }
 
@@ -3699,8 +3699,8 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static List<MetricDataPoint> DownsampleUnsorted(ReadOnlySpan<MetricDataPoint> all, long bucketNanos, bool takeLast)
     {
-        var order  = ArrayPool<(long Key, int Index)>.Shared.Rent(all.Length);
-        var bucket = ArrayPool<MetricDataPoint>.Shared.Rent(all.Length);
+        var order  = LargeArrayPool<(long Key, int Index)>.Shared.Rent(all.Length);
+        var bucket = LargeArrayPool<MetricDataPoint>.Shared.Rent(all.Length);
         try
         {
             for (int i = 0; i < all.Length; i++) order[i] = (all[i].TimestampUnixNano / bucketNanos * bucketNanos, i);
@@ -3720,8 +3720,8 @@ public sealed partial class MetricStorageEngine : IMetricIngester, IMetricQuery,
         }
         finally
         {
-            ArrayPool<(long, int)>.Shared.Return(order);
-            ArrayPool<MetricDataPoint>.Shared.Return(bucket, clearArray: true);
+            LargeArrayPool<(long, int)>.Shared.Return(order);
+            LargeArrayPool<MetricDataPoint>.Shared.Return(bucket, clearArray: true);
         }
     }
 

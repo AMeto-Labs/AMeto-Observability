@@ -70,7 +70,7 @@ internal static class MetricReader
     private static void Give(byte[] buffer)
     {
         if (buffer.Length > MaxPooledBytes) return;
-        ArrayPool<byte>.Shared.Return(buffer);
+        LargeArrayPool<byte>.Shared.Return(buffer);
         ReturnedToPoolForTest?.Invoke(buffer.Length);
     }
 
@@ -140,7 +140,7 @@ internal static class MetricReader
         if (nameIdxOffset < 0) throw new InvalidDataException($"Name index offset {nameIdxOffset} is before the start of {filePath}");
         if (ReadAt(handle, nameHead, nameIdxOffset) < 6) throw new EndOfStreamException();
         ushort  nameLen = BinaryPrimitives.ReadUInt16LittleEndian(nameHead[4..]);   // 16 bits: the type is the bound
-        byte[]? rented  = nameLen > 256 ? ArrayPool<byte>.Shared.Rent(nameLen) : null;
+        byte[]? rented  = nameLen > 256 ? LargeArrayPool<byte>.Shared.Rent(nameLen) : null;
         try
         {
             Span<byte> name = (rented is null ? stackalloc byte[256] : rented)[..nameLen];
@@ -158,7 +158,7 @@ internal static class MetricReader
         }
         finally
         {
-            if (rented is not null) ArrayPool<byte>.Shared.Return(rented);
+            if (rented is not null) LargeArrayPool<byte>.Shared.Return(rented);
         }
     }
 
@@ -456,7 +456,7 @@ internal static class MetricReader
             // A rewrite brings its own buffers instead (ReadScratch), which this read neither pools nor drops.
             byte[]? comp = scratch is not null
                 ? scratch.Compressed((int)compSize)
-                : compSize <= MaxPooledBytes ? ArrayPool<byte>.Shared.Rent((int)compSize) : GC.AllocateUninitializedArray<byte>((int)compSize);
+                : compSize <= MaxPooledBytes ? LargeArrayPool<byte>.Shared.Rent((int)compSize) : GC.AllocateUninitializedArray<byte>((int)compSize);
             bool    compHeld = scratch is null;
             byte[]? raw  = null;
             try
@@ -469,7 +469,7 @@ internal static class MetricReader
                 FileBounds.RequireLengthFits(rawLen, MaxBlockBytes, "Series block uncompressed", filePath);
                 raw = scratch is not null
                     ? scratch.Inflated(rawLen)
-                    : rawLen <= MaxPooledBytes ? ArrayPool<byte>.Shared.Rent(rawLen) : GC.AllocateUninitializedArray<byte>(rawLen);
+                    : rawLen <= MaxPooledBytes ? LargeArrayPool<byte>.Shared.Rent(rawLen) : GC.AllocateUninitializedArray<byte>(rawLen);
                 LZ4Pickler.Unpickle(comp.AsSpan(0, (int)compSize), raw.AsSpan(0, rawLen));
 
                 // The compressed copy has done its work: given back BEFORE the series are walked, so
@@ -545,7 +545,7 @@ internal static class MetricReader
                 // Pooled up to 8 MiB, allocated above, or the rewrite's own — see the v3 block above.
                 byte[] comp = scratch is not null
                     ? scratch.Compressed((int)compSize)
-                    : compSize <= MaxPooledBytes ? ArrayPool<byte>.Shared.Rent((int)compSize) : GC.AllocateUninitializedArray<byte>((int)compSize);
+                    : compSize <= MaxPooledBytes ? LargeArrayPool<byte>.Shared.Rent((int)compSize) : GC.AllocateUninitializedArray<byte>((int)compSize);
                 byte[]? raw = null;
                 MetricSeries? series;
                 int key, length;
@@ -557,7 +557,7 @@ internal static class MetricReader
                     FileBounds.RequireLengthFits(rawLen, MaxBlockBytes, $"Series {i} uncompressed", filePath);
                     raw = scratch is not null
                         ? scratch.Inflated(rawLen)
-                        : rawLen <= MaxPooledBytes ? ArrayPool<byte>.Shared.Rent(rawLen) : GC.AllocateUninitializedArray<byte>(rawLen);
+                        : rawLen <= MaxPooledBytes ? LargeArrayPool<byte>.Shared.Rent(rawLen) : GC.AllocateUninitializedArray<byte>(rawLen);
                     LZ4Pickler.Unpickle(comp.AsSpan(0, (int)compSize), raw.AsSpan(0, rawLen));
                     series = DeserializeNext(fileMetric, raw, 0, rawLen, deltaMs: false, in window, share, out length, out key, out stats);
                 }
@@ -772,7 +772,7 @@ internal static class MetricReader
         // pool at boot and left every series started afterwards to be ingested uninterned.
         // Equal by value either way.
         int n        = count * 2;
-        var kv       = ArrayPool<string>.Shared.Rent(MaxInternedLabelStrings);
+        var kv       = LargeArrayPool<string>.Shared.Rent(MaxInternedLabelStrings);
         Span<int> ids = stackalloc int[MaxInternedLabelStrings];
         try
         {
@@ -782,7 +782,7 @@ internal static class MetricReader
         finally
         {
             kv.AsSpan(0, n).Clear();
-            ArrayPool<string>.Shared.Return(kv);
+            LargeArrayPool<string>.Shared.Return(kv);
         }
     }
 

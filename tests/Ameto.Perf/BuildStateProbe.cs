@@ -545,6 +545,7 @@ public sealed class BuildStateProbe : IDisposable
 
         private readonly Lock _gate = new();
         private long _baseline;
+        private long _largeAtStart;   // what the pools of large arrays held idle then: they keep their own count (LargeArrays)
         private long _idle;      // what the pools hold idle, against what they held at the baseline
         private long _unsized;   // elements that went through a pool whose element this probe has no size for
         private long _inUse;
@@ -555,6 +556,7 @@ public sealed class BuildStateProbe : IDisposable
         {
             var heap = new Heap();
             heap._baseline = SettledBaseline();
+            heap._largeAtStart = LargeArrays.IdleBytes;
             heap._on = true;
             return heap;
         }
@@ -576,7 +578,7 @@ public sealed class BuildStateProbe : IDisposable
                 // A pool trims after a collection, on the finaliser's thread: the trim that followed
                 // the collection before this one has run, and been counted, before this one is read.
                 GC.WaitForPendingFinalizers();
-                long idle = Interlocked.Read(ref _idle);
+                long idle = Interlocked.Read(ref _idle) + LargeArrays.IdleBytes - _largeAtStart;
                 GC.Collect(GC.MaxGeneration, GCCollectionMode.Forced, blocking: true);
                 long live = GC.GetTotalMemory(forceFullCollection: false) - _baseline;
                 if (idle > _idlePeak) Volatile.Write(ref _idlePeak, idle);
