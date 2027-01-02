@@ -4,12 +4,25 @@
 ;  Builds a native setup.exe that deploys the self-contained Ameto server as a
 ;  Windows Service. One script drives both architectures; the caller picks the
 ;  target via /DArch and points /DSourceDir at the matching `dotnet publish`
-;  output:
+;  output, a folder of files that prepare-setup.ps1 has been over:
 ;
 ;    ISCC /DArch=x64 /DAppVersion=1.0.1 /DSourceDir=..\..\out\x64 ameto.iss
 ;    ISCC /DArch=x86 /DAppVersion=1.0.1 /DSourceDir=..\..\out\x86 ameto.iss
 ;
 ;  Or just run install\windows\build-installer.ps1 which publishes + compiles both.
+;
+;  WHERE THE PROGRAM IS. Some four hundred files cannot take the place of four hundred others in one
+;  step, and a service that starts on a mixture of two versions may do anything. So
+;
+;    Ameto\Ameto.Server.exe   a launcher of 70 KB: it names the folder of the server it starts
+;    Ameto\config.yml         the user's
+;    Ameto\program-a\         the server, and ...
+;    Ameto\program-b\         ... the one an upgrade has put beside it
+;
+;  An upgrade fills the folder that is not in use while the old server runs, and then one rename puts the
+;  new launcher in the place of the old one. Cut short before it, by a full disk or a kill, the old
+;  version is there whole; after it, the new one. The folder that is out of use is removed file by file,
+;  by the list that came with it (program.txt): what else anyone keeps in the install stays.
 ; ─────────────────────────────────────────────────────────────────────────────
 
 #ifndef AppVersion
@@ -39,6 +52,9 @@
 #define ServiceName    "Ameto"
 #define ServiceDisplay "Ameto Server"
 #define ExeName        "Ameto.Server.exe"
+#define FolderA        "program-a"
+#define FolderB        "program-b"
+#define StartTries     4
 
 [Setup]
 ; A stable AppId keeps upgrades/uninstall pointing at the same install across
@@ -72,6 +88,9 @@ Compression=lzma2/max
 SolidCompression=yes
 ; Program Files + service registration both require elevation.
 PrivilegesRequired=admin
+; One setup at a time: two would fill the same folder, as where somebody runs setup.exe while an update from
+; Settings is at work. Global: that one runs in the session of the services. A silent second one ends with code 1.
+SetupMutex=AmetoSetup,Global\AmetoSetup
 ; .NET 11 supports Windows 10 1607+ / Server 2016+.
 MinVersion=10.0.14393
 
@@ -89,13 +108,31 @@ ArchitecturesInstallIn64BitMode=x64compatible
 Name: "en"; MessagesFile: "compiler:Default.isl"
 
 [Files]
+; The list first: what an installation that was killed has left in the folder, the next one finds by it.
+Source: "{#SourceDir}\program.txt"; DestDir: "{code:ProgramFolder}"; Flags: ignoreversion
 ; Everything from the publish output EXCEPT config.yml — the user's config is
 ; generated/preserved in code so an upgrade never clobbers a customised port.
-Source: "{#SourceDir}\*"; DestDir: "{app}"; Excludes: "config.yml"; \
+Source: "{#SourceDir}\*"; DestDir: "{code:ProgramFolder}"; \
+    Excludes: "\config.yml,\program.txt,\{#ExeName},\launcher-*.exe"; \
     Flags: recursesubdirs createallsubdirs ignoreversion
 ; Branding icon kept beside the app — referenced by UninstallDisplayIcon so the
 ; logo shows in Apps & features / Programs and Features.
 Source: "assets\ameto.ico"; DestDir: "{app}"; Flags: ignoreversion
+; The launcher last, when all it starts is there. SwitchProgram takes it to its place.
+Source: "{#SourceDir}\launcher-{#FolderA}.exe"; DestDir: "{code:ProgramFolder}"; DestName: "launcher.exe"; \
+    Flags: ignoreversion; Check: Fills('{#FolderA}'); AfterInstall: SwitchProgram
+Source: "{#SourceDir}\launcher-{#FolderB}.exe"; DestDir: "{code:ProgramFolder}"; DestName: "launcher.exe"; \
+    Flags: ignoreversion; Check: Fills('{#FolderB}'); AfterInstall: SwitchProgram
+; And where it could not: Inno's own way with a file that is in use. It tells, or on a silent run gives up, and takes
+; back all that is above. An exception in SwitchProgram would not do it: Inno goes on after one.
+Source: "{#SourceDir}\launcher-{#FolderA}.exe"; DestDir: "{app}"; DestName: "{#ExeName}"; \
+    Flags: ignoreversion; Check: SwitchFailed and Fills('{#FolderA}')
+Source: "{#SourceDir}\launcher-{#FolderB}.exe"; DestDir: "{app}"; DestName: "{#ExeName}"; \
+    Flags: ignoreversion; Check: SwitchFailed and Fills('{#FolderB}')
+
+[UninstallDelete]
+; SwitchProgram puts it there, so the uninstaller does not know it by itself.
+Type: files; Name: "{app}\{#ExeName}"
 
 [Icons]
 ; Internet shortcut to the local web UI (port is chosen on the wizard page).
@@ -120,6 +157,8 @@ const
   // has no local const sections; a leading #13#10 on a code line would also be
   // misread by the ISPP preprocessor as a directive, so we reference NL instead.
   NL = #13#10;
+  NotStartedCode  = 10;        // Inno has 1 to 8 for itself
+  MaxLauncherSize = 1048576;   // the server as one file, as setup installed it up to 1.1.1, has 100 times that
 
 var
   PortPage:      TInputQueryWizardPage;
@@ -132,6 +171,11 @@ var
   PrevPort:       String;  // port parsed from the existing config.yml ('' if unknown)
   PrevDataDir:    String;  // data dir of the existing install ('' if unknown)
   LoginNote:      String;  // what to sign in with, for the Finished page ('' on a silent run)
+  NewFolder:      String;  // the one of the two that this setup fills
+  NotSwitched:    Boolean; // the launcher could not take the place of the old one
+  WasOneFile:     Boolean; // the server was one file, with its pages and two libraries beside it
+  Ended:          Boolean; // setup has come to its last step
+  NotStarted:     Boolean; // all is in its place, and the service does not run
 
 function IsValidPort(const S: String): Boolean;
 var
@@ -470,23 +514,181 @@ begin
   Sleep(1500);
 end;
 
-procedure StartService;
+function ServiceRuns: Boolean;
 begin
-  RunHidden(ExpandConstant('{sys}\net.exe'), 'start {#ServiceName}');
-  Stopped := False;
+  { 0 from a service that runs, 1062 (ERROR_SERVICE_NOT_ACTIVE) or 1061 from one that does not, or not yet. }
+  Result := RunHidden(ExpandConstant('{sys}\sc.exe'), 'interrogate {#ServiceName}') = 0;
 end;
 
-{ ── Free the binary before files are copied (upgrade path) ────────────────── }
+{ Whether the service runs then. Windows gives it 30 s to report, and a new version starts from some four hundred files
+  that are new to the machine: where a scanner looks at each, that may be too short. The next start finds them read, and
+  nobody but setup would try it: the failure actions of the service are for one that has run. }
+function StartService: Boolean;
+var
+  Attempt, Code: Integer;
+begin
+  Stopped := False;
+  for Attempt := 1 to {#StartTries} do
+  begin
+    if Attempt > 1 then Sleep(3000);
+    Code   := RunHidden(ExpandConstant('{sys}\net.exe'), 'start {#ServiceName}');
+    Result := ServiceRuns;
+    if Result then Exit;
+    Log(Format('The service {#ServiceName} did not start, try %d of %d: net start ended with %d', [Attempt, {#StartTries}, Code]));
+  end;
+end;
+
+{ ── The two folders of the program (see the top of this file) ─────────────── }
+function MoveFileEx(Existing, New: String; Flags: LongWord): Boolean;
+  external 'MoveFileExW@kernel32.dll stdcall';
+
+{ Whether Ameto.Server.exe is the server of 1.1.1 and earlier or of the zip, which is one file. The size is the one in
+  the folder's own entry: a file that somebody holds cannot be opened to ask. }
+function IsOneFile: Boolean;
+var
+  Found: TFindRec;
+begin
+  Result := False;
+  if not FindFirst(ExpandConstant('{app}\{#ExeName}'), Found) then Exit;
+  Result := (Found.SizeHigh > 0) or (Found.SizeLow > MaxLauncherSize);
+  FindClose(Found);
+end;
+
+{ The one of the two folders that Ameto.Server.exe starts the server from, in the words of the launcher itself. Empty
+  where there is no launcher, or the server is one file or beside it, as after install.ps1. False where a launcher is
+  there and does not tell, because somebody holds it or it is damaged: the server may run from either folder then, and
+  neither may be touched. }
+function FolderInUse(var Folder: String): Boolean;
+var
+  Launcher: AnsiString;
+  Attempt: Integer;
+begin
+  Result := True;
+  Folder := '';
+  if not FileExists(ExpandConstant('{app}\{#ExeName}')) or IsOneFile then Exit;
+  { A scanner may hold it for a moment. }
+  for Attempt := 1 to 10 do
+  begin
+    if LoadStringFromLockedFile(ExpandConstant('{app}\{#ExeName}'), Launcher) and (Pos('Ameto.Server.dll', Launcher) > 0) then
+    begin
+      if Pos('{#FolderA}\Ameto.Server.dll', Launcher) > 0 then Folder := '{#FolderA}';
+      if Pos('{#FolderB}\Ameto.Server.dll', Launcher) > 0 then Folder := '{#FolderB}';
+      Exit;
+    end;
+    Sleep(500);
+  end;
+  Result := False;
+end;
+
+function ProgramFolder(Param: String): String;
+begin
+  Result := ExpandConstant('{app}\') + NewFolder;
+end;
+
+function Fills(Folder: String): Boolean;
+begin
+  Result := Folder = NewFolder;
+end;
+
+{ Asked before the installation as well, when setup looks for programs that hold its files: it must not find the
+  server then, and stop it for all the time of the copying. }
+function SwitchFailed: Boolean;
+begin
+  Result := NotSwitched;
+end;
+
+{ Removes from Folder the files that List names, and the directories that are empty then. OneFile: only what the
+  server as one file had beside it. }
+procedure RemoveProgram(const List, Folder: String; OneFile: Boolean);
+var
+  Files: TArrayOfString;
+  I: Integer;
+  Path: String;
+begin
+  if not LoadStringsFromFile(List, Files) then Exit;
+  for I := 0 to GetArrayLength(Files) - 1 do
+  begin
+    Path := Files[I];
+    if (Path = '') or (Pos('..', Path) > 0) or (Pos(':', Path) > 0) then Continue;
+    if OneFile and (Pos('wwwroot\', Path) <> 1) and (Path <> 'e_sqlite3.dll') and (Path <> 'aspnetcorev2_inprocess.dll') and
+       (Path <> 'Ameto.Server.staticwebassets.endpoints.json') then Continue;
+    Path := AddBackslash(Folder) + Path;
+    DeleteFile(Path);
+    Path := ExtractFileDir(Path);
+    while (Length(Path) > Length(Folder)) and RemoveDir(Path) do Path := ExtractFileDir(Path);
+  end;
+end;
+
+{ One of the two folders, which is not in use. }
+procedure RemoveFolder(const Folder: String);
+var
+  Path: String;
+begin
+  Path := ExpandConstant('{app}\') + Folder;
+  RemoveProgram(Path + '\program.txt', Path, False);
+  { The names Inno gives a file while it unpacks it: of a setup that was killed. }
+  DelTree(Path + '\is-*.tmp', False, True, False);
+  DeleteFile(Path + '\launcher.exe');
+  DeleteFile(Path + '\program.txt');
+  RemoveDir(Path);
+end;
+
+{ The server runs on while the new one is put beside it. }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  InUse: String;
 begin
   Result := '';
-  if ServiceExists then
-    StopService;
+  if not FolderInUse(InUse) then
+  begin
+    Result := 'Setup cannot read ' + ExpandConstant('{app}\{#ExeName}') + ', which names the folder the server runs from. ' +
+      'Nothing was changed. Close the program that holds this file and run Setup again. If the file is damaged, stop ' +
+      'the service {#ServiceName}, delete the file and run Setup again.';
+    Exit;
+  end;
+  if InUse = '{#FolderA}' then NewFolder := '{#FolderB}' else NewFolder := '{#FolderA}';
+  WasOneFile := IsOneFile;
+  { Of an upgrade that was killed, or of one before the last that could not remove it. }
+  RemoveFolder(NewFolder);
 end;
 
-{ Setup that ends before its last step, as on a file it cannot replace, leaves no stopped server behind. }
+{ The new version takes the place of the old one: all its files are there, and this is one rename. }
+procedure SwitchProgram;
+var
+  Attempt: Integer;
+begin
+  if ServiceExists then StopService;
+  { The process may outlive its service by a little, and a scanner may hold the file. }
+  for Attempt := 1 to 20 do
+  begin
+    { 1 + 8: in the place of the file that is there, and on the disk when it returns. }
+    if MoveFileEx(ProgramFolder('') + '\launcher.exe', ExpandConstant('{app}\{#ExeName}'), 1 + 8) then Exit;
+    Sleep(500);
+  end;
+  Log('{#ExeName} could not be replaced: ' + SysErrorMessage(DLLGetLastError));
+  NotSwitched := True;
+end;
+
+{ What is of the version before: its folder, or what the server as one file had beside it. Not where that version is
+  still the one that runs: somebody has told setup to go on without the launcher. And its folder only once the new one
+  runs; else the next setup removes it. }
+procedure RemoveOldProgram;
+var
+  InUse: String;
+begin
+  if not FolderInUse(InUse) or (InUse <> NewFolder) then Exit;
+  if WasOneFile then RemoveProgram(ProgramFolder('') + '\program.txt', ExpandConstant('{app}'), True);
+  if NotStarted then
+    Log('The new version does not run, so the folder of the one before stays.')
+  else if NewFolder = '{#FolderA}' then RemoveFolder('{#FolderB}') else RemoveFolder('{#FolderA}');
+end;
+
+{ Setup that ends before its last step, as on a file it cannot replace, leaves no stopped server behind. And the server
+  of 1.1.1 and earlier, where it has started this setup from Settings, waits to be stopped: until then it takes the
+  update to be at work, and offers no other. Setup stopped it always then, so it is started anew here too. }
 procedure DeinitializeSetup;
 begin
+  if WasOneFile and not Ended and not Stopped and WizardSilent and ServiceExists then StopService;
   if Stopped then StartService;
 end;
 
@@ -579,6 +781,13 @@ begin
               'admin as it starts, and writes it to the log, in a line with "RANDOM password":' + NL + LogFile;
 end;
 
+{ For who runs setup without its windows: all is installed, and the server is down. }
+function GetCustomSetupExitCode: Integer;
+begin
+  Result := 0;
+  if NotStarted then Result := NotStartedCode;
+end;
+
 procedure CurPageChanged(CurPageID: Integer);
 var
   Grown: Integer;
@@ -596,6 +805,7 @@ var
   DataDir, ConfigPath, ExePath, Port, BinPath, StartedAt, OldDir, Args: String;
 begin
   if CurStep <> ssPostInstall then Exit;
+  Ended      := True;
 
   Port       := GetPort('');
   DataDir    := GetDataDir('');
@@ -677,9 +887,15 @@ begin
 
   { Start (or restart, after an upgrade stop) the service. }
   StartedAt := GetDateTimeString('yyyy-mm-dd hh:nn:ss', '-', ':');
-  StartService;
+  NotStarted := not StartService;
+  RemoveOldProgram;
 
-  if not WizardSilent then LoginNote := ReadLoginNote(AddBackslash(ServerDataDir(ConfigPath, DataDir)) + 'logs\', StartedAt);
+  if NotStarted then
+    LoginNote := 'But the service {#ServiceName} does not run: it was started {#StartTries} times and did not report to Windows in time, ' +
+                 'or ended. Start it again under Services, or with "net start {#ServiceName}". Its log is in' + NL +
+                 AddBackslash(ServerDataDir(ConfigPath, DataDir)) + 'logs'
+  else if not WizardSilent then
+    LoginNote := ReadLoginNote(AddBackslash(ServerDataDir(ConfigPath, DataDir)) + 'logs\', StartedAt);
 end;
 
 { Resolve the (possibly custom) data dir up-front, before any uninstall step. }

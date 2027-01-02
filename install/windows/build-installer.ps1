@@ -94,19 +94,21 @@ foreach ($a in $targets) {
     $rid    = "win-$a"
     $outDir = Join-Path $OutRoot $a
 
-    Write-Step "Publishing $rid (self-contained, single-file)"
+    Write-Step "Publishing $rid (self-contained, a folder of files)"
     if (Test-Path $outDir) { Remove-Item $outDir -Recurse -Force }
     # Stamp the assembly version (drives the in-app update checker); the
     # installer version keeps whatever prefix was passed (e.g. v1.0.4).
     $numVersion = $Version.TrimStart('v')
-    # Not compressed inside the one file: at every start the server would unpack it into memory of
-    # its own, 65 MB of it. Setup is smaller this way, 42 MB and not 55: it compresses by itself.
+    # NOT ONE FILE. Windows before 10 1803, Server 2016 among them, cannot map an assembly out of the
+    # middle of a file, and .NET copies each one into memory of the process: 65 MB of it. A DLL of its own
+    # is mapped by every Windows. The zip of the release stays one file: install/README.md says why.
     dotnet publish $Project -c Release -r $rid --self-contained true `
-        -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=false `
+        -p:PublishSingleFile=false `
         -p:DebugType=None -p:DebugSymbols=false `
         -p:Version=$numVersion `
         -o $outDir
     if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed for $rid" }
+    & (Join-Path $ScriptDir 'prepare-setup.ps1') -Folder $outDir
 
     Write-Step "Compiling installer for $a"
     & $Iscc "/DAppVersion=$Version" "/DArch=$a" "/DSourceDir=$outDir" $Iss

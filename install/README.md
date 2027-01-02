@@ -1,7 +1,6 @@
 # Installing Ameto
 
-Ameto ships as a **single self-contained binary** (no runtime to install) plus the
-Angular UI baked into it. Pick one of: **Windows service**, **Linux systemd service**,
+Ameto ships **self-contained** (no runtime to install) with the Angular UI in it. Pick one of: **Windows service**, **Linux systemd service**,
 or **Docker**. The server listens on **`http://localhost:5341`** by default and, on first
 start, creates the account **`admin`** with a random password, which it writes to its log:
 see [The first sign-in](#the-first-sign-in).
@@ -18,7 +17,7 @@ Full configuration reference: [`../docs/CONFIGURATION.md`](../docs/CONFIGURATION
 
 ## Requirements
 
-**Runtime (all methods):** none — the published binary is self-contained. A 64-bit
+**Runtime (all methods):** none — what is published is self-contained. A 64-bit
 host with a few hundred MB of RAM is enough to start; give it more for higher ingestion.
 
 **To build from source** (needed unless you already have a published binary / image):
@@ -65,6 +64,19 @@ Where the `Ameto` service already runs from another folder, as after `install.ps
 and an update from **Settings → Updates** goes there. `config.yml` and the data stay as they are.
 `-SkipClient` reuses an already-built `wwwroot` (faster when only the backend changed).
 
+In the install folder, `Ameto.Server.exe` is a small launcher, and the server it starts is in `program-a` or `program-b`
+below it. An upgrade fills the folder that is not in use while the old server runs, and then replaces the launcher, in
+one step. So an upgrade that is cut short, by a full disk, a file that is held or a kill of setup, leaves one whole
+version, as a rule the old one, and never files of both. If the service does not run after it, start it, or run setup
+again. Setup that cannot read `Ameto.Server.exe`, because another program holds it, changes nothing and says so. The
+folder of the old version is removed when the new one runs; for the time of the upgrade it takes about 130 MB more. Where
+the service does not start, setup tries it four times, and then says so and ends with exit code 10: the new version is
+installed, the folder of the old one stays until the next setup, and the server is down until you start it. A file of
+your own belongs beside `config.yml`, not into these two folders.
+
+**Windows Server 2016?** Take `setup.exe` rather than the zip. The server in the zip is one file, and Windows before 10
+version 1803 cannot map the parts of it: there the process holds a copy of each, about 60 MB in all.
+
 ### Option B — script (register a published binary as a service)
 
 From an **elevated PowerShell 7**, against a `publish/` folder (see Requirements):
@@ -76,6 +88,10 @@ cd install\windows
 # uninstall (asks before it deletes the data):
 .\install.ps1 -Uninstall
 ```
+
+`Ameto.Server.exe` of the release zip is the whole server in one file: it runs from any folder, and the script has one
+file to replace. An update from **Settings → Updates** runs `setup.exe` over such an install too, and it has the two
+folders of Option A from then on.
 
 What an upgrade and an uninstall do with the data: [below](#upgrade-uninstall-and-the-data-installsh-and-installps1).
 
@@ -180,7 +196,8 @@ that was left, whatever the wizard was told. And where that file named another f
 offered to delete the wrong one. Since 1.1.1 the wizard shows the port and the folder the server uses, and the
 uninstaller names that folder: from the environment of the service, else from `config.yml`. After it `config.yml` names
 that folder and the port, and a later installation goes on with them. Setup that does not come to its end, as on a file it
-cannot replace, starts the service again: run it once more then, for some files may be of the new version already.
+cannot replace, starts the service again. Up to 1.1.1 run it once more then, for some files may be of the new version
+already; since 1.1.2 the old version is there whole.
 
 ---
 

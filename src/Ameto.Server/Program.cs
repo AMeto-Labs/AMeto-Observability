@@ -36,7 +36,7 @@ builder.Services.AddWindowsService(static options => options.ServiceName = "Amet
 builder.Configuration.Sources.Clear();
 builder.Configuration
     .AddYamlFile(
-        System.IO.Path.Combine(AppContext.BaseDirectory, "config.yml"),
+        ConfigFile.Locate(AppContext.BaseDirectory, Environment.ProcessPath),
         optional: false,
         reloadOnChange: true)
     .AddEnvironmentVariables()
