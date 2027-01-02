@@ -1,6 +1,6 @@
 # Runs the test classes that a pull request adds or changes, and no others (feature.yml says why).
 #
-# The install scripts are code with one test class, and a change to them runs it.
+# The install scripts are code with one test class, and a change to them runs it. What setup.exe is made from has another.
 #
 # A class runs whole, its parts in other files too. A changed file with no test in it (a fixture,
 # tests/Shared) is named in the summary and runs nothing: what it does to the other tests is for the
@@ -33,6 +33,11 @@ foreach ($file in $changed) {
 if (git diff --name-only $Base HEAD -- install/linux/install.sh install/windows/install.ps1) {
   $project = 'tests/Ameto.Integration.Tests'
   $classes[$project] = @(@($classes[$project]) + 'InstallScriptTests' | Where-Object { $_ } | Sort-Object -Unique)
+}
+
+if (git diff --name-only $Base HEAD -- install/windows/ameto.iss install/windows/prepare-setup.ps1) {
+  $project = 'tests/Ameto.Integration.Tests'
+  $classes[$project] = @(@($classes[$project]) + 'WindowsSetupTests' | Where-Object { $_ } | Sort-Object -Unique)
 }
 
 $summary = @('### Tests of this pull request', '')
