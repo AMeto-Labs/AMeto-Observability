@@ -68,8 +68,9 @@ In the install folder, `Ameto.Server.exe` is a small launcher, and the server it
 below it. An upgrade fills the folder that is not in use while the old server runs, and then replaces the launcher, in
 one step. So an upgrade that is cut short, by a full disk, a file that is held or a kill of setup, leaves one whole
 version, as a rule the old one, and never files of both. If the service does not run after it, start it, or run setup
-again. The folder of the old version is removed when the new one has started; for the time of the upgrade it takes about
-130 MB more. A file of your own belongs beside `config.yml`, not into these two folders.
+again. Setup that cannot read `Ameto.Server.exe`, because another program holds it, changes nothing and says so. The
+folder of the old version is removed when the new one has started; for the time of the upgrade it takes about 130 MB
+more. A file of your own belongs beside `config.yml`, not into these two folders.
 
 **Windows Server 2016?** Take `setup.exe` rather than the zip. The server in the zip is one file, and Windows before 10
 version 1803 cannot map the parts of it: there the process holds a copy of each, about 60 MB in all.

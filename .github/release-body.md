@@ -3,13 +3,14 @@
 **Windows, `setup.exe`: about 60 MB less memory on Windows Server 2016** and on Windows 10 before version 1803. The notes of
 1.1.1 promised 65 MB less on Windows, and these systems did not get it: they cannot map the parts of a program that is one
 file, so the server went on holding a copy of each. Now setup installs an ordinary folder of files, which every Windows
-maps. On a Windows Server 2016 host the copies of 1.1.1 took 66 MB. At rest a server took 111 MB of private memory as one
-file and 50 MB as a folder: that was measured on Windows 11, with the two functions hidden that the older systems lack.
+maps. Measured on a Windows Server 2016 host, a server at rest: 106 MB of private memory as one file, 43 MB as a folder.
 
 - `Ameto.Server.exe` in the install folder is a small launcher now, and the server is in `program-a` or `program-b` below it.
   `config.yml`, the data, the port and the service stay as they are.
 - An upgrade that is cut short, by a full disk, a file that is held or a kill of setup, leaves one whole version and never
   files of both. During an upgrade the install folder takes about 130 MB more.
+- An update from **Settings → Updates** that setup gives up, as on a full disk, says so on the page, and the button can be
+  pressed again.
 - The Windows zip, Linux and Docker are as they were. On Windows Server 2016 take `setup.exe` rather than the zip.
 
 ## Upgrading from 1.1.0 or earlier
