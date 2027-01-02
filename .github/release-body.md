@@ -1,3 +1,17 @@
+## Upgrading from 1.1.1 or earlier
+
+**Windows, `setup.exe`: about 60 MB less memory on Windows Server 2016** and on Windows 10 before version 1803. The notes of
+1.1.1 promised 65 MB less on Windows, and these systems did not get it: they cannot map the parts of a program that is one
+file, so the server went on holding a copy of each. Now setup installs an ordinary folder of files, which every Windows
+maps. On a Windows Server 2016 host the copies of 1.1.1 took 66 MB. At rest a server took 111 MB of private memory as one
+file and 50 MB as a folder: that was measured on Windows 11, with the two functions hidden that the older systems lack.
+
+- `Ameto.Server.exe` in the install folder is a small launcher now, and the server is in `program-a` or `program-b` below it.
+  `config.yml`, the data, the port and the service stay as they are.
+- An upgrade that is cut short, by a full disk, a file that is held or a kill of setup, leaves one whole version and never
+  files of both. During an upgrade the install folder takes about 130 MB more.
+- The Windows zip, Linux and Docker are as they were. On Windows Server 2016 take `setup.exe` rather than the zip.
+
 ## Upgrading from 1.1.0 or earlier
 
 **What each role may do is one table:**
@@ -46,11 +60,11 @@ channels of that rule, add the ones that are missing and enter the secrets again
 them, and the old master key does not bring them back.
 
 **The server takes less memory, and its program file is twice as large:** about 130 MB less on Linux and 65 MB less on
-Windows, for a file of 114 and 119 MB instead of 56. The downloads are no larger, and the Docker image is as it was. On
-Linux an update from 1.1.0 or earlier through **Settings → Updates** needs about 300 MB free for it, in `/tmp` and the
-install folder together. With less it fails with `No space left on device`: the server goes on running, perhaps with the
-pages of the new version, until you make room and press the button again. From this release on an update looks for the
-room first, and one that fails changes nothing.
+Windows (on Server 2016 and on Windows 10 before version 1803 only since 1.1.2, see above), for a file of 114 and 119 MB
+instead of 56. The downloads are no larger, and the Docker image is as it was. On Linux an update from 1.1.0 or earlier
+through **Settings → Updates** needs about 300 MB free for it, in `/tmp` and the install folder together. With less it
+fails with `No space left on device`: the server goes on running, perhaps with the pages of the new version, until you
+make room and press the button again. Since 1.1.1 an update looks for the room first, and one that fails changes nothing.
 
 ## Upgrading from 1.0.7.179 or earlier
 
