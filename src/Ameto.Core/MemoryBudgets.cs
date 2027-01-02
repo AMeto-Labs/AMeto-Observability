@@ -78,10 +78,11 @@ public readonly struct MemoryBudgets
     /// the same cadence it always did, which is what keeps the existing flush tests' point counts
     /// meaning what they say, and a smaller one gets a tier it can hold.
     ///
-    /// <para>The unit is the whole point of the change. A 16-bucket histogram point carries its
-    /// own <c>long[]</c> and is 4.3x a scalar point, so the flat 500 000-POINT threshold was
+    /// <para>The unit is the whole point of the change. A 16-bucket histogram point carried its
+    /// own <c>long[]</c> and was 4.3x a scalar point, so the flat 500 000-POINT threshold was
     /// 20 MB of gauges or 84 MB of histograms — on a 512 MB container whose GC heap hard limit
-    /// is 384 MB, decided without asking the host anything.</para>
+    /// is 384 MB, decided without asking the host anything. The tier packs its points now and takes a
+    /// fraction of this; the charge per point, and with it the cadence, has stayed.</para>
     /// </summary>
     public const long MetricHotTierCapBytes = 32L * 1000 * 1000;
 

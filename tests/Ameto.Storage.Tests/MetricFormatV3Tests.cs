@@ -331,8 +331,8 @@ public sealed class MetricFormatV3Tests : IDisposable
         System.Diagnostics.Trace.Listeners.Insert(0, listener);   // Debug.Assert reports through these
         try
         {
-            Assert.Equal(1, snapshot.PointsForWrite().Length);
-            var ex = Assert.Throws<InvalidOperationException>(() => { _ = live.PointsForWrite().Length; });
+            Assert.Equal(1, snapshot.PointsForWrite(new()).Length);
+            var ex = Assert.Throws<InvalidOperationException>(() => { _ = live.PointsForWrite(new()).Length; });
             Assert.Contains("live series", ex.Message);
         }
         finally { System.Diagnostics.Trace.Listeners.Remove(listener); }

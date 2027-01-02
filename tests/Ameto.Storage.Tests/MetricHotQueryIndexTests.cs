@@ -175,12 +175,9 @@ public sealed class MetricHotQueryIndexTests
 
     /// <summary>
     /// THE SNAPSHOT TAKES THE ORDER THE SERIES REPORTS; IT DOES NOT WALK THE POINTS AGAIN. The
-    /// drain runs under the snapshot write lock, so <c>Drain</c> hands over whether its list is
-    /// unsorted and <c>HotSeries.FromDrain</c> believes it. An unsorted drain must still take the
-    /// slow path — sorted, ties in arrival order — and the series' next life starts over in
-    /// order. Make <c>FromDrain</c> drop the flag and the full-range answer comes back in arrival
-    /// order; make <c>Drain</c> stop clearing it and the second drain reports a sorted list
-    /// unsorted.
+    /// drain runs under the snapshot write lock, so the points it hands over say themselves whether
+    /// they are out of order. An unsorted drain must still be read sorted, ties in arrival order, and
+    /// the series' next life starts over in order.
     /// </summary>
     [Fact]
     public void A_drained_series_hands_its_order_to_the_snapshot()
@@ -190,17 +187,18 @@ public sealed class MetricHotQueryIndexTests
         foreach (var (ts, v) in ((long, double)[])[(5, 50), (1, 10), (3, 30), (3, 31), (2, 20)])
             live.Append(new MetricDataPoint { TimestampUnixNano = ts, Value = v }, null, 0);
 
-        var drained = live.Drain(out bool outOfOrder);
-        Assert.True(outOfOrder);
-        var snap = HotSeries.FromDrain(drained, null, outOfOrder);
+        var drained = live.Drain()!;
+        Assert.True(drained.IsOutOfOrder);
+        var snap = HotSeries.FromDrain(drained, null);
         Assert.Equal([10.0, 20, 30, 31, 50], ValuesOf(snap.GetPoints(long.MinValue, long.MaxValue)));
         Assert.Equal([20.0, 30, 31],         ValuesOf(snap.GetPoints(2, 3)));
 
         live.Append(new MetricDataPoint { TimestampUnixNano = 7, Value = 70 }, null, 0);
         live.Append(new MetricDataPoint { TimestampUnixNano = 8, Value = 80 }, null, 0);
-        var next = live.Drain(out bool nextOutOfOrder);
-        Assert.False(nextOutOfOrder);
-        Assert.Equal([70.0, 80], ValuesOf(HotSeries.FromDrain(next, null, nextOutOfOrder).GetPoints(2, 9)));
+        var next = live.Drain()!;
+        Assert.False(next.IsOutOfOrder);
+        Assert.Equal([70.0, 80], ValuesOf(HotSeries.FromDrain(next, null).GetPoints(2, 9)));
+        Assert.Null(live.Drain());
 
         static List<double> ValuesOf(List<MetricDataPoint> points)
         {

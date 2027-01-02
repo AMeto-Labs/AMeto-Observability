@@ -47,7 +47,7 @@ public sealed class MetricPointFieldsTests : IDisposable
         await using var engine = new MetricStorageEngine(_dir, NullLogger<MetricStorageEngine>.Instance,
                                                          new Ameto.Core.MetricsOptions { HotTierBytes = 1L << 30 });
         await engine.ColdLoadCompleted;
-        // And a hot tier for the same metric, whose points keep the arrays they were ingested with.
+        // And a hot tier for the same metric, whose points are packed.
         var hot = new List<MetricIngestItem>();
         for (int i = 0; i < 20; i++)
             hot.Add(new MetricIngestItem
@@ -66,7 +66,7 @@ public sealed class MetricPointFieldsTests : IDisposable
         ];
         IReadOnlyDictionary<string, string>?[] filters = [null, new Dictionary<string, string> { ["svc"] = "a" }];
 
-        int compared = 0;
+        int compared = 0, ofHotTier = 0;
         foreach (var step in steps)
             foreach (var (from, to) in ranges)
                 foreach (var f in filters)
@@ -88,13 +88,14 @@ public sealed class MetricPointFieldsTests : IDisposable
                             var a = all[i].Points[p];
                             var b = lean[i].Points[p];
                             Assert.Equal((a.TimestampUnixNano, a.Value, a.Count, a.Sum), (b.TimestampUnixNano, b.Value, b.Count, b.Sum));
-                            if (isHot) Assert.Same(a.BucketCounts, b.BucketCounts);   // the hot tier's own arrays
-                            else       Assert.Null(b.BucketCounts);                   // never built
+                            Assert.Null(b.BucketCounts);          // never built, neither from a file nor from the hot tier's packed points
+                            ofHotTier += isHot && a.BucketCounts is not null ? 1 : 0;
                             compared++;
                         }
                     }
                 }
         Assert.True(compared > 1_000, $"only {compared} points compared");
+        Assert.True(ofHotTier > 0, "no point of the hot tier with buckets was compared");
     }
 
     [Fact]

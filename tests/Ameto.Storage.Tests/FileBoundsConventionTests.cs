@@ -54,6 +54,7 @@ public sealed class FileBoundsConventionTests
         ["PooledBuffers.cs"] = "the buffers columns are written into and unpacked into: each grows to what its user asks for, and "
                              + "ColumnPage asks for a length out of a file only past the page's checksum, MaxRows and MaxStreamBytes",
         ["MetricWriter.cs"] = "writes files rather than reading them",
+        ["PackedPoints.cs"] = "the points of a series between two flushes, packed in memory out of points taken in already; it reads no file",
         ["SpanRows.cs"] = "spans in memory: pieces of one size, arrays of them doubled from their own length, and the bytes of spans that "
                         + "have been taken in already; it reads no file",
         ["SpanTier.cs"] = "the hot tier: an index of the traces with as many places as a constant says; it reads no file",
@@ -84,8 +85,6 @@ public sealed class FileBoundsConventionTests
             "take is Math.Min(SeriesChunk, keys.Count - off) on the line above — the chunk size "
           + "this process chose, over an in-memory key list; the HashSet exempted just above is "
           + "the same `take`",
-        ["MetricStorageEngine.cs:var copy = new List<MetricDataPoint>(_points)"] =
-            "a copy of an in-memory list",
         ["MetricStorageEngine.cs:var slice = new List<MetricDataPoint>(hi - lo)"] =
             "hi and lo are binary-search indices into the hot series' own in-memory point list",
         ["MetricStorageEngine.cs:var result = new List<MetricDataPoint>(count)"] =

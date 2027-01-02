@@ -155,6 +155,7 @@ internal static class MetricWriter
         using var raw = new RentedBufferWriter(
             (int)Math.Min(sectionSizeHint, MaxSectionBytesForTest ?? MetricReader.MaxBlockBytes));
         Span<char> nonceChars = stackalloc char[32];
+        var scratch = new PackedPoints.Scratch();   // the hot tier's points are packed: unpacked here, a series at a time
         try
         {
             int groups     = GroupByName(series, order.AsSpan(0, count), ends.AsSpan(0, count));
@@ -186,7 +187,7 @@ internal static class MetricWriter
                 for (int at = start; at < end; at++)
                 {
                     var (key, hs) = series[order[at]];
-                    ReadOnlySpan<MetricDataPoint> pts = hs.PointsForWrite();
+                    ReadOnlySpan<MetricDataPoint> pts = hs.PointsForWrite(scratch);
                     long bound = EncodedBound(key, hs.Bounds, pts);
 
                     if (fileSeries > 0 && (fileSeries == MaxSeriesPerFile || raw.WrittenSpan.Length + bound > maxSection))
