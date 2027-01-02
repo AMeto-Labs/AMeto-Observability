@@ -1,0 +1,35 @@
+# THE CHECKS OF server/: form, lints, tests. The same for a feature (feature.yml) and for a release (tests.yml).
+#
+# The toolchain is the one server/rust-toolchain.toml names, and rustup, which every runner has, gets it from there. The
+# dependencies are those of Cargo.lock: `--locked` fails when it does not fit the manifests, and nothing newer is taken.
+name: Checks of the Rust workspace
+description: Runs rustfmt, clippy and the tests of server/ with the toolchain it pins.
+
+runs:
+  using: composite
+  steps:
+    - name: Toolchain
+      shell: bash
+      working-directory: server
+      run: |
+        rustup toolchain install
+        cargo --version
+    - uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          server/target
+        key: rust-${{ runner.os }}-${{ hashFiles('server/Cargo.lock', 'server/rust-toolchain.toml') }}
+    - name: Form
+      shell: bash
+      working-directory: server
+      run: cargo fmt --all -- --check
+    - name: Lints
+      shell: bash
+      working-directory: server
+      run: cargo clippy --workspace --all-targets --locked -- -D warnings
+    - name: Tests
+      shell: bash
+      working-directory: server
+      run: cargo test --workspace --locked

@@ -1,0 +1,125 @@
+{
+  "release": "v1.1.2",
+  "start": 1793577600000000000,
+  "scale": 1,
+  "sent": 11536,
+  "vars": {
+    "id:blocked": "01ffd684f05847b08371f64a1ed8b8e3",
+    "id:domain": "df1943448c3b4ceca232a7e2cb0465a9",
+    "id:key:all": "67bbf9a317df4680a6e616ba614c3db8",
+    "id:key:read-logs": "412e81f444c240e5a3544fd9b57bdbde",
+    "id:key:read-metrics": "50d7c0c8c10e464d85aef7ab3176a3d6",
+    "id:key:read-traces": "83c25820fbcf454fafa766bcb670ba6d",
+    "id:key:write": "a37c0fe1ec544515950a67674bddcebe",
+    "id:key:write-logs": "8edc63a1b5ba4e83848df3a1ceec6255",
+    "id:logs-only": "24dfe808db504d7c938e46cd80b78179",
+    "id:maintenance": "4762de7b",
+    "id:manager": "85d050d3bdb44332a84f2e61d181e6ec",
+    "id:mask": "a1c756cfee014065878365149052bda9",
+    "id:oauth-user": "970d21cc743d4dd4b8c798adf32eee56",
+    "id:profile": "e40a2bf66a0e46ceb4a4ce2ef1bc510b",
+    "id:profile:strict": "a62b3e3f4d4a4cdfa21d87585be3cdf7",
+    "id:query": "2d657da4e6fa4a26974f2cf33ce1d83d",
+    "id:query:other": "41c21ee9bf92426b82d6ee52ff34a0b0",
+    "id:rule:count": "3cb51583",
+    "id:rule:groups": "959052b2",
+    "id:rule:metrics": "49a94fbd",
+    "id:rule:silence": "f33c6139",
+    "id:rule:trace-count": "c333b96b",
+    "id:rule:traces": "4074eeb3",
+    "id:silence": "34f1f379",
+    "id:tool": "f9aed3e9c97a4e858f495140b0f26c68",
+    "id:viewer": "45b3e48ae0a649faab63775a0b6be347",
+    "key:all": "bench-key-writes-and-reads-everything",
+    "key:read-logs": "bench-key-reads-logs-000000000001",
+    "key:read-metrics": "bench-key-reads-metrics-000000001",
+    "key:read-traces": "bench-key-reads-traces-0000000001",
+    "key:write": "bench-key-writes-everything-000001",
+    "key:write-logs": "bench-key-writes-logs-00000000001",
+    "profile:all": "mcp_bd77bcd48fe9e19513f5e4154d184ddc36e7e4d0ef78e575",
+    "profile:strict": "mcp_0ffd0b7ff0f1ceb3bde4a43f5f8a5d62844a5fd29afe6487"
+  },
+  "refused": [],
+  "formats": [
+    [
+      "SQLite (Ameto.db)",
+      "3",
+      1
+    ],
+    [
+      "SQLite (counts.db)",
+      "3",
+      1
+    ],
+    [
+      "log WAL",
+      "6",
+      1
+    ],
+    [
+      "log segment (.seg)",
+      "8",
+      6
+    ],
+    [
+      "metric WAL",
+      "2",
+      1
+    ],
+    [
+      "metric segment (.mts)",
+      "3",
+      7
+    ],
+    [
+      "other (bin)",
+      "-",
+      1
+    ],
+    [
+      "other (db-shm)",
+      "-",
+      2
+    ],
+    [
+      "other (db-wal)",
+      "-",
+      2
+    ],
+    [
+      "other (key)",
+      "-",
+      1
+    ],
+    [
+      "other (log)",
+      "-",
+      1
+    ],
+    [
+      "other (mark)",
+      "-",
+      1
+    ],
+    [
+      "other (pool)",
+      "-",
+      2
+    ],
+    [
+      "span log",
+      "5",
+      1
+    ],
+    [
+      "template journal",
+      "1",
+      1
+    ],
+    [
+      "trace segment (.trc)",
+      "5",
+      1
+    ]
+  ]
+}

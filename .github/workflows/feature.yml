@@ -3,8 +3,8 @@
 # Several features go into one release (docs/RELEASING.md). The full suite takes ten minutes on
 # fourteen runners and runs once for all of them, on the release's pull request into main
 # (tests.yml). Here a feature gets what is about it: the whole solution built, the test classes the
-# pull request adds or changes (and those of the install scripts, when it changes one), and the client
-# with its tests when client/ is touched.
+# pull request adds or changes (and those of the install scripts, when it changes one), the client
+# with its tests when client/ is touched, and the Rust workspace with its tests when server/ is.
 #
 # WHAT A GREEN RUN HERE DOES NOT SAY: that a test the pull request did not touch still passes. Run
 # those that stand on the changed code before the merge; what is missed shows on the release.
@@ -35,6 +35,7 @@ jobs:
     outputs:
       backend: ${{ steps.look.outputs.backend }}
       client: ${{ steps.look.outputs.client }}
+      server: ${{ steps.look.outputs.server }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,6 +48,7 @@ jobs:
           {
             echo "backend=$(touched src tests tools install Ameto.slnx '*.props' '*.targets' global.json)"
             echo "client=$(touched client)"
+            echo "server=$(touched server)"
           } | tee -a "$GITHUB_OUTPUT"
 
   # On Windows, where the full suite runs (tests.yml).
@@ -99,3 +101,19 @@ jobs:
       - run: npm ci
       - run: npx ng test --watch=false
       - run: npm run build
+
+  # The Rust workspace (docs/rust/PLAN.md), on both systems it is for. No C# server is started here:
+  # the comparison of two servers is run by hand (docs/rust/BENCH.md).
+  feature-server:
+    name: Rust (${{ matrix.os }})
+    needs: changes
+    if: ${{ needs.changes.outputs.server == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/rust-checks
